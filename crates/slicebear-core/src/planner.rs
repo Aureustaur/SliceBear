@@ -65,17 +65,20 @@ pub struct PlannedLayer {
 
 /// Build the ordered toolpaths for every sliced layer.
 pub fn plan(layers: &[RawLayer], settings: &PlanSettings) -> Vec<PlannedLayer> {
-    let mut planned = Vec::with_capacity(layers.len());
+    let mut planned: Vec<PlannedLayer> = Vec::with_capacity(layers.len());
     let count = layers.len();
     // Carried across layers so the first path of a layer is the one nearest the real
     // nozzle position, not the one nearest the bed origin.
     let mut cursor: Point = [0.0, 0.0];
+    // Empty raw layers are skipped, so both first-layer policy and thickness must follow
+    // the layers that actually print rather than the raw slice index.
+    let mut first_emitted = true;
 
     for (index, layer) in layers.iter().enumerate() {
         if layer.shapes.is_empty() {
             continue;
         }
-        let width = if index == 0 {
+        let width = if first_emitted {
             settings.first_layer_width_mm
         } else {
             settings.width_mm
@@ -224,16 +227,15 @@ pub fn plan(layers: &[RawLayer], settings: &PlanSettings) -> Vec<PlannedLayer> {
 
         if !paths.is_empty() {
             mark_boundary_crossings(&mut paths, &layer.shapes);
-            let overhang = if index == 0 {
+            let overhang = if first_emitted {
                 Vec::new()
             } else {
                 difference(&layer.shapes, &layers[index - 1].shapes)
             };
             mark_overhang(&mut paths, &overhang);
-            let thickness_mm = if index == 0 {
-                layer.z
-            } else {
-                (layer.z - layers[index - 1].z).max(1e-6)
+            let thickness_mm = match planned.last() {
+                None => layer.z,
+                Some(previous) => (layer.z - previous.z).max(1e-6),
             };
             planned.push(PlannedLayer {
                 index,
@@ -241,6 +243,7 @@ pub fn plan(layers: &[RawLayer], settings: &PlanSettings) -> Vec<PlannedLayer> {
                 thickness_mm,
                 paths,
             });
+            first_emitted = false;
         }
     }
 
@@ -634,5 +637,49 @@ mod tests {
             open_chains: 0,
         }];
         assert!(plan(&layers, &settings()).is_empty());
+    }
+
+    #[test]
+    fn thickness_follows_the_previous_emitted_layer() {
+        let layers = vec![
+            square_layer(0.2),
+            RawLayer {
+                z: 0.4,
+                shapes: Vec::new(),
+                open_chains: 0,
+            },
+            square_layer(0.6),
+        ];
+        let planned = plan(&layers, &settings());
+        assert_eq!(planned.len(), 2);
+        assert!((planned[0].thickness_mm - 0.2).abs() < 1e-9);
+        assert!(
+            (planned[1].thickness_mm - 0.4).abs() < 1e-9,
+            "thickness must span from 0.2 to 0.6, not from the empty 0.4 slice"
+        );
+    }
+
+    #[test]
+    fn a_late_first_layer_still_uses_first_layer_settings() {
+        let layers = vec![
+            RawLayer {
+                z: 0.2,
+                shapes: Vec::new(),
+                open_chains: 0,
+            },
+            square_layer(0.4),
+        ];
+        let mut settings = settings();
+        settings.first_layer_width_mm = 0.6;
+        let planned = plan(&layers, &settings);
+        assert_eq!(planned.len(), 1);
+        assert!((planned[0].thickness_mm - 0.4).abs() < 1e-9);
+        assert!(
+            planned[0]
+                .paths
+                .iter()
+                .all(|path| (path.width_mm - 0.6).abs() < 1e-9),
+            "the first printed layer must use the first-layer width"
+        );
     }
 }

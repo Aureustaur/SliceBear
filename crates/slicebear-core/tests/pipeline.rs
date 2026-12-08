@@ -557,6 +557,50 @@ fn adaptive_short_part_keeps_every_emitted_layer_in_range() {
 }
 
 #[test]
+fn adaptive_watertight_cube_emits_the_reported_layer_range() {
+    let dir = work_dir("adaptive-watertight");
+    let model = dir.join("cube100.stl");
+    write_ascii_box(&model, 100.0, 100.0, 100.0);
+    let output = dir.join("cube100.gcode");
+    let report = slice(&SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "3dls".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: output.clone(),
+        overrides: Overrides {
+            adaptive: true,
+            ..Overrides::default()
+        },
+        dispatch: false,
+    })
+    .unwrap();
+    assert!(report.adaptive);
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    let zs: Vec<f64> = gcode
+        .lines()
+        .filter_map(|line| line.strip_prefix("; Z:"))
+        .filter_map(|value| value.parse::<f64>().ok())
+        .collect();
+    assert!(
+        zs.len() >= 100,
+        "expected an adaptive cube with many layers"
+    );
+    let min = zs
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .fold(f64::INFINITY, f64::min);
+    let max = zs
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!((min - report.layer_height_min_mm).abs() < 2e-3);
+    assert!((max - report.layer_height_max_mm).abs() < 2e-3);
+    assert!(min >= 0.07 - 1e-9 && max <= 0.30 + 1e-9);
+}
+
+#[test]
 fn an_overhang_gets_the_cpap_fan_boost() {
     let dir = work_dir("overhang");
     let model = dir.join("stepped.stl");
