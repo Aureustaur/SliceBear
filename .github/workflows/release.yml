@@ -17,7 +17,7 @@ jobs:
     name: Tests (stable)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -52,7 +52,7 @@ jobs:
     name: Tests (Rust 1.88 MSRV)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@1.88.0
 
@@ -72,13 +72,13 @@ jobs:
           # into a pinned container when the runner image is retired.
           - os: ubuntu-22.04
             platform: linux-x86_64
-          - os: macos-15
+          - os: macos-latest
             platform: macos-aarch64
           - os: windows-latest
             platform: windows-x86_64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -127,25 +127,25 @@ jobs:
           "${binary}" --version
           rm -rf "${tmp}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: slicebear-${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
 
-  publish:
-    name: Prepare and publish release
+  prepare:
+    name: Prepare release evidence
     needs: build
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           fetch-tags: true
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: slicebear-*
@@ -181,31 +181,49 @@ jobs:
           python3 scripts/release_notes.py "${TAG}" dist "${previous}" > release-notes.md
           cat release-notes.md
 
-      - name: Keep the dry run's notes and checksums
-        if: github.event_name != 'push'
-        uses: actions/upload-artifact@v4
+      - name: Assemble the release bundle
+        shell: bash
+        run: |
+          mkdir -p release
+          cp -r dist release/dist
+          cp release-notes.md release/
+
+      - uses: actions/upload-artifact@v7
         with:
-          name: release-notes
-          path: |
-            release-notes.md
-            dist/SHA256SUMS.txt
+          name: release-bundle
+          path: release/
           if-no-files-found: error
 
+  publish:
+    name: Publish release
+    needs: prepare
+    # Preparation runs for manual dry runs; publishing is tag-only.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-bundle
+          path: release
+
       - name: Publish to GitHub Releases
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/* --clobber
-            gh release edit "${TAG}" \
-              --title "SliceBear ${TAG}" \
+          cd release
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
+            gh release edit "${GITHUB_REF_NAME}" \
+              --title "SliceBear ${GITHUB_REF_NAME}" \
               --notes-file release-notes.md
           else
-            gh release create "${TAG}" \
-              --title "SliceBear ${TAG}" \
+            gh release create "${GITHUB_REF_NAME}" \
+              --title "SliceBear ${GITHUB_REF_NAME}" \
               --notes-file release-notes.md \
               dist/*
           fi
