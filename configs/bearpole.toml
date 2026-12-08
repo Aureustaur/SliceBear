@@ -1,44 +1,110 @@
+# Bearpole - FLSUN Super Racer delta, Klipper.
+#
+# Reconciled against:
+#   reference/printer_updated-v2.cfg                  ([printer], [stepper_*], [firmware_retraction], CPAP servo)
+#   reference/moonraker_updated-v2.conf               ([server], [power Printer], [power light], [power Camera_Axis])
+#   reference/PrusaSlicer_config_bundle_wake-v2.ini   ([printer:FLSun Super Racer], [print:FLSun Super Racer],
+#                                                      [filament:Lion PLA Delta], [filament:Lion PETG])
+#
+# All units are millimetres, seconds and degrees Celsius unless a unit is in the key name.
+
 [machine]
+id = "bearpole"
 name = "Bearpole"
 kinematics = "delta"
 firmware = "klipper"
-nozzle_diameter_mm = 0.4
-filament_diameter_mm = 1.75
+nozzle_diameter_mm = 0.4                 # [extruder] nozzle_diameter
+filament_diameter_mm = 1.75              # [extruder] filament_diameter
+extrusion_width_mm = 0.45                # PrusaSlicer extrusion_width / perimeter_extrusion_width
+first_layer_extrusion_width_mm = 0.90    # PrusaSlicer first_layer_extrusion_width = 200%
+first_layer_height_mm = 0.25             # PrusaSlicer first_layer_height
+min_layer_height_mm = 0.08               # PrusaSlicer min_layer_height
+max_layer_height_mm = 0.32               # PrusaSlicer max_layer_height
 
 [bounds]
+# Cylinder then cone. The cone is derived by Klipper's own delta check:
+#   limit_z        = min(abs_endstop_i - arm_length)         (Klipper "cone_start_z")
+#   abs_endstop_i  = position_endstop_i + sqrt(arm_length^2 - delta_radius^2)
+#   allowed_radius = delta_radius - sqrt(arm_length^2 - (arm_length - (z - limit_z))^2)
+# SliceBear recomputes these values from the geometry below and refuses to start
+# if the declared cone does not match the hardware-derived cone.
 shape = "delta_cone"
-bed_radius_mm = 130.0
-max_z_mm = 325.0          # Hard safety ceiling below delta arm limit
-cone_start_z_mm = 270.0   # Height where printable radius begins tapering
-cone_top_radius_mm = 50.0 # Safe printable radius at max_z_mm
+bed_radius_mm = 130.0                    # [printer:FLSun Super Racer] bed_shape: 72-point circle of r=130
+max_z_mm = 336.999                       # Klipper max_z = min(position_endstop); stepper_c is the binding tower
+delta_radius_mm = 151.773201             # SAVE_CONFIG [printer] delta_radius
+arm_length_mm = 315.0                    # SAVE_CONFIG stepper_a/b/c arm_length
+cone_start_z_mm = 298.024                # Klipper limit_z; radius starts tapering above this Z
+cone_top_radius_mm = 0.0                 # cone apex at max_z_mm
+
+[bounds.towers]
+# SAVE_CONFIG tower calibration. Angles differ from the 210/330/90 defaults because
+# DELTA_CALIBRATE solved the actual frame. The lowest endstop (stepper_c) sets max_z_mm.
+a_angle_deg = 210.651407
+b_angle_deg = 329.807653
+c_angle_deg = 90.0
+a_position_endstop_mm = 338.423
+b_position_endstop_mm = 338.110
+c_position_endstop_mm = 336.999
 
 [motion]
-max_speed_xy_mm_s = 300.0
-max_speed_z_mm_s = 200.0
-travel_speed_mm_s = 350.0
-max_accel_mm_s2 = 6000.0
-allow_z_hop = true
-z_hop_mm = 0.4
+max_speed_xy_mm_s = 350.0                # [printer] max_velocity
+max_speed_z_mm_s = 200.0                 # [printer] max_z_velocity
+max_print_speed_mm_s = 180.0             # PrusaSlicer max_print_speed
+travel_speed_mm_s = 280.0                # PrusaSlicer travel_speed
+max_accel_mm_s2 = 4000.0                 # [printer] max_accel
+allow_z_hop = false                      # PrusaSlicer retract_lift = 0 (no hop proven on this machine)
+z_hop_mm = 0.0
+
+[speeds]
+# [print:FLSun Super Racer]
+perimeter_mm_s = 120.0                   # perimeter_speed
+external_perimeter_mm_s = 66.0           # external_perimeter_speed = 55% of 120
+infill_mm_s = 150.0                      # infill_speed
+solid_infill_mm_s = 70.0                 # solid_infill_speed
+first_layer_mm_s = 35.0                  # first_layer_speed
 
 [extruder]
 drive_type = "direct"
 model = "BIQU H2 V2S"
-max_volumetric_flow_mm3_s = 18.0
-base_retract_mm = 0.5
-retract_speed_mm_s = 40.0
+max_volumetric_flow_mm3_s = 15.0         # [filament:Lion PLA Delta] / [filament:Lion PETG] filament_max_volumetric_speed
+base_retract_mm = 1.2                    # [firmware_retraction] retract_length
+retract_speed_mm_s = 35.0                # [firmware_retraction] retract_speed / unretract_speed
+retract_min_travel_mm = 2.0              # PrusaSlicer retract_before_travel
 
 [cooling]
 type = "cpap"
-min_spin_floor_pct = 20   # Matches SYNC_CPAP_ESC spin floor
-max_power_cap_pct = 85    # Matches CPAP power cap
-overhang_boost_pct = 100
+# SYNC_CPAP_ESC: max_angle = 72.0 of 180 (40% raw ESC throttle), min_angle = 21.6 of 180
+# (12% raw ESC throttle). A zero fan command drops to 0.0 deg (1000us armed and stopped);
+# any non-zero command is mapped into the 21.6..72.0 deg band, so the turbine can never stall.
+min_spin_floor_pct = 12.0
+max_power_cap_pct = 40.0
+overhang_boost_pct = 100.0
+
+[print]
+top_solid_layers = 4                     # [print:FLSun Super Racer] top_solid_layers
+bottom_solid_layers = 3                  # [print:FLSun Super Racer] bottom_solid_layers
+infill_overlap_pct = 25.0                # [print:FLSun Super Racer] infill_overlap
 
 [network]
 protocol = "moonraker"
-host = "http://bearpole.local:7125"
-wake_on_upload = true
+host = "http://10.200.254.50"            # [physical_printer:Bearpole] print_host
+port = 7125                              # [server] port
+wake_on_upload = true                    # [power Printer/light/Camera_Axis] on_when_job_queued
 auto_start_print = false
+# The Moonraker API key is never stored in TOML. Provide it through the
+# BEARPOLE_MOONRAKER_KEY environment variable when network upload is implemented.
 
 [gcode]
+# Matches [gcode_macro START_PRINT], which takes BED and EXTRUDER and performs
+# ALL_ON, no-ooze preheat, homing, rapid Eddy mesh, purge line and park.
 start = "START_PRINT BED={bed_temp} EXTRUDER={nozzle_temp}"
-end = "END_PRINT"
+# Matches [printer:FLSun Super Racer] end_gcode. AUTO_SHUTDOWN cools the hotend to <=50C
+# and then cuts power through Moonraker.
+end = """
+M104 S0
+M140 S0
+G92 E0
+G1 E-1 F1800
+G28
+AUTO_SHUTDOWN
+"""

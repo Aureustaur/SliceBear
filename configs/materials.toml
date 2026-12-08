@@ -1,24 +1,76 @@
+# SliceBear material library.
+#
+# Base values are the machine-independent profile. Per-machine overrides carry the
+# values that were actually proven on that printer, so Bearpole and 3DLS each run
+# their own temperature and fan calibration from one shared file.
+#
+# Sources:
+#   reference/PrusaSlicer_config_bundle_wake-v2.ini
+#     [filament:Lion PLA Delta]        Bearpole PLA (tuned for CPAP + H2 V2S)
+#     [filament:Lion PLA 3DLS]         3DLS PLA
+#     [filament:Lion PLA PLUS Delta]   PLA+ (bed/fan only, see note below)
+#     [filament:Lion PETG]             PETG temperatures
+#     [filament:ASA-Tuff]              ASA temperatures and fan band
+#     [filament:Lion TPU! Delta]       TPU nozzle temperature
+#   docs/SPEC.md section 3 for the material strategy where the PrusaSlicer entry is a
+#   stock Prusament profile rather than a tuned one.
+#
+# Flow caps are clamped at slice time: effective = min(machine.max_volumetric_flow, material.max_volumetric_flow).
+
 [materials.pla]
+name = "PLA"
 nozzle_temp_c = 210
+first_layer_nozzle_temp_c = 215
 bed_temp_c = 60
-max_volumetric_flow_mm3_s = 22.0
-fan_min_pct = 80
+first_layer_bed_temp_c = 60
+max_volumetric_flow_mm3_s = 18.0
+fan_min_pct = 35
 fan_max_pct = 100
 bridge_fan_pct = 100
+disable_fan_first_layers = 3
+full_fan_speed_layer = 5
 retract_multiplier = 1.0
 avoid_crossing_perimeters = false
-preferred_infill = "adaptive_cubic"
+preferred_infill = "rectilinear"
 support_z_gap_mm = 0.20
 auto_brim_mm = 0.0
 first_layer_z_offset_mm = 0.0
 
-[materials.pla_plus]
-nozzle_temp_c = 220
+[materials.pla.overrides.bearpole]
+nozzle_temp_c = 210            # Lion PLA Delta temperature
+first_layer_nozzle_temp_c = 225
+bed_temp_c = 65                # Lion PLA Delta bed_temperature
+first_layer_bed_temp_c = 65
+fan_min_pct = 25               # Lion PLA Delta min_fan_speed
+fan_max_pct = 75               # Lion PLA Delta max_fan_speed
+disable_fan_first_layers = 3
+full_fan_speed_layer = 5
+
+[materials.pla.overrides.3dls]
+nozzle_temp_c = 205            # Lion PLA 3DLS temperature
+first_layer_nozzle_temp_c = 215
 bed_temp_c = 60
+first_layer_bed_temp_c = 60
+fan_min_pct = 35               # Lion PLA 3DLS min_fan_speed
+fan_max_pct = 100              # Lion PLA 3DLS max_fan_speed
+disable_fan_first_layers = 3
+full_fan_speed_layer = 0
+
+[materials.pla_plus]
+name = "PLA+"
+# Note: [filament:Lion PLA PLUS Delta] stores 240/245 C, but it is a stock Prusament PLA
+# profile with only the bed and fan changed. docs/SPEC.md pins PLA+ at 215-225 C, so the
+# nozzle temperature is kept in that window and only the proven bed/fan values are taken.
+nozzle_temp_c = 220
+first_layer_nozzle_temp_c = 225
+bed_temp_c = 60
+first_layer_bed_temp_c = 60
 max_volumetric_flow_mm3_s = 20.0
-fan_min_pct = 70
+fan_min_pct = 35
 fan_max_pct = 100
 bridge_fan_pct = 100
+disable_fan_first_layers = 3
+full_fan_speed_layer = 5
 retract_multiplier = 1.0
 avoid_crossing_perimeters = false
 preferred_infill = "gyroid"
@@ -26,13 +78,25 @@ support_z_gap_mm = 0.20
 auto_brim_mm = 0.0
 first_layer_z_offset_mm = 0.0
 
+[materials.pla_plus.overrides.bearpole]
+fan_min_pct = 20               # Lion PLA PLUS Delta min_fan_speed
+fan_max_pct = 100
+disable_fan_first_layers = 5
+
 [materials.petg]
-nozzle_temp_c = 240
-bed_temp_c = 80
-max_volumetric_flow_mm3_s = 14.0
+name = "PETG"
+nozzle_temp_c = 240            # Lion PETG temperature
+first_layer_nozzle_temp_c = 245
+bed_temp_c = 75                # Lion PETG bed_temperature
+first_layer_bed_temp_c = 75
+max_volumetric_flow_mm3_s = 15.0
+# docs/SPEC.md PETG strategy: minimal to 30% fan, bridge-triggered bursts. The stock
+# Lion PETG profile runs 30-100% fan, which is rejected here for layer adhesion.
 fan_min_pct = 10
 fan_max_pct = 30
 bridge_fan_pct = 60
+disable_fan_first_layers = 2
+full_fan_speed_layer = 0
 retract_multiplier = 1.15
 avoid_crossing_perimeters = true
 preferred_infill = "gyroid"
@@ -41,12 +105,17 @@ auto_brim_mm = 0.0
 first_layer_z_offset_mm = 0.04
 
 [materials.asa]
-nozzle_temp_c = 255
-bed_temp_c = 105
+name = "ASA"
+nozzle_temp_c = 260            # ASA-Tuff temperature
+first_layer_nozzle_temp_c = 265
+bed_temp_c = 95                # ASA-Tuff bed_temperature
+first_layer_bed_temp_c = 95
 max_volumetric_flow_mm3_s = 16.0
-fan_min_pct = 0
-fan_max_pct = 10
-bridge_fan_pct = 25
+fan_min_pct = 0                # ASA-Tuff min_fan_speed
+fan_max_pct = 20               # ASA-Tuff max_fan_speed
+bridge_fan_pct = 15            # ASA-Tuff bridge_fan_speed
+disable_fan_first_layers = 4
+full_fan_speed_layer = 6
 retract_multiplier = 1.0
 avoid_crossing_perimeters = false
 preferred_infill = "rectilinear"
@@ -55,13 +124,20 @@ auto_brim_mm = 5.0
 first_layer_z_offset_mm = 0.0
 
 [materials.tpu]
-nozzle_temp_c = 225
+name = "TPU"
+nozzle_temp_c = 230            # Lion TPU! Delta temperature
+first_layer_nozzle_temp_c = 235
+# The Lion TPU profile is a stock Prusament entry; docs/SPEC.md keeps the TPU bed at 35-50 C.
 bed_temp_c = 45
+first_layer_bed_temp_c = 45
 max_volumetric_flow_mm3_s = 3.5
 fan_min_pct = 40
 fan_max_pct = 60
 bridge_fan_pct = 80
-retract_multiplier = 0.3          # Drops direct-drive retract to ~0.15-0.2mm
+disable_fan_first_layers = 0
+full_fan_speed_layer = 0
+retract_multiplier = 0.3
+retract_override_mm = 0.2      # docs/SPEC.md: zero or 0.2 mm micro-retraction, on both machines
 avoid_crossing_perimeters = true
 preferred_infill = "gyroid"
 support_z_gap_mm = 0.25

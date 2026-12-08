@@ -1,0 +1,19 @@
+[workspace]
+members = ["crates/slicebear-core", "crates/slicebear-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT"
+authors = ["Morgan Lowe", "Aureus K'Tharr"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+thiserror = "2"
+stl_io = "0.11"
+i_overlay = "9"
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"

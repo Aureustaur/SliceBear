@@ -1,0 +1,17 @@
+[package]
+name = "slicebear-cli"
+description = "Headless command line interface for slicebear-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "slicebear"
+path = "src/main.rs"
+
+[dependencies]
+slicebear-core = { path = "../slicebear-core" }
+clap.workspace = true
+anyhow.workspace = true
