@@ -79,6 +79,64 @@ fn write_ascii_cube(path: &PathBuf, size: f64) {
     write_ascii_box(path, size, size, size);
 }
 
+/// A watertight square frame, used to exercise single-hole annular paths end to end.
+fn write_ascii_ring(path: &PathBuf, outer: f64, wall: f64, height: f64) {
+    let half = outer * 0.5;
+    let inner = half - wall;
+    let outer_ring = [[-half, -half], [half, -half], [half, half], [-half, half]];
+    let inner_ring = [
+        [-inner, -inner],
+        [inner, -inner],
+        [inner, inner],
+        [-inner, inner],
+    ];
+    let mut triangles = Vec::new();
+    let mut quad = |points: [[f64; 3]; 4]| {
+        triangles.push([points[0], points[1], points[2]]);
+        triangles.push([points[0], points[2], points[3]]);
+    };
+    for edge in 0..4 {
+        let next = (edge + 1) % 4;
+        quad([
+            [outer_ring[edge][0], outer_ring[edge][1], 0.0],
+            [outer_ring[next][0], outer_ring[next][1], 0.0],
+            [outer_ring[next][0], outer_ring[next][1], height],
+            [outer_ring[edge][0], outer_ring[edge][1], height],
+        ]);
+        quad([
+            [inner_ring[edge][0], inner_ring[edge][1], 0.0],
+            [inner_ring[edge][0], inner_ring[edge][1], height],
+            [inner_ring[next][0], inner_ring[next][1], height],
+            [inner_ring[next][0], inner_ring[next][1], 0.0],
+        ]);
+        quad([
+            [outer_ring[edge][0], outer_ring[edge][1], 0.0],
+            [inner_ring[edge][0], inner_ring[edge][1], 0.0],
+            [inner_ring[next][0], inner_ring[next][1], 0.0],
+            [outer_ring[next][0], outer_ring[next][1], 0.0],
+        ]);
+        quad([
+            [outer_ring[edge][0], outer_ring[edge][1], height],
+            [outer_ring[next][0], outer_ring[next][1], height],
+            [inner_ring[next][0], inner_ring[next][1], height],
+            [inner_ring[edge][0], inner_ring[edge][1], height],
+        ]);
+    }
+    let mut text = String::from("solid ring\n");
+    for triangle in triangles {
+        text.push_str("facet normal 0 0 0\n  outer loop\n");
+        for vertex in triangle {
+            text.push_str(&format!(
+                "    vertex {} {} {}\n",
+                vertex[0], vertex[1], vertex[2]
+            ));
+        }
+        text.push_str("  endloop\nendfacet\n");
+    }
+    text.push_str("endsolid ring\n");
+    std::fs::write(path, text).unwrap();
+}
+
 /// An ASCII STL cylinder centred on the origin, for the round-part envelope tests.
 fn write_ascii_cylinder(path: &PathBuf, radius: f64, height: f64) {
     const SEGMENTS: usize = 64;
@@ -455,6 +513,13 @@ fn command_line_overrides_reach_the_plan() {
             adaptive: false,
             overhang_cooling: false,
             supports: false,
+            wall_ordering: None,
+            perimeter_engine: None,
+            reverse_on_odd_overhangs: None,
+            scarf_seams: None,
+            scarf_length_mm: None,
+            scarf_steps: None,
+            seam_position: None,
         },
         dispatch: false,
     })
@@ -466,6 +531,142 @@ fn command_line_overrides_reach_the_plan() {
     );
     assert!(gcode.contains("1 perimeters"));
     assert!(gcode.contains("50% grid"));
+}
+
+#[test]
+fn scarf_override_emits_audited_z_ramp_segments() {
+    let dir = work_dir("scarf");
+    let model = dir.join("cube.stl");
+    write_ascii_cube(&model, 20.0);
+    let output = dir.join("scarf.gcode");
+    slice(&SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Functional,
+        output: output.clone(),
+        overrides: Overrides {
+            scarf_seams: Some(true),
+            scarf_length_mm: Some(12.0),
+            scarf_steps: Some(14),
+            seam_position: Some("rear".to_string()),
+            ..Overrides::default()
+        },
+        dispatch: false,
+    })
+    .unwrap();
+    let gcode = std::fs::read_to_string(output).unwrap();
+    assert!(gcode.lines().any(|line| {
+        line.starts_with("G1 X")
+            && line.contains(" Y")
+            && line.contains(" Z")
+            && line.contains(" E")
+    }));
+}
+
+#[test]
+fn arachne_emits_toolpaths_for_a_sub_nozzle_thin_wall() {
+    let dir = work_dir("arachne-thin-wall");
+    let config_dir = dir.join("configs");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let source_configs = paths::config_dir();
+    let mut profile = std::fs::read_to_string(source_configs.join("bearpole.toml")).unwrap();
+    profile = profile.replacen("[print]\n", "[print]\nperimeter_engine = \"arachne\"\n", 1);
+    std::fs::write(config_dir.join("bearpole.toml"), profile).unwrap();
+    std::fs::copy(
+        source_configs.join("materials.toml"),
+        config_dir.join("materials.toml"),
+    )
+    .unwrap();
+    let model = dir.join("thin-wall.stl");
+    write_ascii_box(&model, 10.0, 0.35, 1.0);
+    let output = dir.join("thin-wall.gcode");
+    slice(&SliceRequest {
+        model,
+        config_dir,
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Functional,
+        output: output.clone(),
+        overrides: Overrides::default(),
+        dispatch: false,
+    })
+    .unwrap();
+    let gcode = std::fs::read_to_string(output).unwrap();
+    let extrusion_moves = gcode
+        .lines()
+        .filter(|line| line.starts_with("G1 X") && line.contains(" E"))
+        .count();
+    assert!(
+        extrusion_moves > 50,
+        "thin-wall path was not emitted: {extrusion_moves}"
+    );
+    let mut last_xy: Option<(f64, f64)> = None;
+    for line in gcode.lines().filter(|line| line.starts_with("G1 ")) {
+        let axis = |letter: char| {
+            line.split_whitespace()
+                .find_map(|word| word.strip_prefix(letter))
+                .and_then(|value| value.parse::<f64>().ok())
+        };
+        if let (Some(x), Some(y)) = (axis('X'), axis('Y')) {
+            if line.contains(" E") {
+                let e = axis('E').unwrap_or(0.0);
+                assert!(e > 0.0, "non-positive extrusion in {line}");
+                if let Some((previous_x, previous_y)) = last_xy {
+                    assert!(
+                        (x - previous_x).hypot(y - previous_y) > 1e-6,
+                        "zero-length extrusion in {line}"
+                    );
+                }
+            }
+            last_xy = Some((x, y));
+        }
+    }
+}
+
+#[test]
+fn arachne_emits_a_scarfed_variable_width_loop_around_a_hole() {
+    let dir = work_dir("arachne-annulus");
+    let config_dir = dir.join("configs");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let source_configs = paths::config_dir();
+    for name in ["bearpole.toml", "materials.toml"] {
+        std::fs::copy(source_configs.join(name), config_dir.join(name)).unwrap();
+    }
+    let model = dir.join("ring.stl");
+    write_ascii_ring(&model, 10.0, 0.4, 1.0);
+    let output = dir.join("ring.gcode");
+    slice(&SliceRequest {
+        model,
+        config_dir,
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Functional,
+        output: output.clone(),
+        overrides: Overrides {
+            perimeter_engine: Some("arachne".to_string()),
+            scarf_seams: Some(true),
+            ..Overrides::default()
+        },
+        dispatch: false,
+    })
+    .unwrap();
+    let gcode = std::fs::read_to_string(output).unwrap();
+    let extrusion_moves: Vec<_> = gcode
+        .lines()
+        .filter(|line| line.starts_with("G1 X") && line.contains(" E"))
+        .collect();
+    assert!(extrusion_moves.len() > 100);
+    assert!(extrusion_moves.iter().all(|line| {
+        line.split_whitespace()
+            .find_map(|word| word.strip_prefix('E'))
+            .and_then(|value| value.parse::<f64>().ok())
+            .is_some_and(|e| e > 0.0)
+    }));
+    assert!(extrusion_moves
+        .iter()
+        .any(|line| line.contains(" Z") && line.contains(" E")));
 }
 
 #[test]

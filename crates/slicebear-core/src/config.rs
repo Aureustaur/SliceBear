@@ -46,8 +46,32 @@ pub struct MachineProfile {
     pub cooling: Cooling,
     pub print: PrintConfig,
     #[serde(default)]
+    pub seam: SeamConfig,
+    #[serde(default)]
     pub network: Option<Network>,
     pub gcode: GcodeConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SeamConfig {
+    pub enabled: bool,
+    pub position: String,
+    pub scarf_length_mm: f64,
+    pub scarf_steps: u32,
+    pub z_ramp_start_ratio: f64,
+}
+
+impl Default for SeamConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            position: "nearest".to_string(),
+            scarf_length_mm: 12.0,
+            scarf_steps: 14,
+            z_ramp_start_ratio: 0.5,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -166,6 +190,17 @@ pub struct PrintConfig {
     /// with `--adaptive`.
     #[serde(default)]
     pub adaptive_layer_height: bool,
+    /// Perimeter sequencing policy. `inner_outer` remains the compatibility default.
+    #[serde(default = "default_wall_ordering")]
+    pub wall_ordering: String,
+    #[serde(default = "default_perimeter_engine")]
+    pub perimeter_engine: String,
+    #[serde(default = "default_min_feature_ratio")]
+    pub min_feature_size_ratio: f64,
+    #[serde(default = "default_max_line_ratio")]
+    pub max_line_width_ratio: f64,
+    #[serde(default)]
+    pub reverse_on_odd_overhangs: bool,
     /// Generate organic (tree) supports under unsupported overhangs. Off by default so
     /// fixed slices keep their existing toolpaths; enable it here or with `--supports`.
     #[serde(default)]
@@ -224,6 +259,19 @@ fn default_tree_max_tip_drift() -> f64 {
 
 fn default_tree_clearance() -> f64 {
     0.6
+}
+
+fn default_wall_ordering() -> String {
+    "inner_outer".to_string()
+}
+fn default_perimeter_engine() -> String {
+    "classic".to_string()
+}
+fn default_min_feature_ratio() -> f64 {
+    0.65
+}
+fn default_max_line_ratio() -> f64 {
+    1.35
 }
 
 /// Canonical material id: case-insensitive, with the common PLA+ spellings folded onto
@@ -747,6 +795,21 @@ impl MachineProfile {
         self.extruder.validate()?;
         self.cooling.validate()?;
         self.print.validate()?;
+        in_range(self.seam.scarf_length_mm, 1.0, 30.0, "seam.scarf_length_mm")?;
+        if !matches!(self.seam.position.as_str(), "nearest" | "aligned" | "rear") {
+            return Err(Error::config(
+                "seam.position must be 'nearest', 'aligned' or 'rear'",
+            ));
+        }
+        if !(4..=64).contains(&self.seam.scarf_steps) {
+            return Err(Error::config("seam.scarf_steps must be within 4..=64"));
+        }
+        in_range(
+            self.seam.z_ramp_start_ratio,
+            0.0,
+            1.0,
+            "seam.z_ramp_start_ratio",
+        )?;
         // A block's layer height has to fit this machine, not just the generic range.
         let blocks = self
             .print
@@ -1007,6 +1070,36 @@ impl PrintConfig {
             0.0,
             89.0,
             "print.critical_overhang_deg",
+        )?;
+        if !matches!(
+            self.wall_ordering.as_str(),
+            "inner_outer" | "outer_inner" | "inner_outer_inner"
+        ) {
+            return Err(Error::config(format!(
+                "print.wall_ordering must be 'inner_outer', 'outer_inner' or 'inner_outer_inner' (got '{}')",
+                self.wall_ordering
+            )));
+        }
+        if !matches!(self.perimeter_engine.as_str(), "classic" | "arachne") {
+            return Err(Error::config(
+                "print.perimeter_engine must be 'classic' or 'arachne'",
+            ));
+        }
+        in_range(
+            self.min_feature_size_ratio,
+            0.3,
+            1.0,
+            "print.min_feature_size_ratio",
+        )?;
+        in_range(
+            self.max_line_width_ratio,
+            1.0,
+            2.0,
+            "print.max_line_width_ratio",
+        )?;
+        require(
+            self.min_feature_size_ratio < self.max_line_width_ratio,
+            "print.min_feature_size_ratio must be less than max_line_width_ratio",
         )?;
         if self.tree_branch_spacing_mm < 1.0 || self.tree_branch_spacing_mm > 40.0 {
             return Err(Error::config(format!(
@@ -1436,6 +1529,33 @@ mod tests {
         profile.gcode.start = "M140 S{bed temp}".to_string();
         let error = profile.validate().unwrap_err().to_string();
         assert!(error.contains("bed temp"), "{error}");
+    }
+
+    #[test]
+    fn all_stage_five_wall_orders_validate_and_unknown_order_fails() {
+        for ordering in ["inner_outer", "outer_inner", "inner_outer_inner"] {
+            let mut profile = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+            profile.print.wall_ordering = ordering.to_string();
+            profile.validate().unwrap();
+        }
+        let mut profile = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        profile.print.wall_ordering = "random".to_string();
+        assert!(profile
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("wall_ordering"));
+        let mut profile = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        for position in ["nearest", "aligned", "rear"] {
+            profile.seam.position = position.to_string();
+            profile.validate().unwrap();
+        }
+        profile.seam.position = "left".to_string();
+        assert!(profile
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("seam.position"));
     }
 
     #[test]

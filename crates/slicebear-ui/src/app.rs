@@ -4,15 +4,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use eframe::egui::{
-    self, Align2, Color32, FontId, Id, LayerId, Order, RichText, Sense, Stroke, StrokeKind,
-};
+use eframe::egui::{self, Align2, Color32, FontId, Id, LayerId, Order, RichText, Sense};
 use slicebear_core::machine::Envelope;
 use slicebear_core::mesh::Mesh;
 use slicebear_core::placement::{merge_parts, pack_parts, PackedPart, DEFAULT_PART_GAP_MM};
 use slicebear_core::{config, slice_packed, Machine, Overrides, Preset, SliceReport, SliceRequest};
 
-use crate::preview::{draw_bed, BedShape, BedTransform, ToolpathPreview};
+use crate::preview::{draw_bed, BedShape, ToolpathPreview};
 
 struct MachineChoice {
     id: String,
@@ -104,6 +102,114 @@ impl LoadedModel {
 type LoadMessage = Result<LoadedModel, String>;
 type SliceMessage = Result<(SliceReport, ToolpathPreview), String>;
 
+struct Stage5Settings<'a> {
+    wall_ordering: &'a str,
+    perimeter_engine: &'a str,
+    reverse_on_odd_overhangs: bool,
+    scarf_enabled: bool,
+    seam_position: &'a str,
+    scarf_length_mm: f64,
+    scarf_steps: u32,
+}
+
+fn updated_stage5_profile(text: &str, settings: &Stage5Settings<'_>) -> Result<String, String> {
+    let _: toml::Value =
+        toml::from_str(text).map_err(|error| format!("Cannot parse printer profile: {error}"))?;
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    upsert_profile_key(
+        &mut lines,
+        "print",
+        "wall_ordering",
+        &format!("\"{}\"", settings.wall_ordering),
+    )?;
+    upsert_profile_key(
+        &mut lines,
+        "print",
+        "perimeter_engine",
+        &format!("\"{}\"", settings.perimeter_engine),
+    )?;
+    upsert_profile_key(
+        &mut lines,
+        "print",
+        "reverse_on_odd_overhangs",
+        &settings.reverse_on_odd_overhangs.to_string(),
+    )?;
+    upsert_profile_key(
+        &mut lines,
+        "seam",
+        "enabled",
+        &settings.scarf_enabled.to_string(),
+    )?;
+    upsert_profile_key(
+        &mut lines,
+        "seam",
+        "position",
+        &format!("\"{}\"", settings.seam_position),
+    )?;
+    upsert_profile_key(
+        &mut lines,
+        "seam",
+        "scarf_length_mm",
+        &settings.scarf_length_mm.to_string(),
+    )?;
+    upsert_profile_key(
+        &mut lines,
+        "seam",
+        "scarf_steps",
+        &settings.scarf_steps.to_string(),
+    )?;
+    let updated = format!("{}\n", lines.join("\n"));
+    let _: toml::Value = toml::from_str(&updated)
+        .map_err(|error| format!("Updated printer profile is invalid: {error}"))?;
+    Ok(updated)
+}
+
+fn upsert_profile_key(
+    lines: &mut Vec<String>,
+    section: &str,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    let header = format!("[{section}]");
+    let Some(start) = lines.iter().position(|line| line.trim() == header) else {
+        if section == "print" {
+            return Err("Printer profile is missing its [print] table".to_string());
+        }
+        if lines.last().is_some_and(|line| !line.trim().is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push(header);
+        lines.push(format!("{key} = {value}"));
+        return Ok(());
+    };
+    let end = lines
+        .iter()
+        .enumerate()
+        .skip(start + 1)
+        .find(|(_, line)| {
+            let trimmed = line.trim();
+            trimmed.starts_with('[') && trimmed.ends_with(']')
+        })
+        .map(|(index, _)| index)
+        .unwrap_or(lines.len());
+    if let Some(index) = (start + 1..end).find(|index| {
+        lines[*index]
+            .split_once('=')
+            .is_some_and(|(left, _)| left.trim() == key)
+    }) {
+        let line = &lines[index];
+        let indent = &line[..line.len() - line.trim_start().len()];
+        let comment = line
+            .find('#')
+            .map(|at| format!(" {}", &line[at..]))
+            .unwrap_or_default();
+        lines[index] = format!("{indent}{key} = {value}{comment}");
+    } else {
+        lines.insert(end, format!("{key} = {value}"));
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 enum Notice {
     Info(String),
@@ -120,6 +226,17 @@ pub struct SliceBearApp {
     auto_prepare: bool,
     adaptive: bool,
     supports: bool,
+    wall_ordering: String,
+    perimeter_engine: String,
+    reverse_on_odd_overhangs: bool,
+    scarf_seams: bool,
+    scarf_length_mm: f64,
+    scarf_steps: u32,
+    seam_position: String,
+    view_yaw: f32,
+    view_pitch: f32,
+    view_zoom: f32,
+    view_pan: egui::Vec2,
     gap_mm: f64,
     output: String,
     add_path: String,
@@ -139,6 +256,44 @@ pub struct SliceBearApp {
 }
 
 impl SliceBearApp {
+    fn save_stage5_profile(&self) -> Result<(), String> {
+        let path = config::machine_path(&self.config_dir, &self.machine_id)
+            .map_err(|error| error.to_string())?;
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
+        let permissions = std::fs::metadata(&path)
+            .map_err(|error| format!("Cannot inspect {}: {error}", path.display()))?
+            .permissions();
+        let serialized = updated_stage5_profile(
+            &text,
+            &Stage5Settings {
+                wall_ordering: &self.wall_ordering,
+                perimeter_engine: &self.perimeter_engine,
+                reverse_on_odd_overhangs: self.reverse_on_odd_overhangs,
+                scarf_enabled: self.scarf_seams,
+                seam_position: &self.seam_position,
+                scarf_length_mm: self.scarf_length_mm,
+                scarf_steps: self.scarf_steps,
+            },
+        )
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+        let temporary = path.with_extension("toml.tmp");
+        std::fs::write(&temporary, serialized)
+            .map_err(|error| format!("Cannot write {}: {error}", temporary.display()))?;
+        if let Err(error) = std::fs::set_permissions(&temporary, permissions) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(format!(
+                "Cannot preserve permissions on {}: {error}",
+                path.display()
+            ));
+        }
+        if let Err(error) = std::fs::rename(&temporary, &path) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(format!("Cannot replace {}: {error}", path.display()));
+        }
+        Ok(())
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::from_rgb(23, 27, 34);
@@ -199,6 +354,39 @@ impl SliceBearApp {
             })
             .map(|choice| choice.id.clone())
             .unwrap_or_else(|| "pla".to_string());
+        let (
+            wall_ordering,
+            perimeter_engine,
+            reverse_on_odd_overhangs,
+            scarf_seams,
+            scarf_length_mm,
+            scarf_steps,
+            seam_position,
+        ) = catalog
+            .as_ref()
+            .and_then(|catalog| catalog.machine(&machine_id))
+            .map(|machine| {
+                (
+                    machine.profile.print.wall_ordering.clone(),
+                    machine.profile.print.perimeter_engine.clone(),
+                    machine.profile.print.reverse_on_odd_overhangs,
+                    machine.profile.seam.enabled,
+                    machine.profile.seam.scarf_length_mm,
+                    machine.profile.seam.scarf_steps,
+                    machine.profile.seam.position.clone(),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    "inner_outer".to_string(),
+                    "classic".to_string(),
+                    false,
+                    false,
+                    12.0,
+                    14,
+                    "nearest".to_string(),
+                )
+            });
         let output = std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
             .join("slicebear-output.gcode")
@@ -215,6 +403,17 @@ impl SliceBearApp {
             auto_prepare: true,
             adaptive: false,
             supports: false,
+            wall_ordering,
+            perimeter_engine,
+            reverse_on_odd_overhangs,
+            scarf_seams,
+            scarf_length_mm,
+            scarf_steps,
+            seam_position,
+            view_yaw: 0.65,
+            view_pitch: 0.75,
+            view_zoom: 1.0,
+            view_pan: egui::Vec2::ZERO,
             gap_mm: DEFAULT_PART_GAP_MM,
             output,
             add_path: String::new(),
@@ -434,6 +633,13 @@ impl SliceBearApp {
             overrides: Overrides {
                 adaptive: self.adaptive,
                 supports: self.supports,
+                wall_ordering: Some(self.wall_ordering.clone()),
+                perimeter_engine: Some(self.perimeter_engine.clone()),
+                reverse_on_odd_overhangs: Some(self.reverse_on_odd_overhangs),
+                scarf_seams: Some(self.scarf_seams),
+                scarf_length_mm: Some(self.scarf_length_mm),
+                scarf_steps: Some(self.scarf_steps),
+                seam_position: Some(self.seam_position.clone()),
                 ..Overrides::default()
             },
             dispatch: false,
@@ -521,6 +727,7 @@ impl SliceBearApp {
         let mut slice = false;
         let mut clear = false;
         let mut reload = false;
+        let mut remove_part = None;
         egui::SidePanel::left("controls")
             .resizable(true)
             .default_width(340.0)
@@ -539,6 +746,7 @@ impl SliceBearApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                 if let Some(catalog) = &self.catalog {
+                    let mut machine_changed = false;
                     ui.label(RichText::new("Machine").strong());
                     egui::ComboBox::from_id_salt("machine-select")
                         .width(ui.available_width() - 8.0)
@@ -550,9 +758,22 @@ impl SliceBearApp {
                                     .changed()
                                 {
                                     repack = true;
+                                    machine_changed = true;
                                 }
                             }
                         });
+                    if machine_changed {
+                        if let Some(machine) = catalog.machine(&self.machine_id) {
+                            self.wall_ordering = machine.profile.print.wall_ordering.clone();
+                            self.perimeter_engine = machine.profile.print.perimeter_engine.clone();
+                            self.reverse_on_odd_overhangs =
+                                machine.profile.print.reverse_on_odd_overhangs;
+                            self.scarf_seams = machine.profile.seam.enabled;
+                            self.scarf_length_mm = machine.profile.seam.scarf_length_mm;
+                            self.scarf_steps = machine.profile.seam.scarf_steps;
+                            self.seam_position = machine.profile.seam.position.clone();
+                        }
+                    }
                     ui.add_space(6.0);
                     ui.label(RichText::new("Material").strong());
                     egui::ComboBox::from_id_salt("material-select")
@@ -597,6 +818,103 @@ impl SliceBearApp {
                     self.preview = None;
                 }
                 ui.checkbox(&mut self.supports, "Tree supports");
+                ui.label(RichText::new("Wall order").small());
+                egui::ComboBox::from_id_salt("wall-ordering")
+                    .width(ui.available_width() - 8.0)
+                    .selected_text(match self.wall_ordering.as_str() {
+                        "outer_inner" => "Outer to inner",
+                        "inner_outer_inner" => "Inner, outer, middle walls",
+                        _ => "Inner to outer",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.wall_ordering,
+                            "inner_outer".to_string(),
+                            "Inner to outer",
+                        );
+                        ui.selectable_value(
+                            &mut self.wall_ordering,
+                            "outer_inner".to_string(),
+                            "Outer to inner",
+                        );
+                        ui.selectable_value(
+                            &mut self.wall_ordering,
+                            "inner_outer_inner".to_string(),
+                            "Innermost, outermost, remaining",
+                        );
+                    });
+                ui.label(RichText::new("Perimeter engine").small());
+                egui::ComboBox::from_id_salt("perimeter-engine")
+                    .width(ui.available_width() - 8.0)
+                    .selected_text(if self.perimeter_engine == "arachne" {
+                        "Experimental thin walls"
+                    } else {
+                        "Classic"
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.perimeter_engine,
+                            "classic".to_string(),
+                            "Classic",
+                        );
+                        ui.selectable_value(
+                            &mut self.perimeter_engine,
+                            "arachne".to_string(),
+                            "Experimental thin walls",
+                        );
+                    });
+                ui.checkbox(
+                    &mut self.reverse_on_odd_overhangs,
+                    "Reverse odd-layer overhang walls",
+                );
+                ui.checkbox(&mut self.scarf_seams, "Scarf seams (experimental)");
+                if self.scarf_seams {
+                    ui.label(RichText::new("Seam position").small());
+                    egui::ComboBox::from_id_salt("seam-position")
+                        .width(ui.available_width() - 8.0)
+                        .selected_text(match self.seam_position.as_str() {
+                            "aligned" => "Aligned between layers",
+                            "rear" => "Rear",
+                            _ => "Nearest nozzle position",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.seam_position,
+                                "nearest".to_string(),
+                                "Nearest nozzle position",
+                            );
+                            ui.selectable_value(
+                                &mut self.seam_position,
+                                "aligned".to_string(),
+                                "Aligned between layers",
+                            );
+                            ui.selectable_value(
+                                &mut self.seam_position,
+                                "rear".to_string(),
+                                "Rear",
+                            );
+                        });
+                    ui.add(
+                        egui::Slider::new(&mut self.scarf_length_mm, 1.0..=30.0)
+                            .text("Scarf length (mm)"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.scarf_steps, 4..=64)
+                            .text("Scarf steps"),
+                    );
+                }
+                if ui.button("Save Stage 5 settings to profile").clicked() {
+                    match self.save_stage5_profile() {
+                        Ok(()) => {
+                            self.reload_catalog();
+                            self.notice = Some(Notice::Info(format!(
+                                "Saved Stage 5 settings to {}",
+                                self.machine_id
+                            )));
+                        }
+                        Err(error) => self.notice = Some(Notice::Error(error)),
+                    }
+                }
                 let gap = ui.add(egui::Slider::new(&mut self.gap_mm, 0.0..=20.0).text("Part gap (mm)"));
                 if gap.changed() {
                     repack = true;
@@ -605,14 +923,6 @@ impl SliceBearApp {
                 ui.separator();
                 ui.add_space(8.0);
                 ui.label(RichText::new("Models").strong());
-                if ui.button("Browse mesh files…").clicked() {
-                    if let Some(paths) = rfd::FileDialog::new()
-                        .add_filter("3D mesh", &["stl", "obj", "3mf"])
-                        .pick_files()
-                    {
-                        self.add_files(paths, ctx);
-                    }
-                }
                 if self.models.is_empty() {
                     ui.label(
                         RichText::new("Drop STL / 3MF / OBJ files into the window, or add a path below.")
@@ -628,11 +938,26 @@ impl SliceBearApp {
                             max[1] - min[1],
                             max[2] - min[2]
                         );
-                        if ui
-                            .selectable_label(self.selected == Some(index), label)
-                            .clicked()
-                        {
+                        let response = ui.selectable_label(self.selected == Some(index), label);
+                        if response.clicked() {
                             self.selected = Some(index);
+                        }
+                        response.context_menu(|ui| {
+                            if ui.button("Select part").clicked() {
+                                self.selected = Some(index);
+                                ui.close_menu();
+                            }
+                            if ui.button("Remove part").clicked() {
+                                remove_part = Some(index);
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                    if let Some(index) = remove_part.take() {
+                        if index < self.models.len() {
+                            self.models.remove(index);
+                            self.selected = self.models.len().checked_sub(1);
+                            repack = true;
                         }
                     }
                     ui.horizontal(|ui| {
@@ -788,13 +1113,35 @@ impl SliceBearApp {
                     available.y
                 },
             );
-            let (response, painter) = ui.allocate_painter(canvas_size, Sense::hover());
+            let (response, painter) = ui.allocate_painter(canvas_size, Sense::click_and_drag());
             let rect = response.rect;
             if let Some(preview) = &self.preview {
                 preview.draw(&painter, rect, bed, self.layer);
+            } else if !self.packed.is_empty() {
+                if response.dragged_by(egui::PointerButton::Primary) {
+                    let delta = response.drag_delta();
+                    self.view_yaw += delta.x * 0.008;
+                    self.view_pitch = (self.view_pitch + delta.y * 0.008).clamp(0.12, 1.48);
+                }
+                if response.dragged_by(egui::PointerButton::Middle) {
+                    self.view_pan += response.drag_delta();
+                }
+                if response.hovered() {
+                    let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+                    self.view_zoom = (self.view_zoom * (1.0 + scroll * 0.001)).clamp(0.25, 4.0);
+                }
+                crate::preview::draw_meshes_3d(
+                    &painter,
+                    rect,
+                    bed,
+                    &self.packed,
+                    self.view_yaw,
+                    self.view_pitch,
+                    self.view_zoom,
+                    self.view_pan,
+                );
             } else {
                 draw_bed(&painter, rect, bed);
-                draw_parts(&painter, rect, bed, &self.packed);
             }
             if self.packed.is_empty() && self.pending_loads == 0 {
                 painter.text(
@@ -899,33 +1246,73 @@ fn preset_label(preset: Preset) -> &'static str {
     }
 }
 
-fn draw_parts(painter: &egui::Painter, rect: egui::Rect, bed: BedShape, parts: &[PackedPart]) {
-    let transform = BedTransform::new(rect, bed);
-    let colors = [
-        Color32::from_rgb(255, 174, 82),
-        Color32::from_rgb(117, 200, 164),
-        Color32::from_rgb(126, 170, 255),
-        Color32::from_rgb(226, 136, 196),
-    ];
-    for (index, part) in parts.iter().enumerate() {
-        let (min, max) = part.mesh.bounds();
-        let min_screen = transform.point([min[0], max[1]]);
-        let max_screen = transform.point([max[0], min[1]]);
-        let part_rect = egui::Rect::from_min_max(min_screen, max_screen);
-        let color = colors[index % colors.len()];
-        painter.rect_filled(part_rect, 3.0, color.gamma_multiply(0.18));
-        painter.rect_stroke(
-            part_rect,
-            3.0,
-            Stroke::new(1.2_f32, color),
-            StrokeKind::Inside,
+#[cfg(test)]
+mod tests {
+    use super::{updated_stage5_profile, Stage5Settings};
+
+    #[test]
+    fn stage5_profile_save_round_trips_order_and_scarf_settings() {
+        let source =
+            std::fs::read_to_string(slicebear_core::paths::config_file("bearpole.toml")).unwrap();
+        let saved = updated_stage5_profile(
+            &source,
+            &Stage5Settings {
+                wall_ordering: "inner_outer_inner",
+                perimeter_engine: "arachne",
+                reverse_on_odd_overhangs: true,
+                scarf_enabled: true,
+                seam_position: "rear",
+                scarf_length_mm: 16.0,
+                scarf_steps: 20,
+            },
+        )
+        .unwrap();
+        let profile: toml::Value = toml::from_str(&saved).unwrap();
+        assert_eq!(
+            profile["print"]["wall_ordering"].as_str(),
+            Some("inner_outer_inner")
         );
-        painter.text(
-            part_rect.center(),
-            Align2::CENTER_CENTER,
-            &part.name,
-            FontId::proportional(12.0),
-            color,
+        assert_eq!(
+            profile["print"]["perimeter_engine"].as_str(),
+            Some("arachne")
         );
+        assert_eq!(
+            profile["print"]["reverse_on_odd_overhangs"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(profile["seam"]["enabled"].as_bool(), Some(true));
+        assert_eq!(profile["seam"]["position"].as_str(), Some("rear"));
+        assert_eq!(
+            profile["seam"]["scarf_length_mm"]
+                .as_float()
+                .or_else(|| profile["seam"]["scarf_length_mm"]
+                    .as_integer()
+                    .map(|n| n as f64)),
+            Some(16.0)
+        );
+        assert_eq!(profile["seam"]["scarf_steps"].as_integer(), Some(20));
+        assert!(profile["machine"]["id"].as_str().is_some());
+    }
+
+    #[test]
+    fn stage5_profile_save_preserves_unrelated_comments_and_fields() {
+        let source = "[print]\nwall_ordering = \"inner_outer\" # keep this note\nperimeters = 4\n";
+        let saved = updated_stage5_profile(
+            source,
+            &Stage5Settings {
+                wall_ordering: "outer_inner",
+                perimeter_engine: "classic",
+                reverse_on_odd_overhangs: false,
+                scarf_enabled: false,
+                seam_position: "aligned",
+                scarf_length_mm: 10.0,
+                scarf_steps: 12,
+            },
+        )
+        .unwrap();
+        assert!(saved.contains("wall_ordering = \"outer_inner\" # keep this note"));
+        assert!(saved.contains("perimeters = 4"));
+        let profile: toml::Value = toml::from_str(&saved).unwrap();
+        assert_eq!(profile["seam"]["position"].as_str(), Some("aligned"));
     }
 }

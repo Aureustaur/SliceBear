@@ -4,6 +4,7 @@
 //! geometry pipeline: what the user sees is exactly the program that will be written.
 
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, StrokeKind};
+use slicebear_core::placement::PackedPart;
 
 #[derive(Debug, Clone, Copy)]
 pub enum BedShape {
@@ -246,6 +247,86 @@ pub fn draw_bed(painter: &egui::Painter, rect: Rect, bed: BedShape) {
                 Stroke::new(0.5_f32, Color32::from_rgb(29, 38, 48)),
             );
         }
+    }
+}
+
+/// Isometric mesh view with an orbit camera. Bed coordinates and the imported triangle
+/// soup use the same millimetre space as slicing, so this previews the actual placed mesh.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_meshes_3d(
+    painter: &egui::Painter,
+    rect: Rect,
+    bed: BedShape,
+    parts: &[PackedPart],
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+    pan: egui::Vec2,
+) {
+    painter.rect_filled(rect, 6.0, Color32::from_rgb(15, 19, 25));
+    let (bed_min, bed_dims) = match bed {
+        BedShape::Box {
+            width_mm,
+            height_mm,
+        } => ([0.0, 0.0], [width_mm, height_mm]),
+        BedShape::Delta { radius_mm } => {
+            ([-radius_mm, -radius_mm], [2.0 * radius_mm, 2.0 * radius_mm])
+        }
+    };
+    let center = [
+        bed_min[0] + bed_dims[0] * 0.5,
+        bed_min[1] + bed_dims[1] * 0.5,
+    ];
+    let extent = bed_dims[0].max(bed_dims[1]) as f32;
+    let scale = (rect.width().min(rect.height()) * 0.68 / extent.max(1.0)) * zoom;
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    let project = |v: [f64; 3]| -> (Pos2, f32) {
+        let x = (v[0] - center[0]) as f32;
+        let y = (v[1] - center[1]) as f32;
+        let z = v[2] as f32;
+        let rx = x * cy - y * sy;
+        let ry = x * sy + y * cy;
+        let py = ry * cp - z * sp;
+        let depth = ry * sp + z * cp;
+        (
+            Pos2::new(
+                rect.center().x + rx * scale + pan.x,
+                rect.center().y - py * scale + pan.y,
+            ),
+            depth,
+        )
+    };
+    // One-centimetre bed grid, including on delta printers.
+    for mm in (0..=bed_dims[0] as usize).step_by(10) {
+        let x = bed_min[0] + mm as f64;
+        let (a, _) = project([x, bed_min[1], 0.0]);
+        let (b, _) = project([x, bed_min[1] + bed_dims[1], 0.0]);
+        painter.line_segment([a, b], Stroke::new(0.5_f32, Color32::from_rgb(37, 48, 60)));
+    }
+    for mm in (0..=bed_dims[1] as usize).step_by(10) {
+        let y = bed_min[1] + mm as f64;
+        let (a, _) = project([bed_min[0], y, 0.0]);
+        let (b, _) = project([bed_min[0] + bed_dims[0], y, 0.0]);
+        painter.line_segment([a, b], Stroke::new(0.5_f32, Color32::from_rgb(37, 48, 60)));
+    }
+    let base = Color32::from_rgb(117, 200, 164);
+    let mut faces = Vec::new();
+    for part in parts {
+        for tri in &part.mesh.triangles {
+            let projected = tri.map(project);
+            let depth = projected.iter().map(|p| p.1).sum::<f32>() / 3.0;
+            faces.push((depth, [projected[0].0, projected[1].0, projected[2].0]));
+        }
+    }
+    faces.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (depth, points) in faces {
+        let shade = (0.72 + depth / (extent * 8.0).max(1.0)).clamp(0.35, 1.0);
+        painter.add(egui::Shape::convex_polygon(
+            points.to_vec(),
+            base.gamma_multiply(shade),
+            Stroke::NONE,
+        ));
     }
 }
 

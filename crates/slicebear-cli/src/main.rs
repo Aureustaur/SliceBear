@@ -186,6 +186,13 @@ fn run(args: SliceArgs) -> Result<()> {
             adaptive: args.adaptive,
             overhang_cooling: args.overhang_cooling,
             supports: args.supports,
+            wall_ordering: None,
+            perimeter_engine: None,
+            reverse_on_odd_overhangs: None,
+            scarf_seams: None,
+            scarf_length_mm: None,
+            scarf_steps: None,
+            seam_position: None,
         },
         dispatch: args.dispatch,
     };

@@ -251,6 +251,44 @@ the material's `preferred_infill` and the selected preset before planning.
 Adaptive layers are opt-in because they change the output of an existing
 profile; `--adaptive` enables them for one run.
 
+Perimeter path order can be selected with `wall_ordering = "inner_outer"` (the
+compatibility default), `"outer_inner"` or `"inner_outer_inner"`. The latter prints the
+innermost path, the outermost path, then any remaining paths from inside outward. These
+options change sequence without changing the number or geometry of generated paths.
+`reverse_on_odd_overhangs = true` reverses closed outer-wall direction on odd layers
+only where that wall crosses a newly unsupported overhang region; it defaults to `false`.
+
+Scarf seams are off by default. To opt in on a machine profile:
+
+```toml
+[seam]
+enabled = true
+position = "nearest" # "nearest" | "aligned" | "rear"
+scarf_length_mm = 12.0
+scarf_steps = 14
+z_ramp_start_ratio = 0.5
+```
+
+The emitter tapers extrusion and ramps Z over the start/end regions of closed outer
+perimeters. Seam length is capped relative to each perimeter, and ramp moves are still
+checked by the regular machine-envelope and feedrate audit. The ramp is split at the
+configured step boundaries, including when those boundaries fall inside a long contour
+edge. Position selects the nearest current nozzle position, aligns the seam point with
+the previous layer, or starts at the rear (maximum Y) side of the perimeter.
+
+`print.perimeter_engine = "arachne"` enables sampled variable-width centerlines for
+simple elongated thin walls and single-hole annular walls below the nominal extrusion
+width. It remains experimental: branching polygons, multiple holes, and transitions
+between changing wall counts still use classic insets. Sections outside the configured
+minimum and maximum bead widths fall back to classic insets instead of being clamped into
+a line that could overfill or leave the model. Variable-width extrusion and the
+volumetric-flow speed cap use a rounded bead cross-section model. Keep `"classic"` for
+production profiles until full medial-axis handling is implemented and validated.
+The desktop UI exposes wall order, perimeter engine, odd-layer overhang reversal, and
+scarf enable, position, length and step controls. Use **Save Stage 5 settings to profile**
+to persist them into the selected printer's `[print]` and `[seam]` sections for future
+desktop and CLI runs.
+
 A preset block is keyed by one of the four intents — `draft`, `functional`,
 `strong`, `fine` — and carries any subset of the print fields:
 

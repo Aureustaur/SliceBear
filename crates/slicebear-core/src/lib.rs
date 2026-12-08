@@ -72,6 +72,15 @@ pub struct Overrides {
     pub overhang_cooling: bool,
     /// Generate tree supports even when the machine profile leaves them disabled.
     pub supports: bool,
+    /// Optional runtime override for the perimeter path sequence.
+    pub wall_ordering: Option<String>,
+    pub perimeter_engine: Option<String>,
+    pub reverse_on_odd_overhangs: Option<bool>,
+    /// Optional runtime override for experimental scarf seams.
+    pub scarf_seams: Option<bool>,
+    pub scarf_length_mm: Option<f64>,
+    pub scarf_steps: Option<u32>,
+    pub seam_position: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -215,6 +224,52 @@ fn slice_impl(
         top_solid_layers: machine.profile.print.top_solid_layers,
         bottom_solid_layers: machine.profile.print.bottom_solid_layers,
         infill_overlap_pct: machine.profile.print.infill_overlap_pct,
+        wall_ordering: match request
+            .overrides
+            .wall_ordering
+            .as_deref()
+            .unwrap_or(&machine.profile.print.wall_ordering)
+        {
+            "outer_inner" => planner::WallOrdering::OuterInner,
+            "inner_outer_inner" => planner::WallOrdering::InnerOuterInner,
+            _ => planner::WallOrdering::InnerOuter,
+        },
+        arachne: request
+            .overrides
+            .perimeter_engine
+            .as_deref()
+            .unwrap_or(&machine.profile.print.perimeter_engine)
+            == "arachne",
+        nozzle_diameter_mm: machine.profile.machine.nozzle_diameter_mm,
+        min_feature_size_ratio: machine.profile.print.min_feature_size_ratio,
+        max_line_width_ratio: machine.profile.print.max_line_width_ratio,
+        reverse_on_odd_overhangs: request
+            .overrides
+            .reverse_on_odd_overhangs
+            .unwrap_or(machine.profile.print.reverse_on_odd_overhangs),
+        scarf_seams: request
+            .overrides
+            .scarf_seams
+            .unwrap_or(machine.profile.seam.enabled),
+        seam_position: match request
+            .overrides
+            .seam_position
+            .as_deref()
+            .unwrap_or(&machine.profile.seam.position)
+        {
+            "aligned" => planner::SeamPosition::Aligned,
+            "rear" => planner::SeamPosition::Rear,
+            _ => planner::SeamPosition::Nearest,
+        },
+        scarf_length_mm: request
+            .overrides
+            .scarf_length_mm
+            .unwrap_or(machine.profile.seam.scarf_length_mm),
+        scarf_steps: request
+            .overrides
+            .scarf_steps
+            .unwrap_or(machine.profile.seam.scarf_steps),
+        scarf_z_ramp_start_ratio: machine.profile.seam.z_ramp_start_ratio,
     };
     let mut support_settings =
         support::SupportSettings::from_config(&machine.profile, &material, params.layer_height_mm);

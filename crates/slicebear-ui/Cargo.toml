@@ -11,3 +11,4 @@ authors.workspace = true
 slicebear-core = { path = "../slicebear-core" }
 eframe.workspace = true
 winit.workspace = true
+toml.workspace = true

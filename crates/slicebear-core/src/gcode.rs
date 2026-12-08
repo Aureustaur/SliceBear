@@ -83,6 +83,53 @@ fn distance2(a: Point, b: Point) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
 
+/// Approximate the deposited bead as a rectangle with rounded lower corners. This is
+/// used for both extrusion volume and the volumetric-flow speed cap, so variable-width
+/// paths keep one consistent material model.
+fn bead_cross_section_mm2(width: f64, height: f64) -> f64 {
+    (width * height - height * height * (1.0 - std::f64::consts::PI / 4.0)).max(0.0)
+}
+
+fn scarf_modulation(
+    progress: f64,
+    ramp_fraction: f64,
+    z_ratio: f64,
+    height: f64,
+    steps: u32,
+) -> (f64, f64) {
+    if progress < ramp_fraction {
+        let raw = (progress / ramp_fraction.max(1e-9)).clamp(0.0, 1.0);
+        let t = (raw * steps.max(1) as f64).round() / steps.max(1) as f64;
+        (0.15 + 0.85 * t, -height * z_ratio * (1.0 - t))
+    } else if progress > 1.0 - ramp_fraction {
+        let raw = ((1.0 - progress) / ramp_fraction.max(1e-9)).clamp(0.0, 1.0);
+        let t = (raw * steps.max(1) as f64).round() / steps.max(1) as f64;
+        (0.15 + 0.85 * t, height * z_ratio * (1.0 - t))
+    } else {
+        (1.0, 0.0)
+    }
+}
+
+fn scarf_edge_cuts(along: f64, length: f64, total: f64, ramp: f64, steps: u32) -> Vec<f64> {
+    let mut cuts = vec![0.0, 1.0];
+    if length <= 1e-12 || ramp <= 1e-12 || total <= 1e-12 {
+        return cuts;
+    }
+    let steps = steps.max(1);
+    for step in 1..=steps {
+        let distance = ramp * step as f64 / steps as f64;
+        for boundary in [distance, total - distance] {
+            let t = (boundary - along) / length;
+            if t > 1e-9 && t < 1.0 - 1e-9 {
+                cuts.push(t);
+            }
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    cuts
+}
+
 /// Replace `{placeholder}` tokens in a G-code template.
 pub fn render_template(template: &str, values: &[(&str, String)]) -> String {
     let mut out = String::with_capacity(template.len() + 16);
@@ -509,7 +556,7 @@ impl<'a> Emitter<'a> {
         if self.layer_index == 0 {
             speed = speed.min(profile.speeds.first_layer_mm_s);
         }
-        let bead_area = width * height;
+        let bead_area = bead_cross_section_mm2(width, height);
         if bead_area > 1e-12 {
             speed = speed.min(self.input.flow.effective / bead_area);
         }
@@ -522,38 +569,123 @@ impl<'a> Emitter<'a> {
         }
         self.travel(path.points[0], path.crosses_boundary)?;
         if path.closed {
+            let total = (0..path.points.len())
+                .map(|i| distance2(path.points[i], path.points[(i + 1) % path.points.len()]))
+                .sum::<f64>();
+            let seam_len = if path.scarf_seam {
+                self.input.settings.scarf_length_mm.min(total * 0.4)
+            } else {
+                0.0
+            };
+            let ramp = seam_len * 0.5;
+            let mut along = 0.0;
             for i in 0..path.points.len() {
                 let to = path.points[(i + 1) % path.points.len()];
-                self.extrude(to, path.width_mm, height, path.role)?;
+                let from = path.points[i];
+                let length = distance2(from, to);
+                let width = if path.point_widths_mm.len() == path.points.len() {
+                    (path.point_widths_mm[i] + path.point_widths_mm[(i + 1) % path.points.len()])
+                        * 0.5
+                } else {
+                    path.width_mm
+                };
+                let cuts = if ramp > 1e-6 {
+                    scarf_edge_cuts(along, length, total, ramp, self.input.settings.scarf_steps)
+                } else {
+                    vec![0.0, 1.0]
+                };
+                for pair in cuts.windows(2) {
+                    let t0 = pair[0];
+                    let t1 = pair[1];
+                    let midpoint = along + length * (t0 + t1) * 0.5;
+                    let (flow, z_offset) = if ramp > 1e-6 {
+                        let (flow, _) = scarf_modulation(
+                            midpoint / total.max(1e-9),
+                            ramp / total.max(1e-9),
+                            self.input.settings.scarf_z_ramp_start_ratio,
+                            height,
+                            self.input.settings.scarf_steps,
+                        );
+                        // Flow is averaged over this split segment, while Z is a
+                        // coordinate and must land on the exact ramp boundary.
+                        let (_, z_offset) = scarf_modulation(
+                            (along + length * t1) / total.max(1e-9),
+                            ramp / total.max(1e-9),
+                            self.input.settings.scarf_z_ramp_start_ratio,
+                            height,
+                            self.input.settings.scarf_steps,
+                        );
+                        (flow, z_offset)
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    let endpoint = [
+                        from[0] + (to[0] - from[0]) * t1,
+                        from[1] + (to[1] - from[1]) * t1,
+                    ];
+                    self.extrude_at_z(
+                        endpoint,
+                        width,
+                        height,
+                        path.role,
+                        self.layer_z + z_offset,
+                        flow,
+                    )?;
+                }
+                along += length;
             }
         } else {
-            for to in path.points.iter().skip(1) {
-                self.extrude(*to, path.width_mm, height, path.role)?;
+            for (index, to) in path.points.iter().enumerate().skip(1) {
+                let width = if path.point_widths_mm.len() == path.points.len() {
+                    (path.point_widths_mm[index - 1] + path.point_widths_mm[index]) * 0.5
+                } else {
+                    path.width_mm
+                };
+                self.extrude(*to, width, height, path.role)?;
             }
         }
         Ok(())
     }
 
     fn extrude(&mut self, to: Point, width: f64, height: f64, role: Role) -> Result<()> {
+        self.extrude_at_z(to, width, height, role, self.layer_z, 1.0)
+    }
+
+    fn extrude_at_z(
+        &mut self,
+        to: Point,
+        width: f64,
+        height: f64,
+        role: Role,
+        z: f64,
+        flow: f64,
+    ) -> Result<()> {
         self.ensure_ready()?;
         let to = [round_coord(to[0]), round_coord(to[1])];
         let from = self.pos.unwrap_or(Point3::new(to[0], to[1], self.layer_z));
-        let length = distance2([from.x, from.y], to);
+        let xy_length = distance2([from.x, from.y], to);
+        let dz = z - from.z;
+        let length = (xy_length * xy_length + dz * dz).sqrt();
         if length < 1e-9 {
             return Ok(());
         }
-        let target = Point3::new(to[0], to[1], self.layer_z);
+        let target = Point3::new(to[0], to[1], z);
         self.input.machine.check_move(from, target)?;
-        let volume = length * width * height;
+        let volume = length * bead_cross_section_mm2(width, height) * flow.clamp(0.0, 1.0);
         let filament = volume / self.filament_area;
-        let feed = self.feed_for(role, width, height);
-        self.line(format!(
-            "G1 X{} Y{} E{} F{}",
-            fmt_coord(to[0]),
-            fmt_coord(to[1]),
-            fmt_e(filament),
-            fmt_feed(feed * 60.0)
-        ));
+        let mut feed = self.feed_for(role, width, height);
+        if dz.abs() > 1e-9 {
+            // The motion feed is along the sloped segment, so cap it such that its
+            // vertical component still respects the machine's audited Z limit.
+            let z_cap = self.input.machine.profile.motion.max_speed_z_mm_s;
+            feed = feed.min(z_cap * length / dz.abs());
+        }
+        let mut command = format!("G1 X{} Y{}", fmt_coord(to[0]), fmt_coord(to[1]),);
+        if (z - from.z).abs() > 1e-6 {
+            command.push_str(&format!(" Z{}", fmt_coord(z)));
+        }
+        command.push_str(&format!(" E{} F{}", fmt_e(filament), fmt_feed(feed * 60.0)));
+        self.line(command);
         self.pos = Some(target);
         self.had_extrusion = true;
         self.stats.extrude_moves += 1;
@@ -685,6 +817,38 @@ pub fn audit(gcode: &str, machine: &Machine) -> Result<Audit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scarf_ramp_tapers_extrusion_and_ramps_z_at_both_loop_ends() {
+        let (start_flow, start_z) = scarf_modulation(0.0, 0.1, 0.5, 0.2, 14);
+        let (body_flow, body_z) = scarf_modulation(0.5, 0.1, 0.5, 0.2, 14);
+        let (end_flow, end_z) = scarf_modulation(1.0, 0.1, 0.5, 0.2, 14);
+        assert!((start_flow - 0.15).abs() < 1e-9);
+        assert!((end_flow - 0.15).abs() < 1e-9);
+        assert_eq!(body_flow, 1.0);
+        assert!((start_z + 0.1).abs() < 1e-9);
+        assert_eq!(body_z, 0.0);
+        assert!((end_z - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bead_cross_section_uses_the_rounded_bead_area() {
+        let height = 0.2;
+        let circle_area = std::f64::consts::PI * height * height / 4.0;
+        assert!((bead_cross_section_mm2(height, height) - circle_area).abs() < 1e-12);
+        let width = 0.5;
+        let expected = width * height - height * height * (1.0 - std::f64::consts::PI / 4.0);
+        assert!((bead_cross_section_mm2(width, height) - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn scarf_splits_long_edges_at_each_ramp_step() {
+        let cuts = scarf_edge_cuts(0.0, 20.0, 20.0, 4.0, 4);
+        assert_eq!(
+            cuts,
+            vec![0.0, 0.05, 0.1, 0.15, 0.2, 0.8, 0.85, 0.9, 0.95, 1.0]
+        );
+    }
 
     #[test]
     fn template_rendering_substitutes_known_keys() {

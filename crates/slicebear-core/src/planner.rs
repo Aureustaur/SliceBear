@@ -40,6 +40,31 @@ pub struct PlanSettings {
     pub top_solid_layers: u32,
     pub bottom_solid_layers: u32,
     pub infill_overlap_pct: f64,
+    pub wall_ordering: WallOrdering,
+    pub arachne: bool,
+    pub nozzle_diameter_mm: f64,
+    pub min_feature_size_ratio: f64,
+    pub max_line_width_ratio: f64,
+    pub reverse_on_odd_overhangs: bool,
+    pub scarf_seams: bool,
+    pub seam_position: SeamPosition,
+    pub scarf_length_mm: f64,
+    pub scarf_steps: u32,
+    pub scarf_z_ramp_start_ratio: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WallOrdering {
+    InnerOuter,
+    OuterInner,
+    InnerOuterInner,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeamPosition {
+    Nearest,
+    Aligned,
+    Rear,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +78,9 @@ pub struct PlannedPath {
     /// True when the path lies over material that is absent on the layer below. CPAP
     /// profiles use this to raise the part-cooling fan while the overhang is printed.
     pub overhang: bool,
+    pub scarf_seam: bool,
+    /// Per-vertex line widths; empty for fixed-width paths.
+    pub point_widths_mm: Vec<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +110,7 @@ pub fn plan(
     // Carried across layers so the first path of a layer is the one nearest the real
     // nozzle position, not the one nearest the bed origin.
     let mut cursor: Point = [0.0, 0.0];
+    let mut seam_anchor: Option<Point> = None;
     // Empty raw layers are skipped, so both first-layer policy and thickness must follow
     // the layers that actually print rather than the raw slice index.
     let mut first_emitted = true;
@@ -100,12 +129,51 @@ pub fn plan(
             settings.width_mm
         };
         let mut paths: Vec<PlannedPath> = Vec::new();
+        let mut thin_wall_paths = Vec::new();
+        let perimeter_shapes = if settings.arachne {
+            let mut eligible = Vec::new();
+            for shape in &layer.shapes {
+                if let Some(path) = narrow_wall_centerline(
+                    shape,
+                    settings.nozzle_diameter_mm,
+                    width,
+                    settings.nozzle_diameter_mm * settings.min_feature_size_ratio,
+                    settings.nozzle_diameter_mm * settings.max_line_width_ratio,
+                ) {
+                    thin_wall_paths.push(path);
+                } else if let Some(path) = narrow_ring_centerline(
+                    shape,
+                    settings.nozzle_diameter_mm,
+                    width,
+                    settings.nozzle_diameter_mm * settings.min_feature_size_ratio,
+                    settings.nozzle_diameter_mm * settings.max_line_width_ratio,
+                ) {
+                    let mut path = path;
+                    if settings.scarf_seams {
+                        let aligned_target = seam_anchor.unwrap_or(cursor);
+                        place_contour_seam(
+                            &mut path,
+                            settings.seam_position,
+                            cursor,
+                            aligned_target,
+                        );
+                        path.scarf_seam = true;
+                        seam_anchor = path.points.first().copied();
+                    }
+                    thin_wall_paths.push(path);
+                } else {
+                    eligible.push(shape.clone());
+                }
+            }
+            eligible
+        } else {
+            layer.shapes.clone()
+        };
 
-        // Perimeters from the innermost wall outwards, so the visible wall is last.
-        for ring in (0..settings.perimeters).rev() {
+        for ring in perimeter_order(settings.perimeters, settings.wall_ordering) {
             let distance = width * 0.5 + ring as f64 * width;
             let mut group = Vec::new();
-            for shape in inset(&layer.shapes, distance) {
+            for shape in inset(&perimeter_shapes, distance) {
                 for contour in shape {
                     let points = geom::clean_contour(&contour);
                     if points.len() < 3 || geom::signed_area(&points).abs() < 1e-4 {
@@ -122,16 +190,36 @@ pub fn plan(
                         width_mm: width,
                         crosses_boundary: false,
                         overhang: false,
+                        scarf_seam: settings.scarf_seams && ring == 0,
+                        point_widths_mm: Vec::new(),
                     });
                 }
             }
+            if ring == 0 && settings.scarf_seams {
+                let aligned_target = seam_anchor.unwrap_or(cursor);
+                for path in &mut group {
+                    place_contour_seam(path, settings.seam_position, cursor, aligned_target);
+                }
+            }
             let ordered = order_group(group, cursor);
+            if ring == 0 && settings.scarf_seams {
+                if let Some(path) = ordered.first() {
+                    seam_anchor = path.points.first().copied();
+                }
+            }
             if let Some(last) = ordered.last() {
                 if let Some(point) = last.points.last() {
                     cursor = *point;
                 }
             }
             paths.extend(ordered);
+        }
+
+        for path in thin_wall_paths {
+            if let Some(point) = path.points.last() {
+                cursor = *point;
+            }
+            paths.push(path);
         }
 
         // Infill region: inside the innermost wall, minus the configured overlap.
@@ -238,7 +326,14 @@ pub fn plan(
                     }
                 }
             };
-            paths.extend(order_group(group, cursor));
+            if solid {
+                // `scanlines` already emits a layer-monotonic serpentine raster.
+                // Keep that geometric sequence for skin; nearest-neighbour ordering
+                // can reverse rows and create hot-nozzle backtracking over the skin.
+                paths.extend(group);
+            } else {
+                paths.extend(order_group(group, cursor));
+            }
         }
 
         if !support_shapes.is_empty() {
@@ -265,6 +360,13 @@ pub fn plan(
                 difference(&layer.shapes, &layers[index - 1].shapes)
             };
             mark_overhang(&mut paths, &overhang);
+            if settings.reverse_on_odd_overhangs && index % 2 == 1 {
+                for path in &mut paths {
+                    if path.overhang && path.closed && path.role == Role::OuterPerimeter {
+                        reverse_closed_path_preserving_start(path);
+                    }
+                }
+            }
             let thickness_mm = match planned.last() {
                 None => layer.z,
                 Some(previous) => (layer.z - previous.z).max(1e-6),
@@ -281,6 +383,283 @@ pub fn plan(
 
     debug_assert!(planned.len() <= count);
     planned
+}
+
+fn reverse_closed_path_preserving_start(path: &mut PlannedPath) {
+    if path.closed && path.points.len() > 2 {
+        path.points[1..].reverse();
+        if path.point_widths_mm.len() == path.points.len() {
+            path.point_widths_mm[1..].reverse();
+        }
+    }
+}
+
+fn perimeter_order(count: u32, ordering: WallOrdering) -> Vec<u32> {
+    match ordering {
+        WallOrdering::InnerOuter => (0..count).rev().collect(),
+        WallOrdering::OuterInner => (0..count).collect(),
+        WallOrdering::InnerOuterInner => {
+            let mut order = Vec::with_capacity(count as usize);
+            if count > 0 {
+                order.push(count - 1);
+                if count > 1 {
+                    order.push(0);
+                    order.extend((1..count - 1).rev());
+                }
+            }
+            order
+        }
+    }
+}
+
+fn place_contour_seam(
+    path: &mut PlannedPath,
+    position: SeamPosition,
+    cursor: Point,
+    aligned_target: Point,
+) {
+    if !path.closed || path.points.is_empty() {
+        return;
+    }
+    let index = match position {
+        SeamPosition::Nearest => path
+            .points
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                geom::distance(**a, cursor).total_cmp(&geom::distance(**b, cursor))
+            })
+            .map(|(index, _)| index),
+        SeamPosition::Aligned => path
+            .points
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                geom::distance(**a, aligned_target).total_cmp(&geom::distance(**b, aligned_target))
+            })
+            .map(|(index, _)| index),
+        SeamPosition::Rear => path
+            .points
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a[1].total_cmp(&b[1]))
+            .map(|(index, _)| index),
+    };
+    if let Some(index) = index {
+        path.points.rotate_left(index);
+        if path.point_widths_mm.len() == path.points.len() {
+            path.point_widths_mm.rotate_left(index);
+        }
+    }
+}
+
+/// Recover a simple, elongated feature narrower than the maximum allowed bead with a
+/// variable-width centerline. This bounded medial-axis approximation handles one-ring polygons whose
+/// cross-sections have exactly one interval; complex branching and holes stay on the
+/// classic inset path until a full Voronoi medial-axis implementation is available.
+fn narrow_wall_centerline(
+    shape: &crate::geom::Shape,
+    nozzle: f64,
+    nominal_width: f64,
+    min_width: f64,
+    max_width: f64,
+) -> Option<PlannedPath> {
+    if shape.len() != 1 || shape[0].len() < 3 {
+        return None;
+    }
+    let contour = &shape[0];
+    let center = contour.iter().fold([0.0, 0.0], |sum, point| {
+        [
+            sum[0] + point[0] / contour.len() as f64,
+            sum[1] + point[1] / contour.len() as f64,
+        ]
+    });
+    let (xx, yy, xy) = contour.iter().fold((0.0, 0.0, 0.0), |(xx, yy, xy), point| {
+        let x = point[0] - center[0];
+        let y = point[1] - center[1];
+        (xx + x * x, yy + y * y, xy + x * y)
+    });
+    let angle = 0.5 * (2.0 * xy).atan2(xx - yy);
+    let axis = [angle.cos(), angle.sin()];
+    let normal = [-axis[1], axis[0]];
+    let projection =
+        |point: Point, direction: Point| point[0] * direction[0] + point[1] * direction[1];
+    let (mut major_min, mut major_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut minor_min, mut minor_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for point in contour {
+        let major = projection(*point, axis);
+        let minor = projection(*point, normal);
+        major_min = major_min.min(major);
+        major_max = major_max.max(major);
+        minor_min = minor_min.min(minor);
+        minor_max = minor_max.max(minor);
+    }
+    let major_length = major_max - major_min;
+    let minor_width = minor_max - minor_min;
+    if minor_width < min_width || minor_width >= max_width || major_length < minor_width * 3.0 {
+        return None;
+    }
+
+    let step = (nozzle * 0.5).clamp(0.1, 1.0);
+    let start = major_min + step * 0.5;
+    let end = major_max - step * 0.5;
+    if end - start < minor_width {
+        return None;
+    }
+    let count = ((end - start) / step).ceil().clamp(1.0, 20_000.0) as usize;
+    let mut points = Vec::with_capacity(count + 1);
+    let mut widths = Vec::with_capacity(count + 1);
+    for index in 0..=count {
+        let station = if index == count {
+            end
+        } else {
+            (start + index as f64 * step).min(end)
+        };
+        let mut crossings = Vec::new();
+        for edge in 0..contour.len() {
+            let a = contour[edge];
+            let b = contour[(edge + 1) % contour.len()];
+            let da = projection(a, axis);
+            let db = projection(b, axis);
+            if (da <= station && db > station) || (db <= station && da > station) {
+                let t = (station - da) / (db - da);
+                let intersection = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                crossings.push(projection(intersection, normal));
+            }
+        }
+        crossings.sort_by(f64::total_cmp);
+        if crossings.len() != 2 {
+            return None;
+        }
+        let width = crossings[1] - crossings[0];
+        // Never recover a feature by silently widening it beyond its actual section or
+        // by pretending a too-small section can accept the configured minimum bead. In
+        // either case the generated path would spill outside the model or overfill it.
+        if !(min_width..=max_width).contains(&width) {
+            return None;
+        }
+        let middle = (crossings[0] + crossings[1]) * 0.5;
+        points.push([
+            axis[0] * station + normal[0] * middle,
+            axis[1] * station + normal[1] * middle,
+        ]);
+        widths.push(width);
+    }
+    if points.len() < 2 {
+        return None;
+    }
+    Some(PlannedPath {
+        role: Role::OuterPerimeter,
+        points,
+        closed: false,
+        width_mm: nominal_width,
+        crosses_boundary: false,
+        overhang: false,
+        scarf_seam: false,
+        point_widths_mm: widths,
+    })
+}
+
+/// Recover a narrow annular wall as one closed variable-width medial loop. Only one
+/// outer contour and one hole are accepted; complex multi-hole regions remain classic.
+fn narrow_ring_centerline(
+    shape: &crate::geom::Shape,
+    nozzle: f64,
+    nominal_width: f64,
+    min_width: f64,
+    max_width: f64,
+) -> Option<PlannedPath> {
+    if shape.len() != 2 || shape[0].len() < 3 || shape[1].len() < 3 {
+        return None;
+    }
+    let outer = &shape[0];
+    let hole = &shape[1];
+    let step = (nozzle * 0.5).clamp(0.1, 1.0);
+    if (geom::contour_perimeter(outer) / step).ceil() > 20_000.0 {
+        return None;
+    }
+    let mut points = Vec::new();
+    let mut widths = Vec::new();
+    for index in 0..outer.len() {
+        let start = outer[index];
+        let end = outer[(index + 1) % outer.len()];
+        let length = geom::distance(start, end);
+        let count = (length / step).ceil().max(1.0) as usize;
+        for sample in 0..count {
+            let t = sample as f64 / count as f64;
+            let boundary = [
+                start[0] + (end[0] - start[0]) * t,
+                start[1] + (end[1] - start[1]) * t,
+            ];
+            let opposite = hole
+                .iter()
+                .enumerate()
+                .map(|(edge, a)| {
+                    closest_point_on_segment(boundary, *a, hole[(edge + 1) % hole.len()])
+                })
+                .min_by(|a, b| {
+                    geom::distance(boundary, *a).total_cmp(&geom::distance(boundary, *b))
+                })?;
+            let middle = [
+                (boundary[0] + opposite[0]) * 0.5,
+                (boundary[1] + opposite[1]) * 0.5,
+            ];
+            let local_radius =
+                distance_to_contour(middle, outer).min(distance_to_contour(middle, hole));
+            let width = local_radius * 2.0;
+            if !(min_width..=max_width).contains(&width)
+                || !geom::point_in_shapes(middle, std::slice::from_ref(shape))
+            {
+                return None;
+            }
+            if points
+                .last()
+                .is_some_and(|previous| geom::distance(*previous, middle) <= 1e-9)
+            {
+                continue;
+            }
+            points.push(middle);
+            widths.push(width);
+        }
+    }
+    if points.len() < 3 {
+        return None;
+    }
+    Some(PlannedPath {
+        role: Role::OuterPerimeter,
+        points,
+        closed: true,
+        width_mm: nominal_width,
+        crosses_boundary: false,
+        overhang: false,
+        scarf_seam: false,
+        point_widths_mm: widths,
+    })
+}
+
+fn closest_point_on_segment(point: Point, start: Point, end: Point) -> Point {
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    let length_squared = dx * dx + dy * dy;
+    if length_squared <= 1e-18 {
+        return start;
+    }
+    let t = (((point[0] - start[0]) * dx + (point[1] - start[1]) * dy) / length_squared)
+        .clamp(0.0, 1.0);
+    [start[0] + dx * t, start[1] + dy * t]
+}
+
+fn distance_to_contour(point: Point, contour: &[Point]) -> f64 {
+    (0..contour.len())
+        .map(|index| {
+            let closest = closest_point_on_segment(
+                point,
+                contour[index],
+                contour[(index + 1) % contour.len()],
+            );
+            geom::distance(point, closest)
+        })
+        .fold(f64::INFINITY, f64::min)
 }
 
 /// Join consecutive scanlines into one path whenever the turn-around stays inside the
@@ -357,6 +736,8 @@ fn infill_path(points: Vec<Point>, role: Role, width: f64) -> PlannedPath {
         width_mm: width,
         crosses_boundary: false,
         overhang: false,
+        scarf_seam: false,
+        point_widths_mm: Vec::new(),
     }
 }
 
@@ -485,7 +866,211 @@ mod tests {
             top_solid_layers: 3,
             bottom_solid_layers: 3,
             infill_overlap_pct: 10.0,
+            wall_ordering: WallOrdering::InnerOuter,
+            arachne: false,
+            nozzle_diameter_mm: 0.4,
+            min_feature_size_ratio: 0.65,
+            max_line_width_ratio: 1.35,
+            reverse_on_odd_overhangs: false,
+            scarf_seams: false,
+            seam_position: SeamPosition::Nearest,
+            scarf_length_mm: 12.0,
+            scarf_steps: 14,
+            scarf_z_ramp_start_ratio: 0.5,
         }
+    }
+
+    #[test]
+    fn wall_ordering_modes_preserve_wall_count_and_select_expected_order() {
+        assert_eq!(
+            perimeter_order(4, WallOrdering::InnerOuter),
+            vec![3, 2, 1, 0]
+        );
+        assert_eq!(
+            perimeter_order(4, WallOrdering::OuterInner),
+            vec![0, 1, 2, 3]
+        );
+        assert!(perimeter_order(0, WallOrdering::OuterInner).is_empty());
+        assert_eq!(
+            perimeter_order(4, WallOrdering::InnerOuterInner),
+            vec![3, 0, 2, 1]
+        );
+        for count in 0..8 {
+            let order = perimeter_order(count, WallOrdering::InnerOuterInner);
+            let mut unique = order.clone();
+            unique.sort_unstable();
+            assert_eq!(order.len(), count as usize);
+            assert_eq!(unique, (0..count).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn seam_positions_select_nearest_aligned_and_rear_vertices() {
+        let points = vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+        let make_path = || PlannedPath {
+            role: Role::OuterPerimeter,
+            points: points.clone(),
+            closed: true,
+            width_mm: 0.45,
+            crosses_boundary: false,
+            overhang: false,
+            scarf_seam: true,
+            point_widths_mm: Vec::new(),
+        };
+        let mut nearest = make_path();
+        place_contour_seam(&mut nearest, SeamPosition::Nearest, [0.9, -0.9], [0.0, 0.0]);
+        assert_eq!(nearest.points[0], [1.0, -1.0]);
+        let mut aligned = make_path();
+        place_contour_seam(&mut aligned, SeamPosition::Aligned, [0.0, 0.0], [-1.0, 1.0]);
+        assert_eq!(aligned.points[0], [-1.0, 1.0]);
+        let mut rear = make_path();
+        place_contour_seam(&mut rear, SeamPosition::Rear, [0.0, 0.0], [0.0, 0.0]);
+        assert_eq!(rear.points[0][1], 1.0);
+
+        let mut variable = make_path();
+        variable.point_widths_mm = vec![0.3, 0.4, 0.5, 0.6];
+        place_contour_seam(
+            &mut variable,
+            SeamPosition::Nearest,
+            [0.9, -0.9],
+            [0.0, 0.0],
+        );
+        assert_eq!(variable.point_widths_mm, vec![0.4, 0.5, 0.6, 0.3]);
+    }
+
+    #[test]
+    fn arachne_recovers_a_thin_elongated_wall_with_variable_width() {
+        let shapes = normalize(&[vec![[-5.0, -0.18], [5.0, -0.18], [5.0, 0.18], [-5.0, 0.18]]]);
+        let path = narrow_wall_centerline(&shapes[0], 0.4, 0.45, 0.26, 0.54).unwrap();
+        assert!(!path.closed);
+        assert!(path.points.len() > 10);
+        assert_eq!(path.points.len(), path.point_widths_mm.len());
+        assert!(path
+            .points
+            .windows(2)
+            .all(|pair| geom::distance(pair[0], pair[1]) > 1e-9));
+        assert!(path
+            .point_widths_mm
+            .iter()
+            .all(|width| (0.35..=0.37).contains(width)));
+        assert!(path
+            .points
+            .iter()
+            .all(|point| geom::point_in_shapes(*point, &shapes)));
+        let nominal_plus =
+            normalize(&[vec![[-5.0, -0.25], [5.0, -0.25], [5.0, 0.25], [-5.0, 0.25]]]);
+        let wider_than_nominal =
+            narrow_wall_centerline(&nominal_plus[0], 0.4, 0.45, 0.26, 0.54).unwrap();
+        assert!(wider_than_nominal
+            .point_widths_mm
+            .iter()
+            .all(|width| (0.49..=0.51).contains(width)));
+        let layer = RawLayer {
+            z: 0.2,
+            shapes,
+            open_chains: 0,
+        };
+        let mut arachne = settings();
+        arachne.arachne = true;
+        let planned = plan(&[layer], &arachne, None);
+        assert!(planned[0].paths.iter().any(|candidate| {
+            candidate.role == Role::OuterPerimeter
+                && !candidate.closed
+                && candidate.point_widths_mm.len() > 10
+        }));
+        assert!(planned[0]
+            .paths
+            .iter()
+            .filter(|candidate| candidate.role == Role::OuterPerimeter)
+            .all(|candidate| !candidate.closed));
+
+        let tapered = normalize(&[vec![[-5.0, -0.14], [5.0, -0.21], [5.0, 0.21], [-5.0, 0.14]]]);
+        let transition = narrow_wall_centerline(&tapered[0], 0.4, 0.45, 0.26, 0.54).unwrap();
+        let min = transition
+            .point_widths_mm
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let max = transition
+            .point_widths_mm
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            min < 0.30 && max > 0.40,
+            "width transition {min:.3}..{max:.3}"
+        );
+
+        let too_narrow_at_tip =
+            normalize(&[vec![[-5.0, -0.08], [5.0, -0.21], [5.0, 0.21], [-5.0, 0.08]]]);
+        assert!(narrow_wall_centerline(&too_narrow_at_tip[0], 0.4, 0.45, 0.26, 0.54).is_none());
+
+        let too_wide_at_tip =
+            normalize(&[vec![[-5.0, -0.2], [5.0, -0.35], [5.0, 0.35], [-5.0, 0.2]]]);
+        assert!(narrow_wall_centerline(&too_wide_at_tip[0], 0.4, 0.45, 0.26, 0.54).is_none());
+    }
+
+    #[test]
+    fn arachne_keeps_branching_regions_on_classic_perimeters() {
+        let shapes = normalize(&[vec![
+            [-0.2, -5.0],
+            [0.2, -5.0],
+            [0.2, 0.0],
+            [2.0, 4.0],
+            [1.65, 4.2],
+            [0.0, 1.0],
+            [-1.65, 4.2],
+            [-2.0, 4.0],
+            [-0.2, 0.0],
+        ]]);
+        let layer = RawLayer {
+            z: 0.2,
+            shapes,
+            open_chains: 0,
+        };
+        let mut arachne = settings();
+        arachne.arachne = true;
+        let planned = plan(&[layer], &arachne, None);
+        assert!(planned[0].paths.iter().any(|path| path.closed));
+        assert!(planned[0]
+            .paths
+            .iter()
+            .all(|path| path.point_widths_mm.is_empty()));
+    }
+
+    #[test]
+    fn arachne_recovers_a_single_thin_annular_wall_without_filling_its_hole() {
+        let shapes = normalize(&[
+            vec![[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]],
+            vec![[-4.6, -4.6], [-4.6, 4.6], [4.6, 4.6], [4.6, -4.6]],
+        ]);
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].len(), 2);
+        let path = narrow_ring_centerline(&shapes[0], 0.4, 0.45, 0.26, 0.54).unwrap();
+        assert!(path.closed);
+        assert!(path.points.len() > 100);
+        assert_eq!(path.points.len(), path.point_widths_mm.len());
+        assert!(path
+            .points
+            .iter()
+            .all(|point| geom::point_in_shapes(*point, &shapes)));
+        assert!(path
+            .point_widths_mm
+            .iter()
+            .all(|width| (0.39..=0.41).contains(width)));
+        let layer = RawLayer {
+            z: 0.2,
+            shapes: shapes.clone(),
+            open_chains: 0,
+        };
+        let mut arachne = settings();
+        arachne.arachne = true;
+        arachne.scarf_seams = true;
+        let planned = plan(&[layer], &arachne, None);
+        assert!(planned[0]
+            .paths
+            .iter()
+            .any(|path| path.closed && !path.point_widths_mm.is_empty() && path.scarf_seam));
     }
 
     #[test]
@@ -583,7 +1168,10 @@ mod tests {
             square_layer_size(0.4, 15.0),
             square_layer_size(0.6, 15.0),
         ];
-        let planned = plan(&layers, &settings(), None);
+        let mut base_settings = settings();
+        base_settings.scarf_seams = true;
+        base_settings.seam_position = SeamPosition::Nearest;
+        let planned = plan(&layers, &base_settings, None);
         assert!(
             planned[1].paths.iter().any(|path| path.overhang),
             "the wider second layer must expose an overhang"
@@ -599,6 +1187,26 @@ mod tests {
             !planned[2].paths.iter().any(|path| path.overhang),
             "a layer that matches the one below has no overhang"
         );
+        let mut alternate = base_settings;
+        alternate.reverse_on_odd_overhangs = true;
+        let reversed = plan(&layers, &alternate, None);
+        let original_wall = planned[1]
+            .paths
+            .iter()
+            .find(|path| path.overhang && path.role == Role::OuterPerimeter)
+            .unwrap();
+        let reversed_wall = reversed[1]
+            .paths
+            .iter()
+            .find(|path| path.overhang && path.role == Role::OuterPerimeter)
+            .unwrap();
+        assert_eq!(
+            reversed_wall.points,
+            std::iter::once(original_wall.points[0])
+                .chain(original_wall.points[1..].iter().rev().copied())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(reversed_wall.points[0], original_wall.points[0]);
     }
 
     #[test]
@@ -647,6 +1255,33 @@ mod tests {
             .filter(|p| p.role == Role::SolidInfill)
             .count();
         assert!(solid > 0, "bottom skin must be solid");
+    }
+
+    #[test]
+    fn solid_skin_scanlines_keep_monotonic_row_order() {
+        let planned = plan(&[square_layer(0.2)], &settings(), None);
+        let rows: Vec<f64> = planned[0]
+            .paths
+            .iter()
+            .filter(|path| path.role == Role::SolidInfill)
+            .flat_map(|path| path.points.windows(2))
+            .filter_map(|segment| {
+                let dx = segment[1][0] - segment[0][0];
+                let dy = segment[1][1] - segment[0][1];
+                ((dx.abs() - dy.abs()).abs() < 1e-7 && dx.abs() > 1e-7).then_some(
+                    -std::f64::consts::FRAC_1_SQRT_2 * segment[0][0]
+                        + std::f64::consts::FRAC_1_SQRT_2 * segment[0][1],
+                )
+            })
+            .collect();
+        assert!(
+            rows.len() > 2,
+            "expected multiple angled skin rows: {rows:?}"
+        );
+        assert!(
+            rows.windows(2).all(|pair| pair[1] + 1e-8 >= pair[0]),
+            "skin rows should rise in scan order: {rows:?}"
+        );
     }
 
     #[test]
