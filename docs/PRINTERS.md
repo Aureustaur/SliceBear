@@ -276,14 +276,15 @@ configured step boundaries, including when those boundaries fall inside a long c
 edge. Position selects the nearest current nozzle position, aligns the seam point with
 the previous layer, or starts at the rear (maximum Y) side of the perimeter.
 
-`print.perimeter_engine = "arachne"` enables sampled variable-width centerlines for
-simple elongated thin walls and single-hole annular walls below the nominal extrusion
-width. It remains experimental: branching polygons, multiple holes, and transitions
-between changing wall counts still use classic insets. Sections outside the configured
-minimum and maximum bead widths fall back to classic insets instead of being clamped into
-a line that could overfill or leave the model. Variable-width extrusion and the
-volumetric-flow speed cap use a rounded bead cross-section model. Keep `"classic"` for
-production profiles until full medial-axis handling is implemented and validated.
+`print.perimeter_engine = "arachne"` enables sampled variable-width paths for simple
+elongated thin walls, using a fixed one-to-four bead count across each feature, plus
+single-hole annular walls. It remains experimental: branching polygons, multiple holes,
+and transitions where the bead count changes along a feature still use classic insets.
+Sections outside the configured minimum and maximum bead widths fall back to classic
+insets instead of being clamped into paths that could overfill or leave the model.
+Variable-width extrusion and the volumetric-flow speed cap use a rounded bead
+cross-section model. Keep `"classic"` for production profiles until full medial-axis
+handling is implemented and validated.
 The desktop UI exposes wall order, perimeter engine, odd-layer overhang reversal, and
 scarf enable, position, length and step controls. Use **Save Stage 5 settings to profile**
 to persist them into the selected printer's `[print]` and `[seam]` sections for future

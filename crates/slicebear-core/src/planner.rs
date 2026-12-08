@@ -133,14 +133,14 @@ pub fn plan(
         let perimeter_shapes = if settings.arachne {
             let mut eligible = Vec::new();
             for shape in &layer.shapes {
-                if let Some(path) = narrow_wall_centerline(
+                if let Some(paths) = narrow_wall_centerlines(
                     shape,
                     settings.nozzle_diameter_mm,
                     width,
                     settings.nozzle_diameter_mm * settings.min_feature_size_ratio,
                     settings.nozzle_diameter_mm * settings.max_line_width_ratio,
                 ) {
-                    thin_wall_paths.push(path);
+                    thin_wall_paths.extend(paths);
                 } else if let Some(path) = narrow_ring_centerline(
                     shape,
                     settings.nozzle_diameter_mm,
@@ -453,17 +453,16 @@ fn place_contour_seam(
     }
 }
 
-/// Recover a simple, elongated feature narrower than the maximum allowed bead with a
-/// variable-width centerline. This bounded medial-axis approximation handles one-ring polygons whose
-/// cross-sections have exactly one interval; complex branching and holes stay on the
-/// classic inset path until a full Voronoi medial-axis implementation is available.
-fn narrow_wall_centerline(
+/// Recover an elongated feature with a small fixed number of variable-width parallel
+/// centerlines. This bounded approximation accepts exactly one cross-section interval at
+/// each station; branches and topology changes stay on the classic inset path.
+fn narrow_wall_centerlines(
     shape: &crate::geom::Shape,
     nozzle: f64,
     nominal_width: f64,
     min_width: f64,
     max_width: f64,
-) -> Option<PlannedPath> {
+) -> Option<Vec<PlannedPath>> {
     if shape.len() != 1 || shape[0].len() < 3 {
         return None;
     }
@@ -496,7 +495,7 @@ fn narrow_wall_centerline(
     }
     let major_length = major_max - major_min;
     let minor_width = minor_max - minor_min;
-    if minor_width < min_width || minor_width >= max_width || major_length < minor_width * 3.0 {
+    if minor_width < min_width || major_length < minor_width * 3.0 {
         return None;
     }
 
@@ -507,8 +506,9 @@ fn narrow_wall_centerline(
         return None;
     }
     let count = ((end - start) / step).ceil().clamp(1.0, 20_000.0) as usize;
-    let mut points = Vec::with_capacity(count + 1);
-    let mut widths = Vec::with_capacity(count + 1);
+    let mut sections = Vec::with_capacity(count + 1);
+    let mut section_min_width = f64::INFINITY;
+    let mut section_max_width: f64 = 0.0;
     for index in 0..=count {
         let station = if index == count {
             end
@@ -535,29 +535,54 @@ fn narrow_wall_centerline(
         // Never recover a feature by silently widening it beyond its actual section or
         // by pretending a too-small section can accept the configured minimum bead. In
         // either case the generated path would spill outside the model or overfill it.
-        if !(min_width..=max_width).contains(&width) {
+        if width < min_width || width > max_width * 4.0 {
             return None;
         }
-        let middle = (crossings[0] + crossings[1]) * 0.5;
-        points.push([
-            axis[0] * station + normal[0] * middle,
-            axis[1] * station + normal[1] * middle,
-        ]);
-        widths.push(width);
+        section_min_width = section_min_width.min(width);
+        section_max_width = section_max_width.max(width);
+        sections.push((station, crossings[0], crossings[1]));
     }
-    if points.len() < 2 {
+    if sections.len() < 2 {
         return None;
     }
-    Some(PlannedPath {
-        role: Role::OuterPerimeter,
-        points,
-        closed: false,
-        width_mm: nominal_width,
-        crosses_boundary: false,
-        overhang: false,
-        scarf_seam: false,
-        point_widths_mm: widths,
-    })
+    let bead_count = (section_max_width / max_width).ceil().max(1.0) as usize;
+    if bead_count > 4 || section_min_width / (bead_count as f64) < min_width {
+        return None;
+    }
+    let mut tracks = vec![
+        (
+            Vec::with_capacity(sections.len()),
+            Vec::with_capacity(sections.len())
+        );
+        bead_count
+    ];
+    for (station, lower, upper) in sections {
+        let section_width = upper - lower;
+        let bead_width = section_width / bead_count as f64;
+        for (lane, (points, widths)) in tracks.iter_mut().enumerate() {
+            let middle = lower + bead_width * (lane as f64 + 0.5);
+            points.push([
+                axis[0] * station + normal[0] * middle,
+                axis[1] * station + normal[1] * middle,
+            ]);
+            widths.push(bead_width);
+        }
+    }
+    Some(
+        tracks
+            .into_iter()
+            .map(|(points, point_widths_mm)| PlannedPath {
+                role: Role::OuterPerimeter,
+                points,
+                closed: false,
+                width_mm: nominal_width,
+                crosses_boundary: false,
+                overhang: false,
+                scarf_seam: false,
+                point_widths_mm,
+            })
+            .collect(),
+    )
 }
 
 /// Recover a narrow annular wall as one closed variable-width medial loop. Only one
@@ -941,7 +966,9 @@ mod tests {
     #[test]
     fn arachne_recovers_a_thin_elongated_wall_with_variable_width() {
         let shapes = normalize(&[vec![[-5.0, -0.18], [5.0, -0.18], [5.0, 0.18], [-5.0, 0.18]]]);
-        let path = narrow_wall_centerline(&shapes[0], 0.4, 0.45, 0.26, 0.54).unwrap();
+        let recovered = narrow_wall_centerlines(&shapes[0], 0.4, 0.45, 0.26, 0.54).unwrap();
+        assert_eq!(recovered.len(), 1);
+        let path = &recovered[0];
         assert!(!path.closed);
         assert!(path.points.len() > 10);
         assert_eq!(path.points.len(), path.point_widths_mm.len());
@@ -960,11 +987,42 @@ mod tests {
         let nominal_plus =
             normalize(&[vec![[-5.0, -0.25], [5.0, -0.25], [5.0, 0.25], [-5.0, 0.25]]]);
         let wider_than_nominal =
-            narrow_wall_centerline(&nominal_plus[0], 0.4, 0.45, 0.26, 0.54).unwrap();
-        assert!(wider_than_nominal
+            narrow_wall_centerlines(&nominal_plus[0], 0.4, 0.45, 0.26, 0.54).unwrap();
+        assert_eq!(wider_than_nominal.len(), 1);
+        assert!(wider_than_nominal[0]
             .point_widths_mm
             .iter()
             .all(|width| (0.49..=0.51).contains(width)));
+        let double_wall =
+            normalize(&[vec![[-5.0, -0.35], [5.0, -0.35], [5.0, 0.35], [-5.0, 0.35]]]);
+        let recovered_double =
+            narrow_wall_centerlines(&double_wall[0], 0.4, 0.45, 0.26, 0.54).unwrap();
+        assert_eq!(recovered_double.len(), 2);
+        for path in &recovered_double {
+            assert!(path
+                .point_widths_mm
+                .iter()
+                .all(|width| (0.34..=0.36).contains(width)));
+            assert!(path
+                .points
+                .iter()
+                .all(|point| geom::point_in_shapes(*point, &double_wall)));
+        }
+        let layer = RawLayer {
+            z: 0.2,
+            shapes: double_wall,
+            open_chains: 0,
+        };
+        let mut arachne = settings();
+        arachne.arachne = true;
+        let planned = plan(&[layer], &arachne, None);
+        let planned_variable_paths: Vec<_> = planned[0]
+            .paths
+            .iter()
+            .filter(|path| path.role == Role::OuterPerimeter && !path.point_widths_mm.is_empty())
+            .collect();
+        assert_eq!(planned_variable_paths.len(), 2);
+        assert!(planned_variable_paths.iter().all(|path| !path.closed));
         let layer = RawLayer {
             z: 0.2,
             shapes,
@@ -985,7 +1043,9 @@ mod tests {
             .all(|candidate| !candidate.closed));
 
         let tapered = normalize(&[vec![[-5.0, -0.14], [5.0, -0.21], [5.0, 0.21], [-5.0, 0.14]]]);
-        let transition = narrow_wall_centerline(&tapered[0], 0.4, 0.45, 0.26, 0.54).unwrap();
+        let transition = narrow_wall_centerlines(&tapered[0], 0.4, 0.45, 0.26, 0.54).unwrap();
+        assert_eq!(transition.len(), 1);
+        let transition = &transition[0];
         let min = transition
             .point_widths_mm
             .iter()
@@ -1003,11 +1063,11 @@ mod tests {
 
         let too_narrow_at_tip =
             normalize(&[vec![[-5.0, -0.08], [5.0, -0.21], [5.0, 0.21], [-5.0, 0.08]]]);
-        assert!(narrow_wall_centerline(&too_narrow_at_tip[0], 0.4, 0.45, 0.26, 0.54).is_none());
+        assert!(narrow_wall_centerlines(&too_narrow_at_tip[0], 0.4, 0.45, 0.26, 0.54).is_none());
 
         let too_wide_at_tip =
             normalize(&[vec![[-5.0, -0.2], [5.0, -0.35], [5.0, 0.35], [-5.0, 0.2]]]);
-        assert!(narrow_wall_centerline(&too_wide_at_tip[0], 0.4, 0.45, 0.26, 0.54).is_none());
+        assert!(narrow_wall_centerlines(&too_wide_at_tip[0], 0.4, 0.45, 0.26, 0.54).is_none());
     }
 
     #[test]

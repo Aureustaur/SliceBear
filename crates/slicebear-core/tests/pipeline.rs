@@ -626,6 +626,45 @@ fn arachne_emits_toolpaths_for_a_sub_nozzle_thin_wall() {
 }
 
 #[test]
+fn arachne_emits_multiple_width_adjusted_beads_for_a_wider_thin_wall() {
+    let dir = work_dir("arachne-double-wall");
+    let config_dir = dir.join("configs");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let source_configs = paths::config_dir();
+    let mut profile = std::fs::read_to_string(source_configs.join("bearpole.toml")).unwrap();
+    profile = profile.replacen("[print]\n", "[print]\nperimeter_engine = \"arachne\"\n", 1);
+    std::fs::write(config_dir.join("bearpole.toml"), profile).unwrap();
+    std::fs::copy(
+        source_configs.join("materials.toml"),
+        config_dir.join("materials.toml"),
+    )
+    .unwrap();
+    let model = dir.join("double-wall.stl");
+    write_ascii_box(&model, 10.0, 0.7, 1.0);
+    let output = dir.join("double-wall.gcode");
+    slice(&SliceRequest {
+        model,
+        config_dir,
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Functional,
+        output: output.clone(),
+        overrides: Overrides::default(),
+        dispatch: false,
+    })
+    .unwrap();
+    let gcode = std::fs::read_to_string(output).unwrap();
+    let extrusion_moves = gcode
+        .lines()
+        .filter(|line| line.starts_with("G1 X") && line.contains(" E"))
+        .count();
+    assert!(
+        extrusion_moves > 300,
+        "two variable-width paths were not emitted: {extrusion_moves}"
+    );
+}
+
+#[test]
 fn arachne_emits_a_scarfed_variable_width_loop_around_a_hole() {
     let dir = work_dir("arachne-annulus");
     let config_dir = dir.join("configs");
