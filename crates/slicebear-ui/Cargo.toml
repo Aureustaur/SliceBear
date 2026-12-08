@@ -10,3 +10,5 @@ authors.workspace = true
 [dependencies]
 slicebear-core = { path = "../slicebear-core" }
 eframe.workspace = true
+winit.workspace = true
+rfd.workspace = true

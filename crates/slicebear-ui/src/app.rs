@@ -605,6 +605,14 @@ impl SliceBearApp {
                 ui.separator();
                 ui.add_space(8.0);
                 ui.label(RichText::new("Models").strong());
+                if ui.button("Browse mesh files…").clicked() {
+                    if let Some(paths) = rfd::FileDialog::new()
+                        .add_filter("3D mesh", &["stl", "obj", "3mf"])
+                        .pick_files()
+                    {
+                        self.add_files(paths, ctx);
+                    }
+                }
                 if self.models.is_empty() {
                     ui.label(
                         RichText::new("Drop STL / 3MF / OBJ files into the window, or add a path below.")

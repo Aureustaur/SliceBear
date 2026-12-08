@@ -11,6 +11,10 @@ use eframe::egui;
 fn main() -> eframe::Result<()> {
     // Enable native file drag-and-drop explicitly; some desktop backends default this off.
     let options = eframe::NativeOptions {
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            builder.with_x11();
+        })),
         viewport: egui::ViewportBuilder::default()
             .with_title("SliceBear")
             .with_app_id("slicebear")
