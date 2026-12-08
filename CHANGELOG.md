@@ -4,6 +4,51 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## v1.1.0 — 2026-12-08
+
+Phase 2: adaptive slicing and opt-in machine dispatch. Fixed-layer, offline
+slices remain the default and keep their 1.0 output.
+
+### Added
+
+- Surface-slope adaptive layer heights (`--adaptive` or
+  `[print].adaptive_layer_height`): fine layers on shallow/horizontal faces,
+  coarse layers on vertical shells, bounded transitions, and a top plane at the
+  model height. The fixed first-layer height is preserved.
+- Infill patterns `gyroid` (marching-squares isocontour of the gyroid surface),
+  `adaptive-cubic` (Z-phased 0/90 lattice), `lightning` (a sparse support
+  skeleton with a denser top-supported band), and `auto` (material
+  `preferred_infill`, preset, and part size).
+- Opt-in CPAP overhang cooling (`--overhang-cooling` or
+  `[cooling].overhang_boost_enabled = true`): paths over air on the previous layer
+  raise the fan to `overhang_boost_pct`; the header and summary report overhang
+  paths and boosts only when enabled.
+- Opt-in dispatch (`--dispatch` / `--upload`): local-folder copy, Moonraker
+  multipart upload with optional power-device wake and print start, and OctoPrint
+  upload with optional `M80` wake and immediate start. API keys are read from
+  `<MACHINE>_<PROTOCOL>_KEY`; they never enter TOML, G-code or diagnostics.
+- `network.power_device` for Moonraker wake, and `network.output_dir` for local
+  export.
+- Tests for adaptive planes, all new infill patterns, overhang detection and fan
+  boosts, local export, and Moonraker/OctoPrint HTTP requests against local mocks.
+
+### Changed
+
+- `[print].infill_pattern` and `preferred_infill` accept the new pattern names;
+  `auto` is resolved before planning.
+- The G-code header records the adaptive layer range and overhang cooling, and
+  the CLI summary reports adaptive limits and dispatch results.
+- Documentation now covers the Phase 2 schema, dispatch environment variables and
+  the opt-in boundary; the Phase 3 GUI and Phase 4 supports remain out of scope.
+
+### Compatibility
+
+- Without `--adaptive`, `--overhang-cooling` or `--dispatch`, the slicer remains
+  offline and uses the same fixed layer planes, toolpath order and G-code structure
+  as 1.0.1. A profile's existing `overhang_boost_pct` is not enabled by this release.
+- `configs/bearpole.toml` now names the Moonraker `Printer` power device for wake
+  on upload. A profile with no `[network]` still slices normally.
+
 ## v1.0.1 — 2026-12-08
 
 Metadata and packaging correction for 1.0.0. The slicer's behaviour is unchanged.

@@ -65,9 +65,25 @@ struct SliceArgs {
     #[arg(long)]
     infill: Option<f64>,
 
-    /// Override the preset infill pattern: rectilinear or grid.
+    /// Override the preset infill pattern: rectilinear, grid, gyroid, adaptive-cubic,
+    /// lightning or auto.
     #[arg(long)]
     infill_pattern: Option<String>,
+
+    /// Use surface-slope adaptive layer heights. Fixed layers remain the default; the
+    /// machine profile can also enable this with [print].adaptive_layer_height = true.
+    #[arg(long)]
+    adaptive: bool,
+
+    /// Raise the CPAP fan on overhang paths. Off by default so fixed slices keep their
+    /// existing fan program; the profile can also enable it with
+    /// [cooling].overhang_boost_enabled = true.
+    #[arg(long)]
+    overhang_cooling: bool,
+
+    /// Copy or upload the finished G-code using the machine's [network] transport.
+    #[arg(long, alias = "upload")]
+    dispatch: bool,
 
     /// Suppress the summary output.
     #[arg(long)]
@@ -163,7 +179,10 @@ fn run(args: SliceArgs) -> Result<()> {
             perimeters: args.perimeters,
             infill_density,
             infill_pattern,
+            adaptive: args.adaptive,
+            overhang_cooling: args.overhang_cooling,
         },
+        dispatch: args.dispatch,
     };
 
     let report = slice(&request).with_context(|| "slicing failed".to_string())?;
@@ -188,7 +207,14 @@ fn print_report(report: &SliceReport) {
         report.model.size_mm[1],
         report.model.size_mm[2]
     );
-    println!("layers     {}", report.layers);
+    if report.adaptive {
+        println!(
+            "layers     {} (adaptive {:.3}..{:.3} mm)",
+            report.layers, report.layer_height_min_mm, report.layer_height_max_mm
+        );
+    } else {
+        println!("layers     {}", report.layers);
+    }
     if report.open_chains > 0 {
         println!(
             "warning    {} open contour(s); the mesh may not be watertight at some planes",
@@ -202,6 +228,12 @@ fn print_report(report: &SliceReport) {
         report.stats.travel_moves,
         report.stats.retractions
     );
+    if report.stats.overhang_paths > 0 {
+        println!(
+            "cooling    {} overhang path(s), {} CPAP boost(s)",
+            report.stats.overhang_paths, report.stats.fan_boosts
+        );
+    }
     println!(
         "path       {:.1} mm of extrusion, {:.1} mm of travel",
         report.stats.path_mm, report.stats.travel_mm
@@ -225,6 +257,12 @@ fn print_report(report: &SliceReport) {
         report.output.display(),
         report.output_bytes / 1024
     );
+    if let Some(dispatch) = &report.dispatch {
+        println!(
+            "dispatch   {} -> {} (started {}, woke {})",
+            dispatch.protocol, dispatch.target, dispatch.started, dispatch.woke
+        );
+    }
 }
 
 #[cfg(test)]

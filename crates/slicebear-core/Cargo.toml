@@ -13,6 +13,7 @@ toml.workspace = true
 thiserror.workspace = true
 stl_io.workspace = true
 i_overlay.workspace = true
+ureq.workspace = true
 
 [lib]
 name = "slicebear_core"

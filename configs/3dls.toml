@@ -74,7 +74,8 @@ retract_on_crossing_only = false         # [print:3DLS] only_retract_when_crossi
 type = "axial_70mm"
 min_spin_floor_pct = 0.0
 max_power_cap_pct = 100.0
-overhang_boost_pct = 100.0               # Phase 2: parsed and range-checked, not yet applied
+overhang_boost_pct = 100.0               # fan target on overhangs when enabled
+overhang_boost_enabled = false           # opt in with --overhang-cooling
 
 [print]
 # Defaults for PLA on this machine, from [print:3DLS].
@@ -90,7 +91,7 @@ layer_height_mm = 0.2                    # layer_height
 first_layer_height_mm = 0.25             # first_layer_height
 perimeters = 5
 infill_density_pct = 20.0                # fill_density
-infill_pattern = "grid"                  # honeycomb in the INI; grid is the closest Phase 1 pattern
+infill_pattern = "grid"                  # honeycomb in the INI; grid is the closest supported pattern
 infill_overlap_pct = 10.0                # infill_overlap
 top_solid_layers = 10
 bottom_solid_layers = 10
@@ -110,7 +111,7 @@ top_solid_layers = 6
 bottom_solid_layers = 6
 perimeters = 3                           # the filament profile keeps three walls even under strong
 infill_density_pct = 15.0
-infill_pattern = "grid"                  # honeycomb in the INI; grid is the closest Phase 1 pattern
+infill_pattern = "grid"                  # honeycomb in the INI; grid is the closest supported pattern
 perimeter_mm_s = 50.0                    # perimeter_speed
 infill_mm_s = 100.0                      # infill_speed
 external_perimeter_mm_s = 50.0           # external_perimeter_speed
@@ -122,17 +123,18 @@ travel_speed_mm_s = 100.0                # travel_speed
 retract_on_crossing_only = true          # only_retract_when_crossing_perimeters = 1 (PLA runs 0)
 
 [network]
-# Declarative until Phase 2 dispatch: Phase 1 never opens a socket. Transports are
-# "moonraker", "octoprint", or "local_export" (copy the G-code to output_dir, no network).
+# Dispatch runs only with `--dispatch`/`--upload`; slicing itself never opens a socket.
+# Transports are "moonraker", "octoprint", or "local_export" (copy the G-code to
+# output_dir, no network).
 protocol = "octoprint"                   # [physical_printer:3DLS] host_type
 host = "http://printer.local"            # [physical_printer:3DLS] print_host (placeholder)
 # The OctoPrint API key is never stored in TOML. Provide it through the
-# THREEDLS_OCTOPRINT_KEY environment variable when network upload is implemented.
+# 3DLS_OCTOPRINT_KEY environment variable when dispatching.
 #
 # This profile shipped as a folder export before the transport was reconciled against the
 # bundle. To dispatch that way again, drop protocol/host and use:
 #   protocol = "local_export"
-#   output_dir = "~/gcode/3dls"          # used literally: ~ is not expanded (Phase 2)
+#   output_dir = "~/gcode/3dls"          # used literally: ~ is not expanded
 
 [gcode]
 # Derived from [printer:3DLS Bondtech] start_gcode, including the BLTouch alarm

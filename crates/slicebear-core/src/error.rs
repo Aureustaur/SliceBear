@@ -22,6 +22,9 @@ pub enum Error {
 
     #[error("slicing failed: {0}")]
     Slice(String),
+
+    #[error("dispatch failed: {0}")]
+    Dispatch(String),
 }
 
 impl Error {
@@ -53,6 +56,10 @@ impl Error {
 
     pub fn slice(message: impl Into<String>) -> Self {
         Error::Slice(message.into())
+    }
+
+    pub fn dispatch(message: impl Into<String>) -> Self {
+        Error::Dispatch(message.into())
     }
 
     /// Re-label a configuration error with where the value came from (a material block,

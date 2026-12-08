@@ -75,7 +75,8 @@ retract_on_crossing_only = false
 type = "axial"
 min_spin_floor_pct = 0.0
 max_power_cap_pct = 100.0
-overhang_boost_pct = 100.0       # parsed and range-checked, not applied in Phase 1
+overhang_boost_pct = 100.0       # CPAP overhang fan target when enabled
+overhang_boost_enabled = false   # opt in per profile or with --overhang-cooling
 
 [print]
 top_solid_layers = 4

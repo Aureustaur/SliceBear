@@ -240,6 +240,57 @@ pub fn segment_crosses_shapes(a: Point, b: Point, shapes: &[Shape]) -> bool {
     false
 }
 
+/// Is `point` inside a closed ring? Boundary points count as inside, which matters
+/// for the overhang classifier: a perimeter centreline can sit exactly on a shared
+/// boundary between two layers.
+pub fn point_in_contour(point: Point, contour: &[Point]) -> bool {
+    if contour.len() < 3 {
+        return false;
+    }
+    for i in 0..contour.len() {
+        let a = contour[i];
+        let b = contour[(i + 1) % contour.len()];
+        if point_on_segment(point, a, b) {
+            return true;
+        }
+    }
+    let mut inside = false;
+    for i in 0..contour.len() {
+        let a = contour[i];
+        let b = contour[(i + 1) % contour.len()];
+        if (a[1] > point[1]) != (b[1] > point[1]) {
+            let x = a[0] + (point[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if x > point[0] {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn point_on_segment(p: Point, a: Point, b: Point) -> bool {
+    const EPS: f64 = 1e-9;
+    let cross = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    if cross.abs() > EPS {
+        return false;
+    }
+    let dot = (p[0] - a[0]) * (b[0] - a[0]) + (p[1] - a[1]) * (b[1] - a[1]);
+    let len2 = (b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2);
+    dot >= -EPS && dot <= len2 + EPS
+}
+
+/// Is `point` inside the outer ring and outside every hole?
+pub fn point_in_shape(point: Point, shape: &Shape) -> bool {
+    let Some(outer) = shape.first() else {
+        return false;
+    };
+    point_in_contour(point, outer) && !shape[1..].iter().any(|hole| point_in_contour(point, hole))
+}
+
+pub fn point_in_shapes(point: Point, shapes: &[Shape]) -> bool {
+    shapes.iter().any(|shape| point_in_shape(point, shape))
+}
+
 /// Axis aligned bounds as `(min, max)`.
 pub fn bounds(shapes: &[Shape]) -> Option<(Point, Point)> {
     let mut min = [f64::INFINITY, f64::INFINITY];
@@ -313,6 +364,17 @@ mod tests {
         let shapes = normalize(&[vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]]);
         assert!(!segment_crosses_shapes([2.0, 2.0], [8.0, 8.0], &shapes));
         assert!(segment_crosses_shapes([2.0, 2.0], [20.0, 5.0], &shapes));
+    }
+
+    #[test]
+    fn point_containment_handles_holes_and_edges() {
+        let outer = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        let hole = vec![[3.0, 3.0], [3.0, 7.0], [7.0, 7.0], [7.0, 3.0]];
+        let shapes = normalize(&[outer, hole]);
+        assert!(point_in_shapes([1.0, 1.0], &shapes));
+        assert!(!point_in_shapes([5.0, 5.0], &shapes));
+        assert!(point_in_shapes([0.0, 5.0], &shapes));
+        assert!(!point_in_shapes([11.0, 5.0], &shapes));
     }
 
     #[test]

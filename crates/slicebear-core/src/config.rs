@@ -142,7 +142,12 @@ pub struct Cooling {
     pub cooling_type: String,
     pub min_spin_floor_pct: f64,
     pub max_power_cap_pct: f64,
+    /// Fan target for overhang paths, as a percentage of the gap from the current fan
+    /// speed to 100%. Enabling the boost is separate: an existing 100% setting must not
+    /// change the output of a fixed-layer, offline slice.
     pub overhang_boost_pct: f64,
+    #[serde(default)]
+    pub overhang_boost_enabled: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -151,6 +156,11 @@ pub struct PrintConfig {
     pub top_solid_layers: u32,
     pub bottom_solid_layers: u32,
     pub infill_overlap_pct: f64,
+    /// Surface-slope adaptive layer height. Off by default so existing fixed-layer
+    /// profiles and deterministic fixtures keep their exact output; enable it here or
+    /// with `--adaptive`.
+    #[serde(default)]
+    pub adaptive_layer_height: bool,
     /// Fill on this machine when neither the material nor the caller picks one.
     #[serde(default)]
     pub infill_density_pct: Option<f64>,
@@ -230,11 +240,16 @@ pub fn validate_material_profiles(
     Ok(())
 }
 
-/// Phase 1 infill patterns.
+/// Infill patterns available to the planner. `Auto` is resolved to a concrete pattern
+/// from the material and preset before planning; it never reaches the planner itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InfillPattern {
     Rectilinear,
     Grid,
+    Gyroid,
+    AdaptiveCubic,
+    Lightning,
+    Auto,
 }
 
 impl InfillPattern {
@@ -242,8 +257,12 @@ impl InfillPattern {
         match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
             "rectilinear" | "lines" | "grid-lines" => Ok(InfillPattern::Rectilinear),
             "grid" => Ok(InfillPattern::Grid),
+            "gyroid" => Ok(InfillPattern::Gyroid),
+            "adaptive-cubic" | "adaptivecubic" | "cubic" => Ok(InfillPattern::AdaptiveCubic),
+            "lightning" => Ok(InfillPattern::Lightning),
+            "auto" | "automatic" => Ok(InfillPattern::Auto),
             other => Err(Error::config(format!(
-                "unknown infill pattern '{other}': use rectilinear or grid"
+                "unknown infill pattern '{other}': use rectilinear, grid, gyroid, adaptive-cubic, lightning or auto"
             ))),
         }
     }
@@ -252,6 +271,10 @@ impl InfillPattern {
         match self {
             InfillPattern::Rectilinear => "rectilinear",
             InfillPattern::Grid => "grid",
+            InfillPattern::Gyroid => "gyroid",
+            InfillPattern::AdaptiveCubic => "adaptive-cubic",
+            InfillPattern::Lightning => "lightning",
+            InfillPattern::Auto => "auto",
         }
     }
 }
@@ -285,6 +308,7 @@ pub struct MaterialPrint {
     pub first_layer_height_mm: Option<f64>,
     pub layer_height_mm: Option<f64>,
     pub perimeters: Option<u32>,
+    pub adaptive_layer_height: Option<bool>,
 }
 
 impl MachineProfile {
@@ -344,6 +368,9 @@ impl MachineProfile {
         if let Some(value) = over.perimeters {
             self.print.perimeters = Some(value);
         }
+        if let Some(value) = over.adaptive_layer_height {
+            self.print.adaptive_layer_height = value;
+        }
         if let Some(value) = over.perimeter_mm_s {
             self.speeds.perimeter_mm_s = value;
         }
@@ -387,9 +414,8 @@ impl MachineProfile {
 /// network: it copies the finished G-code into `output_dir`.
 pub const NETWORK_PROTOCOLS: [&str; 3] = ["moonraker", "octoprint", "local_export"];
 
-/// Where a Phase 2 dispatch would send the G-code. Phase 1 only records the target: nothing
-/// in this crate opens a socket or writes outside the requested output file, so the block
-/// stays declarative until the dispatcher lands.
+/// Where an opt-in dispatch sends the G-code. Slicing never opens a socket; the dispatcher
+/// runs only after the requested output file has passed its audit.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Network {
@@ -404,7 +430,7 @@ pub struct Network {
     /// removable media, a mounted share, or a watched folder (docs/SPEC.md, "local storage
     /// export"). No network is involved, which is why it stays supported alongside the
     /// HTTP transports. The path is used literally: `~` and environment variables are not
-    /// expanded, and a blank value is accepted but means nothing until Phase 2.
+    /// expanded; dispatch rejects a blank value.
     #[serde(default)]
     pub output_dir: Option<String>,
     /// HTTP transports only; both flags are inert beside `local_export`.
@@ -412,6 +438,10 @@ pub struct Network {
     pub wake_on_upload: bool,
     #[serde(default)]
     pub auto_start_print: bool,
+    /// Moonraker power device to switch on before an upload when `wake_on_upload`
+    /// is set (for example `"Printer"`). OctoPrint wakes with `M80` instead.
+    #[serde(default)]
+    pub power_device: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -427,9 +457,9 @@ pub struct MaterialLibrary {
     pub materials: BTreeMap<String, Material>,
 }
 
-/// A material profile. `bridge_fan_pct`, `preferred_infill`, `support_z_gap_mm`,
-/// `auto_brim_mm` and `first_layer_z_offset_mm` belong to the project's material
-/// schema for later phases; Phase 1 validates them but does not act on them.
+/// A material profile. `preferred_infill` feeds `--infill-pattern auto`; `bridge_fan_pct`,
+/// `support_z_gap_mm`, `auto_brim_mm` and `first_layer_z_offset_mm` belong to the project's
+/// material schema for later phases and are validated but not acted on yet.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Material {
@@ -992,7 +1022,7 @@ impl PrintConfig {
             if let Some(pattern) = over.infill_pattern.as_deref() {
                 InfillPattern::parse(pattern).map_err(|_| {
                     Error::config(format!(
-                        "{} must be rectilinear or grid (got '{pattern}')",
+                        "{} must be rectilinear, grid, gyroid, adaptive-cubic, lightning or auto (got '{pattern}')",
                         what("infill_pattern")
                     ))
                 })?;
@@ -1054,7 +1084,7 @@ impl Network {
                 )?;
             }
             // local_export: the only transport that needs neither host nor port. A blank
-            // path still loads, as it always did; Phase 1 never uses it.
+            // path still loads, as it always did; dispatch rejects it before writing.
             "local_export" => {
                 require(
                     self.output_dir.is_some(),
@@ -1151,6 +1181,8 @@ impl Material {
             !self.preferred_infill.is_empty(),
             "preferred_infill must not be empty",
         )?;
+        InfillPattern::parse(&self.preferred_infill)
+            .map_err(|_| Error::config("preferred_infill must be a known infill pattern"))?;
         in_range(self.support_z_gap_mm, 0.0, 1.0, "support_z_gap_mm")?;
         in_range(self.auto_brim_mm, 0.0, 20.0, "auto_brim_mm")?;
         in_range(
@@ -1458,7 +1490,7 @@ first_layer_z_offset_mm = 0.0
         for (over, needle) in [
             (
                 MaterialPrint {
-                    infill_pattern: Some("gyroid".to_string()),
+                    infill_pattern: Some("honeycomb".to_string()),
                     ..MaterialPrint::default()
                 },
                 "infill_pattern",
@@ -1620,7 +1652,7 @@ first_layer_z_offset_mm = 0.0
         assert!(error.contains("print.infill_density_pct"), "{error}");
 
         let mut profile = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
-        profile.print.infill_pattern = Some("gyroid".to_string());
+        profile.print.infill_pattern = Some("honeycomb".to_string());
         let error = profile.validate().unwrap_err().to_string();
         assert!(error.contains("infill pattern"), "{error}");
     }
@@ -1684,8 +1716,8 @@ first_layer_z_offset_mm = 0.0
         assert!(network.host.is_none());
         assert_eq!(network.output_dir.as_deref(), Some("/media/usb/slicebear"));
 
-        // A blank destination loaded before this schema was ever validated, and still does:
-        // Phase 1 never reads it, so rejecting it would break a working config.
+        // A blank destination still loads; dispatch rejects it before writing, so a profile
+        // that is never dispatched does not fail at load time.
         let blank: Network =
             toml::from_str("protocol = \"local_export\"\noutput_dir = \"\"\n").unwrap();
         blank.validate().unwrap();

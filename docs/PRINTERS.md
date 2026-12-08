@@ -231,17 +231,25 @@ from `materials.toml`.
 | `type` | non-empty string; `"cpap"` (case-insensitive) selects the ESC-band mapping, anything else is a plain `M106` percentage |
 | `min_spin_floor_pct` | `0 .. 100`, below `max_power_cap_pct` |
 | `max_power_cap_pct` | `0 .. 100` |
-| `overhang_boost_pct` | `0 .. 100`; parsed and validated, not applied in Phase 1 |
+| `overhang_boost_pct` | `0 .. 100`; fan target on marked overhang paths |
+| `overhang_boost_enabled` | bool, default `false`; opt in to the boost (or pass `--overhang-cooling`) |
 
 For a CPAP blower, a slicer fan command of `p` % becomes
-`floor + p/100 * (cap - floor)` ESC percent; zero still stops the blower.
+`floor + p/100 * (cap - floor)` ESC percent; zero still stops the blower. The
+overhang boost is deliberately opt-in: a profile that already sets
+`overhang_boost_pct` keeps its previous fixed-layer fan program until
+`overhang_boost_enabled = true` or `--overhang-cooling` is used.
 
 ## `[print]` and the preset/material blocks
 
 `[print]` holds the machine-wide base: `top_solid_layers` and
-`bottom_solid_layers` (`1 .. 50`), `infill_overlap_pct` (`0 .. 90`), and
-optionally `infill_density_pct` (`0 .. 100`) and `infill_pattern`
-(`"rectilinear"` or `"grid"`).
+`bottom_solid_layers` (`1 .. 50`), `infill_overlap_pct` (`0 .. 90`), optionally
+`infill_density_pct` (`0 .. 100`), optionally `infill_pattern`, and optionally
+`adaptive_layer_height = true`. Patterns are `"rectilinear"`, `"grid"`,
+`"gyroid"`, `"adaptive-cubic"`, `"lightning"` and `"auto"`; `auto` resolves from
+the material's `preferred_infill` and the selected preset before planning.
+Adaptive layers are opt-in because they change the output of an existing
+profile; `--adaptive` enables them for one run.
 
 A preset block is keyed by one of the four intents — `draft`, `functional`,
 `strong`, `fine` — and carries any subset of the print fields:
@@ -296,16 +304,25 @@ Each material needs `name`, `nozzle_temp_c` and `first_layer_nozzle_temp_c`
 (`0 .. 100`, min at most max), `bridge_fan_pct`, `disable_fan_first_layers`,
 `full_fan_speed_layer`, `retract_multiplier` (`0 .. 3`), optional
 `retract_override_mm` (`0 .. 5`), `avoid_crossing_perimeters`,
-`preferred_infill`, `support_z_gap_mm` (`0 .. 1`), `auto_brim_mm` (`0 .. 20`) and
-`first_layer_z_offset_mm` (`-0.2 .. 0.2`).
+`preferred_infill` (a known pattern name; used by `--infill-pattern auto`),
+`support_z_gap_mm` (`0 .. 1`), `auto_brim_mm` (`0 .. 20`) and
+`first_layer_z_offset_mm` (`-0.2 .. 0.2`). `support_z_gap_mm`, `auto_brim_mm`
+and `first_layer_z_offset_mm` are reserved for later phases.
 
 ## `[network]` (optional)
 
-Phase 1 never opens a socket. The block records where a future dispatch would
-send the G-code: `protocol` is one of `moonraker`, `octoprint` or `local_export`.
-`moonraker` needs `host` and `port`, `octoprint` needs `host`, and `local_export`
-needs `output_dir` (a literal path; `~` is not expanded). API keys never belong in
-TOML — they are read from the environment when dispatch is implemented.
+Slicing never opens a socket; dispatch runs only with `slicebear slice --dispatch` (alias `--upload`) after the G-code has passed its audit. `protocol`
+is one of `moonraker`, `octoprint` or `local_export`. `moonraker` needs `host`
+and `port`, `octoprint` needs `host`, and `local_export` needs `output_dir` (a
+literal path; `~` is not expanded). `wake_on_upload` and `auto_start_print` are
+optional booleans; for Moonraker, `power_device` names the device switched on
+before the upload (for example `"Printer"`). OctoPrint wake uses `M80`.
+
+API keys never belong in TOML. The dispatcher reads
+`<MACHINE>_<PROTOCOL>_KEY` from the environment: the reference machines use
+`BEARPOLE_MOONRAKER_KEY` and `3DLS_OCTOPRINT_KEY`. A missing key simply sends no
+`X-Api-Key` header, so a local Moonraker/OctoPrint without authentication still
+works.
 
 ## `[gcode]`
 

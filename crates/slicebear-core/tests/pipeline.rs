@@ -31,33 +31,42 @@ fn work_dir(name: &str) -> TempDir {
 
 /// An ASCII STL box, which also proves the ASCII import path.
 fn write_ascii_box(path: &PathBuf, sx: f64, sy: f64, sz: f64) {
-    let corners = [
-        [0.0, 0.0, 0.0],
-        [sx, 0.0, 0.0],
-        [sx, sy, 0.0],
-        [0.0, sy, 0.0],
-        [0.0, 0.0, sz],
-        [sx, 0.0, sz],
-        [sx, sy, sz],
-        [0.0, sy, sz],
-    ];
-    let quads = [
-        [0usize, 3, 2, 1],
-        [4, 5, 6, 7],
-        [0, 1, 5, 4],
-        [1, 2, 6, 5],
-        [2, 3, 7, 6],
-        [3, 0, 4, 7],
-    ];
+    write_ascii_boxes(path, &[(sx, sy, sz, 0.0)]);
+}
+
+/// Several axis-aligned boxes in one ASCII STL. Each tuple is width, depth, height and
+/// the Z offset of the box's bottom face. The boxes may overlap; the slicer unions the
+/// resulting contours just as it unions a multi-part STL.
+fn write_ascii_boxes(path: &PathBuf, boxes: &[(f64, f64, f64, f64)]) {
     let mut text = String::from("solid cube\n");
-    for quad in quads {
-        for tri in [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]] {
-            text.push_str("facet normal 0 0 0\n  outer loop\n");
-            for index in tri {
-                let v = corners[index];
-                text.push_str(&format!("    vertex {} {} {}\n", v[0], v[1], v[2]));
+    for &(sx, sy, sz, z0) in boxes {
+        let corners = [
+            [0.0, 0.0, z0],
+            [sx, 0.0, z0],
+            [sx, sy, z0],
+            [0.0, sy, z0],
+            [0.0, 0.0, z0 + sz],
+            [sx, 0.0, z0 + sz],
+            [sx, sy, z0 + sz],
+            [0.0, sy, z0 + sz],
+        ];
+        let quads = [
+            [0usize, 3, 2, 1],
+            [4, 5, 6, 7],
+            [0, 1, 5, 4],
+            [1, 2, 6, 5],
+            [2, 3, 7, 6],
+            [3, 0, 4, 7],
+        ];
+        for quad in quads {
+            for tri in [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]] {
+                text.push_str("facet normal 0 0 0\n  outer loop\n");
+                for index in tri {
+                    let v = corners[index];
+                    text.push_str(&format!("    vertex {} {} {}\n", v[0], v[1], v[2]));
+                }
+                text.push_str("  endloop\nendfacet\n");
             }
-            text.push_str("  endloop\nendfacet\n");
         }
     }
     text.push_str("endsolid cube\n");
@@ -401,7 +410,10 @@ fn command_line_overrides_reach_the_plan() {
             perimeters: Some(1),
             infill_density: Some(0.5),
             infill_pattern: Some(slicebear_core::InfillPattern::Grid),
+            adaptive: false,
+            overhang_cooling: false,
         },
+        dispatch: false,
     })
     .unwrap();
     let gcode = std::fs::read_to_string(&output).unwrap();
@@ -411,6 +423,195 @@ fn command_line_overrides_reach_the_plan() {
     );
     assert!(gcode.contains("1 perimeters"));
     assert!(gcode.contains("50% grid"));
+}
+
+#[test]
+fn adaptive_layer_height_refines_a_tall_part_and_reaches_its_top() {
+    let dir = work_dir("adaptive");
+    let model = dir.join("tower20.stl");
+    write_ascii_box(&model, 20.0, 20.0, 40.0);
+    let output = dir.join("adaptive.gcode");
+    let report = slice(&SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: output.clone(),
+        overrides: Overrides {
+            adaptive: true,
+            ..Overrides::default()
+        },
+        dispatch: false,
+    })
+    .unwrap();
+    assert!(report.adaptive);
+    assert!(report.layers > 10);
+    assert!(
+        report.layers < 200,
+        "adaptive 0.08..0.32 mm layers must beat 200 fixed 0.2 mm layers (got {})",
+        report.layers
+    );
+    assert!(
+        report.layer_height_min_mm >= 0.08 - 1e-9 && report.layer_height_min_mm <= 0.1,
+        "adaptive layers must stay at or above the 0.08 mm machine minimum (got {})",
+        report.layer_height_min_mm
+    );
+    assert!(
+        report.layer_height_max_mm >= 0.28 && report.layer_height_max_mm <= 0.32 + 1e-9,
+        "adaptive must reach a coarse shell without exceeding 0.32 mm (got {})",
+        report.layer_height_max_mm
+    );
+    assert!((report.stats.max_z_mm - 40.0).abs() < 1e-4);
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    assert!(gcode.contains("; adaptive layer height: on"));
+    assert!(gcode.contains("; layers: "));
+}
+
+#[test]
+fn auto_infill_picks_a_pattern_for_the_preset() {
+    let dir = work_dir("auto-infill");
+    let model = dir.join("cube20.stl");
+    write_ascii_cube(&model, 20.0);
+    let output = dir.join("auto.gcode");
+    let report = slice(&SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: output.clone(),
+        overrides: Overrides {
+            infill_pattern: Some(slicebear_core::InfillPattern::Auto),
+            ..Overrides::default()
+        },
+        dispatch: false,
+    })
+    .unwrap();
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    assert!(
+        gcode.contains("adaptive-cubic"),
+        "draft auto infill should choose the cubic lattice: {}",
+        gcode
+            .lines()
+            .find(|line| line.contains("preset:"))
+            .unwrap_or("")
+    );
+    assert!(report.layers > 0);
+}
+
+#[test]
+fn adaptive_short_part_keeps_every_emitted_layer_in_range() {
+    let dir = work_dir("adaptive-short");
+    let model = dir.join("thin.stl");
+    write_ascii_box(&model, 10.0, 10.0, 0.5);
+    let output = dir.join("thin.gcode");
+    let report = slice(&SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "3dls".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: output.clone(),
+        overrides: Overrides {
+            adaptive: true,
+            ..Overrides::default()
+        },
+        dispatch: false,
+    })
+    .unwrap();
+    assert!(report.adaptive);
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    let mut zs = Vec::new();
+    for line in gcode.lines() {
+        let Some(rest) = line
+            .strip_prefix("G0 ")
+            .or_else(|| line.strip_prefix("G1 "))
+        else {
+            continue;
+        };
+        for token in rest.split_whitespace() {
+            if let Some(value) = token.strip_prefix('Z') {
+                if let Ok(z) = value.parse::<f64>() {
+                    // The 3DLS end macro lifts Z far above the 0.5 mm part; that is not
+                    // a printed layer and must not count as one.
+                    if z <= 0.5 + 1e-6 {
+                        zs.push(z);
+                    }
+                }
+            }
+        }
+    }
+    assert!(zs.len() >= 2, "expected at least two emitted layers");
+    for pair in zs.windows(2) {
+        let delta = pair[1] - pair[0];
+        assert!(
+            delta >= 0.07 - 1e-9,
+            "adaptive short part layer {delta} is below the 3DLS minimum"
+        );
+        assert!(
+            delta <= 0.30 + 1e-9,
+            "adaptive short part layer {delta} is above the 3DLS maximum"
+        );
+    }
+}
+
+#[test]
+fn an_overhang_gets_the_cpap_fan_boost() {
+    let dir = work_dir("overhang");
+    let model = dir.join("stepped.stl");
+    // A 20 mm lower block and a wider 30 mm upper block. The first layer above Z4
+    // prints over air on all four sides of the step.
+    write_ascii_boxes(&model, &[(20.0, 20.0, 4.0, 0.0), (30.0, 30.0, 4.0, 4.0)]);
+    let output = dir.join("overhang.gcode");
+    let report = slice(&SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Functional,
+        output: output.clone(),
+        overrides: Overrides {
+            overhang_cooling: true,
+            ..Overrides::default()
+        },
+        dispatch: false,
+    })
+    .unwrap();
+    assert!(
+        report.stats.overhang_paths > 0,
+        "the stepped overhang was not detected"
+    );
+    assert!(
+        report.stats.fan_boosts > 0,
+        "overhang paths did not raise the fan"
+    );
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    assert!(gcode.contains("; cooling: cpap (overhang boost 100%)"));
+}
+
+#[test]
+fn fixed_slice_keeps_cpap_overhang_cooling_off_without_opt_in() {
+    let dir = work_dir("overhang-default");
+    let model = dir.join("stepped.stl");
+    write_ascii_boxes(&model, &[(20.0, 20.0, 4.0, 0.0), (30.0, 30.0, 4.0, 4.0)]);
+    let output = dir.join("fixed.gcode");
+    let report = slice_file(
+        &model,
+        paths::config_dir(),
+        "bearpole",
+        "pla",
+        Preset::Functional,
+        &output,
+    )
+    .unwrap();
+    assert_eq!(
+        report.stats.overhang_paths, 0,
+        "overhang cooling must be opt-in"
+    );
+    assert_eq!(report.stats.fan_boosts, 0);
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    assert!(!gcode.contains("; cooling:"));
 }
 
 #[test]
@@ -555,6 +756,7 @@ fn an_explicit_flag_beats_the_preset_and_the_material_profile() {
             infill_density: Some(0.33),
             ..Overrides::default()
         },
+        dispatch: false,
     };
     let report = slice(&request).unwrap();
     let gcode = std::fs::read_to_string(&report.output).unwrap();
@@ -623,6 +825,49 @@ fn a_model_that_does_not_fit_is_rejected() {
     .unwrap_err();
     assert!(error.to_string().contains("does not fit"));
     assert!(!output.exists());
+}
+
+#[test]
+fn dispatch_copies_a_finished_program_to_a_local_export_folder() {
+    let dir = work_dir("dispatch-local");
+    for name in ["bearpole.toml", "3dls.toml", "materials.toml"] {
+        std::fs::copy(paths::config_file(name), dir.join(name)).unwrap();
+    }
+    let export = dir.join("watched");
+    let profile = dir.join("3dls.toml");
+    let text = std::fs::read_to_string(&profile)
+        .unwrap()
+        .replace("\r\n", "\n")
+        .replace(
+            "protocol = \"octoprint\"",
+            &format!(
+                "protocol = \"local_export\"\noutput_dir = {:?}",
+                export.display().to_string()
+            ),
+        );
+    std::fs::write(&profile, text).unwrap();
+    let model = dir.join("cube20.stl");
+    write_ascii_cube(&model, 20.0);
+    let output = dir.join("dispatch.gcode");
+    let report = slice(&SliceRequest {
+        model,
+        config_dir: dir.0.clone(),
+        machine_id: "3dls".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: output.clone(),
+        overrides: Overrides::default(),
+        dispatch: true,
+    })
+    .unwrap();
+    let dispatch = report.dispatch.expect("dispatch report");
+    assert_eq!(dispatch.protocol, "local_export");
+    assert!(!dispatch.started);
+    let copied = export.join("dispatch.gcode");
+    assert!(copied.is_file(), "the finished program was not exported");
+    assert!(std::fs::read_to_string(&copied)
+        .unwrap()
+        .starts_with("; SliceBear"));
 }
 
 #[test]

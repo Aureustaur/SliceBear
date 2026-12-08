@@ -56,7 +56,8 @@ retract_on_crossing_only = false
 type = "axial"
 min_spin_floor_pct = 0.0
 max_power_cap_pct = 100.0
-overhang_boost_pct = 100.0       # parsed and range-checked, not applied in Phase 1
+overhang_boost_pct = 100.0       # overhang fan target when enabled
+overhang_boost_enabled = false   # opt in per profile or with --overhang-cooling
 
 [print]
 top_solid_layers = 3
@@ -79,8 +80,8 @@ infill_overlap_pct = 12.0
 # infill_density_pct = 25.0
 # perimeter_mm_s = 35.0
 
-# Optional: dispatch target. Phase 1 never opens a socket; local_export copies the
-# finished G-code into output_dir once Phase 2 lands.
+# Optional: dispatch target. Slicing never opens a socket; local_export copies the
+# finished G-code into output_dir when you pass --dispatch.
 #
 # [network]
 # protocol = "local_export"

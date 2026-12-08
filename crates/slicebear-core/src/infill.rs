@@ -1,7 +1,7 @@
 //! Scanline infill. Lines are generated in a rotated frame so the spacing is exact,
 //! then rotated back, which keeps the output independent of the model position.
 
-use crate::geom::{rotate, rotate_inv, Point, Shape};
+use crate::geom::{self, rotate, rotate_inv, Point, Shape};
 
 /// Clip a set of parallel lines against the region.
 ///
@@ -12,6 +12,19 @@ pub fn scanlines(
     angle_rad: f64,
     spacing_mm: f64,
     min_length_mm: f64,
+) -> Vec<(Point, Point)> {
+    scanlines_phase(shapes, angle_rad, spacing_mm, min_length_mm, 0.0)
+}
+
+/// Scanlines with a phase offset in `[0, 1)`. The cubic pattern uses this to shift its
+/// lattice by one cell across layers, producing a three-dimensional cell structure rather
+/// than a stack of identical grids.
+pub fn scanlines_phase(
+    shapes: &[Shape],
+    angle_rad: f64,
+    spacing_mm: f64,
+    min_length_mm: f64,
+    phase: f64,
 ) -> Vec<(Point, Point)> {
     if spacing_mm <= 0.0 || shapes.is_empty() {
         return Vec::new();
@@ -42,7 +55,8 @@ pub fn scanlines(
     }
 
     let mut segments = Vec::new();
-    let mut y = y_min + spacing_mm * 0.5;
+    let phase = phase.rem_euclid(1.0);
+    let mut y = y_min + spacing_mm * (0.5 + phase);
     while y < y_max {
         let mut crossings: Vec<f64> = Vec::new();
         for ring in &rings {
@@ -76,6 +90,175 @@ pub fn scanlines(
         y += spacing_mm;
     }
     segments
+}
+
+/// Two perpendicular scanline sets, shifted by a Z-dependent phase. A 2D slice through a
+/// cubic lattice looks like this: the phase makes the cells advance through the model while
+/// the two directions keep the structure isotropic in plan.
+pub fn cubic_scanlines(
+    shapes: &[Shape],
+    z: f64,
+    spacing_mm: f64,
+    min_length_mm: f64,
+) -> Vec<(Point, Point)> {
+    if spacing_mm <= 0.0 {
+        return Vec::new();
+    }
+    let phase = (z / (spacing_mm * 2.0)).rem_euclid(1.0);
+    let mut segments = scanlines_phase(shapes, 0.0, spacing_mm, min_length_mm, phase);
+    segments.extend(scanlines_phase(
+        shapes,
+        std::f64::consts::FRAC_PI_2,
+        spacing_mm,
+        min_length_mm,
+        phase,
+    ));
+    segments
+}
+
+/// A true gyroid isocontour at one Z plane. The implicit surface
+///
+/// ```text
+/// sin(kx)cos(ky) + sin(ky)cos(kz) + sin(kz)cos(kx) = 0
+/// ```
+///
+/// is sampled on a grid and contoured with marching squares, then the pieces are chained
+/// into deterministic polylines. `period_mm` controls cell size: smaller cells mean more
+/// wall surface and therefore more material. The function is evaluated with the rounded
+/// model coordinates and a fixed grid origin, so the same model always yields the same
+/// paths.
+pub fn gyroid_paths(
+    shapes: &[Shape],
+    z: f64,
+    period_mm: f64,
+    min_length_mm: f64,
+) -> Vec<Vec<Point>> {
+    if period_mm <= 0.0 || shapes.is_empty() {
+        return Vec::new();
+    }
+    let Some((min, max)) = geom::bounds(shapes) else {
+        return Vec::new();
+    };
+    let width = max[0] - min[0];
+    let depth = max[1] - min[1];
+    if width <= 1e-9 || depth <= 1e-9 {
+        return Vec::new();
+    }
+
+    // Four samples per gyroid cell are enough to keep the contour recognisable while
+    // keeping a 100 mm part in the same order of magnitude as scanline infill. The
+    // previous eight-samples-per-cell grid produced millions of tiny segments.
+    let step = (period_mm / 4.0).clamp(1.0, 2.5);
+    let nx = ((width / step).ceil() as usize).clamp(2, 160);
+    let ny = ((depth / step).ceil() as usize).clamp(2, 160);
+    let dx = width / nx as f64;
+    let dy = depth / ny as f64;
+    let k = std::f64::consts::TAU / period_mm;
+    let phase_z = k * z;
+
+    let field = |x: f64, y: f64| {
+        (k * x).sin() * (k * y).cos()
+            + (k * y).sin() * phase_z.cos()
+            + phase_z.sin() * (k * x).cos()
+    };
+
+    let mut segments: Vec<(Point, Point)> = Vec::new();
+    for j in 0..ny {
+        let y0 = min[1] + j as f64 * dy;
+        let y1 = y0 + dy;
+        for i in 0..nx {
+            let x0 = min[0] + i as f64 * dx;
+            let x1 = x0 + dx;
+            let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+            let values = corners.map(|[x, y]| field(x, y));
+            let points = marching_cell(&corners, &values);
+            if points.len() != 2 {
+                continue;
+            }
+            let midpoint = [
+                (points[0][0] + points[1][0]) * 0.5,
+                (points[0][1] + points[1][1]) * 0.5,
+            ];
+            if geom::distance(points[0], points[1]) < min_length_mm * 0.5
+                || !geom::point_in_shapes(midpoint, shapes)
+                || !geom::point_in_shapes(points[0], shapes)
+                || !geom::point_in_shapes(points[1], shapes)
+                || geom::segment_crosses_shapes(points[0], points[1], shapes)
+            {
+                continue;
+            }
+            segments.push((points[0], points[1]));
+        }
+    }
+
+    let mut paths = chain_open_segments(segments);
+    paths.retain(|path| path_length(path) >= min_length_mm);
+    paths
+}
+
+fn marching_cell(corners: &[Point; 4], values: &[f64; 4]) -> Vec<Point> {
+    const EDGES: [(usize, usize); 4] = [(0, 1), (1, 2), (2, 3), (3, 0)];
+    let mut points = Vec::with_capacity(4);
+    for (a, b) in EDGES {
+        let (va, vb) = (values[a], values[b]);
+        if (va < 0.0) == (vb < 0.0) || (va - vb).abs() < 1e-15 {
+            continue;
+        }
+        let t = va / (va - vb);
+        points.push([
+            corners[a][0] + (corners[b][0] - corners[a][0]) * t,
+            corners[a][1] + (corners[b][1] - corners[a][1]) * t,
+        ]);
+    }
+    points
+}
+
+fn path_length(points: &[Point]) -> f64 {
+    points
+        .windows(2)
+        .map(|pair| geom::distance(pair[0], pair[1]))
+        .sum()
+}
+
+/// Chain arbitrary open segments by shared endpoints. Gyroid contours are not ordered
+/// scanlines, so the generic scanline chaining rule in the planner cannot be used.
+fn chain_open_segments(segments: Vec<(Point, Point)>) -> Vec<Vec<Point>> {
+    use std::collections::HashMap;
+
+    const SNAP: f64 = 1e-5;
+    let key = |p: Point| ((p[0] / SNAP).round() as i64, (p[1] / SNAP).round() as i64);
+    let mut adjacency: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (index, (a, b)) in segments.iter().enumerate() {
+        adjacency.entry(key(*a)).or_default().push(index);
+        adjacency.entry(key(*b)).or_default().push(index);
+    }
+    let mut used = vec![false; segments.len()];
+    let mut paths = Vec::new();
+    for start in 0..segments.len() {
+        if used[start] {
+            continue;
+        }
+        used[start] = true;
+        let (a, b) = segments[start];
+        let mut path = vec![a, b];
+        let mut current = b;
+        while let Some(candidates) = adjacency.get(&key(current)) {
+            let Some(next) = candidates.iter().copied().find(|index| !used[*index]) else {
+                break;
+            };
+            used[next] = true;
+            let (a, b) = segments[next];
+            if key(a) == key(current) {
+                path.push(b);
+                current = b;
+            } else {
+                path.push(a);
+                current = a;
+            }
+        }
+        paths.push(path);
+    }
+    paths
 }
 
 #[cfg(test)]
@@ -137,5 +320,81 @@ mod tests {
         let empty: Vec<Shape> = Vec::new();
         assert!(scanlines(&empty, 0.0, 1.0, 0.1).is_empty());
         assert!(area(&empty) == 0.0);
+        assert!(gyroid_paths(&empty, 1.0, 4.0, 0.1).is_empty());
+        assert!(cubic_scanlines(&empty, 1.0, 1.0, 0.1).is_empty());
+    }
+
+    #[test]
+    fn gyroid_contours_stay_inside_the_region() {
+        let shapes = square(20.0);
+        let paths = gyroid_paths(&shapes, 2.0, 4.0, 0.1);
+        assert!(!paths.is_empty());
+        for path in &paths {
+            assert!(path.len() >= 2);
+            for point in path {
+                assert!(
+                    geom::point_in_shapes(*point, &shapes),
+                    "gyroid point outside the region: {point:?}"
+                );
+            }
+            for pair in path.windows(2) {
+                assert!(
+                    !geom::segment_crosses_shapes(pair[0], pair[1], &shapes),
+                    "gyroid segment leaves the region: {pair:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gyroid_contours_do_not_cross_a_hole() {
+        let outer = vec![[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]];
+        let hole = vec![[7.0, 7.0], [13.0, 7.0], [13.0, 13.0], [7.0, 13.0]];
+        let shapes = normalize(&[outer, hole]);
+        let paths = gyroid_paths(&shapes, 2.0, 4.0, 0.1);
+        assert!(!paths.is_empty());
+        for path in &paths {
+            for point in path {
+                assert!(
+                    geom::point_in_shapes(*point, &shapes),
+                    "gyroid point inside the hole: {point:?}"
+                );
+            }
+            for pair in path.windows(2) {
+                assert!(!geom::segment_crosses_shapes(pair[0], pair[1], &shapes));
+            }
+        }
+    }
+
+    #[test]
+    fn gyroid_contours_stay_inside_a_concave_region() {
+        // An L-shaped region: a contour that only checked the bounding box would be free
+        // to cut through the missing quadrant.
+        let shapes = normalize(&[vec![
+            [0.0, 0.0],
+            [20.0, 0.0],
+            [20.0, 5.0],
+            [5.0, 5.0],
+            [5.0, 20.0],
+            [0.0, 20.0],
+        ]]);
+        let paths = gyroid_paths(&shapes, 2.0, 4.0, 0.1);
+        assert!(!paths.is_empty());
+        for point in paths.iter().flatten() {
+            assert!(
+                geom::point_in_shapes(*point, &shapes),
+                "gyroid point outside the concave region: {point:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cubic_phase_advances_with_z() {
+        let shapes = square(20.0);
+        let low = cubic_scanlines(&shapes, 0.0, 2.0, 0.1);
+        let high = cubic_scanlines(&shapes, 2.0, 2.0, 0.1);
+        assert!(!low.is_empty());
+        assert!(!high.is_empty());
+        assert_ne!(low[0].0, high[0].0);
     }
 }

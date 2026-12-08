@@ -24,37 +24,48 @@ Before writing any Rust code:
 
 ---
 
-## 3. Step 2: Phase 1 Scope Only (Headless Core MVP)
-**Do NOT implement the GUI (`eframe`/`egui`), organic tree supports, variable layer height, or smart auto-orientation yet.**
+## 3. Step 2: Phase 2 Scope (Adaptive Slicing & Machine Integration)
+Phase 1 (headless core MVP and CLI) is complete and stays the default. Phase 2 adds the following without changing the output of a plain fixed-layer, offline slice:
 
-Focus strictly on building a rock-solid, testable **Phase 1 headless CLI** inside a Cargo workspace:
-* `crates/slicebear-core` — Pure Rust library (no GUI dependencies).
-* `crates/slicebear-cli` — Thin CLI wrapper around `slicebear-core`.
+* **Surface-slope adaptive layer height.** Compute layer heights from local surface horizontalness: fine layers (down to the machine minimum, normally `0.08 mm`) on shallow/horizontal surfaces, coarse layers up to the machine maximum (normally `0.28–0.32 mm`) on vertical shells, with bounded transitions. It is opt-in through `[print].adaptive_layer_height = true` or `--adaptive`.
+* **Dynamic auto-infill.** `InfillPattern` supports `rectilinear`, `grid`, `gyroid`, `adaptive-cubic`, `lightning`, and `auto`. Gyroid is a real isocontour of the gyroid implicit surface; Adaptive Cubic is a Z-phased 0/90 lattice; Lightning keeps a sparse support skeleton beneath a denser top-supported band; this is a Phase 2 skeleton approximation, not a full PrusaSlicer Lightning port. `auto` resolves from the material's `preferred_infill` and the selected preset before planning. An explicit pattern always wins.
+* **CPAP overhang boost (opt-in).** Mark paths whose points lie in the current layer but not the previous one, and raise the part-cooling fan to `overhang_boost_pct` while printing them. It is enabled by `[cooling].overhang_boost_enabled = true` or `--overhang-cooling`; leaving it off preserves the fixed-layer fan program. Do not disable normal fan scheduling or the existing CPAP floor/cap mapping.
+* **Opt-in dispatch.** `slicebear slice --dispatch` (alias `--upload`) sends the audited G-code through `[network]`: `local_export` copies to `output_dir`, `moonraker` uploads via `/server/files/upload`, and `octoprint` uploads via `/api/files/local`. Read API keys only from `<MACHINE>_<PROTOCOL>_KEY` in the environment. Never store a key in TOML, G-code, diagnostics, or the repository. `wake_on_upload` and `auto_start_print` are opt-in; Moonraker wake uses `power_device`, OctoPrint wake uses `M80`.
+* **Preserve Phase 1 contracts.** A plain slice without `--adaptive`, `--overhang-cooling` or `--dispatch` must keep the fixed-layer output, exact layer counts, determinism, and offline behavior of 1.0.1. Do not rewrite the audit, envelope guards, or config precedence to make Phase 2 easier.
+* **Out of scope for this step:** the `eframe`/`egui` GUI, organic tree supports, smart auto-orientation, and plate packing. Those are Phases 3–4; do not start them.
 
-### Phase 1 Required Features
+### Phase 1 Baseline (still required)
+
 1. **Config Loader:** `serde` + `toml` structs loading `bearpole.toml`, `3dls.toml`, and `materials.toml` with strict validation (effective volumetric flow = `min(machine.max_flow, material.max_flow)`).
 2. **Mesh Import:** Load binary and ASCII `.stl` files (using `stl_io`), center the mesh on the build plate (origin `(0, 0)` for Bearpole delta, `(bed_x/2, bed_y/2)` for 3DLS), and drop `min_z` to `0.0`.
-3. **Fixed-Layer Slicing:** Intersect mesh triangles with horizontal Z-planes to produce closed 2D contours per layer.
-4. **2D Offsetting & Infill:** Use `i_overlay` (preferred, pure Rust) to generate:
-   * Outer and inner perimeters (fixed extrusion width).
-   * Top/bottom solid skin layers.
-   * Standard rectilinear or grid infill.
-5. **Hardware Safety Guards:**
-   * **Bearpole:** Enforce cylindrical/conical delta bounds checking on every move; fail loudly with a clear error if any coordinate exceeds the printable envelope. Apply the CPAP fan curve (respecting the minimum spin floor).
-   * **3DLS:** Hard-cap Z feedrates to the leadscrew limit and respect `allow_z_hop = false`.
-6. **G-code Emitter:** Emit clean, valid Klipper (Bearpole) or Marlin (3DLS) G-code with accurate volumetric `E` extrusion math, retraction, and the reconciled start/end macros.
+3. **Slicing:** Intersect mesh triangles with horizontal Z-planes to produce closed 2D contours per layer. Fixed spacing remains the default; adaptive spacing is the Phase 2 extension.
+4. **2D Offsetting & Infill:** Use `i_overlay` (preferred, pure Rust) to generate outer and inner perimeters, top/bottom solid skin layers, and the selected infill pattern.
+5. **Hardware Safety Guards:** Enforce the delta conical/cylindrical envelope on every move, apply the CPAP fan curve with its minimum spin floor, cap 3DLS Z feedrates to the leadscrew limit, and respect `allow_z_hop = false`.
+6. **G-code Emitter:** Emit clean, valid Klipper or Marlin G-code with accurate volumetric `E` extrusion math, retraction, fan commands, and the reconciled start/end macros. Audit the finished program before writing it.
 
 ### Target CLI Interface
 ```bash
+# Fixed-layer, offline (Phase 1 behavior)
 slicebear slice model.stl --machine bearpole --material pla --preset functional -o out.gcode
+
+# Phase 2 adaptive layers with auto-selected infill
+slicebear slice model.stl --machine bearpole --material pla --preset draft --adaptive --infill-pattern auto -o out.gcode
+
+# Opt-in dispatch through the profile's [network] transport
+slicebear slice model.stl --machine 3dls --material petg --preset strong --dispatch -o out.gcode
 ```
 
 ---
 
 ## 4. Coding & Verification Rules
-* **Keep dependencies lean:** Prefer pure Rust crates (`stl_io`, `i_overlay`, `serde`, `toml`, `clap`, `anyhow`, `thiserror`).
+* **Keep dependencies lean:** Prefer pure Rust crates (`stl_io`, `i_overlay`, `serde`, `toml`, `clap`, `anyhow`, `thiserror`, `ureq`). The network client is the only Phase 2 dependency addition; keep it behind explicit dispatch.
+* **Preserve determinism:** No hash-map iteration in toolpath order, no timestamps or random names in G-code, and stable tie-breaking in nearest-neighbour ordering.
 * **Write unit tests** for:
-  * TOML config parsing and flow-cap clamping.
+  * TOML config parsing, flow-cap clamping, infill-pattern parsing and auto resolution.
   * Delta cylindrical/conical bounds checking (both passing and out-of-bounds cases).
   * 20mm calibration cube slicing (verifying layer count, non-empty perimeters/infill, and positive extrusion math).
-* **Definition of Done for Phase 1:** `cargo test` passes, and slicing a 20mm cube for both `bearpole` and `3dls` produces clean, inspectable `.gcode` files with zero out-of-bounds moves. Stop and ask for review before moving to Phase 2.
+  * Adaptive planes inside the machine range, reaching the top, and refining a horizontal face.
+  * Each new infill pattern producing non-empty, in-part paths.
+  * Overhang detection and CPAP fan boosts on a stepped model.
+  * Local-export copy, plus Moonraker and OctoPrint requests against a local TCP mock (never a real printer).
+* **Definition of Done for Phase 2:** `cargo test --locked --workspace` passes, `cargo fmt --all --check` is clean, `cargo clippy --locked --all-targets -- -D warnings` is clean, fixed-layer layer counts are unchanged, and a 20mm cube slices cleanly on both reference machines with and without Phase 2 flags. Report the checks actually run and any limitations.

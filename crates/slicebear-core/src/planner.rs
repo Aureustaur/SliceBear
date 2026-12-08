@@ -48,6 +48,9 @@ pub struct PlannedPath {
     pub width_mm: f64,
     /// True when the travel into this path leaves the part through a contour.
     pub crosses_boundary: bool,
+    /// True when the path lies over material that is absent on the layer below. CPAP
+    /// profiles use this to raise the part-cooling fan while the overhang is printed.
+    pub overhang: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +102,7 @@ pub fn plan(layers: &[RawLayer], settings: &PlanSettings) -> Vec<PlannedLayer> {
                         closed: true,
                         width_mm: width,
                         crosses_boundary: false,
+                        overhang: false,
                     });
                 }
             }
@@ -128,48 +132,104 @@ pub fn plan(layers: &[RawLayer], settings: &PlanSettings) -> Vec<PlannedLayer> {
         };
         // 0% fill is a real profile (Bearpole TPU): walls and skin only, no sparse infill.
         if area(&region) > 0.01 && density > 0.0 {
-            let sets = if !solid && settings.infill_pattern == InfillPattern::Grid {
-                2.0
-            } else {
-                1.0
-            };
-            // A grid is two scanline sets sharing the requested density, so each set is
-            // spaced twice as far apart; otherwise the layer is twice as dense as advertised.
-            let spacing = (width * sets / density).max(width * 0.5);
             let base_angle = std::f64::consts::FRAC_PI_4
                 + if index % 2 == 0 {
                     0.0
                 } else {
                     std::f64::consts::FRAC_PI_2
                 };
-            let mut segments = infill::scanlines(&region, base_angle, spacing, width * 0.2);
-            if !solid && settings.infill_pattern == InfillPattern::Grid {
-                segments.extend(infill::scanlines(
-                    &region,
-                    base_angle + std::f64::consts::FRAC_PI_2,
-                    spacing,
-                    width * 0.2,
-                ));
-            }
-            let group: Vec<PlannedPath> = chain_segments(segments, &region, width, spacing)
-                .into_iter()
-                .map(|points| PlannedPath {
-                    role: if solid {
-                        Role::SolidInfill
-                    } else {
-                        Role::SparseInfill
-                    },
-                    points,
-                    closed: false,
-                    width_mm: width,
-                    crosses_boundary: false,
-                })
-                .collect();
+            let group: Vec<PlannedPath> = if solid {
+                let spacing = width;
+                let segments = infill::scanlines(&region, base_angle, spacing, width * 0.2);
+                chain_segments(segments, &region, width, spacing)
+                    .into_iter()
+                    .map(|points| infill_path(points, Role::SolidInfill, width))
+                    .collect()
+            } else {
+                match settings.infill_pattern {
+                    InfillPattern::Rectilinear | InfillPattern::Auto => {
+                        let spacing = (width / density).max(width * 0.5);
+                        let segments = infill::scanlines(&region, base_angle, spacing, width * 0.2);
+                        chain_segments(segments, &region, width, spacing)
+                            .into_iter()
+                            .map(|points| infill_path(points, Role::SparseInfill, width))
+                            .collect()
+                    }
+                    InfillPattern::Grid => {
+                        // A grid is two scanline sets sharing the requested density, so each
+                        // set is spaced twice as far apart; otherwise the layer is twice as
+                        // dense as advertised.
+                        let spacing = (width * 2.0 / density).max(width * 0.5);
+                        let mut segments =
+                            infill::scanlines(&region, base_angle, spacing, width * 0.2);
+                        segments.extend(infill::scanlines(
+                            &region,
+                            base_angle + std::f64::consts::FRAC_PI_2,
+                            spacing,
+                            width * 0.2,
+                        ));
+                        chain_segments(segments, &region, width, spacing)
+                            .into_iter()
+                            .map(|points| infill_path(points, Role::SparseInfill, width))
+                            .collect()
+                    }
+                    InfillPattern::Gyroid => {
+                        // A gyroid cell spans several beads. A true isocontour is much
+                        // denser than a scanline at the same nominal fill, so the larger
+                        // cell keeps material and print time in the same range.
+                        let period = (8.0 * width / density).clamp(4.0, 40.0);
+                        infill::gyroid_paths(&region, layer.z, period, width * 0.2)
+                            .into_iter()
+                            .map(|points| {
+                                let mut path = infill_path(points, Role::SparseInfill, width);
+                                path.closed = path.points.len() > 2
+                                    && geom::distance(
+                                        *path.points.first().unwrap(),
+                                        *path.points.last().unwrap(),
+                                    ) <= geom::SNAP;
+                                path
+                            })
+                            .collect()
+                    }
+                    InfillPattern::AdaptiveCubic => {
+                        let spacing = (width * 2.0 / density).max(width * 0.5);
+                        let segments =
+                            infill::cubic_scanlines(&region, layer.z, spacing, width * 0.2);
+                        chain_segments(segments, &region, width, spacing)
+                            .into_iter()
+                            .map(|points| infill_path(points, Role::SparseInfill, width))
+                            .collect()
+                    }
+                    InfillPattern::Lightning => {
+                        // A full PrusaSlicer-style branching solver belongs to Phase 4.
+                        // This Phase 2 version keeps a sparse support skeleton under the
+                        // model and a denser band directly beneath the top skin, so it
+                        // saves material without leaving the skin floating over air.
+                        let band = settings.top_solid_layers as usize + 2;
+                        let spacing = if index + band >= layers.len() {
+                            (width * 2.0 / density).max(width * 0.5)
+                        } else {
+                            (width * 6.0 / density).max(width * 2.0)
+                        };
+                        let segments = infill::scanlines(&region, base_angle, spacing, width * 0.2);
+                        chain_segments(segments, &region, width, spacing)
+                            .into_iter()
+                            .map(|points| infill_path(points, Role::SparseInfill, width))
+                            .collect()
+                    }
+                }
+            };
             paths.extend(order_group(group, cursor));
         }
 
         if !paths.is_empty() {
             mark_boundary_crossings(&mut paths, &layer.shapes);
+            let overhang = if index == 0 {
+                Vec::new()
+            } else {
+                difference(&layer.shapes, &layers[index - 1].shapes)
+            };
+            mark_overhang(&mut paths, &overhang);
             let thickness_mm = if index == 0 {
                 layer.z
             } else {
@@ -252,6 +312,31 @@ fn chain_segments(
         paths.push(current);
     }
     paths
+}
+
+fn infill_path(points: Vec<Point>, role: Role, width: f64) -> PlannedPath {
+    PlannedPath {
+        role,
+        points,
+        closed: false,
+        width_mm: width,
+        crosses_boundary: false,
+        overhang: false,
+    }
+}
+
+/// Mark paths that are printed over air. A path is overhanging when any of its
+/// points falls in the part of this layer that the previous layer did not cover.
+fn mark_overhang(paths: &mut [PlannedPath], overhang: &[crate::geom::Shape]) {
+    if overhang.is_empty() {
+        return;
+    }
+    for path in paths {
+        path.overhang = path
+            .points
+            .iter()
+            .any(|point| geom::point_in_shapes(*point, overhang));
+    }
 }
 
 /// Move `point` `distance` towards `toward`, i.e. back along its own scanline.
@@ -337,13 +422,17 @@ mod tests {
     use crate::geom::normalize;
 
     fn square_layer(z: f64) -> RawLayer {
+        square_layer_size(z, 10.0)
+    }
+
+    fn square_layer_size(z: f64, half: f64) -> RawLayer {
         RawLayer {
             z,
             shapes: normalize(&[vec![
-                [-10.0, -10.0],
-                [10.0, -10.0],
-                [10.0, 10.0],
-                [-10.0, 10.0],
+                [-half, -half],
+                [half, -half],
+                [half, half],
+                [-half, half],
             ]]),
             open_chains: 0,
         }
@@ -419,6 +508,82 @@ mod tests {
         let segments = vec![([-9.0, 9.0], [9.0, 9.0]), ([9.0, -9.0], [-9.0, -9.0])];
         let paths = chain_segments(segments, &region, 0.45, 1.0);
         assert_eq!(paths.len(), 2, "an 18 mm jump must stay a travel");
+    }
+
+    #[test]
+    fn every_phase_two_infill_pattern_produces_sparse_paths() {
+        let layers: Vec<RawLayer> = (1..=10).map(|i| square_layer(0.2 * i as f64)).collect();
+        for pattern in [
+            InfillPattern::Gyroid,
+            InfillPattern::AdaptiveCubic,
+            InfillPattern::Lightning,
+        ] {
+            let mut settings = settings();
+            settings.infill_pattern = pattern;
+            let planned = plan(&layers, &settings);
+            let paths: Vec<&PlannedPath> = planned[5]
+                .paths
+                .iter()
+                .filter(|path| path.role == Role::SparseInfill)
+                .collect();
+            assert!(!paths.is_empty(), "{pattern:?} produced no sparse paths");
+            assert!(
+                paths.iter().all(|path| path.points.len() >= 2),
+                "{pattern:?} produced a short path"
+            );
+            assert!(
+                paths
+                    .iter()
+                    .flat_map(|path| path.points.iter())
+                    .all(|point| geom::point_in_shapes(*point, &layers[5].shapes)),
+                "{pattern:?} printed outside the part"
+            );
+        }
+    }
+
+    #[test]
+    fn paths_over_a_step_are_marked_as_overhangs() {
+        let layers = vec![
+            square_layer_size(0.2, 10.0),
+            square_layer_size(0.4, 15.0),
+            square_layer_size(0.6, 15.0),
+        ];
+        let planned = plan(&layers, &settings());
+        assert!(
+            planned[1].paths.iter().any(|path| path.overhang),
+            "the wider second layer must expose an overhang"
+        );
+        assert!(
+            planned[1]
+                .paths
+                .iter()
+                .any(|path| path.overhang && path.role == Role::OuterPerimeter),
+            "the overhang's outer wall must be marked"
+        );
+        assert!(
+            !planned[2].paths.iter().any(|path| path.overhang),
+            "a layer that matches the one below has no overhang"
+        );
+    }
+
+    #[test]
+    fn lightning_keeps_support_below_the_top_band() {
+        let layers: Vec<RawLayer> = (1..=20).map(|i| square_layer(0.2 * i as f64)).collect();
+        let mut settings = settings();
+        settings.infill_pattern = InfillPattern::Lightning;
+        let planned = plan(&layers, &settings);
+        let sparse = planned[6]
+            .paths
+            .iter()
+            .filter(|path| path.role == Role::SparseInfill)
+            .count();
+        assert!(sparse > 0, "lightning must leave a support skeleton");
+        let top = planned[19]
+            .paths
+            .iter()
+            .filter(|path| path.role == Role::SolidInfill)
+            .count();
+        assert!(top > 0, "the top skin still needs solid infill");
     }
 
     #[test]

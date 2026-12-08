@@ -107,7 +107,8 @@ type = "cpap"
 # any non-zero command is mapped into the 21.6..72.0 deg band, so the turbine can never stall.
 min_spin_floor_pct = 12.0
 max_power_cap_pct = 40.0
-overhang_boost_pct = 100.0               # Phase 2: parsed and range-checked, not yet applied
+overhang_boost_pct = 100.0               # fan target on overhangs when enabled
+overhang_boost_enabled = false           # opt in with --overhang-cooling
 
 [print]
 # Defaults for PLA on this machine, from [print:FLSun Super Racer].
@@ -123,7 +124,7 @@ layer_height_mm = 0.2                    # layer_height
 first_layer_height_mm = 0.25             # first_layer_height
 perimeters = 3
 infill_density_pct = 2.5                 # fill_density
-infill_pattern = "grid"                  # honeycomb in the INI; grid is the closest Phase 1 pattern
+infill_pattern = "grid"                  # honeycomb in the INI; grid is the closest supported pattern
 infill_overlap_pct = 25.0                # infill_overlap
 top_solid_layers = 3
 bottom_solid_layers = 3
@@ -163,7 +164,7 @@ top_solid_layers = 6
 bottom_solid_layers = 6
 perimeters = 3
 infill_density_pct = 15.0
-infill_pattern = "grid"                  # honeycomb in the INI; grid is the closest Phase 1 pattern
+infill_pattern = "grid"                  # honeycomb in the INI; grid is the closest supported pattern
 perimeter_mm_s = 50.0                    # perimeter_speed
 infill_mm_s = 50.0                       # infill_speed
 external_perimeter_mm_s = 25.0           # external_perimeter_speed = 50% of 50
@@ -194,15 +195,17 @@ first_layer_extrusion_width_mm = 1.125   # first_layer_extrusion_width = 250%
 first_layer_height_mm = 0.30             # first_layer_height
 
 [network]
-# Declarative until Phase 2 dispatch: Phase 1 never opens a socket. Transports are
-# "moonraker", "octoprint", or "local_export" (copy the G-code to output_dir, no network).
+# Dispatch runs only with `--dispatch`/`--upload`; slicing itself never opens a socket.
+# Transports are "moonraker", "octoprint", or "local_export" (copy the G-code to
+# output_dir, no network).
 protocol = "moonraker"
 host = "http://bearpole.local"           # [physical_printer:Bearpole] print_host (placeholder)
 port = 7125                              # [server] port
 wake_on_upload = true                    # [power Printer/light/Camera_Axis] on_when_job_queued
+power_device = "Printer"                 # Moonraker device switched on before upload
 auto_start_print = false
 # The Moonraker API key is never stored in TOML. Provide it through the
-# BEARPOLE_MOONRAKER_KEY environment variable when network upload is implemented.
+# BEARPOLE_MOONRAKER_KEY environment variable when dispatching.
 
 [gcode]
 # Matches [gcode_macro START_PRINT], which takes BED and EXTRUDER and performs

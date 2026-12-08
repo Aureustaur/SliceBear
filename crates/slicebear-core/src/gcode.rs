@@ -19,6 +19,8 @@ pub struct GcodeInput<'a> {
     pub flow: FlowLimit,
     pub model: &'a ModelInfo,
     pub settings: &'a PlanSettings,
+    pub adaptive: bool,
+    pub overhang_cooling: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -36,6 +38,8 @@ pub struct Stats {
     pub max_x_mm: f64,
     pub max_y_mm: f64,
     pub max_z_mm: f64,
+    pub overhang_paths: u64,
+    pub fan_boosts: u64,
 }
 
 /// Independent re-parse of an emitted program.
@@ -178,9 +182,27 @@ impl<'a> Emitter<'a> {
             self.comment(format!("LAYER:{index}"));
             self.comment(format!("Z:{:.3}", layer.z));
             self.set_layer(layer.z)?;
-            self.set_fan(self.fan_pct(index))?;
+            let base_fan = self.fan_pct(index);
+            self.set_fan(base_fan)?;
             for path in &layer.paths {
+                let boosted = self.input.overhang_cooling
+                    && path.overhang
+                    && self.input.machine.is_cpap()
+                    && self.input.machine.profile.cooling.overhang_boost_pct > 0.0;
+                let overhang_fan = if boosted {
+                    self.overhang_fan_pct(base_fan)
+                } else {
+                    base_fan
+                };
+                if boosted {
+                    self.set_fan(overhang_fan)?;
+                    self.stats.overhang_paths += 1;
+                    self.stats.fan_boosts += 1;
+                }
                 self.emit_path(path, layer.thickness_mm)?;
+                if boosted {
+                    self.set_fan(base_fan)?;
+                }
             }
             if index == 0 {
                 self.first_layer_temperature_drop();
@@ -253,6 +275,9 @@ impl<'a> Emitter<'a> {
             settings.top_solid_layers,
             settings.bottom_solid_layers
         ));
+        if self.input.adaptive {
+            self.comment("adaptive layer height: on (surface-slope)");
+        }
         self.comment(format!(
             "extrusion: width {:.3} mm, first layer width {:.3} mm, filament {:.3} mm",
             settings.width_mm, settings.first_layer_width_mm, machine.filament_diameter_mm
@@ -269,6 +294,13 @@ impl<'a> Emitter<'a> {
             "z ceiling: {:.3} mm/s",
             self.input.machine.max_z_feed_mm_s()
         ));
+        if self.input.overhang_cooling && self.input.machine.is_cpap() {
+            self.comment(format!(
+                "cooling: {} (overhang boost {:.0}%)",
+                self.input.machine.profile.cooling.cooling_type,
+                self.input.machine.profile.cooling.overhang_boost_pct
+            ));
+        }
         self.comment(format!(
             "model: {} ({} triangles, {:.3} x {:.3} x {:.3} mm)",
             self.input.model.name,
@@ -305,6 +337,17 @@ impl<'a> Emitter<'a> {
         let span = (full - disable) as f64;
         let t = ((index - disable) as f64 / span).min(1.0);
         material.fan_min_pct + (material.fan_max_pct - material.fan_min_pct) * t
+    }
+
+    fn overhang_fan_pct(&self, base: f64) -> f64 {
+        let boost = self
+            .input
+            .machine
+            .profile
+            .cooling
+            .overhang_boost_pct
+            .clamp(0.0, 100.0);
+        (base + (100.0 - base) * boost / 100.0).clamp(0.0, 100.0)
     }
 
     fn set_fan(&mut self, percent: f64) -> Result<()> {

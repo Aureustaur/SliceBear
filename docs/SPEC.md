@@ -110,7 +110,7 @@ Once oriented, parts are packed onto the target build area using boundary-aware 
 The engine discards the concept of a single static infill pattern across a model. By analyzing local geometry, wall distances, mechanical profile targets, and the active material, SliceBear selects and blends optimal internal patterns:
 
 * Gyroid: Automatically assigned to structural parts and TPU profiles to guarantee uniform isotropic strength and flexible recovery without internal wall collisions.  
-* Adaptive Cubic & Lightning: Assigned to large cosmetic models or Fast Draft presets, concentrating material strictly near top surfaces to reduce print times and filament mass.  
+* Adaptive Cubic & Lightning: Assigned to large cosmetic models or Fast Draft presets. Lightning pairs a sparse support skeleton with a denser top band, reducing material and print time without leaving the skin floating. This is a Phase 2 skeleton approximation, not a full PrusaSlicer Lightning port.
 * Rectilinear & Grid: Applied to functional, planar prismatic geometries requiring maximum directional rigidity.
 
 ## **Variable Layer Height (Adaptive Slicing)**
@@ -145,7 +145,7 @@ The application is strictly divided into two discrete components:
 5. Support Routing: Voxel-based clearance verification generating collision-free organic tree trunks and interface nodes.  
 6. Infill & Path Synthesis: Domain-specific infill generation, travel path optimization, and seam placement.  
 7. Machine-Aware Emitter: Dynamic velocity, acceleration, CPAP cooling, extrusion formatting, and a Klipper/Marlin-labelled header for any profile.  
-8. Network Sender: Asynchronous payload dispatch via Moonraker HTTP APIs or local storage export.
+8. Network Sender: Opt-in payload dispatch via Moonraker/OctoPrint HTTP APIs or a local-folder export. Slicing itself stays offline.
 
 ## **Phased Milestones**
 
@@ -156,12 +156,12 @@ The application is strictly divided into two discrete components:
 * Structure baseline TOML engine profiles for the five core materials.  
 * Build G-code emission for Cartesian and delta machines on either Klipper or Marlin (the reference fleet is Bearpole and 3DLS), including the delta cone envelope check.
 
-### **Phase 2: Adaptive Slicing & Machine Integration**
+### **Phase 2: Adaptive Slicing & Machine Integration (Implemented)**
 
-* Implement curvature-based variable layer height engine.  
-* Build the dynamic auto-infill selection pipeline.  
-* Integrate CPAP fan curves and K1 melt-zone volumetric flow throttles.  
-* Establish asynchronous Moonraker API upload and macro dispatch.
+* Surface-slope variable layer height: fine layers on shallow/horizontal faces, coarse layers on vertical shells, bounded transitions, and a fixed top plane. Opt in with `--adaptive` or `[print].adaptive_layer_height`.
+* Dynamic auto-infill: `auto` resolves Gyroid, Adaptive Cubic, Lightning, grid or rectilinear from the material preference and preset; an explicit pattern still wins.
+* CPAP overhang cooling: paths over the previous layer's absent material receive the configured `overhang_boost_pct`; the existing floor/cap ESC mapping remains.
+* Opt-in dispatch: audited G-code can be copied to a local folder, uploaded to Moonraker, or uploaded to OctoPrint, with optional wake and start. API keys come only from the environment. Plain slices remain offline and fixed-layer by default.
 
 ### **Phase 3: GUI & Smart Placement**
 

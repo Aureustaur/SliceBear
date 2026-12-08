@@ -6,6 +6,7 @@
 //! infill planning with `i_overlay` -> envelope-checked G-code -> audit.
 
 pub mod config;
+pub mod dispatch;
 pub mod error;
 pub mod gcode;
 pub mod geom;
@@ -17,6 +18,7 @@ pub mod preset;
 pub mod slicer;
 
 pub use config::{FlowLimit, MachineProfile, Material, MaterialLibrary};
+pub use dispatch::DispatchReport;
 pub use error::{Error, Result};
 pub use gcode::{Audit, Stats};
 pub use machine::{Machine, Point3};
@@ -61,6 +63,10 @@ pub struct Overrides {
     pub perimeters: Option<u32>,
     pub infill_density: Option<f64>,
     pub infill_pattern: Option<InfillPattern>,
+    /// Surface-slope adaptive layer height. The machine profile can also enable it.
+    pub adaptive: bool,
+    /// Raise the fan on overhang paths. The machine profile can also enable it.
+    pub overhang_cooling: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +78,8 @@ pub struct SliceRequest {
     pub preset: Preset,
     pub output: PathBuf,
     pub overrides: Overrides,
+    /// Upload/copy the finished G-code using the machine's `[network]` block.
+    pub dispatch: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -84,11 +92,15 @@ pub struct SliceReport {
     pub model: ModelInfo,
     pub layers: usize,
     pub open_chains: usize,
+    pub adaptive: bool,
+    pub layer_height_min_mm: f64,
+    pub layer_height_max_mm: f64,
     pub envelope: String,
     pub stats: Stats,
     pub audit: Audit,
     pub output: PathBuf,
     pub output_bytes: u64,
+    pub dispatch: Option<DispatchReport>,
 }
 
 /// Slice a model and write the G-code.
@@ -111,7 +123,9 @@ pub fn slice(request: &SliceRequest) -> Result<SliceReport> {
     let profile =
         config::resolve_for_print(&profile, request.preset.label(), &request.material_id)?;
     let machine = Machine::new(profile)?;
-    let params = resolve_params(&machine.profile, request)?;
+    let overhang_cooling =
+        request.overrides.overhang_cooling || machine.profile.cooling.overhang_boost_enabled;
+    let mut params = resolve_params(&machine.profile, request)?;
 
     let mut model = mesh::Mesh::load(&request.model)?;
     let file_name = request
@@ -122,13 +136,28 @@ pub fn slice(request: &SliceRequest) -> Result<SliceReport> {
     model.place(machine.target_center());
     let info = model.info(file_name);
     check_footprint(&machine, &model)?;
+    if params.infill_pattern == InfillPattern::Auto {
+        params.infill_pattern = auto_infill_pattern(&material, request.preset, info.size_mm)?;
+    }
 
     let height = model.bounds().1[2];
-    let planes = layer_planes(
-        machine.profile.machine.first_layer_height_mm,
-        params.layer_height_mm,
-        height,
-    );
+    let adaptive = request.overrides.adaptive || machine.profile.print.adaptive_layer_height;
+    let planes = if adaptive {
+        adaptive_layer_planes(
+            &model,
+            machine.profile.machine.first_layer_height_mm,
+            machine.profile.machine.min_layer_height_mm,
+            machine.profile.machine.max_layer_height_mm,
+            params.layer_height_mm,
+            height,
+        )
+    } else {
+        layer_planes(
+            machine.profile.machine.first_layer_height_mm,
+            params.layer_height_mm,
+            height,
+        )
+    };
     let mut raw_layers = slicer::slice_mesh(&model, &planes);
     // The final plane is sliced a whisker below the top face (a plane exactly on the
     // face collapses to degenerate contours); it is printed at the true model height.
@@ -150,6 +179,14 @@ pub fn slice(request: &SliceRequest) -> Result<SliceReport> {
         infill_overlap_pct: machine.profile.print.infill_overlap_pct,
     };
     let planned = planner::plan(&raw_layers, &settings);
+    let layer_height_min_mm = planned
+        .iter()
+        .map(|layer| layer.thickness_mm)
+        .fold(f64::INFINITY, f64::min);
+    let layer_height_max_mm = planned
+        .iter()
+        .map(|layer| layer.thickness_mm)
+        .fold(f64::NEG_INFINITY, f64::max);
 
     let flow = FlowLimit::resolve(
         machine.profile.extruder.max_volumetric_flow_mm3_s,
@@ -163,6 +200,8 @@ pub fn slice(request: &SliceRequest) -> Result<SliceReport> {
         flow,
         model: &info,
         settings: &settings,
+        adaptive,
+        overhang_cooling,
     };
     let (gcode, stats) = gcode::emit(&input, &planned)?;
     let audit = gcode::audit(&gcode, &machine)?;
@@ -170,6 +209,11 @@ pub fn slice(request: &SliceRequest) -> Result<SliceReport> {
     std::fs::write(&request.output, gcode.as_bytes())
         .map_err(|error| Error::io(request.output.display(), error))?;
     let output_bytes = gcode.len() as u64;
+    let dispatch = if request.dispatch {
+        Some(dispatch::send(&machine.profile, &gcode, &request.output)?)
+    } else {
+        None
+    };
 
     Ok(SliceReport {
         machine_name: machine.profile.machine.name.clone(),
@@ -180,11 +224,23 @@ pub fn slice(request: &SliceRequest) -> Result<SliceReport> {
         model: info,
         layers: stats.layers,
         open_chains,
+        adaptive,
+        layer_height_min_mm: if layer_height_min_mm.is_finite() {
+            layer_height_min_mm
+        } else {
+            0.0
+        },
+        layer_height_max_mm: if layer_height_max_mm.is_finite() {
+            layer_height_max_mm
+        } else {
+            0.0
+        },
         envelope: machine.envelope_summary(),
         stats,
         audit,
         output: request.output.clone(),
         output_bytes,
+        dispatch,
     })
 }
 
@@ -217,7 +273,6 @@ fn resolve_params(profile: &MachineProfile, request: &SliceRequest) -> Result<Pr
     if let Some(value) = request.overrides.infill_pattern {
         params.infill_pattern = value;
     }
-
     let machine = &profile.machine;
     if !params.layer_height_mm.is_finite()
         || params.layer_height_mm < machine.min_layer_height_mm - 1e-9
@@ -245,6 +300,196 @@ fn resolve_params(profile: &MachineProfile, request: &SliceRequest) -> Result<Pr
         )));
     }
     Ok(params)
+}
+
+/// Resolve `--infill-pattern auto`. Structural materials with a gyroid preference keep
+/// gyroid; a large draft part uses Lightning's sparse support skeleton, while a small
+/// draft part uses the cubic lattice for speed. Strong keeps a grid, fine uses the
+/// simplest deterministic rectilinear fill, and functional honours the material
+/// preference. Model size is deliberately part of the rule: Lightning is a material-saving
+/// draft strategy, not a substitute for a structural interior. An explicit pattern always
+/// wins.
+fn auto_infill_pattern(
+    material: &Material,
+    preset: Preset,
+    size_mm: [f64; 3],
+) -> Result<InfillPattern> {
+    let preferred = InfillPattern::parse(&material.preferred_infill)?;
+    let large_draft = size_mm[0].max(size_mm[1]) > 60.0 && size_mm[2] > 40.0;
+    let pattern = match preset {
+        Preset::Draft => match preferred {
+            InfillPattern::Gyroid => InfillPattern::Gyroid,
+            InfillPattern::Lightning => InfillPattern::Lightning,
+            _ if large_draft => InfillPattern::Lightning,
+            _ => InfillPattern::AdaptiveCubic,
+        },
+        Preset::Strong => match preferred {
+            InfillPattern::Gyroid => InfillPattern::Gyroid,
+            _ => InfillPattern::Grid,
+        },
+        Preset::Fine => InfillPattern::Rectilinear,
+        Preset::Functional => match preferred {
+            InfillPattern::Auto => InfillPattern::Rectilinear,
+            other => other,
+        },
+    };
+    Ok(pattern)
+}
+
+/// Adaptive planes follow the local surface slope. A horizontal face gets a fine layer
+/// (a 0.08 mm cusp, clamped to the machine minimum), a vertical wall gets the machine's
+/// coarse cap, and the change between consecutive layers is limited so the flow never
+/// jumps by more than 1.6x at once.
+///
+/// `nominal` is the preset's requested layer height. The adaptive coarse cap is the
+/// machine's maximum, so a fine preset can still reach a coarse vertical shell; transition
+/// smoothing prevents a sudden flow jump. The first layer stays at its proven height, and
+/// the final plane is placed just below the top face exactly like [`layer_planes`].
+pub fn adaptive_layer_planes(
+    mesh: &mesh::Mesh,
+    first_layer_height: f64,
+    min_layer_height: f64,
+    max_layer_height: f64,
+    nominal: f64,
+    height: f64,
+) -> Vec<f64> {
+    const TOP_EPS: f64 = 1e-3;
+    // A horizontal face is read at the finest layer the machine supports (0.08 mm on
+    // the reference profiles). A machine with a coarser minimum simply clamps here.
+    const CUSP_MM: f64 = 0.08;
+    let mut planes = Vec::new();
+    if height <= 1e-9 || min_layer_height <= 0.0 {
+        return planes;
+    }
+    let top = height - TOP_EPS;
+    let coarse = max_layer_height.clamp(min_layer_height, max_layer_height);
+    let mut z = first_layer_height.min(top);
+    let mut previous = nominal.clamp(min_layer_height, coarse);
+
+    while z < top - 1e-9 {
+        planes.push(z);
+        let horizontal = surface_horizontalness(mesh, z, coarse * 0.75);
+        let mut height = if horizontal > 1e-6 {
+            (CUSP_MM / horizontal).clamp(min_layer_height, coarse)
+        } else {
+            coarse
+        };
+        // Transition smoothing: no more than 1.6x up or 0.625x down between layers.
+        height = height
+            .clamp(previous * 0.625, previous * 1.6)
+            .clamp(min_layer_height, coarse);
+        if z + height >= top - 1e-9 {
+            break;
+        }
+        z += height;
+        previous = height;
+    }
+
+    if planes.last().is_none_or(|last| top - *last > 1e-9) {
+        planes.push(top);
+    }
+    repair_final_adaptive_plane(&mut planes, top, min_layer_height, max_layer_height);
+    planes
+}
+
+/// The adaptive loop can leave a final remainder shorter than the machine minimum. Remove
+/// that plane and, when the resulting gap is above the maximum, resample only the final
+/// segment at equal intervals. This keeps every emitted layer inside the machine range
+/// without changing any earlier layer.
+fn repair_final_adaptive_plane(planes: &mut Vec<f64>, top: f64, min: f64, max: f64) {
+    if planes.len() < 2 {
+        return;
+    }
+    while planes.len() >= 2 {
+        let last = planes.len() - 2;
+        let gap = top - planes[last];
+        if gap >= min - 1e-9 {
+            if gap <= max + 1e-9 {
+                return;
+            }
+            // A final gap above the machine maximum gets equal-length layers. If the
+            // machine's min/max ratio admits no such split, drop an earlier plane and
+            // retry with a larger segment rather than emitting an out-of-range layer.
+            if split_final_gap(planes, last, top, min, max) {
+                return;
+            }
+            planes.remove(last);
+            if planes.len() < 2 {
+                return;
+            }
+            continue;
+        }
+
+        // Prefer moving the last plane down to a full minimum-height top layer; this
+        // preserves a fine top surface instead of merging it into the coarse layer. The
+        // move is only legal when the gap it creates above is also inside the range.
+        if planes.len() >= 3 {
+            let previous = planes[planes.len() - 3];
+            let target = top - min;
+            let previous_gap = target - previous;
+            if previous_gap >= min - 1e-9 && previous_gap <= max + 1e-9 {
+                planes[last] = target;
+                return;
+            }
+        }
+        planes.remove(last);
+    }
+}
+
+/// Split the gap from `planes[start]` to `top` into equal layers that are all within
+/// `[min, max]`. Returns false when no integer layer count satisfies both bounds.
+fn split_final_gap(planes: &mut Vec<f64>, start: usize, top: f64, min: f64, max: f64) -> bool {
+    let begin = planes[start];
+    let gap = top - begin;
+    let lower = (gap / max).ceil() as usize;
+    let upper = (gap / min).floor() as usize;
+    if lower == 0 || lower > upper {
+        return false;
+    }
+    let step = gap / lower as f64;
+    if step < min - 1e-9 || step > max + 1e-9 {
+        return false;
+    }
+    planes.truncate(start + 1);
+    for index in 1..lower {
+        planes.push(begin + step * index as f64);
+    }
+    planes.push(top);
+    true
+}
+
+fn surface_horizontalness(mesh: &mesh::Mesh, z: f64, window: f64) -> f64 {
+    let mut best: f64 = 0.0;
+    for triangle in &mesh.triangles {
+        let z_min = triangle.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min);
+        let z_max = triangle
+            .iter()
+            .map(|v| v[2])
+            .fold(f64::NEG_INFINITY, f64::max);
+        if z_max < z - window || z_min > z + window {
+            continue;
+        }
+        let u = [
+            triangle[1][0] - triangle[0][0],
+            triangle[1][1] - triangle[0][1],
+            triangle[1][2] - triangle[0][2],
+        ];
+        let v = [
+            triangle[2][0] - triangle[0][0],
+            triangle[2][1] - triangle[0][1],
+            triangle[2][2] - triangle[0][2],
+        ];
+        let normal = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
+        let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        if length > 1e-12 {
+            best = best.max((normal[2] / length).abs());
+        }
+    }
+    best
 }
 
 fn check_footprint(machine: &Machine, model: &mesh::Mesh) -> Result<()> {
@@ -295,6 +540,7 @@ pub fn slice_file(
         preset,
         output: output.as_ref().to_path_buf(),
         overrides: Overrides::default(),
+        dispatch: false,
     })
 }
 
@@ -324,5 +570,68 @@ mod tests {
         let planes = layer_planes(0.2, 0.2, 20.0);
         assert_eq!(planes.len(), 100);
         assert!((planes.last().unwrap() - 20.0).abs() < 2e-3);
+    }
+
+    #[test]
+    fn adaptive_planes_stay_in_range_and_reach_the_top() {
+        let mesh = mesh::Mesh::load(&crate::paths::test_model()).unwrap();
+        let planes = adaptive_layer_planes(&mesh, 0.25, 0.08, 0.32, 0.2, 100.0);
+        assert!(planes.len() > 10);
+        assert!((planes[0] - 0.25).abs() < 1e-12);
+        assert!((planes.last().unwrap() - 99.999).abs() < 2e-3);
+        for pair in planes.windows(2) {
+            let delta = pair[1] - pair[0];
+            assert!(delta >= 0.08 - 1e-9, "layer {delta} is below the minimum");
+            assert!(delta <= 0.32 + 1e-9, "layer {delta} is above the maximum");
+        }
+        let min_delta = planes
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .fold(f64::INFINITY, f64::min);
+        let max_delta = planes
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            min_delta <= 0.1,
+            "fine layers must approach the cusp: {min_delta}"
+        );
+        assert!(
+            max_delta >= 0.28,
+            "vertical shells must reach the coarse cap: {max_delta}"
+        );
+    }
+
+    #[test]
+    fn adaptive_planes_cover_a_short_model() {
+        let mesh = mesh::Mesh::load(&crate::paths::test_model()).unwrap();
+        let planes = adaptive_layer_planes(&mesh, 0.25, 0.08, 0.32, 0.2, 0.1);
+        assert_eq!(planes.len(), 1);
+        assert!((planes[0] - 0.099).abs() < 2e-3);
+    }
+
+    #[test]
+    fn auto_infill_changes_with_size_and_material() {
+        let library = config::load_materials(&crate::paths::config_file("materials.toml")).unwrap();
+        let pla = library.get("pla").unwrap();
+        assert_eq!(
+            auto_infill_pattern(pla, Preset::Draft, [20.0, 20.0, 20.0]).unwrap(),
+            InfillPattern::AdaptiveCubic
+        );
+        assert_eq!(
+            auto_infill_pattern(pla, Preset::Draft, [100.0, 100.0, 100.0]).unwrap(),
+            InfillPattern::Lightning
+        );
+        let mut lightning = pla.clone();
+        lightning.preferred_infill = "lightning".to_string();
+        assert_eq!(
+            auto_infill_pattern(&lightning, Preset::Draft, [20.0, 20.0, 20.0]).unwrap(),
+            InfillPattern::Lightning
+        );
+        let petg = library.get("petg").unwrap();
+        assert_eq!(
+            auto_infill_pattern(petg, Preset::Functional, [20.0, 20.0, 20.0]).unwrap(),
+            InfillPattern::Gyroid
+        );
     }
 }
