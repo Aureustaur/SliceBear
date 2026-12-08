@@ -8,7 +8,7 @@
 
   [![Version: v1.0.1](https://img.shields.io/badge/Version-v1.0.1-success.svg)](https://github.com/Aureustaur/SliceBear/releases)
   [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](#license--acknowledgements)
-  [![Platform: Linux](https://img.shields.io/badge/Platform-Linux-orange.svg)](#build-from-source)
+  [![Platform: Linux | macOS | Windows](https://img.shields.io/badge/Platform-Linux_%7C_macOS_%7C_Windows-orange.svg)](#build-from-source)
   [![Stack: Rust | i_overlay](https://img.shields.io/badge/Stack-Rust_%7C_i__overlay-red.svg)](#architecture)
   [![Local: No AI | No Telemetry](https://img.shields.io/badge/Local-No_AI_%7C_No_Telemetry-success.svg)](#why-slicebear)
 
@@ -330,7 +330,7 @@ Bug reports, hardware profile notes, and pull requests are welcome at [github.co
 
 1. Fork the repository and create a feature branch.
 2. Keep `crates/slicebear-core` strictly free of GUI dependencies (`eframe`, `egui`) and preserve hardware bounds checks.
-3. Run `cargo test` and `cargo fmt --all -- --check` before opening a Pull Request against `main`.
+3. Run `cargo test --locked` and `cargo fmt --all --check` before opening a Pull Request against `main`.
 
 ## Security and Privacy
 
