@@ -16,4 +16,4 @@ Part of the Bear-series desktop suite alongside ImageBear, CutBear, and Kodiak.
 - [Build Instructions](INSTRUCTIONS.md)
 
 ## Author
-Morgan Lowe & Aureus K'Tharr
+Aureus K'Tharr
