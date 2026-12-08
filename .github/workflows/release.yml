@@ -1,0 +1,160 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Tests (stable)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check the tag, version and changelog agree
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "Cargo.toml version is v${version}, but the tag is ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+          if ! grep -q "^## v${version} " CHANGELOG.md; then
+            echo "CHANGELOG.md has no '## v${version}' section; the release would have no notes" >&2
+            exit 1
+          fi
+
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      - name: Lints
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked --all-targets
+
+  msrv:
+    name: Tests (Rust 1.88 MSRV)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@1.88.0
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Tests on the advertised minimum
+        run: cargo test --locked --all-targets
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: [verify, msrv]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x86_64
+          - os: macos-14
+            platform: macos-aarch64
+          - os: windows-latest
+            platform: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Tests
+        run: cargo test --locked --all-targets
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Verify the binary
+        shell: bash
+        run: |
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            binary=target/release/slicebear.exe
+          else
+            binary=target/release/slicebear
+          fi
+          "${binary}" --version
+
+      - name: Package archive
+        shell: bash
+        run: bash scripts/package-release.sh "${{ matrix.platform }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: slicebear-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: slicebear-*
+          merge-multiple: true
+
+      - name: Generate checksums
+        shell: bash
+        run: |
+          cd dist
+          rm -f SHA256SUMS.txt SHA256SUMS-*.txt
+          for file in slicebear-*; do
+            sha256sum "${file}" > "SHA256SUMS-${file}.txt"
+          done
+          sha256sum slicebear-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate release notes from the changelog
+        shell: bash
+        run: |
+          previous=$(git describe --tags --abbrev=0 "${GITHUB_SHA}^" 2>/dev/null || true)
+          python3 scripts/release_notes.py "${GITHUB_REF_NAME}" dist "${previous}" > release-notes.md
+          cat release-notes.md
+
+      - name: Publish to GitHub Releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
+            gh release edit "${GITHUB_REF_NAME}" \
+              --title "SliceBear ${GITHUB_REF_NAME}" \
+              --notes-file release-notes.md
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --title "SliceBear ${GITHUB_REF_NAME}" \
+              --notes-file release-notes.md \
+              dist/*
+          fi

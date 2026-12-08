@@ -204,11 +204,20 @@ SliceBear Phase 1 uses pure Rust crates with zero system GUI or C library depend
 ```bash
 git clone https://github.com/Aureustaur/SliceBear.git
 cd SliceBear
-cargo test
-cargo build --release
+cargo test --locked
+cargo build --release --locked
 ```
 
 The compiled CLI binary is written to `target/release/slicebear`.
+
+### Releases
+
+Pushing a `v*.*.*` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml).
+It runs the tests with `--locked` on stable and on the Rust 1.88 MSRV, builds
+Linux x86_64, macOS Apple Silicon and Windows x86_64 archives, writes
+`SHA256SUMS.txt`, and publishes a GitHub release whose notes are taken from
+`CHANGELOG.md`. The tag must match the version in `Cargo.toml` and have a
+matching changelog section; otherwise the workflow stops before building.
 
 ---
 

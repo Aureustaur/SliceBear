@@ -1,5 +1,8 @@
-# Build output
+# Build and release output
 target/
+dist/
+release-notes.md
+__pycache__/
 *.gcode
 .DS_Store
 
