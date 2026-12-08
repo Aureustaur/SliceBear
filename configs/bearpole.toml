@@ -1,10 +1,26 @@
-# Bearpole - FLSUN Super Racer delta, Klipper.
+# Bearpole - FLSun Super Racer delta, Klipper + Moonraker.
+#
+# Bearpole is one of two independent printers. It is the Super Racer delta; the other is
+# 3DLS, a leadscrew Cartesian machine (configs/3dls.toml, Marlin + OctoPrint). They share
+# no hardware, kinematics, firmware or tuning, so nothing in this file is derived from the
+# 3DLS and no 3DLS value may be copied here. Each machine has its own print profiles too,
+# selected by material, because a filament is tuned on one machine and not the other.
 #
 # Reconciled against:
 #   reference/printer_updated-v2.cfg                  ([printer], [stepper_*], [firmware_retraction], CPAP servo)
 #   reference/moonraker_updated-v2.conf               ([server], [power Printer], [power light], [power Camera_Axis])
 #   reference/PrusaSlicer_config_bundle_wake-v2.ini   ([printer:FLSun Super Racer], [print:FLSun Super Racer],
+#                                                      [print:FLSun Super Racer PETG Speed],
+#                                                      [print:FLSun Super Racer TPU!!],
 #                                                      [filament:Lion PLA Delta], [filament:Lion PETG])
+#   The physical printer is [physical_printer:Bearpole]: moonraker, print_host 10.200.254.50.
+#
+# The preset names are user intents; this printer supplies its own proven values for them
+# in [print.presets.*] (draft from [print:FLSun Super Racer FAST], strong from STRONK) and
+# a preset without a block keeps the generic defaults. Resolution is base [print] -> generic
+# preset -> [print.presets.*] -> [print.materials.*] -> explicit request flags; temperatures
+# come from materials.toml. A preset or material block may set walls and layer height as well
+# as fill, skin, speeds and retraction policy; a material block wins over its preset.
 #
 # All units are millimetres, seconds and degrees Celsius unless a unit is in the key name.
 
@@ -18,8 +34,10 @@ filament_diameter_mm = 1.75              # [extruder] filament_diameter
 extrusion_width_mm = 0.45                # PrusaSlicer extrusion_width / perimeter_extrusion_width
 first_layer_extrusion_width_mm = 0.90    # PrusaSlicer first_layer_extrusion_width = 200%
 first_layer_height_mm = 0.25             # PrusaSlicer first_layer_height
-min_layer_height_mm = 0.08               # PrusaSlicer min_layer_height
-max_layer_height_mm = 0.32               # PrusaSlicer max_layer_height
+# The PrusaSlicer bundle has no min_layer_height / max_layer_height in this profile; these
+# are the PrusaSlicer defaults, derived from the 0.4 mm nozzle (20% / 80%).
+min_layer_height_mm = 0.08               # derived: 20% of the nozzle
+max_layer_height_mm = 0.32               # derived: 80% of the nozzle
 
 [bounds]
 # Cylinder then cone. The cone is derived by Klipper's own delta check:
@@ -35,6 +53,8 @@ delta_radius_mm = 151.773201             # SAVE_CONFIG [printer] delta_radius
 arm_length_mm = 315.0                    # SAVE_CONFIG stepper_a/b/c arm_length
 cone_start_z_mm = 298.024                # Klipper limit_z; radius starts tapering above this Z
 cone_top_radius_mm = 0.0                 # cone apex at max_z_mm
+# Klipper also declares minimum_z_position = -15.0, which only exists so the nozzle
+# can be primed below the bed. SliceBear treats z >= 0 as the printable range.
 
 [bounds.towers]
 # SAVE_CONFIG tower calibration. Angles differ from the 210/330/90 defaults because
@@ -54,6 +74,9 @@ travel_speed_mm_s = 280.0                # PrusaSlicer travel_speed
 max_accel_mm_s2 = 4000.0                 # [printer] max_accel
 allow_z_hop = false                      # PrusaSlicer retract_lift = 0 (no hop proven on this machine)
 z_hop_mm = 0.0
+# The emitter still retracts before every layer-change Z move, even though
+# PrusaSlicer's retract_layer_change = 0: one retraction per layer is cheap and
+# keeps the seam from oozing.
 
 [speeds]
 # [print:FLSun Super Racer]
@@ -67,9 +90,11 @@ first_layer_mm_s = 35.0                  # first_layer_speed
 drive_type = "direct"
 model = "BIQU H2 V2S"
 max_volumetric_flow_mm3_s = 15.0         # [filament:Lion PLA Delta] / [filament:Lion PETG] filament_max_volumetric_speed
+# Klipper's [firmware_retraction] is the machine truth. PrusaSlicer's
+# [printer:FLSun Super Racer] still carries the older 1.0 mm / 30 mm/s and is not adopted.
 base_retract_mm = 1.2                    # [firmware_retraction] retract_length
 retract_speed_mm_s = 35.0                # [firmware_retraction] retract_speed / unretract_speed
-retract_min_travel_mm = 2.0              # PrusaSlicer retract_before_travel
+retract_min_travel_mm = 2.0              # PrusaSlicer default; the bundle sets no retract_before_travel
 retract_on_crossing_only = true          # [print:FLSun Super Racer] only_retract_when_crossing_perimeters = 1
 
 [cooling]
@@ -79,14 +104,95 @@ type = "cpap"
 # any non-zero command is mapped into the 21.6..72.0 deg band, so the turbine can never stall.
 min_spin_floor_pct = 12.0
 max_power_cap_pct = 40.0
-overhang_boost_pct = 100.0
+overhang_boost_pct = 100.0               # Phase 2: parsed and range-checked, not yet applied
 
 [print]
-top_solid_layers = 4                     # [print:FLSun Super Racer] top_solid_layers
-bottom_solid_layers = 3                  # [print:FLSun Super Racer] bottom_solid_layers
-infill_overlap_pct = 25.0                # [print:FLSun Super Racer] infill_overlap
+# Defaults for PLA on this machine, from [print:FLSun Super Racer].
+# infill_density_pct / infill_pattern are optional here: setting them makes a machine-wide
+# fill that a [print.materials.*] block and an explicit --infill/--pattern still override.
+top_solid_layers = 4                     # top_solid_layers
+bottom_solid_layers = 3                  # bottom_solid_layers
+infill_overlap_pct = 25.0                # infill_overlap
+
+[print.presets.draft]
+# [print:FLSun Super Racer FAST]: three walls at 200 mm/s, 2.5% fill, 0.25 mm first layer.
+layer_height_mm = 0.2                    # layer_height
+first_layer_height_mm = 0.25             # first_layer_height
+perimeters = 3
+infill_density_pct = 2.5                 # fill_density
+infill_pattern = "grid"                  # honeycomb in the INI; grid is the closest Phase 1 pattern
+infill_overlap_pct = 25.0                # infill_overlap
+top_solid_layers = 3
+bottom_solid_layers = 3
+perimeter_mm_s = 200.0                   # perimeter_speed
+external_perimeter_mm_s = 100.0          # external_perimeter_speed = 50% of 200
+infill_mm_s = 250.0                      # infill_speed
+solid_infill_mm_s = 75.0                 # solid_infill_speed (top solid is 75 too)
+first_layer_mm_s = 30.0                  # first_layer_speed
+first_layer_extrusion_width_mm = 0.675   # first_layer_extrusion_width = 150%
+max_print_speed_mm_s = 80.0              # max_print_speed
+travel_speed_mm_s = 200.0                # travel_speed
+
+[print.presets.strong]
+# [print:FLSun Super Racer STRONK]: seven walls, 15/15 skin, 25% fill, slower and tougher.
+layer_height_mm = 0.2                    # layer_height
+first_layer_height_mm = 0.25             # first_layer_height
+perimeters = 7
+infill_density_pct = 25.0                # fill_density
+infill_pattern = "rectilinear"           # fill_pattern
+infill_overlap_pct = 25.0                # infill_overlap
+top_solid_layers = 15
+bottom_solid_layers = 15
+perimeter_mm_s = 65.0                    # perimeter_speed
+external_perimeter_mm_s = 32.5           # external_perimeter_speed = 50% of 65
+infill_mm_s = 80.0                       # infill_speed
+solid_infill_mm_s = 20.0                 # solid_infill_speed (INI top_solid_infill_speed = 15; Phase 1 has one solid role)
+first_layer_mm_s = 30.0                  # first_layer_speed
+max_print_speed_mm_s = 80.0              # max_print_speed
+travel_speed_mm_s = 200.0                # travel_speed
+
+# Per-material print profiles. Speeds, skin and retraction policy belong to the machine
+# *and* the filament, so PETG and TPU each carry their own tuned values here.
+[print.materials.petg]
+# [print:FLSun Super Racer PETG Speed]: half the speeds, twice the skin, 15% fill, three
+# walls whatever preset is selected.
+top_solid_layers = 6
+bottom_solid_layers = 6
+perimeters = 3
+infill_density_pct = 15.0
+infill_pattern = "grid"                  # honeycomb in the INI; grid is the closest Phase 1 pattern
+perimeter_mm_s = 50.0                    # perimeter_speed
+infill_mm_s = 50.0                       # infill_speed
+external_perimeter_mm_s = 25.0           # external_perimeter_speed = 50% of 50
+solid_infill_mm_s = 20.0                 # solid_infill_speed (INI top_solid_infill_speed = 15; Phase 1 has one solid role)
+first_layer_mm_s = 30.0                  # first_layer_speed
+infill_overlap_pct = 25.0                # infill_overlap
+max_print_speed_mm_s = 80.0              # max_print_speed
+travel_speed_mm_s = 200.0                # travel_speed
+
+[print.materials.tpu]
+# [print:FLSun Super Racer TPU!!]: no infill at all, three walls, wide slow beads, 0.3 mm
+# first layer.
+top_solid_layers = 3
+bottom_solid_layers = 3
+perimeters = 3
+infill_density_pct = 0.0
+infill_pattern = "grid"
+perimeter_mm_s = 65.0                    # perimeter_speed
+infill_mm_s = 80.0                       # infill_speed
+external_perimeter_mm_s = 32.5           # external_perimeter_speed = 50% of 65
+solid_infill_mm_s = 20.0                 # solid_infill_speed (INI top_solid_infill_speed = 15; Phase 1 has one solid role)
+first_layer_mm_s = 30.0                  # first_layer_speed
+infill_overlap_pct = 25.0                # infill_overlap
+max_print_speed_mm_s = 80.0              # max_print_speed
+travel_speed_mm_s = 200.0                # travel_speed
+extrusion_width_mm = 0.90                # extrusion_width = 200%
+first_layer_extrusion_width_mm = 1.125   # first_layer_extrusion_width = 250%
+first_layer_height_mm = 0.30             # first_layer_height
 
 [network]
+# Declarative until Phase 2 dispatch: Phase 1 never opens a socket. Transports are
+# "moonraker", "octoprint", or "local_export" (copy the G-code to output_dir, no network).
 protocol = "moonraker"
 host = "http://10.200.254.50"            # [physical_printer:Bearpole] print_host
 port = 7125                              # [server] port

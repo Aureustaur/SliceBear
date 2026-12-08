@@ -15,7 +15,29 @@
 #   docs/SPEC.md section 3 for the material strategy where the PrusaSlicer entry is a
 #   stock Prusament profile rather than a tuned one.
 #
+# Resolution rule: a filament profile that was actually tuned for this fleet (Lion PLA
+# Delta/3DLS, ASA-Tuff, Lion PETG) wins over the generic windows in docs/SPEC.md; a
+# stock Prusament/Generic template only contributes values the SPEC permits (PLA+).
+# Every remaining conflict is commented at the key.
+#
 # Flow caps are clamped at slice time: effective = min(machine.max_volumetric_flow, material.max_volumetric_flow).
+#
+# Resolution order, each stage overriding the one above it:
+#   1. the machine file's base [print] block
+#   2. the generic preset defaults in preset.rs (layer height, walls, fill)
+#   3. the machine file's per-preset profile ([print.presets.*]), from the matching
+#      reference profile ([print:3DLS Strong], [print:FLSun Super Racer FAST], STRONK)
+#   4. the machine file's per-material profile ([print.materials.*]) - fill, skin, walls,
+#      layer height, speeds and retraction policy are tuned on the machine and the filament,
+#      not on the intent
+#   5. this file, for temperatures and cooling
+#   6. an explicit request override (--layer-height, --perimeters, --infill, --infill-pattern)
+# A machine may tune any subset of the four presets; the rest fall back to step 2.
+#
+# Phase 1 status: avoid_crossing_perimeters, preferred_infill, bridge_fan_pct, support_z_gap_mm,
+# auto_brim_mm and first_layer_z_offset_mm are parsed and range-checked but not applied yet. The
+# Phase 1 planner takes its retraction policy from the machine profile's retract_on_crossing_only.
+# They stay in the schema so Phase 2 can consume them without a config churn.
 
 [materials.pla]
 name = "PLA"
@@ -23,7 +45,9 @@ nozzle_temp_c = 210
 first_layer_nozzle_temp_c = 215
 bed_temp_c = 60
 first_layer_bed_temp_c = 60
-max_volumetric_flow_mm3_s = 18.0
+# docs/SPEC.md: PLA runs "up to hotend limits". The per-machine cap is the real bound:
+# Bearpole 15 mm3/s (Lion PLA Delta), 3DLS 22 mm3/s (K1 ceramic ceiling).
+max_volumetric_flow_mm3_s = 22.0
 fan_min_pct = 35
 fan_max_pct = 100
 bridge_fan_pct = 100
@@ -59,8 +83,10 @@ full_fan_speed_layer = 0
 [materials.pla_plus]
 name = "PLA+"
 # Note: [filament:Lion PLA PLUS Delta] stores 240/245 C, but it is a stock Prusament PLA
-# profile with only the bed and fan changed. docs/SPEC.md pins PLA+ at 215-225 C, so the
-# nozzle temperature is kept in that window and only the proven bed/fan values are taken.
+# profile with only part of its bed/fan values changed. docs/SPEC.md pins PLA+ at 215-225 C,
+# so the nozzle temperature is kept in that window and only the proven fan values are taken.
+# Deviations from that profile: its 75 C bed is rejected in favour of the PLA-family 60 C
+# (docs/SPEC.md gives no PLA+ bed window), and its fan floor is adopted on Bearpole only.
 nozzle_temp_c = 220
 first_layer_nozzle_temp_c = 225
 bed_temp_c = 60
@@ -69,6 +95,9 @@ max_volumetric_flow_mm3_s = 20.0
 fan_min_pct = 35
 fan_max_pct = 100
 bridge_fan_pct = 100
+# Deviations from Lion PLA PLUS Delta: its disable_fan_first_layers = 5 is adopted on
+# Bearpole through the override below but not as the shared base, and its
+# full_fan_speed_layer = 0 is rejected in favour of 5 so the fan ramps up with the layers.
 disable_fan_first_layers = 3
 full_fan_speed_layer = 5
 retract_multiplier = 1.0
@@ -96,7 +125,7 @@ max_volumetric_flow_mm3_s = 15.0
 # firmware retraction (1.2 mm Bearpole, 0.8 mm 3DLS) is kept and scaled by 1.15.
 fan_min_pct = 10
 fan_max_pct = 30
-bridge_fan_pct = 60
+bridge_fan_pct = 60            # detached from Lion PETG (bridge_fan_speed = 0): bridge burst kept
 disable_fan_first_layers = 2
 full_fan_speed_layer = 0
 retract_multiplier = 1.15
@@ -137,7 +166,7 @@ max_volumetric_flow_mm3_s = 3.5
 # 35-100% with a 3-layer off period; a continuous 40-60% band is used instead.
 fan_min_pct = 40
 fan_max_pct = 60
-bridge_fan_pct = 80
+bridge_fan_pct = 80            # detached from Lion TPU! (bridge_fan_speed = 100) to stay "moderate"
 disable_fan_first_layers = 0
 full_fan_speed_layer = 0
 retract_multiplier = 0.3

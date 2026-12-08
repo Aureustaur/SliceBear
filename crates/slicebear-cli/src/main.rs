@@ -59,7 +59,7 @@ struct SliceArgs {
     #[arg(long)]
     perimeters: Option<u32>,
 
-    /// Override the preset infill density as a percentage (1-100).
+    /// Override the fill density as a percentage (0-100; 0 is walls and skin only).
     #[arg(long)]
     infill: Option<f64>,
 
@@ -82,15 +82,15 @@ fn main() -> Result<()> {
 fn run(args: SliceArgs) -> Result<()> {
     let preset = Preset::parse(&args.preset).map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let infill_pattern = match &args.infill_pattern {
-        Some(value) => Some(
-            InfillPattern::parse(value).map_err(|error| anyhow::anyhow!(error.to_string()))?,
-        ),
+        Some(value) => {
+            Some(InfillPattern::parse(value).map_err(|error| anyhow::anyhow!(error.to_string()))?)
+        }
         None => None,
     };
     let infill_density = match args.infill {
         Some(percent) => {
-            if !(1.0..=100.0).contains(&percent) {
-                anyhow::bail!("--infill must be a percentage between 1 and 100");
+            if !(0.0..=100.0).contains(&percent) {
+                anyhow::bail!("--infill must be a percentage between 0 and 100");
             }
             Some(percent / 100.0)
         }
@@ -123,10 +123,7 @@ fn print_report(report: &SliceReport) {
     println!("machine    {} ({})", report.machine_name, report.machine_id);
     println!(
         "material   {} (flow {:.2} mm3/s, machine {:.2}, material {:.2})",
-        report.material_name,
-        report.flow.effective,
-        report.flow.machine,
-        report.flow.material
+        report.material_name, report.flow.effective, report.flow.machine, report.flow.material
     );
     println!("preset     {}", report.preset.label());
     println!(
@@ -146,7 +143,14 @@ fn print_report(report: &SliceReport) {
     }
     println!(
         "moves      {} ({} extrude, {} travel, {} retract)",
-        report.stats.moves, report.stats.extrude_moves, report.stats.travel_moves, report.stats.retractions
+        report.stats.moves,
+        report.stats.extrude_moves,
+        report.stats.travel_moves,
+        report.stats.retractions
+    );
+    println!(
+        "path       {:.1} mm of extrusion, {:.1} mm of travel",
+        report.stats.path_mm, report.stats.travel_mm
     );
     println!(
         "filament   {:.1} mm ({:.2} cm3)",

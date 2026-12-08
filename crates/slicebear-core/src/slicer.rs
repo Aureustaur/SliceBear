@@ -74,10 +74,7 @@ fn plane_segments(triangles: &[Tri], z: f64) -> Vec<(Point, Point)> {
 }
 
 fn key(p: Point) -> (i64, i64) {
-    (
-        (p[0] / SNAP).round() as i64,
-        (p[1] / SNAP).round() as i64,
-    )
+    ((p[0] / SNAP).round() as i64, (p[1] / SNAP).round() as i64)
 }
 
 /// Walk the segment soup into closed rings. Starts are taken in mesh order so the

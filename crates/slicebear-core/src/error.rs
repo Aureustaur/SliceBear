@@ -54,6 +54,15 @@ impl Error {
     pub fn slice(message: impl Into<String>) -> Self {
         Error::Slice(message.into())
     }
+
+    /// Re-label a configuration error with where the value came from (a material block,
+    /// say), so the reader is pointed at the key they actually wrote.
+    pub fn with_config_prefix(self, prefix: &str) -> Self {
+        match self {
+            Error::Config(message) => Error::Config(format!("{prefix}: {message}")),
+            other => other,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

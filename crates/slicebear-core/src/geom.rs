@@ -120,7 +120,11 @@ pub fn normalize(loops: &[Contour]) -> Shapes {
     if loops.is_empty() {
         return Vec::new();
     }
-    let subject: Vec<Contour> = loops.iter().map(|c| clean_contour(c)).filter(|c| c.len() >= 3).collect();
+    let subject: Vec<Contour> = loops
+        .iter()
+        .map(|c| clean_contour(c))
+        .filter(|c| c.len() >= 3)
+        .collect();
     if subject.is_empty() {
         return Vec::new();
     }
@@ -197,7 +201,10 @@ fn circle(center: Point, radius: f64) -> Contour {
     let mut ring = Vec::with_capacity(ARC_SEGMENTS);
     for i in 0..ARC_SEGMENTS {
         let theta = std::f64::consts::TAU * (i as f64) / (ARC_SEGMENTS as f64);
-        ring.push([center[0] + radius * theta.cos(), center[1] + radius * theta.sin()]);
+        ring.push([
+            center[0] + radius * theta.cos(),
+            center[1] + radius * theta.sin(),
+        ]);
     }
     ring
 }
@@ -206,13 +213,16 @@ fn orientation(p: Point, q: Point, r: Point) -> f64 {
     (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
 }
 
-/// Proper segment crossing (touching endpoints do not count).
+/// Proper segment crossing. Touching, collinear and near-tangent cases do not count,
+/// so an infill connector that hugs the region boundary still chains.
 fn segments_cross(a: Point, b: Point, c: Point, d: Point) -> bool {
+    const EPS: f64 = 1e-9;
     let o1 = orientation(a, b, c);
     let o2 = orientation(a, b, d);
     let o3 = orientation(c, d, a);
     let o4 = orientation(c, d, b);
-    (o1 > 0.0) != (o2 > 0.0) && (o3 > 0.0) != (o4 > 0.0)
+    let straddles = |x: f64, y: f64| (x > EPS && y < -EPS) || (x < -EPS && y > EPS);
+    straddles(o1, o2) && straddles(o3, o4)
 }
 
 /// Does the straight travel from `a` to `b` leave the part through any contour?
@@ -300,12 +310,7 @@ mod tests {
 
     #[test]
     fn travels_inside_a_shape_do_not_cross_it() {
-        let shapes = normalize(&[vec![
-            [0.0, 0.0],
-            [10.0, 0.0],
-            [10.0, 10.0],
-            [0.0, 10.0],
-        ]]);
+        let shapes = normalize(&[vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]]);
         assert!(!segment_crosses_shapes([2.0, 2.0], [8.0, 8.0], &shapes));
         assert!(segment_crosses_shapes([2.0, 2.0], [20.0, 5.0], &shapes));
     }

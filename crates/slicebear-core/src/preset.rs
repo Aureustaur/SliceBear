@@ -1,5 +1,6 @@
-//! Print presets. These are the four user-facing intents; machine-specific proven
-//! values (speeds, solid layers, overlap) stay in the machine profile.
+//! Print presets. These are the four user-facing intents and their generic starting values;
+//! a machine overrides them in `[print.presets.<id>]` (a `config::MaterialPrint` block) and
+//! a filament in `[print.materials.<id>]`.
 
 use crate::error::{Error, Result};
 use crate::planner::InfillPattern;
@@ -21,6 +22,13 @@ pub struct PresetParams {
 }
 
 impl Preset {
+    pub const ALL: [Preset; 4] = [
+        Preset::Draft,
+        Preset::Functional,
+        Preset::Strong,
+        Preset::Fine,
+    ];
+
     pub fn parse(value: &str) -> Result<Self> {
         let key = value.trim().to_ascii_lowercase().replace('_', "-");
         match key.as_str() {
@@ -34,6 +42,8 @@ impl Preset {
         }
     }
 
+    /// The preset's canonical name, used both in the G-code header and as its
+    /// `[print.presets.<label>]` key.
     pub fn label(&self) -> &'static str {
         match self {
             Preset::Draft => "draft",
@@ -87,7 +97,12 @@ mod tests {
 
     #[test]
     fn presets_stay_inside_the_machine_layer_ranges() {
-        for preset in [Preset::Draft, Preset::Functional, Preset::Strong, Preset::Fine] {
+        for preset in [
+            Preset::Draft,
+            Preset::Functional,
+            Preset::Strong,
+            Preset::Fine,
+        ] {
             let params = preset.params();
             assert!(params.layer_height_mm >= 0.07);
             assert!(params.layer_height_mm <= 0.30);

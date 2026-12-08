@@ -1,5 +1,24 @@
+# Build output
 target/
 Cargo.lock
 *.gcode
-reference/
 .DS_Store
+
+# Vendor ground truth and secrets: never committed, never pushed.
+#
+# reference/ holds printer_updated-v2.cfg, moonraker_updated-v2.conf and
+# PrusaSlicer_config_bundle_wake-v2.ini. Those files describe two real printers and carry
+# live Moonraker and OctoPrint API keys, so the folder stays on the machine that owns the
+# printers. configs/ is the distilled, shareable result, and the keys themselves are read
+# from the environment at upload time (see [network] in configs/*.toml).
+#
+# Matched in any case and at any depth. No trailing slash: that form covers the folder and
+# its contents while still matching the bare name on a machine that has never seen the
+# folder (a fresh clone), which is where the guard test has to hold.
+[Rr]eference
+.env
+.env.*
+!.env.example
+
+# Agent and editor state (may quote local files).
+.freebuff/

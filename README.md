@@ -83,7 +83,7 @@ flowchart TD
 | `crates/slicebear-core` | Pure-Rust slicing engine, config loader, polygon planner, kinematics guards, G-code emitter, and test suite |
 | `crates/slicebear-cli` | Thin CLI binary (`slicebear`) exposing `slicebear slice` with preset and override flags |
 | `configs/` | Hardware-tuned profiles (`bearpole.toml`, `3dls.toml`, `materials.toml`) |
-| `reference/` | Ground-truth hardware configs (`printer_updated-v2.cfg`, `moonraker_updated-v2.conf`, `PrusaSlicer_config_bundle_wake-v2.ini`) |
+| `reference/` | **Local only, git-ignored** — ground-truth hardware configs (`printer_updated-v2.cfg`, `moonraker_updated-v2.conf`, `PrusaSlicer_config_bundle_wake-v2.ini`). They carry live Moonraker/OctoPrint API keys, so the folder is never committed or pushed; `configs/` is the distilled, shareable copy. |
 | `docs/SPEC.md` | Long-term architecture, smart automation design, and 4-phase roadmap |
 | `tests/` | Bundled `100mm_test_cube.stl` fixture and workspace integration tests |
 
@@ -133,6 +133,11 @@ Defined in [configs/materials.toml](configs/materials.toml) with per-machine ove
 <summary><strong>Print Presets &amp; Parameter Resolution Precedence (Click to expand)</strong></summary>
 <br />
 
+*The table below is the generic starting point in `preset.rs`. Each machine overrides any
+subset of it in `[print.presets.*]` — Bearpole's `draft` comes from `[print:FLSun Super Racer
+FAST]` and its `strong` from `STRONK`, 3DLS's `strong` from `[print:3DLS Strong]` — so
+`--preset draft` on Bearpole prints 0.2 mm at 3 walls and 2.5% grid, not the values below.*
+
 | Preset | Layer Height | Perimeters | Default Infill | Default Pattern |
 | :--- | :--- | :--- | :--- | :--- |
 | `draft` (`fast`, `fast-draft`) | `0.28 mm` | `2` | `10%` | `rectilinear` |
@@ -141,7 +146,7 @@ Defined in [configs/materials.toml](configs/materials.toml) with per-machine ove
 | `fine` (`fine-detail`, `detail`) | `0.12 mm` | `4` | `20%` | `rectilinear` |
 
 * **Effective volumetric flow:** `min(machine.max_volumetric_flow_mm3_s, material.max_volumetric_flow_mm3_s)` (clamped strictly at slice time).
-* **Parameter precedence:** Explicit CLI overrides (`--layer-height`, `--perimeters`, `--infill`, `--infill-pattern`) > `materials.toml` (temperatures & cooling) > machine `[print.materials.*]` (speeds, skin, fill, retraction policy) > preset defaults.
+* **Parameter precedence:** Explicit CLI overrides (`--layer-height`, `--perimeters`, `--infill`, `--infill-pattern`) > `materials.toml` (temperatures & cooling) > machine `[print.materials.*]` (speeds, skin, fill, retraction policy) > machine `[print.presets.*]` (the same fields for the selected preset, e.g. `draft` from `[print:FLSun Super Racer FAST]`) > generic preset defaults > machine base `[print]`.
 
 </details>
 
@@ -237,7 +242,7 @@ See [docs/SPEC.md](docs/SPEC.md) for detailed architecture notes across all four
 <summary><strong>Does SliceBear make any network requests or store printer API keys?</strong></summary>
 <br />
 
-No. Phase 1 runs strictly offline on local STL and TOML files with zero network dependencies. The `[network]` blocks in `configs/bearpole.toml` and `configs/3dls.toml` record target printer endpoints for planned Phase 2 dispatch, and API keys are never stored in TOML — they are reserved for the `BEARPOLE_MOONRAKER_KEY` and `THREEDLS_OCTOPRINT_KEY` environment variables.
+No. Phase 1 runs strictly offline on local STL and TOML files with zero network dependencies. The `[network]` blocks in `configs/bearpole.toml` and `configs/3dls.toml` record target printer endpoints for planned Phase 2 dispatch, and API keys are never stored in TOML — they are reserved for the `BEARPOLE_MOONRAKER_KEY` and `THREEDLS_OCTOPRINT_KEY` environment variables. `protocol = "local_export"` with `output_dir` selects the no-network transport (copy the G-code to a mounted folder), and a network block with no `host` is valid for it.
 
 </details>
 

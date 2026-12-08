@@ -1,6 +1,5 @@
 //! Toolpath planning: perimeters, solid skin and infill for every layer.
 
-use crate::error::{Error, Result};
 use crate::geom::{self, area, difference, inset, Point};
 use crate::infill;
 use crate::slicer::RawLayer;
@@ -24,30 +23,8 @@ impl Role {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InfillPattern {
-    Rectilinear,
-    Grid,
-}
-
-impl InfillPattern {
-    pub fn parse(value: &str) -> Result<Self> {
-        match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
-            "rectilinear" | "lines" | "grid-lines" => Ok(InfillPattern::Rectilinear),
-            "grid" => Ok(InfillPattern::Grid),
-            other => Err(Error::config(format!(
-                "unknown infill pattern '{other}': use rectilinear or grid"
-            ))),
-        }
-    }
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            InfillPattern::Rectilinear => "rectilinear",
-            InfillPattern::Grid => "grid",
-        }
-    }
-}
+// The pattern is part of the configuration surface, so it lives with the config types.
+pub use crate::config::InfillPattern;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PlanSettings {
@@ -77,6 +54,9 @@ pub struct PlannedPath {
 pub struct PlannedLayer {
     pub index: usize,
     pub z: f64,
+    /// Geometric thickness of this layer (the gap to the plane below). It is thinner
+    /// than `layer_height_mm` for the model's final plane, so the E volume stays exact.
+    pub thickness_mm: f64,
     pub paths: Vec<PlannedPath>,
 }
 
@@ -84,6 +64,9 @@ pub struct PlannedLayer {
 pub fn plan(layers: &[RawLayer], settings: &PlanSettings) -> Vec<PlannedLayer> {
     let mut planned = Vec::with_capacity(layers.len());
     let count = layers.len();
+    // Carried across layers so the first path of a layer is the one nearest the real
+    // nozzle position, not the one nearest the bed origin.
+    let mut cursor: Point = [0.0, 0.0];
 
     for (index, layer) in layers.iter().enumerate() {
         if layer.shapes.is_empty() {
@@ -95,7 +78,6 @@ pub fn plan(layers: &[RawLayer], settings: &PlanSettings) -> Vec<PlannedLayer> {
             settings.width_mm
         };
         let mut paths: Vec<PlannedPath> = Vec::new();
-        let mut cursor: Point = [0.0, 0.0];
 
         // Perimeters from the innermost wall outwards, so the visible wall is last.
         for ring in (0..settings.perimeters).rev() {
@@ -130,30 +112,37 @@ pub fn plan(layers: &[RawLayer], settings: &PlanSettings) -> Vec<PlannedLayer> {
         }
 
         // Infill region: inside the innermost wall, minus the configured overlap.
-        let distance = settings.perimeters as f64 * width
-            - width * (settings.infill_overlap_pct / 100.0);
+        let distance =
+            settings.perimeters as f64 * width - width * (settings.infill_overlap_pct / 100.0);
         let region = if distance > 0.0 {
             inset(&layer.shapes, distance)
         } else {
             layer.shapes.clone()
         };
 
-        if area(&region) > 0.01 {
-            let solid = is_solid_layer(layers, index, settings);
-            let density = if solid {
-                1.0
+        let solid = is_solid_layer(layers, index, settings);
+        let density = if solid {
+            1.0
+        } else {
+            settings.infill_density.clamp(0.0, 1.0)
+        };
+        // 0% fill is a real profile (Bearpole TPU): walls and skin only, no sparse infill.
+        if area(&region) > 0.01 && density > 0.0 {
+            let sets = if !solid && settings.infill_pattern == InfillPattern::Grid {
+                2.0
             } else {
-                settings.infill_density.clamp(0.01, 1.0)
+                1.0
             };
-            let spacing = (width / density).max(width * 0.5);
+            // A grid is two scanline sets sharing the requested density, so each set is
+            // spaced twice as far apart; otherwise the layer is twice as dense as advertised.
+            let spacing = (width * sets / density).max(width * 0.5);
             let base_angle = std::f64::consts::FRAC_PI_4
                 + if index % 2 == 0 {
                     0.0
                 } else {
                     std::f64::consts::FRAC_PI_2
                 };
-            let mut segments =
-                infill::scanlines(&region, base_angle, spacing, width * 0.2);
+            let mut segments = infill::scanlines(&region, base_angle, spacing, width * 0.2);
             if !solid && settings.infill_pattern == InfillPattern::Grid {
                 segments.extend(infill::scanlines(
                     &region,
@@ -162,15 +151,15 @@ pub fn plan(layers: &[RawLayer], settings: &PlanSettings) -> Vec<PlannedLayer> {
                     width * 0.2,
                 ));
             }
-            let group: Vec<PlannedPath> = segments
+            let group: Vec<PlannedPath> = chain_segments(segments, &region, width, spacing)
                 .into_iter()
-                .map(|(a, b)| PlannedPath {
+                .map(|points| PlannedPath {
                     role: if solid {
                         Role::SolidInfill
                     } else {
                         Role::SparseInfill
                     },
-                    points: vec![a, b],
+                    points,
                     closed: false,
                     width_mm: width,
                     crosses_boundary: false,
@@ -181,9 +170,15 @@ pub fn plan(layers: &[RawLayer], settings: &PlanSettings) -> Vec<PlannedLayer> {
 
         if !paths.is_empty() {
             mark_boundary_crossings(&mut paths, &layer.shapes);
+            let thickness_mm = if index == 0 {
+                layer.z
+            } else {
+                (layer.z - layers[index - 1].z).max(1e-6)
+            };
             planned.push(PlannedLayer {
                 index,
                 z: layer.z,
+                thickness_mm,
                 paths,
             });
         }
@@ -191,6 +186,86 @@ pub fn plan(layers: &[RawLayer], settings: &PlanSettings) -> Vec<PlannedLayer> {
 
     debug_assert!(planned.len() <= count);
     planned
+}
+
+/// Join consecutive scanlines into one path whenever the turn-around stays inside the
+/// infill region. Without this every line is its own path, so the emitter travels and
+/// (on profiles that retract on every travel) retracts once per line.
+///
+/// A turn-around steps off the region edge before crossing to the next line and steps back
+/// onto it afterwards, so the connector bead clears the innermost perimeter instead of
+/// being printed on top of it. The scanlines themselves keep their full length and
+/// therefore their configured infill overlap with the wall.
+fn chain_segments(
+    segments: Vec<(Point, Point)>,
+    region: &[crate::geom::Shape],
+    width: f64,
+    spacing: f64,
+) -> Vec<Vec<Point>> {
+    // Half a bead plus the infill overlap is 0.27 mm perpendicular to the edge; diagonal
+    // infill needs the 1/cos(45 deg) factor along the line to get that far in.
+    let trim = width * 0.85;
+    // Consecutive lines are one spacing apart (sqrt(2) * spacing for the chained diagonal);
+    // anything longer is a jump across a hole or a concavity, not a turn-around.
+    let max_jump = spacing * 1.75;
+    let mut paths: Vec<Vec<Point>> = Vec::new();
+    let mut current: Vec<Point> = Vec::new();
+    let mut previous: Option<(Point, Point)> = None;
+
+    for (a, b) in segments {
+        let join = match (previous, current.last().copied()) {
+            (Some(_), Some(last)) => {
+                let dx = a[0] - last[0];
+                let dy = a[1] - last[1];
+                (dx * dx + dy * dy).sqrt() <= max_jump
+                    && !geom::segment_crosses_shapes(last, a, region)
+            }
+            _ => false,
+        };
+        // A detour needs room on both lines; on a sliver thinner than the step it would
+        // double-extrude the sliver, so the turn-around stays on the edge there.
+        let fits = |(start, end): (Point, Point)| {
+            let dx = end[0] - start[0];
+            let dy = end[1] - start[1];
+            (dx * dx + dy * dy).sqrt() >= 3.0 * trim
+        };
+        let detour = previous.is_some_and(fits) && fits((a, b));
+        if join {
+            if detour {
+                if let Some((start, end)) = previous {
+                    current.push(pull_back(end, start, trim));
+                }
+                current.push(pull_back(a, b, trim));
+            }
+            current.push(a);
+            current.push(b);
+        } else {
+            if !current.is_empty() {
+                paths.push(std::mem::take(&mut current));
+            }
+            current.push(a);
+            current.push(b);
+        }
+        previous = Some((a, b));
+    }
+    if !current.is_empty() {
+        paths.push(current);
+    }
+    paths
+}
+
+/// Move `point` `distance` towards `toward`, i.e. back along its own scanline.
+fn pull_back(point: Point, toward: Point, distance: f64) -> Point {
+    let dx = toward[0] - point[0];
+    let dy = toward[1] - point[1];
+    let length = (dx * dx + dy * dy).sqrt();
+    if length <= distance || length < 1e-12 {
+        return point;
+    }
+    [
+        point[0] + dx / length * distance,
+        point[1] + dy / length * distance,
+    ]
 }
 
 /// Flag the paths whose travel leaves the part. The first path of a layer is left
@@ -290,6 +365,63 @@ mod tests {
     }
 
     #[test]
+    fn chained_scanlines_step_the_turn_around_off_the_region_edge() {
+        // Two parallel lines one millimetre apart, the second running back the other way.
+        // They chain into one path that ends both lines on the square's right edge (x = 10)
+        // but crosses between them a little inside it.
+        let region = square_layer(0.2).shapes;
+        let segments = vec![([-5.0, 5.0], [10.0, 5.0]), ([10.0, 4.0], [-5.0, 4.0])];
+        let paths = chain_segments(segments, &region, 0.45, 1.0);
+        assert_eq!(paths.len(), 1, "consecutive lines must chain");
+        let path = &paths[0];
+        assert_eq!(path.len(), 6, "{path:?}");
+        // The lines keep their full extent, so their wall overlap survives.
+        assert!((path[0][0] + 5.0).abs() < 1e-9, "{path:?}");
+        assert!((path[1][0] - 10.0).abs() < 1e-9, "{path:?}");
+        assert!((path[4][0] - 10.0).abs() < 1e-9, "{path:?}");
+        assert!((path[5][0] + 5.0).abs() < 1e-9, "{path:?}");
+        // The connector itself runs 0.3825 mm inside the edge.
+        assert!((path[2][0] - 9.6175).abs() < 1e-9, "{path:?}");
+        assert!((path[3][0] - 9.6175).abs() < 1e-9, "{path:?}");
+        assert!((path[2][1] - 5.0).abs() < 1e-9, "{path:?}");
+        assert!((path[3][1] - 4.0).abs() < 1e-9, "{path:?}");
+    }
+
+    #[test]
+    fn planned_infill_keeps_turn_arounds_off_the_region_edge() {
+        // 10 layers with 3 bottom + 3 top solid leaves indices 3..=6 sparse.
+        let layers: Vec<RawLayer> = (1..=10).map(|i| square_layer(0.2 * i as f64)).collect();
+        let planned = plan(&layers, &settings());
+        let infill = planned[5]
+            .paths
+            .iter()
+            .find(|p| p.role == Role::SparseInfill)
+            .expect("sparse infill path");
+        assert!(infill.points.len() > 2, "infill must be chained");
+        // The region is the 20 mm square inset by 3 * 0.45 - 0.045, so its edge is at
+        // 8.695. A connector must not run along it, because that bead would be printed on
+        // top of the innermost perimeter.
+        let edge = 10.0 - (3.0 * 0.45 - 0.45 * 0.1);
+        for window in infill.points.windows(2) {
+            let (a, b) = (window[0], window[1]);
+            let along_edge_x = (a[0] - b[0]).abs() < 1e-9 && a[0] > edge - 0.1;
+            let along_edge_y = (a[1] - b[1]).abs() < 1e-9 && a[1].abs() > edge - 0.1;
+            assert!(
+                !(along_edge_x || along_edge_y),
+                "connector on the region edge: {a:?} -> {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_jump_is_not_chained() {
+        let region = square_layer(0.2).shapes;
+        let segments = vec![([-9.0, 9.0], [9.0, 9.0]), ([9.0, -9.0], [-9.0, -9.0])];
+        let paths = chain_segments(segments, &region, 0.45, 1.0);
+        assert_eq!(paths.len(), 2, "an 18 mm jump must stay a travel");
+    }
+
+    #[test]
     fn perimeters_are_inside_the_outline() {
         let layers = vec![square_layer(0.2)];
         let planned = plan(&layers, &settings());
@@ -315,6 +447,18 @@ mod tests {
             .filter(|p| p.role == Role::SolidInfill)
             .count();
         assert!(solid > 0, "bottom skin must be solid");
+    }
+
+    #[test]
+    fn infill_is_chained_into_a_few_paths() {
+        let layers = vec![square_layer(0.2)];
+        let planned = plan(&layers, &settings());
+        let infill = planned[0]
+            .paths
+            .iter()
+            .filter(|path| path.role == Role::SolidInfill)
+            .count();
+        assert_eq!(infill, 1, "a solid square must chain into one infill path");
     }
 
     #[test]

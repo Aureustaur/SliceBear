@@ -6,29 +6,40 @@ use slicebear_core::config::load_machine;
 use slicebear_core::machine::Machine;
 use slicebear_core::paths;
 use slicebear_core::preset::Preset;
-use slicebear_core::{slice_file, SliceReport};
+use slicebear_core::{slice, slice_file, Overrides, SliceReport, SliceRequest};
 
-fn work_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "slicebear-test-{}-{name}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// A work directory that removes itself, so repeated runs leave no debris.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
 }
 
-/// An ASCII STL cube, which also proves the ASCII import path.
-fn write_ascii_cube(path: &PathBuf, size: f64) {
-    let s = size;
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn work_dir(name: &str) -> TempDir {
+    let dir = std::env::temp_dir().join(format!("slicebear-test-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    TempDir(dir)
+}
+
+/// An ASCII STL box, which also proves the ASCII import path.
+fn write_ascii_box(path: &PathBuf, sx: f64, sy: f64, sz: f64) {
     let corners = [
         [0.0, 0.0, 0.0],
-        [s, 0.0, 0.0],
-        [s, s, 0.0],
-        [0.0, s, 0.0],
-        [0.0, 0.0, s],
-        [s, 0.0, s],
-        [s, s, s],
-        [0.0, s, s],
+        [sx, 0.0, 0.0],
+        [sx, sy, 0.0],
+        [0.0, sy, 0.0],
+        [0.0, 0.0, sz],
+        [sx, 0.0, sz],
+        [sx, sy, sz],
+        [0.0, sy, sz],
     ];
     let quads = [
         [0usize, 3, 2, 1],
@@ -50,6 +61,43 @@ fn write_ascii_cube(path: &PathBuf, size: f64) {
         }
     }
     text.push_str("endsolid cube\n");
+    std::fs::write(path, text).unwrap();
+}
+
+fn write_ascii_cube(path: &PathBuf, size: f64) {
+    write_ascii_box(path, size, size, size);
+}
+
+/// An ASCII STL cylinder centred on the origin, for the round-part envelope tests.
+fn write_ascii_cylinder(path: &PathBuf, radius: f64, height: f64) {
+    const SEGMENTS: usize = 64;
+    let ring = |z: f64| -> Vec<[f64; 3]> {
+        (0..SEGMENTS)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * i as f64 / SEGMENTS as f64;
+                [radius * angle.cos(), radius * angle.sin(), z]
+            })
+            .collect()
+    };
+    let bottom = ring(0.0);
+    let top = ring(height);
+    let mut triangles: Vec<[[f64; 3]; 3]> = Vec::new();
+    for i in 0..SEGMENTS {
+        let j = (i + 1) % SEGMENTS;
+        triangles.push([bottom[i], bottom[j], top[j]]);
+        triangles.push([bottom[i], top[j], top[i]]);
+        triangles.push([[0.0, 0.0, 0.0], bottom[j], bottom[i]]);
+        triangles.push([[0.0, 0.0, height], top[i], top[j]]);
+    }
+    let mut text = String::from("solid cylinder\n");
+    for tri in triangles {
+        text.push_str("facet normal 0 0 0\n  outer loop\n");
+        for v in tri {
+            text.push_str(&format!("    vertex {} {} {}\n", v[0], v[1], v[2]));
+        }
+        text.push_str("  endloop\nendfacet\n");
+    }
+    text.push_str("endsolid cylinder\n");
     std::fs::write(path, text).unwrap();
 }
 
@@ -105,9 +153,10 @@ fn assert_clean_gcode(gcode: &str) {
             }
         }
         if has_x && has_y {
-            assert!(feed.is_some_and(|f| f > 0.0), "move without feedrate: {line}");
-        }
-        if has_x && has_y {
+            assert!(
+                feed.is_some_and(|f| f > 0.0),
+                "move without feedrate: {line}"
+            );
             if let Some(e) = extrusion {
                 assert!(e > 0.0, "non-positive extrusion: {line}");
                 extrusions += 1;
@@ -126,27 +175,37 @@ fn slices_the_bundled_100mm_cube_on_bearpole() {
         &paths::test_model(),
         "bearpole-100",
     );
-    assert_eq!(report.layers, 499);
+    // 0.25 mm first layer, then 0.2 mm layers up to the 100 mm top face.
+    assert_eq!(report.layers, 500);
     assert_eq!(report.open_chains, 0);
     assert!(report.stats.extrude_moves > 10_000);
     assert!(report.stats.filament_mm > 1000.0);
     assert!(report.stats.volume_mm3 > 0.0);
 
-    // First layer 0.25 mm then 0.2 mm layers, so the print top is 99.85 mm.
-    assert!((report.stats.max_z_mm - 99.85).abs() < 1e-6);
+    assert!((report.stats.max_z_mm - 100.0).abs() < 1e-4);
     assert!(report.audit.max_z_feed_mm_s <= 200.0 + 1e-6);
+    // Travels run at 280 mm/s against the 350 mm/s Klipper ceiling.
+    assert!(report.audit.max_xy_feed_mm_s <= 350.0 + 1e-6);
     // The outer wall centreline is inset by half a bead: 49.775 * sqrt(2).
     assert!((report.stats.max_radius_mm - 70.392).abs() < 0.01);
 
     assert_clean_gcode(&gcode);
     // The start macro parks at Z2, so the first layer must be commanded explicitly.
     let marker = gcode.find("; LAYER:0").expect("first layer marker");
-    let first_z = marker + gcode[marker..].find("G0 Z0.250").expect("first layer Z move");
+    let first_z = marker
+        + gcode[marker..]
+            .find("G0 Z0.250")
+            .expect("first layer Z move");
     let first_extrude = marker + gcode[marker..].find("G1 X").expect("first extrusion");
-    assert!(first_z < first_extrude, "the first extrusion must follow Z0.25");
-    // only_retract_when_crossing_perimeters = 1 keeps infill travels dry: one
-    // retraction per layer instead of one per infill line.
+    assert!(
+        first_z < first_extrude,
+        "the first extrusion must follow Z0.25"
+    );
+    // only_retract_when_crossing_perimeters = 1 plus chained infill keeps travels and
+    // retractions to a handful per layer (one per wall ring, one into the infill, plus
+    // splits where an engraved side feature cuts the infill region) instead of one per line.
     assert!(report.stats.retractions < 3_000);
+    assert!(report.stats.travel_moves < report.layers as u64 * 12);
     assert!(gcode.contains("START_PRINT BED=65 EXTRUDER=225"));
     assert!(gcode.contains("AUTO_SHUTDOWN"));
     assert!(gcode.contains("; CPAP"));
@@ -170,13 +229,14 @@ fn slices_the_bundled_100mm_cube_on_3dls() {
         &paths::test_model(),
         "3dls-100",
     );
-    assert_eq!(report.layers, 499);
+    assert_eq!(report.layers, 500);
     assert_eq!(report.open_chains, 0);
     assert!(report.stats.extrude_moves > 10_000);
 
-    assert!((report.stats.max_z_mm - 99.8).abs() < 1e-6);
+    assert!((report.stats.max_z_mm - 100.0).abs() < 1e-4);
     // Leadscrew guard: no Z move may exceed 12 mm/s.
     assert!(report.audit.max_z_feed_mm_s <= 12.0 + 1e-6);
+    assert!(report.audit.max_xy_feed_mm_s <= 300.0 + 1e-6);
     // The bed centre is (117.5, 117.5), the cube spans 67.5..167.5 and the outer
     // wall centreline is inset by half a bead to 167.275.
     assert!((report.stats.max_x_mm - 167.275).abs() < 0.01);
@@ -185,17 +245,32 @@ fn slices_the_bundled_100mm_cube_on_3dls() {
     assert_clean_gcode(&gcode);
     // The start macro parks at Z5, so the first layer must be commanded explicitly.
     let marker = gcode.find("; LAYER:0").expect("first layer marker");
-    let first_z = marker + gcode[marker..].find("G0 Z0.200").expect("first layer Z move");
+    let first_z = marker
+        + gcode[marker..]
+            .find("G0 Z0.200")
+            .expect("first layer Z move");
     let first_extrude = marker + gcode[marker..].find("G1 X").expect("first extrusion");
-    assert!(first_z < first_extrude, "the first extrusion must follow Z0.2");
+    assert!(
+        first_z < first_extrude,
+        "the first extrusion must follow Z0.2"
+    );
     // only_retract_when_crossing_perimeters = 0 plus retract_before_travel = 0.5 mm
-    // retracts on nearly every travel.
-    assert!(report.stats.retractions > 10_000);
+    // retracts on nearly every travel, but chained infill leaves only a handful of
+    // travels per layer (one per perimeter ring and one into the infill).
+    assert!(report.stats.travel_moves < report.layers as u64 * 12);
+    assert!(report.stats.retractions < 6_000);
     assert!(gcode.contains("G1 Z5 F720"));
     assert!(gcode.contains("M140 S60"));
     assert!(gcode.contains("M104 S205"));
     assert!(!gcode.contains("AUTO_SHUTDOWN"));
-    assert!(gcode.contains("; flow limit: 18.000 mm3/s"));
+    assert!(gcode.contains("; flow limit: 22.000 mm3/s"));
+    // INSTRUCTIONS.md 3.5: the 3DLS never hops the leadscrew, so the only Z moves
+    // are the layer changes themselves.
+    let z_moves = gcode
+        .lines()
+        .filter(|line| line.starts_with("G0 Z"))
+        .count();
+    assert_eq!(z_moves, report.layers, "unexpected z-hop moves");
 }
 
 #[test]
@@ -217,7 +292,11 @@ fn twenty_mm_cube_slices_on_both_machines() {
             (report.model.size_mm[0] - 20.0).abs() < 1e-6,
             "{machine}: model size"
         );
-        assert_eq!(report.layers, 99, "{machine}: layer count");
+        assert_eq!(report.layers, 100, "{machine}: layer count");
+        assert!(
+            (report.stats.max_z_mm - 20.0).abs() < 1e-4,
+            "{machine}: the last layer must reach the model top"
+        );
         assert!(report.stats.extrude_moves > 0);
         assert!(report.stats.filament_mm > 0.0);
         assert_eq!(report.open_chains, 0);
@@ -279,6 +358,252 @@ fn all_materials_slice_a_small_cube() {
 }
 
 #[test]
+fn a_tall_model_survives_the_3dls_end_macro() {
+    // The reference end macro lifts Z+20 relatively; from a 195 mm part that would
+    // land at 214.8 mm, past the 210 mm ceiling. The emitted lift is absolute and
+    // clamped, so the program stays valid.
+    let dir = work_dir("tall-3dls");
+    let model = dir.join("tower.stl");
+    write_ascii_box(&model, 20.0, 20.0, 195.0);
+    let output = dir.join("tower.gcode");
+    let report = slice_file(
+        &model,
+        paths::config_dir(),
+        "3dls",
+        "pla",
+        Preset::Draft,
+        &output,
+    )
+    .unwrap_or_else(|error| panic!("195 mm tower: {error}"));
+    assert!(report.layers > 500);
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    assert!(
+        gcode.contains("G1 Z210.000 F720"),
+        "the end lift must clamp to the ceiling"
+    );
+}
+
+#[test]
+fn command_line_overrides_reach_the_plan() {
+    let dir = work_dir("overrides");
+    let model = dir.join("cube20.stl");
+    write_ascii_cube(&model, 20.0);
+    let output = dir.join("overrides.gcode");
+    let report = slicebear_core::slice(&slicebear_core::SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Functional,
+        output: output.clone(),
+        overrides: slicebear_core::Overrides {
+            layer_height_mm: Some(0.3),
+            perimeters: Some(1),
+            infill_density: Some(0.5),
+            infill_pattern: Some(slicebear_core::InfillPattern::Grid),
+        },
+    })
+    .unwrap();
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    assert!(
+        report.layers < 80,
+        "0.3 mm layers must replace the 0.2 mm preset"
+    );
+    assert!(gcode.contains("1 perimeters"));
+    assert!(gcode.contains("50% grid"));
+}
+
+#[test]
+fn a_material_uses_the_print_profile_of_its_own_machine() {
+    // PETG on the 3DLS runs [print:3DLS PETG]: 15% grid, 6/6 skin and the crossing-only
+    // retraction policy, which PLA on the same machine does not use.
+    let (petg, gcode) = slice_cube(
+        "3dls",
+        "petg",
+        Preset::Functional,
+        &paths::test_model(),
+        "petg-3dls",
+    );
+    assert!(
+        gcode.contains("15% grid"),
+        "PETG fill comes from its print profile"
+    );
+    assert!(
+        gcode.contains("skin 6/6"),
+        "PETG skin comes from its print profile"
+    );
+    assert!(
+        petg.stats.retractions * 2 < petg.stats.travel_moves,
+        "crossing-only retraction should not fire on every travel ({} of {})",
+        petg.stats.retractions,
+        petg.stats.travel_moves
+    );
+    assert!((petg.flow.effective - 15.0).abs() < 1e-9);
+
+    // TPU on the Bearpole runs [print:FLSun Super Racer TPU!!]: no infill and a 0.9 mm bead.
+    let (tpu, gcode) = slice_cube(
+        "bearpole",
+        "tpu",
+        Preset::Functional,
+        &paths::test_model(),
+        "tpu-bearpole",
+    );
+    assert!(gcode.contains("0% grid"), "TPU runs with no infill");
+    assert!(
+        gcode.contains("width 0.900 mm"),
+        "TPU bead is 200% of the nozzle"
+    );
+    assert!((tpu.flow.effective - 3.5).abs() < 1e-9);
+    assert!(tpu.layers > 0);
+}
+
+#[test]
+fn a_preset_uses_the_print_profile_of_its_own_machine() {
+    // [print:3DLS Strong]
+    let (report, gcode) = slice_cube(
+        "3dls",
+        "pla",
+        Preset::Strong,
+        &paths::test_model(),
+        "strong-3dls",
+    );
+    assert!(
+        gcode.contains("5 perimeters"),
+        "3DLS strong runs five walls"
+    );
+    assert!(gcode.contains("skin 10/10"));
+    assert!(gcode.contains("F3600"), "its walls run at 60 mm/s");
+    // The generic presets say 0.2/0.2 mm here; only the block's 0.25 mm first layer can
+    // make the header read this way.
+    assert!(gcode.contains("layer 0.200 mm, first layer 0.250 mm"));
+    assert!(report.layers > 0);
+
+    // [print:FLSun Super Racer STRONK]
+    let (_, gcode) = slice_cube(
+        "bearpole",
+        "pla",
+        Preset::Strong,
+        &paths::test_model(),
+        "strong-bearpole",
+    );
+    assert!(gcode.contains("7 perimeters"), "STRONK runs seven walls");
+    assert!(gcode.contains("skin 15/15"));
+    assert!(gcode.contains("F3900"), "STRONK walls run at 65 mm/s");
+
+    // [print:FLSun Super Racer FAST]; the machine base is 4/3 skin, so 3/3 proves the
+    // preset block applied rather than the generic draft numbers.
+    let (_, gcode) = slice_cube(
+        "bearpole",
+        "pla",
+        Preset::Draft,
+        &paths::test_model(),
+        "draft-bearpole",
+    );
+    assert!(gcode.contains("3 perimeters"));
+    assert!(gcode.contains("skin 3/3"));
+    assert!(!gcode.contains("skin 4/3"));
+    assert!(gcode.contains("F12000"), "FAST walls run at 200 mm/s");
+    // Generic draft is 0.28 mm; FAST pins 0.2, so this proves the block set the height.
+    assert!(gcode.contains("layer 0.200 mm"));
+}
+
+#[test]
+fn a_preset_without_a_block_keeps_the_generic_values() {
+    // 3DLS tunes only `strong`, so `fine` still runs the generic 0.12 mm, four walls, 20%.
+    let (_, gcode) = slice_cube(
+        "3dls",
+        "pla",
+        Preset::Fine,
+        &paths::test_model(),
+        "fine-3dls",
+    );
+    assert!(gcode.contains("layer 0.120 mm"));
+    assert!(gcode.contains("4 perimeters"));
+    assert!(gcode.contains("20% rectilinear"));
+}
+
+#[test]
+fn a_material_block_beats_the_preset_profile() {
+    // [print:3DLS Strong] says five walls, but [print:3DLS PETG] keeps its three.
+    let (_, gcode) = slice_cube(
+        "3dls",
+        "petg",
+        Preset::Strong,
+        &paths::test_model(),
+        "strong-petg-3dls",
+    );
+    assert!(
+        gcode.contains("3 perimeters"),
+        "the PETG block owns the wall count"
+    );
+    assert!(gcode.contains("skin 6/6"));
+    assert!(gcode.contains("15% grid"));
+}
+
+#[test]
+fn an_explicit_flag_beats_the_preset_and_the_material_profile() {
+    let dir = work_dir("flag-beats-preset");
+    let request = SliceRequest {
+        model: paths::test_model(),
+        config_dir: paths::config_dir(),
+        machine_id: "3dls".to_string(),
+        material_id: "petg".to_string(),
+        preset: Preset::Strong,
+        output: dir.join("out.gcode"),
+        overrides: Overrides {
+            perimeters: Some(2),
+            infill_density: Some(0.33),
+            ..Overrides::default()
+        },
+    };
+    let report = slice(&request).unwrap();
+    let gcode = std::fs::read_to_string(&report.output).unwrap();
+    assert!(
+        gcode.contains("2 perimeters"),
+        "--perimeters wins over both blocks"
+    );
+    assert!(
+        gcode.contains("33% grid"),
+        "--infill wins the density; the PETG block still owns the pattern"
+    );
+    assert!(
+        gcode.contains("skin 6/6"),
+        "the PETG block still owns the skin"
+    );
+}
+
+#[test]
+fn the_machine_default_fill_applies_when_nothing_else_does() {
+    let dir = work_dir("base-fill");
+    for name in ["bearpole.toml", "3dls.toml", "materials.toml"] {
+        std::fs::copy(paths::config_file(name), dir.join(name)).unwrap();
+    }
+    let path = dir.join("3dls.toml");
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("[print]\n", "[print]\ninfill_density_pct = 33.0\n");
+    std::fs::write(&path, text).unwrap();
+
+    let model = dir.join("cube.stl");
+    write_ascii_cube(&model, 20.0);
+    let output = dir.join("out.gcode");
+    let report = slice_file(
+        &model,
+        dir.0.clone(),
+        "3dls",
+        "pla",
+        Preset::Functional,
+        &output,
+    )
+    .unwrap();
+    let gcode = std::fs::read_to_string(&report.output).unwrap();
+    assert!(
+        gcode.contains("33% rectilinear"),
+        "the machine-wide fill should beat the preset default"
+    );
+}
+
+#[test]
 fn a_model_that_does_not_fit_is_rejected() {
     let dir = work_dir("too-big");
     let model = dir.join("huge.stl");
@@ -315,6 +640,100 @@ fn delta_envelope_rejects_a_tall_wide_model() {
     )
     .unwrap_err();
     assert!(error.to_string().contains("does not fit"));
+}
+
+#[test]
+fn a_round_part_that_fits_the_delta_is_accepted() {
+    // The bed is a 130 mm circle, so a 120 mm disc fits even though its bounding box
+    // corners reach 169.7 mm.
+    let dir = work_dir("disc");
+    let model = dir.join("disc.stl");
+    write_ascii_cylinder(&model, 120.0, 10.0);
+    let output = dir.join("disc.gcode");
+    let report = slice_file(
+        &model,
+        paths::config_dir(),
+        "bearpole",
+        "pla",
+        Preset::Draft,
+        &output,
+    )
+    .expect("a r=120 disc fits the r=130 delta bed");
+    assert!(report.layers > 0);
+    assert!(output.exists());
+}
+
+#[test]
+fn a_part_drawn_exactly_to_the_bed_radius_is_accepted() {
+    let dir = work_dir("disc-exact");
+    let model = dir.join("disc.stl");
+    write_ascii_cylinder(&model, 130.0, 10.0);
+    let output = dir.join("disc.gcode");
+    slice_file(
+        &model,
+        paths::config_dir(),
+        "bearpole",
+        "pla",
+        Preset::Draft,
+        &output,
+    )
+    .expect("a part drawn to the 130 mm bed radius must not be rejected for rounding");
+}
+
+#[test]
+fn a_coarse_triangle_cannot_hide_a_chord_outside_the_cone() {
+    // Every vertex is legal: two on the cone start radius and one at max Z, plus a keel
+    // vertex on the bed so placement shifts nothing. The straight edge from the apex to
+    // the cone start reaches r = 65 mm at z = 317.5, where the cone allows only ~43 mm.
+    let dir = work_dir("sail");
+    let model = dir.join("sail.stl");
+    let facets = [
+        [[130.0, 0.0, 298.0], [-130.0, 0.0, 298.0], [0.0, 0.0, 337.0]],
+        [[130.0, 0.0, 298.0], [-130.0, 0.0, 298.0], [0.0, 0.0, 0.0]],
+    ];
+    let mut text = String::from("solid sail\n");
+    for facet in facets {
+        text.push_str("facet normal 0 0 0\n  outer loop\n");
+        for v in facet {
+            text.push_str(&format!("    vertex {} {} {}\n", v[0], v[1], v[2]));
+        }
+        text.push_str("  endloop\nendfacet\n");
+    }
+    text.push_str("endsolid sail\n");
+    std::fs::write(&model, text).unwrap();
+    let output = dir.join("sail.gcode");
+    let error = slice_file(
+        &model,
+        paths::config_dir(),
+        "bearpole",
+        "pla",
+        Preset::Draft,
+        &output,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("does not fit"),
+        "expected a fit error, got: {error}"
+    );
+}
+
+#[test]
+fn a_round_part_wider_than_the_delta_bed_is_rejected() {
+    let dir = work_dir("disc-too-big");
+    let model = dir.join("disc.stl");
+    write_ascii_cylinder(&model, 140.0, 10.0);
+    let output = dir.join("disc.gcode");
+    let error = slice_file(
+        &model,
+        paths::config_dir(),
+        "bearpole",
+        "pla",
+        Preset::Draft,
+        &output,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("does not fit"));
+    assert!(!output.exists());
 }
 
 #[test]

@@ -50,6 +50,19 @@ impl Point3 {
     }
 }
 
+/// The model-fit check allows 0.01 mm of slack in XY so a part drawn exactly to the bed
+/// radius is not rejected for a rounding shift in placement. Z is checked exactly: nothing
+/// above the ceiling can print, and the per-move check stays exact either way.
+fn fit_probe(p: Point3) -> Point3 {
+    const SLACK: f64 = 0.01;
+    let radius = p.radius();
+    if radius <= SLACK {
+        return Point3::new(0.0, 0.0, p.z);
+    }
+    let scale = (radius - SLACK) / radius;
+    Point3::new(p.x * scale, p.y * scale, p.z)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Tower {
     pub angle_deg: f64,
@@ -149,7 +162,9 @@ impl DeltaEnvelope {
                 }
             }
             if a.position_endstop_mm <= 0.0 {
-                return Err(Error::config("delta position_endstop values must be positive"));
+                return Err(Error::config(
+                    "delta position_endstop values must be positive",
+                ));
             }
         }
 
@@ -209,8 +224,7 @@ impl DeltaEnvelope {
             return self.delta_radius_mm;
         }
         let above = z - self.cone_start_z_mm;
-        let term = self.arm_length_mm * self.arm_length_mm
-            - (self.arm_length_mm - above).powi(2);
+        let term = self.arm_length_mm * self.arm_length_mm - (self.arm_length_mm - above).powi(2);
         if term <= 0.0 {
             0.0
         } else {
@@ -335,11 +349,36 @@ impl Machine {
         }
     }
 
+    /// Check a whole model against the envelope. Every triangle vertex and a Z-stepped
+    /// sample of every edge must fit: exact for a box, and fine enough for the delta cone
+    /// that neither a round part nor a coarse triangle can hide a chord outside it.
+    pub fn check_model(&self, mesh: &crate::mesh::Mesh) -> Result<()> {
+        for triangle in &mesh.triangles {
+            let corners = triangle.map(|v| Point3::new(v[0], v[1], v[2]));
+            for corner in corners {
+                self.check_point(fit_probe(corner))?;
+            }
+            for index in 0..3 {
+                let (start, end) = (corners[index], corners[(index + 1) % 3]);
+                // The cone tapers about 3 mm of radius per mm of Z, so a 1 mm step keeps
+                // the sampled chord within a few tenths of a millimetre of the envelope.
+                let steps = ((end.z - start.z).abs().ceil()).clamp(1.0, 256.0) as usize;
+                for step in 1..steps {
+                    let t = step as f64 / steps as f64;
+                    self.check_point(fit_probe(start.lerp(&end, t)))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Check a straight move by sampling it. A delta envelope is not convex in Z,
     /// so checking only the endpoints would miss a chord that leaves the cone.
+    /// A 0.5 mm step keeps the chord within roughly 0.03 mm of the true cone even
+    /// where the taper is steepest (2 mm was measured at 0.53 mm).
     pub fn check_move(&self, from: Point3, to: Point3) -> Result<()> {
         let distance = from.distance(&to);
-        let steps = ((distance / 2.0).ceil() as usize).clamp(1, 1024);
+        let steps = ((distance / 0.5).ceil() as usize).clamp(1, 16_384);
         for step in 0..=steps {
             let t = step as f64 / steps as f64;
             self.check_point(from.lerp(&to, t)).map_err(|error| {
@@ -444,7 +483,9 @@ mod tests {
         let machine = bearpole();
         assert!(machine.check_point(Point3::new(0.0, 0.0, 0.2)).is_ok());
         assert!(machine.check_point(Point3::new(129.0, 0.0, 0.2)).is_ok());
-        assert!(machine.check_point(Point3::new(-50.0, -50.0, 100.0)).is_ok());
+        assert!(machine
+            .check_point(Point3::new(-50.0, -50.0, 100.0))
+            .is_ok());
         assert!(machine.check_point(Point3::new(0.0, 0.0, 336.9)).is_ok());
     }
 
@@ -464,9 +505,16 @@ mod tests {
             panic!("expected a delta envelope");
         };
         let allowed = delta.allowed_radius(320.0);
-        assert!(allowed < 60.0, "cone radius at z=320 should be tight, got {allowed}");
-        assert!(machine.check_point(Point3::new(0.0, allowed - 1.0, 320.0)).is_ok());
-        assert!(machine.check_point(Point3::new(0.0, allowed + 1.0, 320.0)).is_err());
+        assert!(
+            allowed < 60.0,
+            "cone radius at z=320 should be tight, got {allowed}"
+        );
+        assert!(machine
+            .check_point(Point3::new(0.0, allowed - 1.0, 320.0))
+            .is_ok());
+        assert!(machine
+            .check_point(Point3::new(0.0, allowed + 1.0, 320.0))
+            .is_err());
     }
 
     #[test]
@@ -481,13 +529,32 @@ mod tests {
     }
 
     #[test]
+    fn a_hand_edited_cone_is_rejected() {
+        let mut start = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        start.bounds.cone_start_z_mm = Some(250.0);
+        let error = DeltaEnvelope::from_config(&start.bounds).unwrap_err();
+        assert!(error.to_string().contains("cone_start_z_mm"));
+
+        let mut top = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        top.bounds.cone_top_radius_mm = Some(40.0);
+        let error = DeltaEnvelope::from_config(&top.bounds).unwrap_err();
+        assert!(error.to_string().contains("cone_top_radius_mm"));
+    }
+
+    #[test]
     fn three_dls_enforces_the_leadscrew_z_ceiling() {
         let machine = three_dls();
         assert!((machine.max_z_feed_mm_s() - 12.0).abs() < 1e-9);
         assert!((machine.max_z_feed_mm_min() - 720.0).abs() < 1e-9);
-        assert!(machine.check_point(Point3::new(117.5, 117.5, 200.0)).is_ok());
-        assert!(machine.check_point(Point3::new(236.0, 117.5, 10.0)).is_err());
-        assert!(machine.check_point(Point3::new(117.5, 117.5, 211.0)).is_err());
+        assert!(machine
+            .check_point(Point3::new(117.5, 117.5, 200.0))
+            .is_ok());
+        assert!(machine
+            .check_point(Point3::new(236.0, 117.5, 10.0))
+            .is_err());
+        assert!(machine
+            .check_point(Point3::new(117.5, 117.5, 211.0))
+            .is_err());
     }
 
     #[test]

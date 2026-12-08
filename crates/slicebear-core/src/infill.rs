@@ -61,10 +61,15 @@ pub fn scanlines(
             let x0 = crossings[i];
             let x1 = crossings[i + 1];
             if x1 - x0 > min_length_mm {
-                segments.push((
-                    rotate([x0, y], angle_rad),
-                    rotate([x1, y], angle_rad),
-                ));
+                let a = rotate([x0, y], angle_rad);
+                let b = rotate([x1, y], angle_rad);
+                // Alternate direction so consecutive lines end where the next one
+                // starts, which lets the planner chain them without travelling.
+                if segments.len() % 2 == 0 {
+                    segments.push((a, b));
+                } else {
+                    segments.push((b, a));
+                }
             }
             i += 2;
         }
@@ -79,12 +84,7 @@ mod tests {
     use crate::geom::{area, normalize};
 
     fn square(size: f64) -> Vec<Shape> {
-        normalize(&[vec![
-            [0.0, 0.0],
-            [size, 0.0],
-            [size, size],
-            [0.0, size],
-        ]])
+        normalize(&[vec![[0.0, 0.0], [size, 0.0], [size, size], [0.0, size]]])
     }
 
     #[test]
@@ -104,9 +104,24 @@ mod tests {
         let segments = scanlines(&shapes, std::f64::consts::FRAC_PI_4, 1.0, 0.1);
         assert!(!segments.is_empty());
         for (a, b) in &segments {
-            let angle = (b[1] - a[1]).atan2(b[0] - a[0]).abs();
+            // Lines alternate direction, so fold the heading into [0, pi).
+            let angle = (b[1] - a[1])
+                .atan2(b[0] - a[0])
+                .rem_euclid(std::f64::consts::PI);
             assert!((angle - std::f64::consts::FRAC_PI_4).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn consecutive_scanlines_alternate_direction() {
+        let shapes = square(10.0);
+        let segments = scanlines(&shapes, 0.0, 1.0, 0.1);
+        assert!(segments.len() > 2);
+        // Line 0 runs +X, line 1 runs -X, and their y values differ by one spacing.
+        assert!(segments[0].1[0] > segments[0].0[0]);
+        assert!(segments[1].1[0] < segments[1].0[0]);
+        assert!((segments[1].0[1] - segments[0].0[1] - 1.0).abs() < 1e-9);
+        assert!((segments[0].1[0] - segments[1].0[0]).abs() < 1e-9);
     }
 
     #[test]

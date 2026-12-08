@@ -46,9 +46,13 @@ impl Mesh {
     /// because the bundled test cube is binary while its header starts with "solid".
     pub fn load(path: &Path) -> Result<Self> {
         let mut file = std::fs::File::open(path).map_err(|e| Error::io(path.display(), e))?;
-        let stl = stl_io::read_stl(&mut file).map_err(|e| Error::mesh(format!("{}: {e}", path.display())))?;
+        let stl = stl_io::read_stl(&mut file)
+            .map_err(|e| Error::mesh(format!("{}: {e}", path.display())))?;
         if stl.faces.is_empty() {
-            return Err(Error::mesh(format!("{}: contains no triangles", path.display())));
+            return Err(Error::mesh(format!(
+                "{}: contains no triangles",
+                path.display()
+            )));
         }
         let mut triangles = Vec::with_capacity(stl.faces.len());
         for face in &stl.faces {

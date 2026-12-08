@@ -15,7 +15,6 @@ use crate::preset::Preset;
 pub struct GcodeInput<'a> {
     pub machine: &'a Machine,
     pub material: &'a Material,
-    pub material_id: &'a str,
     pub preset: Preset,
     pub flow: FlowLimit,
     pub model: &'a ModelInfo,
@@ -48,12 +47,23 @@ pub struct Audit {
     pub min_z_mm: f64,
     pub max_z_mm: f64,
     pub max_z_feed_mm_s: f64,
+    pub max_xy_feed_mm_s: f64,
     pub extrusion_mm: f64,
 }
 
+/// The printer only ever sees three decimals, so the emitter does its length and
+/// volume math on the same rounded coordinates that are written to the file.
+fn round_coord(value: f64) -> f64 {
+    let rounded = (value * 1000.0).round() / 1000.0;
+    if rounded.abs() < 5e-4 {
+        0.0
+    } else {
+        rounded
+    }
+}
+
 fn fmt_coord(value: f64) -> String {
-    let value = if value.abs() < 5e-4 { 0.0 } else { value };
-    format!("{value:.3}")
+    format!("{:.3}", round_coord(value))
 }
 
 fn fmt_e(value: f64) -> String {
@@ -123,7 +133,8 @@ struct Emitter<'a> {
 
 impl<'a> Emitter<'a> {
     fn new(input: &'a GcodeInput<'a>) -> Self {
-        let filament_area = std::f64::consts::PI * (input.machine.profile.machine.filament_diameter_mm * 0.5).powi(2);
+        let filament_area = std::f64::consts::PI
+            * (input.machine.profile.machine.filament_diameter_mm * 0.5).powi(2);
         let retract_mm = input
             .material
             .retract_mm(input.machine.profile.extruder.base_retract_mm);
@@ -169,7 +180,7 @@ impl<'a> Emitter<'a> {
             self.set_layer(layer.z)?;
             self.set_fan(self.fan_pct(index))?;
             for path in &layer.paths {
-                self.emit_path(path)?;
+                self.emit_path(path, layer.thickness_mm)?;
             }
             if index == 0 {
                 self.first_layer_temperature_drop();
@@ -185,14 +196,22 @@ impl<'a> Emitter<'a> {
 
     fn render(&self, template: &str) -> String {
         let material = self.input.material;
+        // End macros lift to the model top plus 20 mm, clamped to the machine ceiling,
+        // so a relative +20 can never push Z out of range on a tall part.
+        let safe_z =
+            (self.input.model.size_mm[2] + 20.0).min(self.input.machine.profile.bounds.max_z_mm);
         render_template(
             template,
             &[
-                ("bed_temp", format!("{:.0}", material.first_layer_bed_temp_c)),
+                (
+                    "bed_temp",
+                    format!("{:.0}", material.first_layer_bed_temp_c),
+                ),
                 (
                     "nozzle_temp",
                     format!("{:.0}", material.first_layer_nozzle_temp_c),
                 ),
+                ("safe_z", format!("{safe_z:.3}")),
                 ("machine", self.input.machine.profile.machine.name.clone()),
                 ("material", material.name.clone()),
             ],
@@ -224,13 +243,15 @@ impl<'a> Emitter<'a> {
             material.bed_temp_c
         ));
         self.comment(format!(
-            "preset: {} (layer {:.3} mm, first layer {:.3} mm, {} perimeters, {:.0}% {})",
+            "preset: {} (layer {:.3} mm, first layer {:.3} mm, {} perimeters, {:.0}% {}, skin {}/{})",
             self.input.preset.label(),
             settings.layer_height_mm,
             settings.first_layer_height_mm,
             settings.perimeters,
             settings.infill_density * 100.0,
-            settings.infill_pattern.label()
+            settings.infill_pattern.label(),
+            settings.top_solid_layers,
+            settings.bottom_solid_layers
         ));
         self.comment(format!(
             "extrusion: width {:.3} mm, first layer width {:.3} mm, filament {:.3} mm",
@@ -337,9 +358,7 @@ impl<'a> Emitter<'a> {
             None => {
                 // The start macro leaves the nozzle at an unknown height, so the first
                 // layer must always be commanded explicitly.
-                self.input
-                    .machine
-                    .check_point(Point3::new(0.0, 0.0, z))?;
+                self.input.machine.check_point(Point3::new(0.0, 0.0, z))?;
                 self.line(format!("G0 Z{} F{}", fmt_coord(z), fmt_feed(feed)));
                 self.pos = Some(Point3::new(0.0, 0.0, z));
             }
@@ -352,6 +371,7 @@ impl<'a> Emitter<'a> {
         let Some(from) = self.pos else {
             return Ok(());
         };
+        let to = [round_coord(to[0]), round_coord(to[1])];
         let distance = distance2([from.x, from.y], to);
         if distance < 1e-9 {
             return Ok(());
@@ -450,16 +470,11 @@ impl<'a> Emitter<'a> {
         speed.max(0.5)
     }
 
-    fn emit_path(&mut self, path: &crate::planner::PlannedPath) -> Result<()> {
+    fn emit_path(&mut self, path: &crate::planner::PlannedPath, height: f64) -> Result<()> {
         if path.points.is_empty() {
             return Ok(());
         }
         self.travel(path.points[0], path.crosses_boundary)?;
-        let height = if self.layer_index == 0 {
-            self.input.settings.first_layer_height_mm
-        } else {
-            self.input.settings.layer_height_mm
-        };
         if path.closed {
             for i in 0..path.points.len() {
                 let to = path.points[(i + 1) % path.points.len()];
@@ -475,6 +490,7 @@ impl<'a> Emitter<'a> {
 
     fn extrude(&mut self, to: Point, width: f64, height: f64, role: Role) -> Result<()> {
         self.ensure_ready()?;
+        let to = [round_coord(to[0]), round_coord(to[1])];
         let from = self.pos.unwrap_or(Point3::new(to[0], to[1], self.layer_z));
         let length = distance2([from.x, from.y], to);
         if length < 1e-9 {
@@ -557,20 +573,30 @@ pub fn audit(gcode: &str, machine: &Machine) -> Result<Audit> {
         }
 
         let target = Point3::new(
-            x.map(|v| if absolute { v } else { pos.x + v }).unwrap_or(pos.x),
-            y.map(|v| if absolute { v } else { pos.y + v }).unwrap_or(pos.y),
-            z.map(|v| if absolute { v } else { pos.z + v }).unwrap_or(pos.z),
+            x.map(|v| if absolute { v } else { pos.x + v })
+                .unwrap_or(pos.x),
+            y.map(|v| if absolute { v } else { pos.y + v })
+                .unwrap_or(pos.y),
+            z.map(|v| if absolute { v } else { pos.z + v })
+                .unwrap_or(pos.z),
         );
 
         if x.is_some() || y.is_some() || z.is_some() {
-            machine.check_point(target).map_err(|error| {
-                Error::bounds(format!("generated line {}: {error}", index + 1))
-            })?;
+            machine
+                .check_point(target)
+                .map_err(|error| Error::bounds(format!("generated line {}: {error}", index + 1)))?;
             let distance = pos.distance(&target);
             if distance > 1e-9 && feed > 0.0 {
-                let z_speed = feed / 60.0 * (target.z - pos.z).abs() / distance;
+                let speed = feed / 60.0;
+                let z_speed = speed * (target.z - pos.z).abs() / distance;
+                let xy_speed = speed
+                    * ((target.x - pos.x).powi(2) + (target.y - pos.y).powi(2)).sqrt()
+                    / distance;
                 if z_speed > audit.max_z_feed_mm_s {
                     audit.max_z_feed_mm_s = z_speed;
+                }
+                if xy_speed > audit.max_xy_feed_mm_s {
+                    audit.max_xy_feed_mm_s = xy_speed;
                 }
                 if z_speed > machine.max_z_feed_mm_s() + 1e-6 {
                     return Err(Error::bounds(format!(
@@ -578,6 +604,14 @@ pub fn audit(gcode: &str, machine: &Machine) -> Result<Audit> {
                         index + 1,
                         z_speed,
                         machine.max_z_feed_mm_s()
+                    )));
+                }
+                if xy_speed > machine.profile.motion.max_speed_xy_mm_s + 1e-6 {
+                    return Err(Error::bounds(format!(
+                        "generated line {}: XY component {:.3} mm/s exceeds the {:.3} mm/s ceiling",
+                        index + 1,
+                        xy_speed,
+                        machine.profile.motion.max_speed_xy_mm_s
                     )));
                 }
             }
@@ -639,6 +673,16 @@ mod tests {
         .unwrap();
         let error = audit("G90\nG1 Z20 F6000\n", &machine).unwrap_err();
         assert!(error.to_string().contains("Z component"));
+    }
+
+    #[test]
+    fn audit_rejects_an_over_fast_xy_move() {
+        let machine = Machine::new(
+            crate::config::load_machine(&crate::paths::config_file("3dls.toml")).unwrap(),
+        )
+        .unwrap();
+        let error = audit("G90\nG1 X10 Y10 F20000\n", &machine).unwrap_err();
+        assert!(error.to_string().contains("XY component"));
     }
 
     #[test]

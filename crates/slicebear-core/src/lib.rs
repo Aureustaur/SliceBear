@@ -6,8 +6,8 @@
 
 pub mod config;
 pub mod error;
-pub mod geom;
 pub mod gcode;
+pub mod geom;
 pub mod infill;
 pub mod machine;
 pub mod mesh;
@@ -30,7 +30,9 @@ pub mod paths {
     use std::path::PathBuf;
 
     pub fn project_root() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
     }
 
     pub fn config_dir() -> PathBuf {
@@ -90,9 +92,18 @@ pub fn slice(request: &SliceRequest) -> Result<SliceReport> {
         &request.machine_id,
     )?)?;
     let library = config::load_materials(&request.config_dir.join("materials.toml"))?;
-    let material = library.get(&request.material_id)?.resolved(&profile.machine.id);
+    let material = library
+        .get(&request.material_id)?
+        .resolved(&profile.machine.id);
     material.validate()?;
+    // A [print.materials.*] block that names no material would be dead weight and, worse,
+    // silent: that filament would print with the machine's PLA defaults.
+    config::validate_material_profiles(&profile, &library)?;
 
+    // Speeds and retraction policy are per machine *and* filament in the reference bundle,
+    // so resolve the profile this machine uses for this material before anything reads it.
+    let profile =
+        config::resolve_for_print(&profile, request.preset.label(), &request.material_id)?;
     let machine = Machine::new(profile)?;
     let params = resolve_params(&machine.profile, request)?;
 
@@ -112,7 +123,12 @@ pub fn slice(request: &SliceRequest) -> Result<SliceReport> {
         params.layer_height_mm,
         height,
     );
-    let raw_layers = slicer::slice_mesh(&model, &planes);
+    let mut raw_layers = slicer::slice_mesh(&model, &planes);
+    // The final plane is sliced a whisker below the top face (a plane exactly on the
+    // face collapses to degenerate contours); it is printed at the true model height.
+    if let Some(last) = raw_layers.last_mut() {
+        last.z = height;
+    }
     let open_chains: usize = raw_layers.iter().map(|layer| layer.open_chains).sum();
 
     let settings = PlanSettings {
@@ -137,7 +153,6 @@ pub fn slice(request: &SliceRequest) -> Result<SliceReport> {
     let input = gcode::GcodeInput {
         machine: &machine,
         material: &material,
-        material_id: &request.material_id,
         preset: request.preset,
         flow,
         model: &info,
@@ -169,6 +184,21 @@ pub fn slice(request: &SliceRequest) -> Result<SliceReport> {
 
 fn resolve_params(profile: &MachineProfile, request: &SliceRequest) -> Result<PresetParams> {
     let mut params = request.preset.params();
+    // Precedence: this machine's proven values for the selected preset, then its block for
+    // this material (for example [print:3DLS PETG] running 15%), beat the generic preset
+    // defaults; an explicit --layer-height/--perimeters/--infill/--pattern beats all of them.
+    if let Some(value) = profile.print.layer_height_mm {
+        params.layer_height_mm = value;
+    }
+    if let Some(value) = profile.print.perimeters {
+        params.perimeters = value;
+    }
+    if let Some(pct) = profile.print.infill_density_pct {
+        params.infill_density = pct / 100.0;
+    }
+    if let Some(pattern) = profile.print.infill_pattern.as_deref() {
+        params.infill_pattern = InfillPattern::parse(pattern)?;
+    }
     if let Some(value) = request.overrides.layer_height_mm {
         params.layer_height_mm = value;
     }
@@ -201,9 +231,10 @@ fn resolve_params(profile: &MachineProfile, request: &SliceRequest) -> Result<Pr
             params.perimeters
         )));
     }
-    if !(0.01..=1.0).contains(&params.infill_density) {
+    // 0% is legal: the reference prints TPU on Bearpole with no infill at all.
+    if !(0.0..=1.0).contains(&params.infill_density) {
         return Err(Error::config(format!(
-            "infill density must be within 1%..100% (got {:.1}%)",
+            "infill density must be within 0%..100% (got {:.1}%)",
             params.infill_density * 100.0
         )));
     }
@@ -211,41 +242,32 @@ fn resolve_params(profile: &MachineProfile, request: &SliceRequest) -> Result<Pr
 }
 
 fn check_footprint(machine: &Machine, model: &mesh::Mesh) -> Result<()> {
-    let (min, max) = model.bounds();
-    let corners = [
-        [min[0], min[1]],
-        [max[0], min[1]],
-        [max[0], max[1]],
-        [min[0], max[1]],
-    ];
-    for z in [0.0, max[2]] {
-        for corner in corners {
-            machine
-                .check_point(Point3::new(corner[0], corner[1], z))
-                .map_err(|error| {
-                    Error::bounds(format!(
-                        "the model does not fit the {} envelope: {error}",
-                        machine.profile.machine.name
-                    ))
-                })?;
-        }
-    }
-    Ok(())
+    machine.check_model(model).map_err(|error| {
+        Error::bounds(format!(
+            "the model does not fit the {} envelope: {error}",
+            machine.profile.machine.name
+        ))
+    })
 }
 
+/// Planes are nozzle heights: layer 0 sits `first_layer_height` above the bed and every
+/// later plane is one layer height above the previous one. The model top always gets
+/// its own plane, sliced a whisker below the face, so the last bead reaches the top
+/// surface instead of stopping one layer short.
 fn layer_planes(first_layer_height: f64, layer_height: f64, height: f64) -> Vec<f64> {
+    const TOP_EPS: f64 = 1e-3;
     let mut planes = Vec::new();
-    let mut z = first_layer_height;
-    while z < height - 1e-9 {
+    if height <= 1e-9 {
+        return planes;
+    }
+    let mut z = first_layer_height.min(height);
+    while z < height - TOP_EPS {
         planes.push(z);
         z += layer_height;
     }
-    if planes.is_empty() {
-        if height > 1e-6 {
-            planes.push(height * 0.5);
-        } else {
-            return Vec::new();
-        }
+    let top = height - TOP_EPS;
+    if planes.last().is_none_or(|last| top - last > 1e-9) {
+        planes.push(top);
     }
     planes
 }
@@ -277,15 +299,24 @@ mod tests {
     #[test]
     fn layer_planes_start_at_the_first_layer_height() {
         let planes = layer_planes(0.25, 0.2, 1.0);
-        assert_eq!(planes.len(), 4);
+        assert_eq!(planes.len(), 5);
         assert!((planes[0] - 0.25).abs() < 1e-12);
-        assert!((planes[3] - 0.85).abs() < 1e-12);
+        assert!((planes[3] - 0.85).abs() < 1e-9);
+        // The top plane is sliced a whisker below the face.
+        assert!((planes[4] - 1.0).abs() < 2e-3);
     }
 
     #[test]
     fn layer_planes_cover_a_short_model() {
         let planes = layer_planes(0.25, 0.2, 0.1);
         assert_eq!(planes.len(), 1);
-        assert!((planes[0] - 0.05).abs() < 1e-12);
+        assert!((planes[0] - 0.1).abs() < 2e-3);
+    }
+
+    #[test]
+    fn layer_planes_always_reach_the_model_top() {
+        let planes = layer_planes(0.2, 0.2, 20.0);
+        assert_eq!(planes.len(), 100);
+        assert!((planes.last().unwrap() - 20.0).abs() < 2e-3);
     }
 }

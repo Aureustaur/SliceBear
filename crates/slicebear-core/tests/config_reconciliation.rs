@@ -1,7 +1,7 @@
 //! Verifies that the TOML profiles carry the values taken from the reference
 //! Klipper, Moonraker and PrusaSlicer files.
 
-use slicebear_core::config::{load_machine, load_materials, FlowLimit};
+use slicebear_core::config::{load_machine, load_materials, BoundShape, FlowLimit};
 use slicebear_core::machine::Machine;
 use slicebear_core::paths;
 
@@ -31,6 +31,8 @@ fn bearpole_matches_the_klipper_reference() {
     assert!((profile.extruder.max_volumetric_flow_mm3_s - 15.0).abs() < 1e-9);
     assert!((profile.extruder.base_retract_mm - 1.2).abs() < 1e-9);
     assert!((profile.extruder.retract_speed_mm_s - 35.0).abs() < 1e-9);
+    // [print:FLSun Super Racer] only_retract_when_crossing_perimeters = 1.
+    assert!(profile.extruder.retract_on_crossing_only);
 
     assert!((profile.cooling.min_spin_floor_pct - 12.0).abs() < 1e-9);
     assert!((profile.cooling.max_power_cap_pct - 40.0).abs() < 1e-9);
@@ -56,8 +58,12 @@ fn three_dls_matches_the_prusaslicer_printer_profile() {
     assert!((profile.motion.max_speed_z_mm_s - 12.0).abs() < 1e-9);
     assert!((profile.motion.travel_speed_mm_s - 180.0).abs() < 1e-9);
     assert!((profile.motion.max_accel_mm_s2 - 1500.0).abs() < 1e-9);
+    // INSTRUCTIONS.md 3.5 pins the leadscrew hop off even though the PrusaSlicer
+    // profile asks for retract_lift = 0.2.
     assert!(!profile.motion.allow_z_hop);
     assert!((profile.motion.z_hop_mm).abs() < 1e-9);
+    // [print:3DLS] only_retract_when_crossing_perimeters = 0.
+    assert!(!profile.extruder.retract_on_crossing_only);
 
     assert!((profile.extruder.base_retract_mm - 0.8).abs() < 1e-9);
     assert!((profile.extruder.retract_speed_mm_s - 40.0).abs() < 1e-9);
@@ -71,6 +77,98 @@ fn three_dls_matches_the_prusaslicer_printer_profile() {
 
     assert!((profile.machine.first_layer_extrusion_width_mm - 0.54).abs() < 1e-9);
     assert!((profile.machine.first_layer_height_mm - 0.2).abs() < 1e-9);
+}
+
+#[test]
+fn the_two_machines_are_distinct_printers() {
+    let bearpole = load_machine(&paths::config_file("bearpole.toml")).unwrap();
+    let three_dls = load_machine(&paths::config_file("3dls.toml")).unwrap();
+
+    assert_ne!(bearpole.machine.id, three_dls.machine.id);
+    assert_ne!(bearpole.machine.kinematics, three_dls.machine.kinematics);
+    assert_eq!(bearpole.bounds.shape, BoundShape::DeltaCone);
+    assert_eq!(three_dls.bounds.shape, BoundShape::Box);
+
+    // Each one talks to its own physical printer.
+    let bearpole_net = bearpole.network.as_ref().unwrap();
+    assert_eq!(bearpole_net.protocol, "moonraker");
+    assert_eq!(bearpole_net.host.as_deref(), Some("http://10.200.254.50"));
+    let three_dls_net = three_dls.network.as_ref().unwrap();
+    assert_eq!(three_dls_net.protocol, "octoprint");
+    assert_eq!(three_dls_net.host.as_deref(), Some("http://3dls.local"));
+}
+
+#[test]
+fn each_machine_keeps_its_own_print_profile_per_material() {
+    let bearpole = load_machine(&paths::config_file("bearpole.toml")).unwrap();
+    let three_dls = load_machine(&paths::config_file("3dls.toml")).unwrap();
+
+    // PLA defaults differ because the machines are different printers.
+    assert_eq!(bearpole.print.top_solid_layers, 4);
+    assert_eq!(three_dls.print.top_solid_layers, 3);
+    assert!((bearpole.motion.travel_speed_mm_s - 280.0).abs() < 1e-9);
+    assert!((three_dls.motion.travel_speed_mm_s - 180.0).abs() < 1e-9);
+
+    // With no material profile both keep their own machine defaults.
+    assert!(
+        bearpole
+            .for_material("pla")
+            .extruder
+            .retract_on_crossing_only
+    );
+    assert!(
+        !three_dls
+            .for_material("pla")
+            .extruder
+            .retract_on_crossing_only
+    );
+    assert_eq!(bearpole.for_material("pla").print.top_solid_layers, 4);
+
+    // [print:FLSun Super Racer PETG Speed]
+    let petg_bearpole = bearpole.for_material("petg");
+    assert_eq!(petg_bearpole.print.top_solid_layers, 6);
+    assert_eq!(petg_bearpole.print.bottom_solid_layers, 6);
+    assert!((petg_bearpole.motion.travel_speed_mm_s - 200.0).abs() < 1e-9);
+    assert!((petg_bearpole.speeds.perimeter_mm_s - 50.0).abs() < 1e-9);
+    assert!((petg_bearpole.speeds.solid_infill_mm_s - 20.0).abs() < 1e-9);
+    assert!((petg_bearpole.motion.max_print_speed_mm_s - 80.0).abs() < 1e-9);
+
+    // [print:3DLS PETG] flips the retraction policy that PLA on the same machine uses.
+    let petg_3dls = three_dls.for_material("petg");
+    assert_eq!(petg_3dls.print.top_solid_layers, 6);
+    assert!((petg_3dls.motion.travel_speed_mm_s - 100.0).abs() < 1e-9);
+    assert!((petg_3dls.speeds.infill_mm_s - 100.0).abs() < 1e-9);
+    assert!(petg_3dls.extruder.retract_on_crossing_only);
+    // The block is self-contained: it carries the values [print:3DLS PETG] states
+    // explicitly instead of inheriting whatever the PLA base happens to say.
+    assert!((petg_3dls.speeds.external_perimeter_mm_s - 50.0).abs() < 1e-9);
+    assert!((petg_3dls.speeds.solid_infill_mm_s - 30.0).abs() < 1e-9);
+    assert!((petg_3dls.speeds.first_layer_mm_s - 30.0).abs() < 1e-9);
+    assert!((petg_3dls.print.infill_overlap_pct - 10.0).abs() < 1e-9);
+    assert!((petg_bearpole.print.infill_overlap_pct - 25.0).abs() < 1e-9);
+
+    // [print:FLSun Super Racer TPU!!]: no infill, wide beads, thicker first layer.
+    let tpu_bearpole = bearpole.for_material("tpu");
+    assert!((tpu_bearpole.machine.extrusion_width_mm - 0.9).abs() < 1e-9);
+    assert!((tpu_bearpole.machine.first_layer_extrusion_width_mm - 1.125).abs() < 1e-9);
+    assert!((tpu_bearpole.machine.first_layer_height_mm - 0.3).abs() < 1e-9);
+    assert!((tpu_bearpole.speeds.perimeter_mm_s - 65.0).abs() < 1e-9);
+    assert_eq!(tpu_bearpole.print.infill_density_pct, Some(0.0));
+    assert!((tpu_bearpole.print.infill_overlap_pct - 25.0).abs() < 1e-9);
+    // The material's fill is resolved into the profile, not looked up again later.
+    assert_eq!(petg_3dls.print.infill_density_pct, Some(15.0));
+    assert_eq!(petg_3dls.print.infill_pattern.as_deref(), Some("grid"));
+    assert_eq!(three_dls.for_material("pla").print.infill_density_pct, None);
+
+    // A material with no print profile of its own keeps the machine defaults.
+    let asa_bearpole = bearpole.for_material("asa");
+    assert_eq!(
+        asa_bearpole.print.top_solid_layers,
+        bearpole.print.top_solid_layers
+    );
+    assert!(
+        (asa_bearpole.motion.travel_speed_mm_s - bearpole.motion.travel_speed_mm_s).abs() < 1e-9
+    );
 }
 
 #[test]
@@ -128,7 +226,9 @@ fn effective_flow_is_clamped_by_the_machine() {
         three_dls.extruder.max_volumetric_flow_mm3_s,
         pla.max_volumetric_flow_mm3_s,
     );
-    assert!((on_3dls.effective - 18.0).abs() < 1e-9);
+    // The Lion PLA 3DLS profile leaves the filament limit open, so the K1 melt-zone
+    // cap is the binding value.
+    assert!((on_3dls.effective - 22.0).abs() < 1e-9);
 
     let petg = library.get("petg").unwrap();
     let petg_bearpole = FlowLimit::resolve(

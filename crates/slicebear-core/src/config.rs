@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
+use crate::preset::Preset;
 
 /// Placeholders that may appear inside a `[gcode]` template.
-pub const TEMPLATE_KEYS: &[&str] = &["bed_temp", "nozzle_temp", "machine", "material"];
+pub const TEMPLATE_KEYS: &[&str] = &["bed_temp", "nozzle_temp", "machine", "material", "safe_z"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -150,18 +151,263 @@ pub struct PrintConfig {
     pub top_solid_layers: u32,
     pub bottom_solid_layers: u32,
     pub infill_overlap_pct: f64,
+    /// Fill on this machine when neither the material nor the caller picks one.
+    #[serde(default)]
+    pub infill_density_pct: Option<f64>,
+    #[serde(default)]
+    pub infill_pattern: Option<String>,
+    /// Resolved layer height and wall count: only a `[print.presets.*]` or
+    /// `[print.materials.*]` block sets these, so they are not readable from `[print]`.
+    #[serde(skip)]
+    pub layer_height_mm: Option<f64>,
+    #[serde(skip)]
+    pub perimeters: Option<u32>,
+    /// Proven print values this machine uses for one of the four presets, keyed by
+    /// `draft`, `functional`, `strong` or `fine`. Carries the same fields as a material
+    /// block and is applied before it.
+    #[serde(default)]
+    pub presets: BTreeMap<String, MaterialPrint>,
+    /// Print settings this machine uses for a specific material, keyed by canonical
+    /// material id (see [`normalize_material_id`]).
+    #[serde(default)]
+    pub materials: BTreeMap<String, MaterialPrint>,
 }
 
+/// Canonical material id: case-, dash- and alias-insensitive. The material library and the
+/// per-material print profiles both key on this, so `--material pla+` cannot miss a
+/// `[print.materials.pla_plus]` block.
+pub fn normalize_material_id(id: &str) -> String {
+    let key = id.trim().to_ascii_lowercase().replace('-', "_");
+    match key.as_str() {
+        "pla+" | "plaplus" | "pla_plus" => "pla_plus".to_string(),
+        _ => key,
+    }
+}
+
+/// Resolve the profile a print request actually uses: the machine's `[print]` base, then its
+/// `[print.presets.<preset>]` values, then its `[print.materials.<id>]` block. Explicit
+/// request flags are applied later, over the result.
+///
+/// A block that breaks a rule is reported against the block rather than the base key it
+/// overrode, which is where the reader would look for it.
+pub fn resolve_for_print(
+    profile: &MachineProfile,
+    preset_id: &str,
+    material_id: &str,
+) -> Result<MachineProfile> {
+    let preset_id = preset_id.trim().to_string();
+    let material_id = normalize_material_id(material_id);
+
+    let with_preset = profile.for_preset(&preset_id);
+    if profile.print.presets.contains_key(&preset_id) && profile.validate().is_ok() {
+        with_preset
+            .validate()
+            .map_err(|error| error.with_config_prefix(&format!("print.presets.{preset_id}")))?;
+    }
+
+    let resolved = with_preset.for_material(&material_id);
+    if with_preset.print.materials.contains_key(&material_id) && with_preset.validate().is_ok() {
+        resolved
+            .validate()
+            .map_err(|error| error.with_config_prefix(&format!("print.materials.{material_id}")))?;
+    }
+    Ok(resolved)
+}
+
+/// Every `[print.materials.<id>]` block must name a material the library knows: a typo
+/// would otherwise fall back to the machine's PLA defaults without a word.
+pub fn validate_material_profiles(
+    profile: &MachineProfile,
+    library: &MaterialLibrary,
+) -> Result<()> {
+    for id in profile.print.materials.keys() {
+        if !library.materials.contains_key(id.as_str()) {
+            return Err(Error::config(format!(
+                "print.materials.{id}: no such material in materials.toml"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Phase 1 infill patterns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfillPattern {
+    Rectilinear,
+    Grid,
+}
+
+impl InfillPattern {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "rectilinear" | "lines" | "grid-lines" => Ok(InfillPattern::Rectilinear),
+            "grid" => Ok(InfillPattern::Grid),
+            other => Err(Error::config(format!(
+                "unknown infill pattern '{other}': use rectilinear or grid"
+            ))),
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            InfillPattern::Rectilinear => "rectilinear",
+            InfillPattern::Grid => "grid",
+        }
+    }
+}
+
+/// The print settings a machine uses for one filament. The reference bundle carries a
+/// separate print profile per printer *and* filament (`[print:3DLS PETG]`,
+/// `[print:FLSun Super Racer PETG Speed]`, `[print:FLSun Super Racer TPU!!]`), so speeds
+/// and retraction policy belong to the machine/material pair, never to the machine alone.
+///
+/// The same fields describe the machine's `[print.presets.*]` blocks, which is why one type
+/// serves both: a preset block is a material block applied one stage earlier.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MaterialPrint {
+    pub top_solid_layers: Option<u32>,
+    pub bottom_solid_layers: Option<u32>,
+    pub infill_density_pct: Option<f64>,
+    pub infill_pattern: Option<String>,
+    pub infill_overlap_pct: Option<f64>,
+    pub perimeter_mm_s: Option<f64>,
+    pub external_perimeter_mm_s: Option<f64>,
+    pub infill_mm_s: Option<f64>,
+    pub solid_infill_mm_s: Option<f64>,
+    pub first_layer_mm_s: Option<f64>,
+    pub travel_speed_mm_s: Option<f64>,
+    pub max_print_speed_mm_s: Option<f64>,
+    pub retract_on_crossing_only: Option<bool>,
+    pub retract_min_travel_mm: Option<f64>,
+    pub extrusion_width_mm: Option<f64>,
+    pub first_layer_extrusion_width_mm: Option<f64>,
+    pub first_layer_height_mm: Option<f64>,
+    pub layer_height_mm: Option<f64>,
+    pub perimeters: Option<u32>,
+}
+
+impl MachineProfile {
+    /// The print profile this machine uses for `preset_id`: the machine base overridden by
+    /// its `[print.presets.<preset_id>]` block, when it has one.
+    ///
+    /// Infallible by design; call [`resolve_for_print`] before printing, so a block that
+    /// breaks a rule is reported against the block rather than the base key it overrode.
+    pub fn for_preset(&self, preset_id: &str) -> MachineProfile {
+        let mut profile = self.clone();
+        let Some(over) = self.print.presets.get(preset_id.trim()) else {
+            return profile;
+        };
+        profile.apply_print_overrides(over);
+        profile
+    }
+
+    /// The print profile this machine uses for `material_id`, over whatever preset profile
+    /// it was derived from. One filament can change speeds, skin, fill, bead width and
+    /// retraction policy without touching another machine or the PLA defaults.
+    ///
+    /// Infallible by design; call [`resolve_for_print`] before printing, so a block that
+    /// breaks a rule is reported against the block rather than the base key it overrode.
+    pub fn for_material(&self, material_id: &str) -> MachineProfile {
+        let mut profile = self.clone();
+        if let Some(over) = self
+            .print
+            .materials
+            .get(&normalize_material_id(material_id))
+        {
+            profile.apply_print_overrides(over);
+        }
+        profile
+    }
+
+    /// Apply one print block over this profile. Shared by `[print.presets.*]` and
+    /// `[print.materials.*]`, so a new field only has to be wired once.
+    fn apply_print_overrides(&mut self, over: &MaterialPrint) {
+        if let Some(value) = over.top_solid_layers {
+            self.print.top_solid_layers = value;
+        }
+        if let Some(value) = over.bottom_solid_layers {
+            self.print.bottom_solid_layers = value;
+        }
+        if let Some(value) = over.infill_overlap_pct {
+            self.print.infill_overlap_pct = value;
+        }
+        if let Some(value) = over.infill_density_pct {
+            self.print.infill_density_pct = Some(value);
+        }
+        if let Some(pattern) = &over.infill_pattern {
+            self.print.infill_pattern = Some(pattern.clone());
+        }
+        if let Some(value) = over.layer_height_mm {
+            self.print.layer_height_mm = Some(value);
+        }
+        if let Some(value) = over.perimeters {
+            self.print.perimeters = Some(value);
+        }
+        if let Some(value) = over.perimeter_mm_s {
+            self.speeds.perimeter_mm_s = value;
+        }
+        if let Some(value) = over.external_perimeter_mm_s {
+            self.speeds.external_perimeter_mm_s = value;
+        }
+        if let Some(value) = over.infill_mm_s {
+            self.speeds.infill_mm_s = value;
+        }
+        if let Some(value) = over.solid_infill_mm_s {
+            self.speeds.solid_infill_mm_s = value;
+        }
+        if let Some(value) = over.first_layer_mm_s {
+            self.speeds.first_layer_mm_s = value;
+        }
+        if let Some(value) = over.travel_speed_mm_s {
+            self.motion.travel_speed_mm_s = value;
+        }
+        if let Some(value) = over.max_print_speed_mm_s {
+            self.motion.max_print_speed_mm_s = value;
+        }
+        if let Some(value) = over.retract_on_crossing_only {
+            self.extruder.retract_on_crossing_only = value;
+        }
+        if let Some(value) = over.retract_min_travel_mm {
+            self.extruder.retract_min_travel_mm = value;
+        }
+        if let Some(value) = over.extrusion_width_mm {
+            self.machine.extrusion_width_mm = value;
+        }
+        if let Some(value) = over.first_layer_extrusion_width_mm {
+            self.machine.first_layer_extrusion_width_mm = value;
+        }
+        if let Some(value) = over.first_layer_height_mm {
+            self.machine.first_layer_height_mm = value;
+        }
+    }
+}
+
+/// The transports a `[network]` block may select. Only `local_export` works without a
+/// network: it copies the finished G-code into `output_dir`.
+pub const NETWORK_PROTOCOLS: [&str; 3] = ["moonraker", "octoprint", "local_export"];
+
+/// Where a Phase 2 dispatch would send the G-code. Phase 1 only records the target: nothing
+/// in this crate opens a socket or writes outside the requested output file, so the block
+/// stays declarative until the dispatcher lands.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Network {
+    /// One of [`NETWORK_PROTOCOLS`].
     pub protocol: String,
+    /// Base URL for the HTTP transports, for example `http://3dls.local`.
     #[serde(default)]
     pub host: Option<String>,
     #[serde(default)]
     pub port: Option<u16>,
+    /// Destination directory for `local_export`: the transport for printers reached by
+    /// removable media, a mounted share, or a watched folder (docs/SPEC.md, "local storage
+    /// export"). No network is involved, which is why it stays supported alongside the
+    /// HTTP transports. The path is used literally: `~` and environment variables are not
+    /// expanded, and a blank value is accepted but means nothing until Phase 2.
     #[serde(default)]
     pub output_dir: Option<String>,
+    /// HTTP transports only; both flags are inert beside `local_export`.
     #[serde(default)]
     pub wake_on_upload: bool,
     #[serde(default)]
@@ -181,6 +427,9 @@ pub struct MaterialLibrary {
     pub materials: BTreeMap<String, Material>,
 }
 
+/// A material profile. `bridge_fan_pct`, `preferred_infill`, `support_z_gap_mm`,
+/// `auto_brim_mm` and `first_layer_z_offset_mm` belong to the project's material
+/// schema for later phases; Phase 1 validates them but does not act on them.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Material {
@@ -276,7 +525,9 @@ fn load_toml<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
 
 pub fn load_machine(path: &Path) -> Result<MachineProfile> {
     let profile: MachineProfile = load_toml(path)?;
-    profile.validate().map_err(|e| Error::config(format!("{}: {e}", path.display())))?;
+    profile
+        .validate()
+        .map_err(|e| Error::config(format!("{}: {e}", path.display())))?;
     Ok(profile)
 }
 
@@ -360,6 +611,28 @@ impl MachineProfile {
         self.extruder.validate()?;
         self.cooling.validate()?;
         self.print.validate()?;
+        // A block's layer height has to fit this machine, not just the generic range.
+        let blocks = self
+            .print
+            .presets
+            .iter()
+            .map(|(id, over)| (format!("print.presets.{id}"), over))
+            .chain(
+                self.print
+                    .materials
+                    .iter()
+                    .map(|(id, over)| (format!("print.materials.{id}"), over)),
+            );
+        for (block, over) in blocks {
+            if let Some(value) = over.layer_height_mm {
+                in_range(
+                    value,
+                    m.min_layer_height_mm,
+                    m.max_layer_height_mm,
+                    &format!("{block}.layer_height_mm"),
+                )?;
+            }
+        }
         if let Some(network) = &self.network {
             network.validate()?;
         }
@@ -374,22 +647,27 @@ impl BoundsConfig {
         match self.shape {
             BoundShape::DeltaCone => {
                 positive(
-                    self.bed_radius_mm.ok_or_else(|| Error::config("bounds.bed_radius_mm is required for delta_cone"))?,
+                    self.bed_radius_mm.ok_or_else(|| {
+                        Error::config("bounds.bed_radius_mm is required for delta_cone")
+                    })?,
                     "bounds.bed_radius_mm",
                 )?;
                 positive(
-                    self.delta_radius_mm
-                        .ok_or_else(|| Error::config("bounds.delta_radius_mm is required for delta_cone"))?,
+                    self.delta_radius_mm.ok_or_else(|| {
+                        Error::config("bounds.delta_radius_mm is required for delta_cone")
+                    })?,
                     "bounds.delta_radius_mm",
                 )?;
                 positive(
-                    self.arm_length_mm
-                        .ok_or_else(|| Error::config("bounds.arm_length_mm is required for delta_cone"))?,
+                    self.arm_length_mm.ok_or_else(|| {
+                        Error::config("bounds.arm_length_mm is required for delta_cone")
+                    })?,
                     "bounds.arm_length_mm",
                 )?;
                 positive(
-                    self.cone_start_z_mm
-                        .ok_or_else(|| Error::config("bounds.cone_start_z_mm is required for delta_cone"))?,
+                    self.cone_start_z_mm.ok_or_else(|| {
+                        Error::config("bounds.cone_start_z_mm is required for delta_cone")
+                    })?,
                     "bounds.cone_start_z_mm",
                 )?;
                 require(
@@ -407,11 +685,13 @@ impl BoundsConfig {
             }
             BoundShape::Box => {
                 positive(
-                    self.bed_x_mm.ok_or_else(|| Error::config("bounds.bed_x_mm is required for box"))?,
+                    self.bed_x_mm
+                        .ok_or_else(|| Error::config("bounds.bed_x_mm is required for box"))?,
                     "bounds.bed_x_mm",
                 )?;
                 positive(
-                    self.bed_y_mm.ok_or_else(|| Error::config("bounds.bed_y_mm is required for box"))?,
+                    self.bed_y_mm
+                        .ok_or_else(|| Error::config("bounds.bed_y_mm is required for box"))?,
                     "bounds.bed_y_mm",
                 )?;
                 require(
@@ -481,7 +761,10 @@ impl Speeds {
     fn validate(&self, motion: &Motion) -> Result<()> {
         for (value, name) in [
             (self.perimeter_mm_s, "speeds.perimeter_mm_s"),
-            (self.external_perimeter_mm_s, "speeds.external_perimeter_mm_s"),
+            (
+                self.external_perimeter_mm_s,
+                "speeds.external_perimeter_mm_s",
+            ),
             (self.infill_mm_s, "speeds.infill_mm_s"),
             (self.solid_infill_mm_s, "speeds.solid_infill_mm_s"),
             (self.first_layer_mm_s, "speeds.first_layer_mm_s"),
@@ -502,28 +785,67 @@ impl Speeds {
 
 impl Extruder {
     fn validate(&self) -> Result<()> {
-        require(!self.drive_type.is_empty(), "extruder.drive_type must not be empty")?;
+        require(
+            !self.drive_type.is_empty(),
+            "extruder.drive_type must not be empty",
+        )?;
         require(!self.model.is_empty(), "extruder.model must not be empty")?;
-        positive(self.max_volumetric_flow_mm3_s, "extruder.max_volumetric_flow_mm3_s")?;
-        in_range(self.max_volumetric_flow_mm3_s, 0.1, 60.0, "extruder.max_volumetric_flow_mm3_s")?;
+        positive(
+            self.max_volumetric_flow_mm3_s,
+            "extruder.max_volumetric_flow_mm3_s",
+        )?;
+        in_range(
+            self.max_volumetric_flow_mm3_s,
+            0.1,
+            60.0,
+            "extruder.max_volumetric_flow_mm3_s",
+        )?;
         in_range(self.base_retract_mm, 0.0, 10.0, "extruder.base_retract_mm")?;
         positive(self.retract_speed_mm_s, "extruder.retract_speed_mm_s")?;
-        in_range(self.retract_speed_mm_s, 1.0, 200.0, "extruder.retract_speed_mm_s")?;
-        in_range(self.retract_min_travel_mm, 0.0, 20.0, "extruder.retract_min_travel_mm")?;
+        in_range(
+            self.retract_speed_mm_s,
+            1.0,
+            200.0,
+            "extruder.retract_speed_mm_s",
+        )?;
+        in_range(
+            self.retract_min_travel_mm,
+            0.0,
+            20.0,
+            "extruder.retract_min_travel_mm",
+        )?;
         Ok(())
     }
 }
 
 impl Cooling {
     fn validate(&self) -> Result<()> {
-        require(!self.cooling_type.is_empty(), "cooling.type must not be empty")?;
-        in_range(self.min_spin_floor_pct, 0.0, 100.0, "cooling.min_spin_floor_pct")?;
-        in_range(self.max_power_cap_pct, 0.0, 100.0, "cooling.max_power_cap_pct")?;
+        require(
+            !self.cooling_type.is_empty(),
+            "cooling.type must not be empty",
+        )?;
+        in_range(
+            self.min_spin_floor_pct,
+            0.0,
+            100.0,
+            "cooling.min_spin_floor_pct",
+        )?;
+        in_range(
+            self.max_power_cap_pct,
+            0.0,
+            100.0,
+            "cooling.max_power_cap_pct",
+        )?;
         require(
             self.min_spin_floor_pct < self.max_power_cap_pct,
             "cooling.min_spin_floor_pct must be below cooling.max_power_cap_pct",
         )?;
-        in_range(self.overhang_boost_pct, 0.0, 100.0, "cooling.overhang_boost_pct")?;
+        in_range(
+            self.overhang_boost_pct,
+            0.0,
+            100.0,
+            "cooling.overhang_boost_pct",
+        )?;
         Ok(())
     }
 }
@@ -538,13 +860,119 @@ impl PrintConfig {
             (1..=50).contains(&self.bottom_solid_layers),
             "print.bottom_solid_layers must be within 1..=50",
         )?;
-        in_range(self.infill_overlap_pct, 0.0, 90.0, "print.infill_overlap_pct")?;
+        in_range(
+            self.infill_overlap_pct,
+            0.0,
+            90.0,
+            "print.infill_overlap_pct",
+        )?;
+        if let Some(value) = self.infill_density_pct {
+            in_range(value, 0.0, 100.0, "print.infill_density_pct")?;
+        }
+        if let Some(pattern) = self.infill_pattern.as_deref() {
+            InfillPattern::parse(pattern)?;
+        }
+        for id in self.presets.keys() {
+            require(
+                Preset::ALL.iter().any(|preset| preset.label() == id),
+                format!(
+                    "print.presets.{id}: not a preset; use one of {}",
+                    Preset::ALL.map(|preset| preset.label()).join(", ")
+                ),
+            )?;
+        }
+        for id in self.materials.keys() {
+            // A non-canonical key is never matched by for_material, which would silently
+            // print that filament with the machine defaults instead of this block.
+            require(
+                normalize_material_id(id) == *id,
+                format!(
+                    "print.materials.{id}: key must be the canonical id '{}'",
+                    normalize_material_id(id)
+                ),
+            )?;
+        }
+        // A preset block and a material block carry the same print fields, so they share one
+        // set of rules; only the key is checked differently. Layer height is checked against
+        // the machine that owns the block, in MachineProfile::validate.
+        let blocks = self
+            .presets
+            .iter()
+            .map(|(id, over)| (format!("print.presets.{id}"), over))
+            .chain(
+                self.materials
+                    .iter()
+                    .map(|(id, over)| (format!("print.materials.{id}"), over)),
+            );
+        for (block, over) in blocks {
+            let what = |key: &str| format!("{block}.{key}");
+            if let Some(value) = over.perimeters {
+                require(
+                    (1..=16).contains(&value),
+                    format!("{} must be within 1..=16", what("perimeters")),
+                )?;
+            }
+            for (key, value) in [
+                ("top_solid_layers", over.top_solid_layers),
+                ("bottom_solid_layers", over.bottom_solid_layers),
+            ] {
+                if let Some(value) = value {
+                    require(
+                        (1..=50).contains(&value),
+                        format!("{} must be within 1..=50", what(key)),
+                    )?;
+                }
+            }
+            if let Some(value) = over.infill_density_pct {
+                in_range(value, 0.0, 100.0, &what("infill_density_pct"))?;
+            }
+            if let Some(pattern) = over.infill_pattern.as_deref() {
+                InfillPattern::parse(pattern).map_err(|_| {
+                    Error::config(format!(
+                        "{} must be rectilinear or grid (got '{pattern}')",
+                        what("infill_pattern")
+                    ))
+                })?;
+            }
+            if let Some(value) = over.infill_overlap_pct {
+                in_range(value, 0.0, 90.0, &what("infill_overlap_pct"))?;
+            }
+            for (key, value) in [
+                ("perimeter_mm_s", over.perimeter_mm_s),
+                ("external_perimeter_mm_s", over.external_perimeter_mm_s),
+                ("infill_mm_s", over.infill_mm_s),
+                ("solid_infill_mm_s", over.solid_infill_mm_s),
+                ("first_layer_mm_s", over.first_layer_mm_s),
+                ("travel_speed_mm_s", over.travel_speed_mm_s),
+                ("max_print_speed_mm_s", over.max_print_speed_mm_s),
+                ("extrusion_width_mm", over.extrusion_width_mm),
+                (
+                    "first_layer_extrusion_width_mm",
+                    over.first_layer_extrusion_width_mm,
+                ),
+                ("first_layer_height_mm", over.first_layer_height_mm),
+            ] {
+                if let Some(value) = value {
+                    positive(value, &what(key))?;
+                }
+            }
+            if let Some(value) = over.retract_min_travel_mm {
+                in_range(value, 0.0, 20.0, &what("retract_min_travel_mm"))?;
+            }
+        }
         Ok(())
     }
 }
 
 impl Network {
     fn validate(&self) -> Result<()> {
+        if !NETWORK_PROTOCOLS.contains(&self.protocol.as_str()) {
+            return Err(Error::config(format!(
+                "network.protocol must be one of {} (got '{}')",
+                NETWORK_PROTOCOLS.join(", "),
+                self.protocol
+            )));
+        }
         match self.protocol.as_str() {
             "moonraker" => {
                 require(
@@ -556,17 +984,22 @@ impl Network {
                     "network.port is required for the moonraker protocol",
                 )?;
             }
+            "octoprint" => {
+                require(
+                    self.host.is_some(),
+                    "network.host is required for the octoprint protocol",
+                )?;
+            }
+            // local_export: the only transport that needs neither host nor port. A blank
+            // path still loads, as it always did; Phase 1 never uses it.
             "local_export" => {
                 require(
                     self.output_dir.is_some(),
-                    "network.output_dir is required for local_export",
+                    "network.output_dir is required for the local_export protocol",
                 )?;
             }
-            other => {
-                return Err(Error::config(format!(
-                    "network.protocol must be moonraker or local_export (got '{other}')"
-                )))
-            }
+            // Any further transport added to NETWORK_PROTOCOLS has no extra requirement.
+            _ => {}
         }
         Ok(())
     }
@@ -574,7 +1007,10 @@ impl Network {
 
 impl GcodeConfig {
     fn validate(&self) -> Result<()> {
-        require(!self.start.trim().is_empty(), "gcode.start must not be empty")?;
+        require(
+            !self.start.trim().is_empty(),
+            "gcode.start must not be empty",
+        )?;
         require(!self.end.trim().is_empty(), "gcode.end must not be empty")?;
         for template in [&self.start, &self.end] {
             for key in template_keys(template) {
@@ -601,20 +1037,14 @@ impl MaterialLibrary {
 
     /// Look up a material, accepting the common aliases for PLA+.
     pub fn get(&self, id: &str) -> Result<&Material> {
-        let key = id.trim().to_ascii_lowercase().replace('-', "_");
-        let key = match key.as_str() {
-            "pla+" | "plaplus" | "pla_plus" => "pla_plus",
-            other => other,
-        };
-        self.materials
-            .get(key)
-            .ok_or_else(|| {
-                let known: Vec<&str> = self.materials.keys().map(|k| k.as_str()).collect();
-                Error::config(format!(
-                    "unknown material '{id}': known materials are {}",
-                    known.join(", ")
-                ))
-            })
+        let key = normalize_material_id(id);
+        self.materials.get(key.as_str()).ok_or_else(|| {
+            let known: Vec<&str> = self.materials.keys().map(|k| k.as_str()).collect();
+            Error::config(format!(
+                "unknown material '{id}': known materials are {}",
+                known.join(", ")
+            ))
+        })
     }
 }
 
@@ -629,7 +1059,12 @@ impl Material {
             "first_layer_nozzle_temp_c",
         )?;
         in_range(self.bed_temp_c, 0.0, 130.0, "bed_temp_c")?;
-        in_range(self.first_layer_bed_temp_c, 0.0, 130.0, "first_layer_bed_temp_c")?;
+        in_range(
+            self.first_layer_bed_temp_c,
+            0.0,
+            130.0,
+            "first_layer_bed_temp_c",
+        )?;
         in_range(
             self.max_volumetric_flow_mm3_s,
             0.1,
@@ -647,15 +1082,20 @@ impl Material {
         if let Some(value) = self.retract_override_mm {
             in_range(value, 0.0, 5.0, "retract_override_mm")?;
         }
-        require(!self.preferred_infill.is_empty(), "preferred_infill must not be empty")?;
+        require(
+            !self.preferred_infill.is_empty(),
+            "preferred_infill must not be empty",
+        )?;
         in_range(self.support_z_gap_mm, 0.0, 1.0, "support_z_gap_mm")?;
         in_range(self.auto_brim_mm, 0.0, 20.0, "auto_brim_mm")?;
-        in_range(self.first_layer_z_offset_mm, -0.2, 0.2, "first_layer_z_offset_mm")?;
+        in_range(
+            self.first_layer_z_offset_mm,
+            -0.2,
+            0.2,
+            "first_layer_z_offset_mm",
+        )?;
         for (machine, over) in &self.overrides {
-            require(
-                !machine.is_empty(),
-                "override keys must name a machine id",
-            )?;
+            require(!machine.is_empty(), "override keys must name a machine id")?;
             if let Some(value) = over.nozzle_temp_c {
                 in_range(value, 150.0, 300.0, "override nozzle_temp_c")?;
             }
@@ -810,6 +1250,295 @@ mod tests {
         assert_eq!(library.get("PLA+").unwrap().name, "PLA+");
         assert_eq!(library.get("pla_plus").unwrap().name, "PLA+");
         assert!(library.get("unobtainium").is_err());
+    }
+
+    #[test]
+    fn material_print_profiles_follow_the_material_alias() {
+        let mut profile = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        profile.print.materials.insert(
+            "pla_plus".to_string(),
+            MaterialPrint {
+                infill_density_pct: Some(5.0),
+                ..MaterialPrint::default()
+            },
+        );
+        // Every spelling of the alias reaches the same block.
+        for id in ["pla+", "PLA+", "pla_plus", "PLA_PLUS", "plaplus"] {
+            assert_eq!(
+                profile.for_material(id).print.infill_density_pct,
+                Some(5.0),
+                "{id} must resolve the pla_plus print profile"
+            );
+        }
+        // ... and a material without a block keeps the machine default.
+        assert_eq!(
+            profile.for_material("petg").print.infill_density_pct,
+            Some(15.0)
+        );
+    }
+
+    #[test]
+    fn a_material_print_profile_is_validated() {
+        for (over, needle) in [
+            (
+                MaterialPrint {
+                    infill_pattern: Some("gyroid".to_string()),
+                    ..MaterialPrint::default()
+                },
+                "infill_pattern",
+            ),
+            (
+                MaterialPrint {
+                    infill_density_pct: Some(140.0),
+                    ..MaterialPrint::default()
+                },
+                "infill_density_pct",
+            ),
+            (
+                MaterialPrint {
+                    perimeter_mm_s: Some(-5.0),
+                    ..MaterialPrint::default()
+                },
+                "perimeter_mm_s",
+            ),
+        ] {
+            let mut profile = load_machine(&crate::paths::config_file("3dls.toml")).unwrap();
+            profile.print.materials.insert("petg".to_string(), over);
+            let error = profile.validate().unwrap_err().to_string();
+            assert!(error.contains(needle), "expected {needle} in: {error}");
+        }
+    }
+
+    #[test]
+    fn each_machine_keeps_its_own_preset_profiles() {
+        let bearpole = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        let three_dls = load_machine(&crate::paths::config_file("3dls.toml")).unwrap();
+
+        // [print:FLSun Super Racer FAST] is this machine's draft.
+        let draft = bearpole.for_preset("draft");
+        assert_eq!(draft.print.perimeters, Some(3));
+        assert_eq!(draft.print.layer_height_mm, Some(0.2));
+        assert!((draft.machine.first_layer_height_mm - 0.25).abs() < 1e-9);
+        assert!((draft.print.infill_density_pct.unwrap() - 2.5).abs() < 1e-9);
+        assert!((draft.speeds.perimeter_mm_s - 200.0).abs() < 1e-9);
+        assert!((draft.speeds.infill_mm_s - 250.0).abs() < 1e-9);
+        assert!((draft.machine.first_layer_extrusion_width_mm - 0.675).abs() < 1e-9);
+
+        // [print:FLSun Super Racer STRONK] is its strong.
+        let strong = bearpole.for_preset("strong");
+        assert_eq!(strong.print.perimeters, Some(7));
+        assert_eq!(strong.print.top_solid_layers, 15);
+        assert_eq!(strong.print.bottom_solid_layers, 15);
+        assert!((strong.print.infill_density_pct.unwrap() - 25.0).abs() < 1e-9);
+        assert!((strong.speeds.perimeter_mm_s - 65.0).abs() < 1e-9);
+        assert!((strong.speeds.external_perimeter_mm_s - 32.5).abs() < 1e-9);
+
+        // [print:3DLS Strong]: its own numbers, not Bearpole's.
+        let strong_3dls = three_dls.for_preset("strong");
+        assert_eq!(strong_3dls.print.perimeters, Some(5));
+        assert_eq!(strong_3dls.print.top_solid_layers, 10);
+        assert!((strong_3dls.print.infill_density_pct.unwrap() - 20.0).abs() < 1e-9);
+        assert!((strong_3dls.speeds.perimeter_mm_s - 60.0).abs() < 1e-9);
+        assert!((strong_3dls.motion.travel_speed_mm_s - 100.0).abs() < 1e-9);
+        assert!(strong_3dls.extruder.retract_on_crossing_only);
+        assert!(!three_dls.extruder.retract_on_crossing_only);
+
+        // A preset this machine does not tune keeps its base profile.
+        let fine = three_dls.for_preset("fine");
+        assert_eq!(fine.print.perimeters, None);
+        assert_eq!(
+            fine.print.top_solid_layers,
+            three_dls.print.top_solid_layers
+        );
+        assert!((fine.speeds.perimeter_mm_s - three_dls.speeds.perimeter_mm_s).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_material_block_overrides_the_preset_profile() {
+        let three_dls = load_machine(&crate::paths::config_file("3dls.toml")).unwrap();
+
+        let strong_pla = resolve_for_print(&three_dls, "strong", "pla").unwrap();
+        assert_eq!(strong_pla.print.perimeters, Some(5)); // from the preset block
+        assert_eq!(strong_pla.print.top_solid_layers, 10);
+        assert!((strong_pla.print.infill_density_pct.unwrap() - 20.0).abs() < 1e-9);
+
+        // The PETG block wins on walls, skin, fill and speeds: [print:3DLS PETG] keeps three.
+        let strong_petg = resolve_for_print(&three_dls, "strong", "petg").unwrap();
+        assert_eq!(strong_petg.print.perimeters, Some(3));
+        assert_eq!(strong_petg.print.top_solid_layers, 6);
+        assert!((strong_petg.print.infill_density_pct.unwrap() - 15.0).abs() < 1e-9);
+        assert!((strong_petg.speeds.perimeter_mm_s - 50.0).abs() < 1e-9);
+
+        // `functional` has no preset block on this machine, but the PETG block still owns
+        // its three walls and 6/6 skin.
+        let functional_petg = resolve_for_print(&three_dls, "functional", "petg").unwrap();
+        assert_eq!(functional_petg.print.perimeters, Some(3));
+        assert_eq!(functional_petg.print.top_solid_layers, 6);
+    }
+
+    #[test]
+    fn a_material_block_can_pin_the_layer_height() {
+        let mut three_dls = load_machine(&crate::paths::config_file("3dls.toml")).unwrap();
+        three_dls.print.presets.insert(
+            "draft".to_string(),
+            MaterialPrint {
+                layer_height_mm: Some(0.28),
+                ..MaterialPrint::default()
+            },
+        );
+        three_dls
+            .print
+            .materials
+            .get_mut("petg")
+            .unwrap()
+            .layer_height_mm = Some(0.2);
+
+        // base -> preset -> material: the filament profile pins the layer height.
+        let draft_petg = resolve_for_print(&three_dls, "draft", "petg").unwrap();
+        assert_eq!(draft_petg.print.layer_height_mm, Some(0.2));
+        let draft_pla = resolve_for_print(&three_dls, "draft", "pla").unwrap();
+        assert_eq!(draft_pla.print.layer_height_mm, Some(0.28));
+    }
+
+    #[test]
+    fn a_preset_block_is_validated() {
+        for (id, over, needle) in [
+            ("stronk", MaterialPrint::default(), "not a preset"),
+            (
+                "strong",
+                MaterialPrint {
+                    perimeters: Some(0),
+                    ..MaterialPrint::default()
+                },
+                "perimeters",
+            ),
+            (
+                "strong",
+                MaterialPrint {
+                    layer_height_mm: Some(0.5),
+                    ..MaterialPrint::default()
+                },
+                "layer_height_mm",
+            ),
+            (
+                "strong",
+                MaterialPrint {
+                    infill_density_pct: Some(140.0),
+                    ..MaterialPrint::default()
+                },
+                "infill_density_pct",
+            ),
+        ] {
+            let mut profile = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+            profile.print.presets.insert(id.to_string(), over);
+            let error = profile.validate().unwrap_err().to_string();
+            assert!(error.contains(needle), "expected {needle} in: {error}");
+        }
+    }
+
+    #[test]
+    fn the_machine_default_fill_is_validated() {
+        let mut profile = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        profile.print.infill_density_pct = Some(120.0);
+        let error = profile.validate().unwrap_err().to_string();
+        assert!(error.contains("print.infill_density_pct"), "{error}");
+
+        let mut profile = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        profile.print.infill_pattern = Some("gyroid".to_string());
+        let error = profile.validate().unwrap_err().to_string();
+        assert!(error.contains("infill pattern"), "{error}");
+    }
+
+    #[test]
+    fn a_material_block_that_breaks_a_rule_names_itself() {
+        let mut profile = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        profile.print.materials.insert(
+            "tpu".to_string(),
+            MaterialPrint {
+                first_layer_height_mm: Some(1.5),
+                travel_speed_mm_s: Some(500.0),
+                ..MaterialPrint::default()
+            },
+        );
+        let error = resolve_for_print(&profile, "functional", "tpu")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("print.materials.tpu"), "{error}");
+        assert!(error.contains("first_layer_height_mm"), "{error}");
+    }
+
+    #[test]
+    fn a_non_canonical_material_block_is_rejected() {
+        let mut profile = load_machine(&crate::paths::config_file("3dls.toml")).unwrap();
+        profile.print.materials.insert(
+            "PETG".to_string(),
+            MaterialPrint {
+                infill_density_pct: Some(15.0),
+                ..MaterialPrint::default()
+            },
+        );
+        let error = profile.validate().unwrap_err().to_string();
+        assert!(error.contains("print.materials.PETG"), "{error}");
+    }
+
+    #[test]
+    fn a_material_block_must_name_a_real_material() {
+        let library = load_materials(&crate::paths::config_file("materials.toml")).unwrap();
+        let mut profile = load_machine(&crate::paths::config_file("3dls.toml")).unwrap();
+        validate_material_profiles(&profile, &library).unwrap();
+        profile
+            .print
+            .materials
+            .insert("unobtainium".to_string(), MaterialPrint::default());
+        let error = validate_material_profiles(&profile, &library)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unobtainium"), "{error}");
+    }
+
+    #[test]
+    fn a_local_export_config_loads_the_way_it_always_did() {
+        // The shape an existing config may already have: a no-network transport that copies
+        // the G-code to a mounted folder (docs/SPEC.md, "local storage export"). It needs
+        // no host and no port.
+        let network: Network =
+            toml::from_str("protocol = \"local_export\"\noutput_dir = \"/media/usb/slicebear\"\n")
+                .unwrap();
+        network.validate().unwrap();
+        assert!(network.host.is_none());
+        assert_eq!(network.output_dir.as_deref(), Some("/media/usb/slicebear"));
+
+        // A blank destination loaded before this schema was ever validated, and still does:
+        // Phase 1 never reads it, so rejecting it would break a working config.
+        let blank: Network =
+            toml::from_str("protocol = \"local_export\"\noutput_dir = \"\"\n").unwrap();
+        blank.validate().unwrap();
+
+        // Missing is different: the transport would have nowhere to write.
+        let missing: Network = toml::from_str("protocol = \"local_export\"\n").unwrap();
+        let error = missing.validate().unwrap_err().to_string();
+        assert!(error.contains("network.output_dir"), "{error}");
+    }
+
+    #[test]
+    fn an_unknown_network_protocol_lists_the_supported_ones() {
+        let mut profile = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        profile.network.as_mut().unwrap().protocol = "ftp".to_string();
+        let error = profile.validate().unwrap_err().to_string();
+        for protocol in NETWORK_PROTOCOLS {
+            assert!(error.contains(protocol), "expected {protocol} in: {error}");
+        }
+    }
+
+    #[test]
+    fn octoprint_without_a_host_is_rejected() {
+        let mut profile = load_machine(&crate::paths::config_file("3dls.toml")).unwrap();
+        profile.network.as_mut().unwrap().host = None;
+        let error = profile.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("octoprint"),
+            "expected an octoprint error: {error}"
+        );
     }
 
     #[test]
