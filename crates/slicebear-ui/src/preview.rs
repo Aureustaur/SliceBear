@@ -254,6 +254,7 @@ pub fn draw_bed(painter: &egui::Painter, rect: Rect, bed: BedShape) {
 /// soup use the same millimetre space as slicing, so this previews the actual placed mesh.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_meshes_3d(
+    ctx: &egui::Context,
     painter: &egui::Painter,
     rect: Rect,
     bed: BedShape,
@@ -311,22 +312,100 @@ pub fn draw_meshes_3d(
         painter.line_segment([a, b], Stroke::new(0.5_f32, Color32::from_rgb(37, 48, 60)));
     }
     let base = Color32::from_rgb(117, 200, 164);
-    let mut faces = Vec::new();
+    // A painter's-order pass cannot correctly display concave or intersecting STL
+    // triangles: sorting by each face's average depth lets a far face overwrite a near
+    // one. Rasterize into a depth buffer so visibility is decided per pixel instead.
+    let width = rect.width().ceil().clamp(1.0, 2048.0) as usize;
+    let height = rect.height().ceil().clamp(1.0, 2048.0) as usize;
+    let mut image = egui::ColorImage::new([width, height], Color32::TRANSPARENT);
+    let mut depths = vec![f32::NEG_INFINITY; width * height];
     for part in parts {
         for tri in &part.mesh.triangles {
             let projected = tri.map(project);
-            let depth = projected.iter().map(|p| p.1).sum::<f32>() / 3.0;
-            faces.push((depth, [projected[0].0, projected[1].0, projected[2].0]));
+            rasterize_triangle(
+                &mut image,
+                &mut depths,
+                [
+                    (
+                        projected[0].0.x - rect.min.x,
+                        projected[0].0.y - rect.min.y,
+                        projected[0].1,
+                    ),
+                    (
+                        projected[1].0.x - rect.min.x,
+                        projected[1].0.y - rect.min.y,
+                        projected[1].1,
+                    ),
+                    (
+                        projected[2].0.x - rect.min.x,
+                        projected[2].0.y - rect.min.y,
+                        projected[2].1,
+                    ),
+                ],
+                base,
+                extent,
+            );
         }
     }
-    faces.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (depth, points) in faces {
-        let shade = (0.72 + depth / (extent * 8.0).max(1.0)).clamp(0.35, 1.0);
-        painter.add(egui::Shape::convex_polygon(
-            points.to_vec(),
-            base.gamma_multiply(shade),
-            Stroke::NONE,
-        ));
+    let texture = ctx.load_texture(
+        "slicebear-mesh-preview",
+        image,
+        egui::TextureOptions::LINEAR,
+    );
+    painter.image(
+        texture.id(),
+        rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
+fn rasterize_triangle(
+    image: &mut egui::ColorImage,
+    depth_buffer: &mut [f32],
+    vertices: [(f32, f32, f32); 3],
+    base: Color32,
+    extent: f32,
+) {
+    let [(ax, ay, az), (bx, by, bz), (cx, cy, cz)] = vertices;
+    if !vertices
+        .iter()
+        .all(|v| v.0.is_finite() && v.1.is_finite() && v.2.is_finite())
+    {
+        return;
+    }
+    let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    if area.abs() <= 1e-5 {
+        return;
+    }
+    let width = image.size[0];
+    let height = image.size[1];
+    let min_x = ax.min(bx).min(cx).floor().max(0.0) as usize;
+    let max_x = ax.max(bx).max(cx).ceil().min(width as f32 - 1.0) as usize;
+    let min_y = ay.min(by).min(cy).floor().max(0.0) as usize;
+    let max_y = ay.max(by).max(cy).ceil().min(height as f32 - 1.0) as usize;
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+    for y in min_y..=max_y {
+        let py = y as f32 + 0.5;
+        for x in min_x..=max_x {
+            let px = x as f32 + 0.5;
+            let w0 = ((bx - px) * (cy - py) - (by - py) * (cx - px)) / area;
+            let w1 = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) / area;
+            let w2 = 1.0 - w0 - w1;
+            if w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5 {
+                continue;
+            }
+            let depth = w0 * az + w1 * bz + w2 * cz;
+            let index = y * width + x;
+            if depth <= depth_buffer[index] {
+                continue;
+            }
+            depth_buffer[index] = depth;
+            let shade = (0.72 + depth / (extent * 8.0).max(1.0)).clamp(0.35, 1.0);
+            image.pixels[index] = base.gamma_multiply(shade);
+        }
     }
 }
 
@@ -353,5 +432,25 @@ mod tests {
         assert_eq!(preview.layers.len(), 1);
         assert_eq!(preview.layers[0].segments.len(), 1);
         assert!(!preview.layers[0].segments[0].extruding);
+    }
+
+    #[test]
+    fn mesh_depth_buffer_keeps_nearer_faces_when_far_faces_are_drawn_later() {
+        let mut image = egui::ColorImage::new([4, 4], Color32::TRANSPARENT);
+        let mut depths = vec![f32::NEG_INFINITY; 16];
+        let triangle = [(0.0, 0.0, 1.0), (4.0, 0.0, 1.0), (0.0, 4.0, 1.0)];
+        rasterize_triangle(&mut image, &mut depths, triangle, Color32::RED, 100.0);
+        rasterize_triangle(
+            &mut image,
+            &mut depths,
+            triangle.map(|(x, y, _)| (x, y, 2.0)),
+            Color32::GREEN,
+            100.0,
+        );
+        rasterize_triangle(&mut image, &mut depths, triangle, Color32::RED, 100.0);
+
+        let index = image.size[0] + 1;
+        assert_eq!(depths[index], 2.0);
+        assert!(image.pixels[index].g() > image.pixels[index].r());
     }
 }

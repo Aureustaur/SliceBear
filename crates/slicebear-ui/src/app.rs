@@ -1131,6 +1131,7 @@ impl SliceBearApp {
                     self.view_zoom = (self.view_zoom * (1.0 + scroll * 0.001)).clamp(0.25, 4.0);
                 }
                 crate::preview::draw_meshes_3d(
+                    ui.ctx(),
                     &painter,
                     rect,
                     bed,
