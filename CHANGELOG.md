@@ -32,6 +32,21 @@ Stage 5 perimeter quality controls and Stage 6 motion.
   with every layer kept between the machine minimum and maximum height.
 - Arc sampling in the post-emit audit and arc/sloped-hop colours in the desktop preview.
 
+### Desktop view
+
+- Fixed the 3D projection so positive Z moves up and loaded parts sit on the bed.
+- Added a view toolbar, automatic fit on load, pointer-centred wheel zoom, drag-to-pan on
+the layer view, middle-drag panning, and double-click reset.
+- Added **Fit selected** to zoom and centre the model selected in the Models list.
+- Made wheel zoom gentler. **Reset**, **Iso** and double-click now return to the fitted
+camera instead of an arbitrary 100% view.
+- Fixed the layer view so emitted `; LAYER:` and `; Z:` comments with a leading space are
+read. The view now reports the correct layer count and Z height, fits the toolpath when
+a slice finishes, and keeps wheel zoom and drag pan inside the canvas.
+- Draw a circular bed and circular grid for delta printers, and shade mesh faces from
+their normals so small details stay visible.
+- Accept mesh paths on the `slicebear-ui` command line.
+
 ### Compatibility
 
 - Defaults remain `inner_outer`, `classic` perimeters, no odd-layer reversal and no scarf

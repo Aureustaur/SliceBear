@@ -23,7 +23,7 @@
 
 SliceBear (`v1.3.0`) is a fast, deterministic 3D slicer written in Rust for **any printer you can describe in TOML**: delta or Cartesian, Klipper or Marlin. Every kinematic limit, thermal curve, retraction setting, and start/end G-code macro lives in a machine profile rather than a buried UI dialogue, so adding a printer is a new file, not a new build. Two fully reconciled profiles ship as worked examples: **Bearpole** (a modified FLSUN Super Racer delta running Klipper) and **3DLS** (a leadscrew Cartesian machine running Marlin).
 
-SliceBear is completely local by default: no account, no cloud slicer, no AI/ML inference in the shipped software, and no telemetry. **Phase 1 (Headless Core MVP & CLI)**, **Phase 2 (Adaptive Slicing & Dispatch)** and **Phase 3 (Native Desktop UI & Smart Placement)** are implemented and test-verified. Phase 3 adds `slicebear-ui`, a native `eframe`/`egui` Wayland application with drag-and-drop STL/OBJ/3MF import, asynchronous slicing, a layer-by-layer audited toolpath preview, auto-orientation scoring and circular/rectangular plate packing. Organic tree supports remain Phase 4. See the [Goals and Features Specification](docs/SPEC.md) and [Agent Build Instructions](INSTRUCTIONS.md) for the full design.
+SliceBear is completely local by default: no account, no cloud slicer, no AI/ML inference in the shipped software, and no telemetry. **Phase 1 (Headless Core MVP & CLI)**, **Phase 2 (Adaptive Slicing & Dispatch)** and **Phase 3 (Native Desktop UI & Smart Placement)** are implemented and test-verified. Phase 3 adds `slicebear-ui`, a native `eframe`/`egui` desktop application with drag-and-drop STL/OBJ/3MF import, asynchronous slicing, a layer-by-layer audited toolpath preview, auto-orientation scoring and circular/rectangular plate packing. Organic tree supports remain Phase 4. See the [Goals and Features Specification](docs/SPEC.md) and [Agent Build Instructions](INSTRUCTIONS.md) for the full design.
 
 ## Bear Built Ecosystem
 
@@ -72,7 +72,7 @@ flowchart TD
 
     Core --> Pipeline
     CLI["slicebear-cli (Implemented)<br/>(slicebear slice ...)"] --> Core
-    UI["slicebear-ui (Implemented)<br/>(eframe / egui on Wayland)"] -.-> Core
+    UI["slicebear-ui (Implemented)<br/>(eframe / egui desktop)"] -.-> Core
     A --> D["6. Optional Dispatch<br/>(local folder, Moonraker, or OctoPrint)"]
     D --> Out["Audited Klipper / Marlin G-code"]
 ```
@@ -83,7 +83,7 @@ flowchart TD
 | :--- | :--- |
 | `crates/slicebear-core` | Pure-Rust slicing engine, config loader, polygon planner, kinematics guards, G-code emitter, and test suite |
 | `crates/slicebear-cli` | Thin CLI binary (`slicebear`) exposing `slicebear slice` with preset and override flags |
-| `crates/slicebear-ui` | Native Wayland desktop application (`slicebear-ui`) with drag-and-drop import, auto-orientation, plate packing and toolpath preview |
+| `crates/slicebear-ui` | Native desktop application (`slicebear-ui`) with drag-and-drop import, auto-orientation, plate packing and toolpath preview |
 | `configs/` | Hardware-tuned reference profiles (`bearpole.toml`, `3dls.toml`, `materials.toml`) for the two machines this project was built on |
 | `examples/` | Generic Cartesian and delta profiles (either Marlin or Klipper) plus a starter material library — copy and adapt for your own printer |
 | `reference/` | **Local only, git-ignored** — ground-truth hardware configs and vendor exports (`printer_updated-v2.cfg`, `moonraker_updated-v2.conf`, `PrusaSlicer_config_bundle_wake-v2.ini`). Credentials never belong in TOML or in the repository; `configs/` is the distilled, shareable copy. |
@@ -230,9 +230,13 @@ matching changelog section; otherwise the workflow stops before building.
 
 ```bash
 cargo run --release -p slicebear-ui
+# or open meshes immediately
+cargo run --release -p slicebear-ui -- part.stl other.obj
 ```
 
-The application reads machine profiles from `configs/` (or `SLICEBEAR_CONFIG_DIR`), accepts STL, OBJ and 3MF files by drag-and-drop, auto-orients and packs the plate, and slices in a background worker. After a slice it shows the audited G-code as a layer-by-layer toolpath preview; the output path is editable in the control panel.
+The application reads machine profiles from `configs/` (or `SLICEBEAR_CONFIG_DIR`), accepts STL, OBJ and 3MF files by drag-and-drop or command-line path, auto-orients and packs the plate, and slices in a background worker. After a slice it shows the audited G-code as a layer-by-layer toolpath preview; the output path is editable in the control panel.
+
+The 3D view fits the loaded parts automatically. **Fit** shows the whole plate, while **Fit selected** zooms and centres the model selected in the Models list. **Reset**, **Iso**, **Top** and **Front** set the camera. Drag to orbit, use the wheel to zoom around the pointer, middle-drag to pan, or double-click to reset. The sliced layer view uses the same wheel zoom and drag-to-pan controls.
 
 > The UI is a presentation layer only. The slicer and all envelope/feedrate auditing remain in `slicebear-core`, so the CLI and desktop application produce the same G-code for the same model and settings.
 
@@ -308,7 +312,7 @@ cargo run --release -- slice tests/100mm_test_cube.stl \
 | :--- | :--- | :--- |
 | **Phase 1: Headless Core MVP** | TOML config reconciliation, STL import/placement, fixed-layer slicing, `i_overlay` perimeters & infill, delta cone & leadscrew guards, Klipper/Marlin G-code emitter, `slicebear` CLI | **Implemented** |
 | **Phase 2: Adaptive Slicing & Dispatch** | Surface-slope adaptive layer height, auto-selected Gyroid / Adaptive Cubic / Lightning infill, opt-in CPAP overhang boost, opt-in local / Moonraker / OctoPrint dispatch | **Implemented** |
-| **Phase 3: Native Desktop UI** | Wayland-native `eframe`/`egui` app (`slicebear-ui`), drag-and-drop STL/3MF/OBJ import, GPU toolpath preview, auto-orientation & radial/box plate packing | **Implemented** |
+| **Phase 3: Native Desktop UI** | Native `eframe`/`egui` app (`slicebear-ui`), drag-and-drop STL/3MF/OBJ import, depth-buffered 3D mesh view, auto-orientation & radial/box plate packing | **Implemented** |
 | **Phase 4: Organic Supports** | Overhang & bridge analysis, collision-aware organic tree supports, material Z-gap and support controls | In progress |
 
 See [docs/SPEC.md](docs/SPEC.md) for detailed architecture notes across all four phases.

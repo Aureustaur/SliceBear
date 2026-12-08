@@ -48,21 +48,21 @@ impl ToolpathPreview {
 
         for raw_line in gcode.lines() {
             let line = raw_line.trim();
-            if let Some(layer) = line.strip_prefix(";LAYER:") {
-                if seen_layer_comment {
-                    preview.layers.push(std::mem::take(&mut current));
+            if let Some(comment) = line.strip_prefix(';') {
+                let comment = comment.trim();
+                if comment.starts_with("LAYER:") {
+                    if seen_layer_comment {
+                        preview.layers.push(std::mem::take(&mut current));
+                    }
+                    seen_layer_comment = true;
+                } else if let Some(z) = comment.strip_prefix("Z:") {
+                    if let Ok(z) = z.trim().parse::<f64>() {
+                        current.z = z;
+                    }
                 }
-                seen_layer_comment = true;
-                let _ = layer;
                 continue;
             }
-            if let Some(z) = line.strip_prefix(";Z:") {
-                if let Ok(z) = z.trim().parse::<f64>() {
-                    current.z = z;
-                }
-                continue;
-            }
-            if line.starts_with(';') || line.is_empty() {
+            if line.is_empty() {
                 continue;
             }
             let command = line.split_whitespace().next().unwrap_or_default();
@@ -164,9 +164,19 @@ impl ToolpathPreview {
         preview
     }
 
-    pub fn draw(&self, painter: &egui::Painter, rect: Rect, bed: BedShape, layer: usize) {
-        draw_bed(painter, rect, bed);
-        let transform = BedTransform::new(rect, bed);
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        bed: BedShape,
+        layer: usize,
+        zoom: f32,
+        pan: egui::Vec2,
+    ) {
+        let painter = painter.with_clip_rect(rect);
+        draw_bed(&painter, rect, bed, zoom, pan);
+        let transform = BedTransform::with_view(rect, bed, zoom, pan);
         let Some(layer) = self.layers.get(layer) else {
             return;
         };
@@ -206,10 +216,11 @@ pub struct BedTransform {
     rect: Rect,
     center: [f64; 2],
     scale: f32,
+    pan: egui::Vec2,
 }
 
 impl BedTransform {
-    pub fn new(rect: Rect, bed: BedShape) -> Self {
+    pub fn with_view(rect: Rect, bed: BedShape, zoom: f32, pan: egui::Vec2) -> Self {
         let (width, height, center) = match bed {
             BedShape::Box {
                 width_mm,
@@ -218,18 +229,20 @@ impl BedTransform {
             BedShape::Delta { radius_mm } => (radius_mm * 2.0, radius_mm * 2.0, [0.0, 0.0]),
         };
         let available = rect.shrink(24.0).size();
-        let scale = ((available.x / width as f32).min(available.y / height as f32)).max(0.01);
+        let scale = ((available.x / width as f32).min(available.y / height as f32)).max(0.01)
+            * zoom.clamp(0.05, 40.0);
         BedTransform {
             rect,
             center,
             scale,
+            pan,
         }
     }
 
     pub fn point(&self, point: [f64; 2]) -> Pos2 {
         Pos2::new(
-            self.rect.center().x + (point[0] - self.center[0]) as f32 * self.scale,
-            self.rect.center().y - (point[1] - self.center[1]) as f32 * self.scale,
+            self.rect.center().x + self.pan.x + (point[0] - self.center[0]) as f32 * self.scale,
+            self.rect.center().y + self.pan.y - (point[1] - self.center[1]) as f32 * self.scale,
         )
     }
 
@@ -238,7 +251,7 @@ impl BedTransform {
     }
 }
 
-pub fn draw_bed(painter: &egui::Painter, rect: Rect, bed: BedShape) {
+pub fn draw_bed(painter: &egui::Painter, rect: Rect, bed: BedShape, zoom: f32, pan: egui::Vec2) {
     painter.rect_filled(rect, 6.0, Color32::from_rgb(15, 19, 25));
     painter.rect_stroke(
         rect,
@@ -246,7 +259,7 @@ pub fn draw_bed(painter: &egui::Painter, rect: Rect, bed: BedShape) {
         Stroke::new(1.0_f32, Color32::from_rgb(53, 64, 76)),
         StrokeKind::Inside,
     );
-    let transform = BedTransform::new(rect, bed);
+    let transform = BedTransform::with_view(rect, bed, zoom, pan);
     let outline = Stroke::new(1.5_f32, Color32::from_rgb(109, 139, 163));
     match bed {
         BedShape::Box {
@@ -310,6 +323,7 @@ pub fn draw_meshes_3d(
     zoom: f32,
     pan: egui::Vec2,
 ) {
+    let painter = painter.with_clip_rect(rect);
     painter.rect_filled(rect, 6.0, Color32::from_rgb(15, 19, 25));
     let (bed_min, bed_dims) = match bed {
         BedShape::Box {
@@ -326,36 +340,65 @@ pub fn draw_meshes_3d(
     ];
     let extent = bed_dims[0].max(bed_dims[1]) as f32;
     let scale = (rect.width().min(rect.height()) * 0.68 / extent.max(1.0)) * zoom;
-    let (sy, cy) = yaw.sin_cos();
-    let (sp, cp) = pitch.sin_cos();
     let project = |v: [f64; 3]| -> (Pos2, f32) {
-        let x = (v[0] - center[0]) as f32;
-        let y = (v[1] - center[1]) as f32;
-        let z = v[2] as f32;
-        let rx = x * cy - y * sy;
-        let ry = x * sy + y * cy;
-        let py = ry * cp - z * sp;
-        let depth = ry * sp + z * cp;
-        (
-            Pos2::new(
-                rect.center().x + rx * scale + pan.x,
-                rect.center().y - py * scale + pan.y,
-            ),
-            depth,
-        )
+        project_mesh_point(v, center, yaw, pitch, scale, rect.center(), pan)
     };
-    // One-centimetre bed grid, including on delta printers.
-    for mm in (0..=bed_dims[0] as usize).step_by(10) {
-        let x = bed_min[0] + mm as f64;
-        let (a, _) = project([x, bed_min[1], 0.0]);
-        let (b, _) = project([x, bed_min[1] + bed_dims[1], 0.0]);
-        painter.line_segment([a, b], Stroke::new(0.5_f32, Color32::from_rgb(37, 48, 60)));
-    }
-    for mm in (0..=bed_dims[1] as usize).step_by(10) {
-        let y = bed_min[1] + mm as f64;
-        let (a, _) = project([bed_min[0], y, 0.0]);
-        let (b, _) = project([bed_min[0] + bed_dims[0], y, 0.0]);
-        painter.line_segment([a, b], Stroke::new(0.5_f32, Color32::from_rgb(37, 48, 60)));
+    let outline = Stroke::new(1.5_f32, Color32::from_rgb(109, 139, 163));
+    match bed {
+        BedShape::Box { .. } => {
+            // One-centimetre square bed grid.
+            for mm in (0..=bed_dims[0] as usize).step_by(10) {
+                let x = bed_min[0] + mm as f64;
+                let (a, _) = project([x, bed_min[1], 0.0]);
+                let (b, _) = project([x, bed_min[1] + bed_dims[1], 0.0]);
+                painter.line_segment([a, b], Stroke::new(0.5_f32, Color32::from_rgb(37, 48, 60)));
+            }
+            for mm in (0..=bed_dims[1] as usize).step_by(10) {
+                let y = bed_min[1] + mm as f64;
+                let (a, _) = project([bed_min[0], y, 0.0]);
+                let (b, _) = project([bed_min[0] + bed_dims[0], y, 0.0]);
+                painter.line_segment([a, b], Stroke::new(0.5_f32, Color32::from_rgb(37, 48, 60)));
+            }
+            let corners = [
+                project([bed_min[0], bed_min[1], 0.0]).0,
+                project([bed_min[0] + bed_dims[0], bed_min[1], 0.0]).0,
+                project([bed_min[0] + bed_dims[0], bed_min[1] + bed_dims[1], 0.0]).0,
+                project([bed_min[0], bed_min[1] + bed_dims[1], 0.0]).0,
+            ];
+            painter.add(egui::Shape::closed_line(corners.to_vec(), outline));
+        }
+        BedShape::Delta { radius_mm } => {
+            let ring = |scale: f64| -> Vec<Pos2> {
+                (0..=96)
+                    .map(|index| {
+                        let angle = std::f64::consts::TAU * index as f64 / 96.0;
+                        project([
+                            radius_mm * scale * angle.cos(),
+                            radius_mm * scale * angle.sin(),
+                            0.0,
+                        ])
+                        .0
+                    })
+                    .collect()
+            };
+            for scale in [0.25, 0.5, 0.75] {
+                painter.add(egui::Shape::closed_line(
+                    ring(scale),
+                    Stroke::new(0.5_f32, Color32::from_rgb(37, 48, 60)),
+                ));
+            }
+            for angle in [0.0, 0.25, 0.5, 0.75] {
+                let direction = std::f64::consts::TAU * angle;
+                let (a, _) = project([0.0, 0.0, 0.0]);
+                let (b, _) = project([
+                    radius_mm * direction.cos(),
+                    radius_mm * direction.sin(),
+                    0.0,
+                ]);
+                painter.line_segment([a, b], Stroke::new(0.5_f32, Color32::from_rgb(37, 48, 60)));
+            }
+            painter.add(egui::Shape::closed_line(ring(1.0), outline));
+        }
     }
     let base = Color32::from_rgb(117, 200, 164);
     // A painter's-order pass cannot correctly display concave or intersecting STL
@@ -365,9 +408,31 @@ pub fn draw_meshes_3d(
     let height = rect.height().ceil().clamp(1.0, 2048.0) as usize;
     let mut image = egui::ColorImage::new([width, height], Color32::TRANSPARENT);
     let mut depths = vec![f32::NEG_INFINITY; width * height];
+    let light = {
+        let length = (0.35_f32 * 0.35 + 0.55 * 0.55 + 0.76 * 0.76).sqrt();
+        [0.35 / length, -0.55 / length, 0.76 / length]
+    };
     for part in parts {
         for tri in &part.mesh.triangles {
             let projected = tri.map(project);
+            // Shade each face from its normal so curved and stepped surfaces stay
+            // readable when the part is small on screen.
+            let ux = (tri[1][0] - tri[0][0]) as f32;
+            let uy = (tri[1][1] - tri[0][1]) as f32;
+            let uz = (tri[1][2] - tri[0][2]) as f32;
+            let vx = (tri[2][0] - tri[0][0]) as f32;
+            let vy = (tri[2][1] - tri[0][1]) as f32;
+            let vz = (tri[2][2] - tri[0][2]) as f32;
+            let normal = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
+            let normal_length =
+                (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+            let lit = if normal_length > 1e-12 {
+                ((normal[0] * light[0] + normal[1] * light[1] + normal[2] * light[2])
+                    / normal_length)
+                    .abs()
+            } else {
+                0.5
+            };
             rasterize_triangle(
                 &mut image,
                 &mut depths,
@@ -388,7 +453,7 @@ pub fn draw_meshes_3d(
                         projected[2].1,
                     ),
                 ],
-                base,
+                base.gamma_multiply(0.48 + 0.52 * lit.clamp(0.0, 1.0)),
                 extent,
             );
         }
@@ -404,6 +469,32 @@ pub fn draw_meshes_3d(
         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
         Color32::WHITE,
     );
+}
+
+fn project_mesh_point(
+    point: [f64; 3],
+    center: [f64; 2],
+    yaw: f32,
+    pitch: f32,
+    scale: f32,
+    origin: Pos2,
+    pan: egui::Vec2,
+) -> (Pos2, f32) {
+    let x = (point[0] - center[0]) as f32;
+    let y = (point[1] - center[1]) as f32;
+    let z = point[2] as f32;
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    let rx = x * cy - y * sy;
+    let ry = x * sy + y * cy;
+    // Positive Z must move up the screen. A minus sign here puts every part below
+    // the bed grid.
+    let py = ry * cp + z * sp;
+    let depth = ry * sp + z * cp;
+    (
+        Pos2::new(origin.x + rx * scale + pan.x, origin.y - py * scale + pan.y),
+        depth,
+    )
 }
 
 fn rasterize_triangle(
@@ -473,6 +564,18 @@ mod tests {
     }
 
     #[test]
+    fn parses_emitted_layer_comments_with_a_leading_space() {
+        let preview = ToolpathPreview::parse(
+            "; LAYER:0\n; Z:0.250\nG0 X10 Y10\nG1 X20 Y10 E1.0\n; LAYER:1\n; Z:0.450\nG1 X20 Y20 E2.0\n",
+        );
+        assert_eq!(preview.layers.len(), 2);
+        assert!((preview.layers[0].z - 0.25).abs() < 1e-9);
+        assert!((preview.layers[1].z - 0.45).abs() < 1e-9);
+        assert_eq!(preview.layers[0].segments.len(), 1);
+        assert_eq!(preview.layers[1].segments.len(), 1);
+    }
+
+    #[test]
     fn travel_moves_are_kept_but_not_extruding() {
         let preview = ToolpathPreview::parse("G0 X10 Y10\nG1 X20 Y10 E0\n");
         assert_eq!(preview.layers.len(), 1);
@@ -505,6 +608,53 @@ mod tests {
         assert!(segments[0].sloped);
         assert!(!segments[0].arc);
         assert!(!segments[0].extruding);
+    }
+
+    #[test]
+    fn bed_zoom_scales_paths_around_the_view_centre() {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 200.0));
+        let bed = BedShape::Box {
+            width_mm: 200.0,
+            height_mm: 200.0,
+        };
+        let normal =
+            BedTransform::with_view(rect, bed, 1.0, egui::Vec2::ZERO).point([100.0, 100.0]);
+        let zoomed =
+            BedTransform::with_view(rect, bed, 2.0, egui::Vec2::ZERO).point([100.0, 100.0]);
+        assert_eq!(
+            normal, zoomed,
+            "the bed centre must stay fixed while zooming"
+        );
+        let edge = BedTransform::with_view(rect, bed, 1.0, egui::Vec2::ZERO).point([200.0, 100.0]);
+        let zoomed_edge =
+            BedTransform::with_view(rect, bed, 2.0, egui::Vec2::ZERO).point([200.0, 100.0]);
+        assert!(
+            (zoomed_edge.x - normal.x) > (edge.x - normal.x) * 1.9,
+            "zoom must increase the distance from the view centre"
+        );
+    }
+
+    #[test]
+    fn positive_z_projects_above_the_bed() {
+        let bed = project_mesh_point(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0],
+            0.65,
+            0.75,
+            1.0,
+            Pos2::ZERO,
+            egui::Vec2::ZERO,
+        );
+        let part = project_mesh_point(
+            [0.0, 0.0, 10.0],
+            [0.0, 0.0],
+            0.65,
+            0.75,
+            1.0,
+            Pos2::ZERO,
+            egui::Vec2::ZERO,
+        );
+        assert!(part.0.y < bed.0.y, "positive Z must move up the screen");
     }
 
     #[test]

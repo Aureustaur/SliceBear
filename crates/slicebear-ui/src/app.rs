@@ -237,6 +237,7 @@ pub struct SliceBearApp {
     view_pitch: f32,
     view_zoom: f32,
     view_pan: egui::Vec2,
+    view_rect: egui::Rect,
     gap_mm: f64,
     output: String,
     add_path: String,
@@ -294,7 +295,7 @@ impl SliceBearApp {
         Ok(())
     }
 
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, open_paths: Vec<PathBuf>) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::from_rgb(23, 27, 34);
         visuals.window_fill = Color32::from_rgb(23, 27, 34);
@@ -393,7 +394,7 @@ impl SliceBearApp {
             .display()
             .to_string();
         let (load_tx, load_rx) = mpsc::channel();
-        Self {
+        let mut app = Self {
             config_dir,
             catalog,
             catalog_error,
@@ -414,6 +415,7 @@ impl SliceBearApp {
             view_pitch: 0.75,
             view_zoom: 1.0,
             view_pan: egui::Vec2::ZERO,
+            view_rect: egui::Rect::NOTHING,
             gap_mm: DEFAULT_PART_GAP_MM,
             output,
             add_path: String::new(),
@@ -430,7 +432,11 @@ impl SliceBearApp {
             slice_rx: None,
             slicing: false,
             notice: None,
+        };
+        if !open_paths.is_empty() {
+            app.add_files(open_paths, &cc.egui_ctx);
         }
+        app
     }
 
     fn bed(&self) -> BedShape {
@@ -447,6 +453,103 @@ impl SliceBearApp {
                 height_mm: 235.0,
             },
         }
+    }
+
+    /// The packed copy of the model that is selected in the Models list. Packing can
+    /// reorder parts, so match by name and then by occurrence for duplicate names.
+    fn selected_packed_part(&self) -> Option<&PackedPart> {
+        let index = self.selected?;
+        let name = self.models.get(index)?.name();
+        let occurrence = self.models[..index]
+            .iter()
+            .filter(|model| model.name() == name)
+            .count();
+        self.packed
+            .iter()
+            .filter(|part| part.name == name)
+            .nth(occurrence)
+    }
+
+    /// Zoom so the loaded part, or the sliced toolpath, fills most of the canvas.
+    fn fit_view(&mut self, bed: BedShape) {
+        let bounds = if let Some(preview) = &self.preview {
+            preview
+                .bounds
+                .map(|b| ([b[0], b[1], 0.0], [b[2], b[3], 0.0]))
+        } else {
+            let mut bounds: Option<([f64; 3], [f64; 3])> = None;
+            for part in &self.packed {
+                let (min, max) = part.mesh.bounds();
+                bounds = Some(match bounds {
+                    None => (min, max),
+                    Some((low, high)) => (
+                        [low[0].min(min[0]), low[1].min(min[1]), low[2].min(min[2])],
+                        [
+                            high[0].max(max[0]),
+                            high[1].max(max[1]),
+                            high[2].max(max[2]),
+                        ],
+                    ),
+                });
+            }
+            bounds
+        };
+        let Some(bounds) = bounds else {
+            return;
+        };
+        let (zoom, pan) = fit_transform(
+            bounds,
+            bed,
+            self.preview.is_some(),
+            self.view_rect,
+            self.view_yaw,
+            self.view_pitch,
+        );
+        self.view_zoom = zoom;
+        self.view_pan = pan;
+    }
+
+    /// Zoom and centre the model selected in the Models list.
+    fn fit_selected(&mut self, bed: BedShape) {
+        let Some((min, max)) = self.selected_packed_part().map(|part| part.mesh.bounds()) else {
+            return;
+        };
+        let (zoom, pan) = fit_transform(
+            (min, max),
+            bed,
+            self.preview.is_some(),
+            self.view_rect,
+            self.view_yaw,
+            self.view_pitch,
+        );
+        self.view_zoom = zoom;
+        self.view_pan = pan;
+    }
+
+    fn reset_view(&mut self, bed: BedShape) {
+        self.view_yaw = 0.65;
+        self.view_pitch = 0.75;
+        self.view_zoom = 1.0;
+        self.view_pan = egui::Vec2::ZERO;
+        self.fit_view(bed);
+    }
+
+    /// Scale the view around the cursor when one is available, so wheel zoom keeps the
+    /// point under the pointer in place instead of drifting to the middle.
+    fn zoom_view(&mut self, factor: f32, anchor: Option<(egui::Pos2, egui::Rect)>) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let previous = self.view_zoom;
+        let next = (previous * factor).clamp(0.1, 20.0);
+        if next == previous {
+            return;
+        }
+        if let Some((pointer, rect)) = anchor {
+            let from_center = pointer - rect.center();
+            self.view_pan = from_center + (self.view_pan - from_center) * (next / previous);
+        }
+        self.view_zoom = next;
     }
 
     fn repack(&mut self) {
@@ -579,6 +682,7 @@ impl SliceBearApp {
         }
         if changed {
             self.repack();
+            self.fit_view(self.bed());
         }
     }
 
@@ -690,6 +794,9 @@ impl SliceBearApp {
                 )));
                 self.report = Some(report);
                 self.preview = Some(preview);
+                // Start the layer view on the whole toolpath instead of inheriting a
+                // close 3D camera that could clip most of the layer.
+                self.fit_view(self.bed());
                 self.slice_rx = None;
                 self.slicing = false;
             }
@@ -727,15 +834,17 @@ impl SliceBearApp {
         let mut slice = false;
         let mut clear = false;
         let mut reload = false;
+        let mut reset_view = false;
         let mut remove_part = None;
         egui::SidePanel::left("controls")
             .resizable(true)
             .default_width(340.0)
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
                 ui.add_space(8.0);
                 ui.heading(RichText::new("SliceBear").size(28.0).strong());
                 ui.label(
-                    RichText::new("Native Wayland slicer  |  deterministic G-code")
+                    RichText::new("Native desktop slicer  |  deterministic G-code")
                         .small()
                         .color(Color32::from_gray(150)),
                 );
@@ -763,6 +872,7 @@ impl SliceBearApp {
                             }
                         });
                     if machine_changed {
+                        reset_view = true;
                         if let Some(machine) = catalog.machine(&self.machine_id) {
                             self.wall_ordering = machine.profile.print.wall_ordering.clone();
                             self.perimeter_engine = machine.profile.print.perimeter_engine.clone();
@@ -903,18 +1013,19 @@ impl SliceBearApp {
                             .text("Scarf steps"),
                     );
                 }
-                if ui.button("Save Stage 5 settings to profile").clicked() {
+                if ui.button("Save settings to profile").clicked() {
                     match self.save_stage5_profile() {
                         Ok(()) => {
                             self.reload_catalog();
                             self.notice = Some(Notice::Info(format!(
-                                "Saved Stage 5 settings to {}",
+                                "Saved settings to {}",
                                 self.machine_id
                             )));
                         }
                         Err(error) => self.notice = Some(Notice::Error(error)),
                     }
                 }
+                ui.add_space(2.0);
                 let gap = ui.add(egui::Slider::new(&mut self.gap_mm, 0.0..=20.0).text("Part gap (mm)"));
                 if gap.changed() {
                     repack = true;
@@ -1070,6 +1181,9 @@ impl SliceBearApp {
         if reload {
             self.reload_catalog();
         }
+        if reset_view {
+            self.reset_view(self.bed());
+        }
         (repack, slice, clear, reload)
     }
 
@@ -1089,17 +1203,80 @@ impl SliceBearApp {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(preview) = &self.preview {
-                        ui.label(format!("{} layers", preview.layers.len()));
-                    } else {
+                        ui.label(format!(
+                            "{} layer{}",
+                            preview.layers.len(),
+                            if preview.layers.len() == 1 { "" } else { "s" }
+                        ));
+                    } else if self.models.is_empty() {
                         ui.label(
                             RichText::new("Drop files anywhere to begin")
                                 .color(Color32::from_gray(135)),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} model{} ready",
+                                self.models.len(),
+                                if self.models.len() == 1 { "" } else { "s" }
+                            ))
+                            .color(Color32::from_gray(145)),
                         );
                     }
                 });
             });
             ui.add_space(4.0);
             let bed = self.bed();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("View").strong());
+                if ui.button("Fit").clicked() {
+                    self.fit_view(bed);
+                }
+                let can_fit_selected = self.selected_packed_part().is_some();
+                if ui
+                    .add_enabled(can_fit_selected, egui::Button::new("Fit selected"))
+                    .on_hover_text("Zoom and centre the model selected in the Models list")
+                    .clicked()
+                {
+                    self.fit_selected(bed);
+                }
+                if ui.button("Reset").clicked() {
+                    self.reset_view(bed);
+                }
+                if self.preview.is_none() {
+                    if ui.button("Iso").clicked() {
+                        self.reset_view(bed);
+                    }
+                    if ui.button("Top").clicked() {
+                        self.view_yaw = 0.0;
+                        self.view_pitch = 0.02;
+                        self.view_pan = egui::Vec2::ZERO;
+                    }
+                    if ui.button("Front").clicked() {
+                        self.view_yaw = 0.0;
+                        self.view_pitch = 1.54;
+                        self.view_pan = egui::Vec2::ZERO;
+                    }
+                }
+                if ui.small_button("−").clicked() {
+                    self.zoom_view(1.0 / 1.3, None);
+                }
+                if ui.small_button("+").clicked() {
+                    self.zoom_view(1.3, None);
+                }
+                ui.label(
+                    RichText::new(format!("{:.0}%", self.view_zoom * 100.0))
+                        .small()
+                        .color(Color32::from_gray(145)),
+                );
+                let hint = if self.preview.is_some() {
+                    "Drag to pan  ·  Wheel to zoom"
+                } else {
+                    "Drag to orbit  ·  Wheel to zoom  ·  Middle-drag to pan"
+                };
+                ui.label(RichText::new(hint).small().color(Color32::from_gray(125)));
+            });
+            ui.add_space(4.0);
             let available = ui.available_size();
             let has_layers = self
                 .preview
@@ -1115,21 +1292,48 @@ impl SliceBearApp {
             );
             let (response, painter) = ui.allocate_painter(canvas_size, Sense::click_and_drag());
             let rect = response.rect;
-            if let Some(preview) = &self.preview {
-                preview.draw(&painter, rect, bed, self.layer);
-            } else if !self.packed.is_empty() {
+            self.view_rect = rect;
+            let has_view = self.preview.is_some() || !self.packed.is_empty();
+            let is_3d = self.preview.is_none() && !self.packed.is_empty();
+            if has_view {
+                if response.hovered() {
+                    let scroll = ui.input(|input| {
+                        if input.raw_scroll_delta.y.abs() > 0.0 {
+                            input.raw_scroll_delta.y
+                        } else {
+                            input.smooth_scroll_delta.y
+                        }
+                    });
+                    let pinch = ui.input(|input| input.zoom_delta());
+                    let factor = (scroll * 0.0012).exp() * pinch;
+                    self.zoom_view(factor, response.hover_pos().map(|pointer| (pointer, rect)));
+                }
                 if response.dragged_by(egui::PointerButton::Primary) {
-                    let delta = response.drag_delta();
-                    self.view_yaw += delta.x * 0.008;
-                    self.view_pitch = (self.view_pitch + delta.y * 0.008).clamp(0.12, 1.48);
+                    let delta = ui.input(|input| input.pointer.delta());
+                    if is_3d {
+                        self.view_yaw += delta.x * 0.008;
+                        self.view_pitch = (self.view_pitch + delta.y * 0.008).clamp(0.02, 1.55);
+                    } else {
+                        self.view_pan += delta;
+                    }
                 }
                 if response.dragged_by(egui::PointerButton::Middle) {
-                    self.view_pan += response.drag_delta();
+                    self.view_pan += ui.input(|input| input.pointer.delta());
                 }
-                if response.hovered() {
-                    let scroll = ui.input(|input| input.smooth_scroll_delta.y);
-                    self.view_zoom = (self.view_zoom * (1.0 + scroll * 0.001)).clamp(0.25, 4.0);
+                if response.double_clicked() {
+                    self.reset_view(bed);
                 }
+            }
+            if let Some(preview) = &self.preview {
+                preview.draw(
+                    &painter,
+                    rect,
+                    bed,
+                    self.layer,
+                    self.view_zoom,
+                    self.view_pan,
+                );
+            } else if !self.packed.is_empty() {
                 crate::preview::draw_meshes_3d(
                     ui.ctx(),
                     &painter,
@@ -1142,16 +1346,33 @@ impl SliceBearApp {
                     self.view_pan,
                 );
             } else {
-                draw_bed(&painter, rect, bed);
+                draw_bed(&painter, rect, bed, self.view_zoom, self.view_pan);
             }
             if self.packed.is_empty() && self.pending_loads == 0 {
+                let (title, color) = if self.pack_error.is_some() {
+                    (
+                        "The models do not fit on the build plate",
+                        Color32::from_rgb(255, 150, 120),
+                    )
+                } else {
+                    ("Drop STL / 3MF / OBJ files here", Color32::from_gray(120))
+                };
                 painter.text(
                     rect.center(),
                     Align2::CENTER_CENTER,
-                    "Drop STL / 3MF / OBJ files here",
+                    title,
                     FontId::proportional(22.0),
-                    Color32::from_gray(120),
+                    color,
                 );
+                if self.pack_error.is_some() {
+                    painter.text(
+                        rect.center() + egui::vec2(0.0, 30.0),
+                        Align2::CENTER_CENTER,
+                        "Remove or resize a model, or use a larger machine",
+                        FontId::proportional(14.0),
+                        Color32::from_gray(155),
+                    );
+                }
             }
             if let Some(preview) = &self.preview {
                 if !preview.layers.is_empty() {
@@ -1226,6 +1447,61 @@ impl eframe::App for SliceBearApp {
     }
 }
 
+/// Camera zoom and screen pan that make a bounding box fill the canvas and sit in its
+/// centre. A flat view uses the 2D bed transform; the 3D view uses the orbit projection.
+fn fit_transform(
+    bounds: ([f64; 3], [f64; 3]),
+    bed: BedShape,
+    flat: bool,
+    rect: egui::Rect,
+    yaw: f32,
+    pitch: f32,
+) -> (f32, egui::Vec2) {
+    let (bed_x, bed_y, bed_cx, bed_cy) = match bed {
+        BedShape::Box {
+            width_mm,
+            height_mm,
+        } => (width_mm, height_mm, width_mm * 0.5, height_mm * 0.5),
+        BedShape::Delta { radius_mm } => (radius_mm * 2.0, radius_mm * 2.0, 0.0, 0.0),
+    };
+    let (min, max) = bounds;
+    let span_x = (max[0] - min[0]).max(1.0);
+    let span_y = (max[1] - min[1]).max(1.0);
+    let span_z = (max[2] - min[2]).max(0.0);
+    let span = if flat {
+        span_x.max(span_y)
+    } else {
+        span_x.max(span_y).max(span_z * 1.4)
+    };
+    let zoom = ((bed_x.min(bed_y) / span * 0.82) as f32).clamp(0.1, 20.0);
+
+    if rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return (zoom, egui::Vec2::ZERO);
+    }
+    let center_x = (min[0] + max[0]) * 0.5 - bed_cx;
+    let center_y = (min[1] + max[1]) * 0.5 - bed_cy;
+    let center_z = (min[2] + max[2]) * 0.5;
+    if flat {
+        let available = rect.shrink(24.0).size();
+        let base = ((available.x / bed_x as f32).min(available.y / bed_y as f32)).max(0.01);
+        let scale = base * zoom;
+        (
+            zoom,
+            egui::vec2(-(center_x as f32) * scale, center_y as f32 * scale),
+        )
+    } else {
+        let extent = bed_x.max(bed_y) as f32;
+        let base = rect.width().min(rect.height()) * 0.68 / extent.max(1.0);
+        let scale = base * zoom;
+        let (sy, cy) = yaw.sin_cos();
+        let (sp, cp) = pitch.sin_cos();
+        let rx = center_x as f32 * cy - center_y as f32 * sy;
+        let ry = center_x as f32 * sy + center_y as f32 * cy;
+        let py = ry * cp + center_z as f32 * sp;
+        (zoom, egui::vec2(-rx * scale, py * scale))
+    }
+}
+
 fn bed_shape(machine: &Machine) -> BedShape {
     match &machine.envelope {
         Envelope::Box(boxed) => BedShape::Box {
@@ -1249,7 +1525,38 @@ fn preset_label(preset: Preset) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{updated_stage5_profile, Stage5Settings};
+    use super::{fit_transform, updated_stage5_profile, Stage5Settings};
+    use eframe::egui;
+
+    #[test]
+    fn fitting_a_small_selected_part_is_tighter_than_fitting_the_plate() {
+        let bed = crate::preview::BedShape::Box {
+            width_mm: 200.0,
+            height_mm: 200.0,
+        };
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let (plate_zoom, _) = fit_transform(
+            ([0.0, 0.0, 0.0], [200.0, 200.0, 20.0]),
+            bed,
+            false,
+            rect,
+            0.65,
+            0.75,
+        );
+        let (part_zoom, part_pan) = fit_transform(
+            ([90.0, 80.0, 0.0], [110.0, 100.0, 10.0]),
+            bed,
+            false,
+            rect,
+            0.65,
+            0.75,
+        );
+        assert!(part_zoom > plate_zoom * 2.0);
+        assert!(
+            part_pan.length() > 0.0,
+            "an off-centre part must be panned into view"
+        );
+    }
 
     #[test]
     fn stage5_profile_save_round_trips_order_and_scarf_settings() {

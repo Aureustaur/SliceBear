@@ -6,9 +6,12 @@
 mod app;
 mod preview;
 
+use std::path::PathBuf;
+
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    let open_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     // Enable native file drag-and-drop explicitly; some desktop backends default this off.
     let options = eframe::NativeOptions {
         event_loop_builder: Some(Box::new(|builder| {
@@ -26,6 +29,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "SliceBear",
         options,
-        Box::new(|cc| Ok(Box::new(app::SliceBearApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::SliceBearApp::new(cc, open_paths)))),
     )
 }
