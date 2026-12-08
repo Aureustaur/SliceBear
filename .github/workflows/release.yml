@@ -95,10 +95,13 @@ jobs:
         run: |
           if [ "${RUNNER_OS}" = "Windows" ]; then
             binary=target/release/slicebear.exe
+            ui_binary=target/release/slicebear-ui.exe
           else
             binary=target/release/slicebear
+            ui_binary=target/release/slicebear-ui
           fi
           "${binary}" --version
+          test -x "${ui_binary}"
 
       - name: Package archive
         shell: bash

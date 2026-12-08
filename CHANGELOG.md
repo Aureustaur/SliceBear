@@ -4,6 +4,20 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## v1.3.0 — 2026-12-08
+
+Phase 4 tree-support generation and a packaged desktop application.
+
+### Added
+
+- Optional tree supports with bridge-like region exclusion, tapered branches, material support Z-gap, model clearance, CLI `--supports`, and a desktop toggle.
+- Release archives include the desktop app, Bearpole and 3DLS profiles, generic examples, and docs.
+
+### Fixed
+
+- Enabled native drag-and-drop explicitly.
+- Desktop profile discovery now skips empty `configs/` folders and checks the installed user profile directory.
+
 ## v1.2.0 — 2026-12-08
 
 Phase 3: native desktop UI and smart plate preparation. Headless slicing and its

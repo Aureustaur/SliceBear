@@ -119,6 +119,7 @@ pub struct SliceBearApp {
     preset: Preset,
     auto_prepare: bool,
     adaptive: bool,
+    supports: bool,
     gap_mm: f64,
     output: String,
     add_path: String,
@@ -147,10 +148,25 @@ impl SliceBearApp {
         let config_dir = std::env::var_os("SLICEBEAR_CONFIG_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                let local = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                let local = local.join("configs");
-                if local.is_dir() {
-                    local
+                let cwd_configs = std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join("configs");
+                let installed_configs = std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(|parent| parent.join("configs")));
+                let user_configs = std::env::var_os("XDG_DATA_HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+                    .map(|data| data.join("slicebear/configs"));
+                let usable = |path: &Path| {
+                    config::machine_ids(path).is_ok_and(|ids| !ids.is_empty())
+                };
+                if usable(&cwd_configs) {
+                    cwd_configs
+                } else if let Some(path) = installed_configs.filter(|path| usable(path)) {
+                    path
+                } else if let Some(path) = user_configs.filter(|path| usable(path)) {
+                    path
                 } else {
                     slicebear_core::paths::config_dir()
                 }
@@ -196,6 +212,7 @@ impl SliceBearApp {
             preset: Preset::Functional,
             auto_prepare: true,
             adaptive: false,
+            supports: false,
             gap_mm: DEFAULT_PART_GAP_MM,
             output,
             add_path: String::new(),
@@ -414,6 +431,7 @@ impl SliceBearApp {
             output: output.clone(),
             overrides: Overrides {
                 adaptive: self.adaptive,
+                supports: self.supports,
                 ..Overrides::default()
             },
             dispatch: false,
@@ -576,6 +594,7 @@ impl SliceBearApp {
                     self.report = None;
                     self.preview = None;
                 }
+                ui.checkbox(&mut self.supports, "Tree supports");
                 let gap = ui.add(egui::Slider::new(&mut self.gap_mm, 0.0..=20.0).text("Part gap (mm)"));
                 if gap.changed() {
                     repack = true;

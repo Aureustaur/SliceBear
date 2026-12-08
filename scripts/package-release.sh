@@ -31,9 +31,12 @@ mkdir -p "${stage}/tests"
 
 if [ "${platform}" = "windows-x86_64" ]; then
   cp "${root}/target/release/slicebear.exe" "${stage}/slicebear.exe"
+  cp "${root}/target/release/slicebear-ui.exe" "${stage}/slicebear-ui.exe"
 else
   cp "${root}/target/release/slicebear" "${stage}/slicebear"
+  cp "${root}/target/release/slicebear-ui" "${stage}/slicebear-ui"
   chmod +x "${stage}/slicebear"
+  chmod +x "${stage}/slicebear-ui"
 fi
 
 cp "${root}/README.md" "${root}/LICENSE" "${root}/CHANGELOG.md" "${stage}/"

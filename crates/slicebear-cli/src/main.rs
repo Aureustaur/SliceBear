@@ -81,6 +81,10 @@ struct SliceArgs {
     #[arg(long)]
     overhang_cooling: bool,
 
+    /// Generate organic tree supports for overhangs.
+    #[arg(long)]
+    supports: bool,
+
     /// Copy or upload the finished G-code using the machine's [network] transport.
     #[arg(long, alias = "upload")]
     dispatch: bool,
@@ -181,6 +185,7 @@ fn run(args: SliceArgs) -> Result<()> {
             infill_pattern,
             adaptive: args.adaptive,
             overhang_cooling: args.overhang_cooling,
+            supports: args.supports,
         },
         dispatch: args.dispatch,
     };

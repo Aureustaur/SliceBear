@@ -499,6 +499,9 @@ impl<'a> Emitter<'a> {
             Role::InnerPerimeter => profile.speeds.perimeter_mm_s,
             Role::SolidInfill => profile.speeds.solid_infill_mm_s,
             Role::SparseInfill => profile.speeds.infill_mm_s,
+            // Support structures print slowly, like solid infill, so the thin tree
+            // branches do not get ripped off the plate by inertial cornering.
+            Role::Support => profile.speeds.solid_infill_mm_s,
         };
         let mut speed = base
             .min(profile.motion.max_print_speed_mm_s)

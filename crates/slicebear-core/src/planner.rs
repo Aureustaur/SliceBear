@@ -1,6 +1,6 @@
 //! Toolpath planning: perimeters, solid skin and infill for every layer.
 
-use crate::geom::{self, area, difference, inset, Point};
+use crate::geom::{self, area, difference, inset, Point, Shapes};
 use crate::infill;
 use crate::slicer::RawLayer;
 
@@ -10,6 +10,7 @@ pub enum Role {
     InnerPerimeter,
     SolidInfill,
     SparseInfill,
+    Support,
 }
 
 impl Role {
@@ -19,6 +20,7 @@ impl Role {
             Role::InnerPerimeter => "inner-perimeter",
             Role::SolidInfill => "solid-infill",
             Role::SparseInfill => "sparse-infill",
+            Role::Support => "support",
         }
     }
 }
@@ -64,7 +66,17 @@ pub struct PlannedLayer {
 }
 
 /// Build the ordered toolpaths for every sliced layer.
-pub fn plan(layers: &[RawLayer], settings: &PlanSettings) -> Vec<PlannedLayer> {
+///
+/// `support` holds one optional support-region set per raw layer (same indexing as
+/// `layers`, from [`crate::support::support_regions_per_layer`]); `None` disables
+/// supports entirely. Support paths are appended after the model paths of their
+/// layer so the part is built first and the tree is anchored to the bed or model
+/// before it carries load.
+pub fn plan(
+    layers: &[RawLayer],
+    settings: &PlanSettings,
+    support: Option<&[Shapes]>,
+) -> Vec<PlannedLayer> {
     let mut planned: Vec<PlannedLayer> = Vec::with_capacity(layers.len());
     let count = layers.len();
     // Carried across layers so the first path of a layer is the one nearest the real
@@ -75,7 +87,8 @@ pub fn plan(layers: &[RawLayer], settings: &PlanSettings) -> Vec<PlannedLayer> {
     let mut first_emitted = true;
 
     for (index, layer) in layers.iter().enumerate() {
-        if layer.shapes.is_empty() {
+        let support_shapes = support.and_then(|all| all.get(index)).cloned().unwrap_or_default();
+        if layer.shapes.is_empty() && support_shapes.is_empty() {
             continue;
         }
         let width = if first_emitted {
@@ -223,6 +236,15 @@ pub fn plan(layers: &[RawLayer], settings: &PlanSettings) -> Vec<PlannedLayer> {
                 }
             };
             paths.extend(order_group(group, cursor));
+        }
+
+        if !support_shapes.is_empty() {
+            let support_region = inset(&support_shapes, width * 0.35);
+            let spacing = width * 2.0;
+            let segments = infill::scanlines(&support_region, std::f64::consts::FRAC_PI_4, spacing, width * 0.2);
+            let support_paths = chain_segments(segments, &support_region, width, spacing)
+                .into_iter().map(|points| infill_path(points, Role::Support, width)).collect();
+            paths.extend(order_group(support_paths, cursor));
         }
 
         if !paths.is_empty() {
@@ -483,7 +505,7 @@ mod tests {
     fn planned_infill_keeps_turn_arounds_off_the_region_edge() {
         // 10 layers with 3 bottom + 3 top solid leaves indices 3..=6 sparse.
         let layers: Vec<RawLayer> = (1..=10).map(|i| square_layer(0.2 * i as f64)).collect();
-        let planned = plan(&layers, &settings());
+        let planned = plan(&layers, &settings(), None);
         let infill = planned[5]
             .paths
             .iter()
@@ -523,7 +545,7 @@ mod tests {
         ] {
             let mut settings = settings();
             settings.infill_pattern = pattern;
-            let planned = plan(&layers, &settings);
+            let planned = plan(&layers, &settings, None);
             let paths: Vec<&PlannedPath> = planned[5]
                 .paths
                 .iter()
@@ -551,7 +573,7 @@ mod tests {
             square_layer_size(0.4, 15.0),
             square_layer_size(0.6, 15.0),
         ];
-        let planned = plan(&layers, &settings());
+        let planned = plan(&layers, &settings(), None);
         assert!(
             planned[1].paths.iter().any(|path| path.overhang),
             "the wider second layer must expose an overhang"
@@ -574,7 +596,7 @@ mod tests {
         let layers: Vec<RawLayer> = (1..=20).map(|i| square_layer(0.2 * i as f64)).collect();
         let mut settings = settings();
         settings.infill_pattern = InfillPattern::Lightning;
-        let planned = plan(&layers, &settings);
+        let planned = plan(&layers, &settings, None);
         let sparse = planned[6]
             .paths
             .iter()
@@ -592,7 +614,7 @@ mod tests {
     #[test]
     fn perimeters_are_inside_the_outline() {
         let layers = vec![square_layer(0.2)];
-        let planned = plan(&layers, &settings());
+        let planned = plan(&layers, &settings(), None);
         assert_eq!(planned.len(), 1);
         let outer: Vec<_> = planned[0]
             .paths
@@ -608,7 +630,7 @@ mod tests {
     #[test]
     fn solid_layers_get_dense_infill() {
         let layers = vec![square_layer(0.2), square_layer(0.4)];
-        let planned = plan(&layers, &settings());
+        let planned = plan(&layers, &settings(), None);
         let solid = planned[0]
             .paths
             .iter()
@@ -620,7 +642,7 @@ mod tests {
     #[test]
     fn infill_is_chained_into_a_few_paths() {
         let layers = vec![square_layer(0.2)];
-        let planned = plan(&layers, &settings());
+        let planned = plan(&layers, &settings(), None);
         let infill = planned[0]
             .paths
             .iter()
@@ -636,7 +658,7 @@ mod tests {
             shapes: Vec::new(),
             open_chains: 0,
         }];
-        assert!(plan(&layers, &settings()).is_empty());
+        assert!(plan(&layers, &settings(), None).is_empty());
     }
 
     #[test]
@@ -650,7 +672,7 @@ mod tests {
             },
             square_layer(0.6),
         ];
-        let planned = plan(&layers, &settings());
+        let planned = plan(&layers, &settings(), None);
         assert_eq!(planned.len(), 2);
         assert!((planned[0].thickness_mm - 0.2).abs() < 1e-9);
         assert!(
@@ -671,7 +693,7 @@ mod tests {
         ];
         let mut settings = settings();
         settings.first_layer_width_mm = 0.6;
-        let planned = plan(&layers, &settings);
+        let planned = plan(&layers, &settings, None);
         assert_eq!(planned.len(), 1);
         assert!((planned[0].thickness_mm - 0.4).abs() < 1e-9);
         assert!(

@@ -454,6 +454,7 @@ fn command_line_overrides_reach_the_plan() {
             infill_pattern: Some(slicebear_core::InfillPattern::Grid),
             adaptive: false,
             overhang_cooling: false,
+            supports: false,
         },
         dispatch: false,
     })
@@ -659,6 +660,7 @@ fn an_overhang_gets_the_cpap_fan_boost() {
         output: output.clone(),
         overrides: Overrides {
             overhang_cooling: true,
+            supports: false,
             ..Overrides::default()
         },
         dispatch: false,

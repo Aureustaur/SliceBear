@@ -17,6 +17,7 @@ pub mod placement;
 pub mod planner;
 pub mod preset;
 pub mod slicer;
+pub mod support;
 
 pub use config::{FlowLimit, MachineProfile, Material, MaterialLibrary};
 pub use dispatch::DispatchReport;
@@ -69,6 +70,8 @@ pub struct Overrides {
     pub adaptive: bool,
     /// Raise the fan on overhang paths. The machine profile can also enable it.
     pub overhang_cooling: bool,
+    /// Generate tree supports even when the machine profile leaves them disabled.
+    pub supports: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -213,7 +216,20 @@ fn slice_impl(
         bottom_solid_layers: machine.profile.print.bottom_solid_layers,
         infill_overlap_pct: machine.profile.print.infill_overlap_pct,
     };
-    let planned = planner::plan(&raw_layers, &settings);
+    let mut support_settings = support::SupportSettings::from_config(
+        &machine.profile,
+        &material,
+        params.layer_height_mm,
+    );
+    support_settings.enabled |= request.overrides.supports;
+    let support_regions = if support_settings.enabled {
+        let overhangs = support::classify_overhangs(&raw_layers, &support_settings);
+        let trees = support::grow_trees(&raw_layers, &overhangs, &machine, &support_settings);
+        Some(support::support_regions_per_layer(&trees, &raw_layers, &support_settings))
+    } else {
+        None
+    };
+    let planned = planner::plan(&raw_layers, &settings, support_regions.as_deref());
     let layer_height_min_mm = planned
         .iter()
         .map(|layer| layer.thickness_mm)

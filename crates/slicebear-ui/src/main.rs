@@ -9,12 +9,14 @@ mod preview;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    // Enable native file drag-and-drop explicitly; some desktop backends default this off.
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("SliceBear")
             .with_app_id("slicebear")
             .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([900.0, 600.0]),
+            .with_min_inner_size([900.0, 600.0])
+            .with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native(

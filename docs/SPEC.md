@@ -171,9 +171,16 @@ The application is strictly divided into two discrete components:
 
 Status: `slicebear-ui` provides asynchronous STL/OBJ/3MF import, placement scoring over the 24 proper axis-aligned rotations, Cartesian/delta packing, and a layer-selectable preview of the audited G-code. The preview is generated after slicing (the emitter writes one audited program), not by a second geometry pipeline. Support-volume scoring and organic tree synthesis remain Phase 4.
 
-### **Phase 4: Organic Supports**
+### **Phase 4: Organic Supports (In Progress)**
 
 * Implement overhang angle classification and bridge detection routines.  
 * Develop collision-free organic tree support generation.  
 * Implement material-specific support interface layering and clean breakaway calibration.
+
+Current implementation status: the core pipeline can classify layer overhang deltas,
+exclude narrow bridge-like regions, generate tapered tree support regions, subtract model
+geometry, and emit support toolpaths. The material `support_z_gap_mm` is applied when
+placing the support contact plane. Support generation can be enabled in a machine profile,
+with `slicebear slice --supports`, or from the desktop controls. Dense, material-tuned
+interface layers and calibration remain in progress.
 

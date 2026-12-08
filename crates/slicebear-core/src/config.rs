@@ -166,6 +166,24 @@ pub struct PrintConfig {
     /// with `--adaptive`.
     #[serde(default)]
     pub adaptive_layer_height: bool,
+    /// Generate organic (tree) supports under unsupported overhangs. Off by default so
+    /// fixed slices keep their existing toolpaths; enable it here or with `--supports`.
+    #[serde(default)]
+    pub tree_supports: bool,
+    /// Trunk spacing for tree supports in millimetres: the grid pitch at which branches
+    /// are seeded under an overhang region. Larger values mean fewer, thicker trees.
+    #[serde(default = "default_tree_branch_spacing")]
+    pub tree_branch_spacing_mm: f64,
+    /// Diameter of a tree trunk at the build plate in millimetres.
+    #[serde(default = "default_tree_trunk_diameter")]
+    pub tree_trunk_diameter_mm: f64,
+    /// Maximum distance a branch tip may be from the overhang point it carries in
+    /// millimetres; longer offsets would print slanted walls that lose accuracy.
+    #[serde(default = "default_tree_max_tip_drift")]
+    pub tree_max_tip_drift_mm: f64,
+    /// Layout margin kept between a support structure and the model in millimetres.
+    #[serde(default = "default_tree_clearance")]
+    pub tree_clearance_mm: f64,
     /// Fill on this machine when neither the material nor the caller picks one.
     #[serde(default)]
     pub infill_density_pct: Option<f64>,
@@ -190,6 +208,22 @@ pub struct PrintConfig {
 
 fn default_overhang_angle() -> f64 {
     45.0
+}
+
+fn default_tree_branch_spacing() -> f64 {
+    6.0
+}
+
+fn default_tree_trunk_diameter() -> f64 {
+    3.0
+}
+
+fn default_tree_max_tip_drift() -> f64 {
+    8.0
+}
+
+fn default_tree_clearance() -> f64 {
+    0.6
 }
 
 /// Canonical material id: case-insensitive, with the common PLA+ spellings folded onto
@@ -974,6 +1008,30 @@ impl PrintConfig {
             89.0,
             "print.critical_overhang_deg",
         )?;
+        if self.tree_branch_spacing_mm < 1.0 || self.tree_branch_spacing_mm > 40.0 {
+            return Err(Error::config(format!(
+                "print.tree_branch_spacing_mm must be within 1..=40 mm (got {:.2})",
+                self.tree_branch_spacing_mm
+            )));
+        }
+        if self.tree_trunk_diameter_mm < 0.8 || self.tree_trunk_diameter_mm > 20.0 {
+            return Err(Error::config(format!(
+                "print.tree_trunk_diameter_mm must be within 0.8..=20 mm (got {:.2})",
+                self.tree_trunk_diameter_mm
+            )));
+        }
+        if self.tree_max_tip_drift_mm < 0.0 || self.tree_max_tip_drift_mm > 100.0 {
+            return Err(Error::config(format!(
+                "print.tree_max_tip_drift_mm must be within 0..=100 mm (got {:.2})",
+                self.tree_max_tip_drift_mm
+            )));
+        }
+        if self.tree_clearance_mm < 0.0 || self.tree_clearance_mm > 4.0 {
+            return Err(Error::config(format!(
+                "print.tree_clearance_mm must be within 0..=4 mm (got {:.2})",
+                self.tree_clearance_mm
+            )));
+        }
         if let Some(value) = self.infill_density_pct {
             in_range(value, 0.0, 100.0, "print.infill_density_pct")?;
         }
