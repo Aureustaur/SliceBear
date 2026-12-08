@@ -6,10 +6,10 @@
 
   **Fast, deterministic, zero-bloat 3D slicing in Rust. Drop, Pick, Print — no account, no AI, no nonsense.**
 
-  [![Version: v1.0.0](https://img.shields.io/badge/Version-v1.0.0-success.svg)](https://github.com/Aureustaur/SliceBear/releases)
+  [![Version: v1.0.1](https://img.shields.io/badge/Version-v1.0.1-success.svg)](https://github.com/Aureustaur/SliceBear/releases)
   [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](#license--acknowledgements)
   [![Platform: Linux](https://img.shields.io/badge/Platform-Linux-orange.svg)](#build-from-source)
-  [![Stack: Rust | i_overlay | egui](https://img.shields.io/badge/Stack-Rust_%7C_i__overlay_%7C_egui-red.svg)](#architecture)
+  [![Stack: Rust | i_overlay](https://img.shields.io/badge/Stack-Rust_%7C_i__overlay-red.svg)](#architecture)
   [![Local: No AI | No Telemetry](https://img.shields.io/badge/Local-No_AI_%7C_No_Telemetry-success.svg)](#why-slicebear)
 
   [**Releases**](https://github.com/Aureustaur/SliceBear/releases) · [**Report Bug**](https://github.com/Aureustaur/SliceBear/issues) · [**Request Feature**](https://github.com/Aureustaur/SliceBear/issues) · [**Security Advisories**](https://github.com/Aureustaur/SliceBear/security/advisories)
@@ -21,7 +21,7 @@
 
 ---
 
-SliceBear (`v1.0.0`) is a fast, deterministic 3D slicer written in Rust for **any printer you can describe in TOML**: delta or Cartesian, Klipper or Marlin. Every kinematic limit, thermal curve, retraction setting, and start/end G-code macro lives in a machine profile rather than a buried UI dialogue, so adding a printer is a new file, not a new build. Two fully reconciled profiles ship as worked examples: **Bearpole** (a modified FLSUN Super Racer delta running Klipper) and **3DLS** (a leadscrew Cartesian machine running Marlin).
+SliceBear (`v1.0.1`) is a fast, deterministic 3D slicer written in Rust for **any printer you can describe in TOML**: delta or Cartesian, Klipper or Marlin. Every kinematic limit, thermal curve, retraction setting, and start/end G-code macro lives in a machine profile rather than a buried UI dialogue, so adding a printer is a new file, not a new build. Two fully reconciled profiles ship as worked examples: **Bearpole** (a modified FLSUN Super Racer delta running Klipper) and **3DLS** (a leadscrew Cartesian machine running Marlin).
 
 SliceBear is completely local: no account, no cloud slicer, no AI/ML inference in the shipped software, and no telemetry. **Phase 1 (Headless Core MVP & CLI)** is implemented and test-verified today via `slicebear-core` and `slicebear-cli`; adaptive slicing, Moonraker/OctoPrint upload, the native Wayland `eframe`/`egui` desktop application, and organic tree supports are planned in Phases 2–4. See the [Goals and Features Specification](docs/SPEC.md) and [Agent Build Instructions](INSTRUCTIONS.md) for the full design.
 
@@ -197,7 +197,7 @@ SliceBear Phase 1 uses pure Rust crates with zero system GUI or C library depend
 
 ### Prerequisites
 
-* **Rust `1.82+`** and Cargo (2021 edition; see [Cargo.toml](Cargo.toml))
+* **Rust `1.88+`** and Cargo (2021 edition; see [Cargo.toml](Cargo.toml))
 
 ### Build & Test
 
@@ -353,7 +353,7 @@ Copyright © 2026 **Morgan Lowe** (Aureus K'Tharr). Licensed under the **MIT Lic
 * **Local Ollama Models** — `llama3.2:3b`, `qwen2.5-coder:7b`, and `qwen2.5-coder:14b` running offline on local hardware for code review, test scaffolding, and syntax verification.
 
 ### Core Technologies, Languages & Runtimes
-* **Rust Ecosystem:** [Rust](https://www.rust-lang.org/) (2021 edition, MSRV `1.82`), [`i_overlay`](https://crates.io/crates/i_overlay), [`stl_io`](https://crates.io/crates/stl_io), `serde`, `toml`, `thiserror`, `clap`, and `anyhow` (with `eframe` / `egui` planned for Phase 3).
+* **Rust Ecosystem:** [Rust](https://www.rust-lang.org/) (2021 edition, MSRV `1.88`), [`i_overlay`](https://crates.io/crates/i_overlay), [`stl_io`](https://crates.io/crates/stl_io), `serde`, `toml`, `thiserror`, `clap`, and `anyhow` (with `eframe` / `egui` planned for Phase 3).
 * **Printer Firmware & Tooling:** Klipper + Moonraker (Bearpole), Marlin + OctoPrint (3DLS).
 
 ### Reference Dev Machine ("Frank")

@@ -1,6 +1,5 @@
 # Build output
 target/
-Cargo.lock
 *.gcode
 .DS_Store
 
