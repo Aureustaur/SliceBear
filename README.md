@@ -1,19 +1,332 @@
-# SliceBear
+<div align="center">
+  <a id="readme-top"></a>
+  <h1>
+    <img src="assets/slicebear-logo.svg" alt="SliceBear" width="440" />
+  </h1>
 
-Fast, deterministic, zero-bloat 3D slicer written in Rust. Built for custom printer fleets with a "Drop, Pick, Print" workflow.
+  **Fast, deterministic, zero-bloat 3D slicing in Rust. Drop, Pick, Print — no account, no AI, no nonsense.**
 
-Part of the Bear-series desktop suite alongside ImageBear, CutBear, and Kodiak.
+  [![Version: v0.1.1](https://img.shields.io/badge/Version-v0.1.1-success.svg)](https://github.com/Aureustaur/SliceBear/releases)
+  [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](#license--acknowledgements)
+  [![Platform: Linux](https://img.shields.io/badge/Platform-Linux-orange.svg)](#build-from-source)
+  [![Stack: Rust | i_overlay | egui](https://img.shields.io/badge/Stack-Rust_%7C_i__overlay_%7C_egui-red.svg)](#architecture)
+  [![Local: No AI | No Telemetry](https://img.shields.io/badge/Local-No_AI_%7C_No_Telemetry-success.svg)](#why-slicebear)
 
-## Core Goals
-- Native Linux desktop app (Rust / eframe / egui / Wayland) with a headless CLI core (`slicebear-core`)
-- Hardware-tuned TOML profiles (Bearpole Klipper Delta, 3DLS Marlin Cartesian)
-- Built-in material presets: PLA, PLA+, PETG, ASA, TPU
-- Smart placement, auto-infill, variable layer height, and organic supports
-- Direct Moonraker upload and local export
+  [**Releases**](https://github.com/Aureustaur/SliceBear/releases) · [**Report Bug**](https://github.com/Aureustaur/SliceBear/issues) · [**Request Feature**](https://github.com/Aureustaur/SliceBear/issues) · [**Security Advisories**](https://github.com/Aureustaur/SliceBear/security/advisories)
 
-## Documentation
-- [Goals and Features Specification](docs/SPEC.md)
-- [Build Instructions](INSTRUCTIONS.md)
+  ---
 
-## Author
-Morgan Lowe & Aureus K'Tharr
+  [Why SliceBear](#why-slicebear) · [Bear Built Ecosystem](#bear-built-ecosystem) · [Architecture](#architecture) · [Hardware & Materials](#hardware-profiles--materials) · [Build](#build-from-source) · [CLI](#command-line) · [Roadmap](#roadmap) · [FAQ](#faq) · [Security](#security-and-privacy) · [License](#license--acknowledgements)
+</div>
+
+---
+
+SliceBear (`v0.1.1`) is a fast, deterministic 3D slicer written in Rust, purpose-built for a dedicated personal printer fleet: **Bearpole** (a modified FLSUN Super Racer delta running Klipper) and **3DLS** (a leadscrew Cartesian machine running Marlin). Every kinematic limit, thermal curve, retraction setting, and start/end G-code macro lives in clean, hardware-reconciled TOML files rather than buried UI dialogues.
+
+SliceBear is completely local: no account, no cloud slicer, no AI/ML inference in the shipped software, and no telemetry. **Phase 1 (Headless Core MVP & CLI)** is implemented and test-verified today via `slicebear-core` and `slicebear-cli`; adaptive slicing, Moonraker/OctoPrint upload, the native Wayland `eframe`/`egui` desktop application, and organic tree supports are planned in Phases 2–4. See the [Goals and Features Specification](docs/SPEC.md) and [Build Instructions](INSTRUCTIONS.md) for the full design.
+
+## Bear Built Ecosystem
+
+SliceBear sits alongside the Bear Built suite of local-first creative and hardware desktop tools, each maintained as an independent repository:
+
+| Application | Focus | Repository |
+| :--- | :--- | :--- |
+| **SliceBear** | Deterministic Rust 3D slicer and G-code engine for Bearpole (Klipper) and 3DLS (Marlin) | **This repository** |
+| **[ImageBear](https://github.com/Aureustaur/ImageBear)** | Raster and vector image editing, text, layer styles, and animation (`editor-core`) | `Aureustaur/ImageBear` |
+| **[InkBear](https://github.com/Aureustaur/InkBear)** | Layer-based painting and illustration studio built on `editor-core` | `Aureustaur/InkBear` |
+| **[CutBear](https://github.com/Aureustaur/CutBear)** | Sign-vinyl cutting, nesting, preflight, and HP-GL / GP-GL / DMPL plotter output | `Aureustaur/CutBear` |
+| **[BenchBear](https://github.com/Aureustaur/BenchBear)** | Hardware project wiki, parts inventory, BOMs, and driverless thermal barcode labels | `Aureustaur/BenchBear` |
+| **[Kodiak](https://github.com/Aureustaur/Kodiak)** | Local-first desktop coding orchestrator with grant matrix and hard deny-list | `Aureustaur/Kodiak` |
+
+---
+
+## Why SliceBear?
+
+General-purpose 3D slicers accumulate hundreds of overlapping checkboxes to loosely accommodate every printer ever made. SliceBear takes the opposite approach:
+
+> **Core Philosophy:** "Drop, Pick, Print" — hardware-reconciled TOML profiles + pure-Rust 2D polygon planning + fail-closed envelope & feedrate auditing.
+
+* **Local and deterministic:** Identical inputs, configs, and presets produce byte-for-byte reproducible G-code with zero network dependencies, zero accounts, and zero telemetry.
+* **Hardware-reconciled TOML truth:** `configs/bearpole.toml`, `configs/3dls.toml`, and `configs/materials.toml` are cross-checked directly against the real Klipper, Moonraker, and PrusaSlicer reference configurations in `reference/`.
+* **Fail-closed kinematic safety guards:** Bearpole checks every move — including sampled chord midpoints — against the Klipper-derived cylindrical/conical delta envelope and maps CPAP cooling to the ESC spin floor. 3DLS hard-caps Z feedrates to the `12 mm/s` leadscrew ceiling and enforces `allow_z_hop = false`.
+* **Decoupled core/UI architecture:** `slicebear-core` has zero GUI dependencies so headless CLI runs, integration tests, and the future `eframe`/`egui` Wayland interface share the exact same slicing and auditing pipeline.
+
+---
+
+## Architecture
+
+`slicebear-core` runs a deterministic headless pipeline from TOML validation and STL placement through post-emission G-code auditing:
+
+```mermaid
+flowchart TD
+    Cfg["TOML Configs<br/>(configs/bearpole.toml, 3dls.toml, materials.toml)"] --> Core["slicebear-core<br/>(Zero GUI Deps)"]
+    Stl["Binary / ASCII STL Mesh"] --> Core
+
+    subgraph Pipeline["Headless Slicing & Audit Pipeline"]
+        direction TB
+        M["1. Mesh Import & Placement<br/>(stl_io, center on plate, min_z -> 0.0)"] --> S["2. Fixed-Layer Z Slicer<br/>(Triangle-plane intersection -> closed contours)"]
+        S --> P["3. Perimeter & Infill Planner<br/>(i_overlay insets, solid skin, rectilinear / grid fill)"]
+        P --> E["4. Machine-Aware G-code Emitter<br/>(Flow cap min(machine, material), CPAP curve, macros)"]
+        E --> A["5. Post-Emit Audit<br/>(Verify delta cone / box bounds & Z/XY feedrates)"]
+    end
+
+    Core --> Pipeline
+    CLI["slicebear-cli (Implemented)<br/>(slicebear slice ...)"] --> Core
+    UI["slicebear-ui (Planned Phase 3)<br/>(eframe / egui on Wayland)"] -.-> Core
+    A --> Out["Audited Klipper / Marlin G-code"]
+```
+
+### Workspace Layout
+
+| Path | Purpose |
+| :--- | :--- |
+| `crates/slicebear-core` | Pure-Rust slicing engine, config loader, polygon planner, kinematics guards, G-code emitter, and test suite |
+| `crates/slicebear-cli` | Thin CLI binary (`slicebear`) exposing `slicebear slice` with preset and override flags |
+| `configs/` | Hardware-tuned profiles (`bearpole.toml`, `3dls.toml`, `materials.toml`) |
+| `reference/` | Ground-truth hardware configs (`printer_updated-v2.cfg`, `moonraker_updated-v2.conf`, `PrusaSlicer_config_bundle_wake-v2.ini`) |
+| `docs/SPEC.md` | Long-term architecture, smart automation design, and 4-phase roadmap |
+| `tests/` | Bundled `100mm_test_cube.stl` fixture and workspace integration tests |
+
+<details>
+<summary><strong>View slicebear-core Module Map (Click to expand)</strong></summary>
+<br />
+
+* `config.rs` — Strict `serde`/`toml` deserialization, validation, machine-specific material overrides, `FlowLimit` clamping, and start/end template key checks.
+* `mesh.rs` — Binary and ASCII `.stl` loading via `stl_io`, build-plate centering (`(0, 0)` for delta, `(bed_x/2, bed_y/2)` for Cartesian), and `min_z = 0.0` placement.
+* `slicer.rs` — Horizontal Z-plane triangle intersection and contour chain assembly.
+* `geom.rs` — 2D polygon normalization, boolean differences, and perimeter insets powered by `i_overlay`.
+* `infill.rs` — Horizontal and diagonal scanline generation for `rectilinear` and `grid` infill patterns.
+* `planner.rs` — Outer/inner perimeter ordering, top/bottom solid skin detection, infill chaining, and travel checks.
+* `preset.rs` — User-facing intent presets (`draft`, `functional`, `strong`, `fine`) and alias parsing.
+* `machine.rs` — Klipper delta cone verification (`limit_z` and tower geometry cross-check), Cartesian box bounds, chord sampling, Z feedrate caps, and CPAP ESC mapping.
+* `gcode.rs` — Volumetric `E` math, firmware/linear retraction, start/end macro rendering, statistics, and post-emit G-code auditing.
+* `error.rs` — Typed `Error` variants (`Config`, `Bounds`, `Io`, etc.) via `thiserror`.
+
+</details>
+
+<div align="right"><a href="#readme-top">↑ Back to top</a></div>
+
+---
+
+## Hardware Profiles & Materials
+
+### Target Printer Fleet
+
+| Machine | Profile | Kinematics & Firmware | Extruder & Cooling | Envelope & Safety Limits |
+| :--- | :--- | :--- | :--- | :--- |
+| **Bearpole** (`bearpole`) | [configs/bearpole.toml](configs/bearpole.toml) | FLSUN Super Racer Delta · Klipper + Moonraker | BIQU H2 V2S direct-drive (`0.4 mm` nozzle, `1.2 mm` retract @ `35 mm/s`) + EBB36 Gen2 + BTT Eddy + CPAP blower (`12%..40%` ESC band) | `r = 130.0 mm` bed (`delta_radius = 151.773 mm`, `arm_length = 315.0 mm`), conical taper `Z = 298.024..336.999 mm`, `15.0 mm3/s` flow cap, `allow_z_hop = false` |
+| **3DLS** (`3dls`) | [configs/3dls.toml](configs/3dls.toml) | Leadscrew Cartesian · Marlin + OctoPrint | Bondtech dual-drive + Creality K1 ceramic hotend (`0.4 mm` nozzle, `0.8 mm` retract @ `40 mm/s`) + `70 mm` axial fan (`0%..100%`) | `235.0 x 235.0 x 210.0 mm` box, hard `12.0 mm/s` Z-leadscrew feed cap, `22.0 mm3/s` flow cap, `allow_z_hop = false` |
+
+### Built-In Material Profiles
+
+Defined in [configs/materials.toml](configs/materials.toml) with per-machine overrides and machine-specific `[print.materials.*]` tuning:
+
+| Material ID | Nozzle (L1 / Print) | Bed (Base) | Flow Cap | Fan Band (Base) | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `pla` | `215 C` / `210 C` | `60 C` (`65 C` Bearpole) | `22.0 mm3/s` | `35%–100%` | Machine overrides tune Bearpole (`25%–75%` fan, `225 C` L1) and 3DLS (`205 C` print) |
+| `pla_plus` | `225 C` / `220 C` | `60 C` | `20.0 mm3/s` | `35%–100%` | Bearpole override uses `20%–100%` fan and `disable_fan_first_layers = 5` |
+| `petg` | `245 C` / `240 C` | `75 C` | `15.0 mm3/s` | `10%–30%` | `1.15x` retraction multiplier; Bearpole & 3DLS both carry dedicated PETG speed/skin profiles |
+| `asa` | `265 C` / `260 C` | `95 C` | `16.0 mm3/s` | `0%–20%` | `disable_fan_first_layers = 4`, `auto_brim_mm = 5.0` |
+| `tpu` | `235 C` / `230 C` | `45 C` | `3.5 mm3/s` | `40%–60%` | `0.2 mm` `retract_override_mm`; Bearpole TPU profile sets `0.0%` infill and `0.90 mm` wide beads |
+
+<details>
+<summary><strong>Print Presets &amp; Parameter Resolution Precedence (Click to expand)</strong></summary>
+<br />
+
+| Preset | Layer Height | Perimeters | Default Infill | Default Pattern |
+| :--- | :--- | :--- | :--- | :--- |
+| `draft` (`fast`, `fast-draft`) | `0.28 mm` | `2` | `10%` | `rectilinear` |
+| `functional` (`standard`) | `0.20 mm` | `3` | `20%` | `rectilinear` |
+| `strong` | `0.20 mm` | `4` | `40%` | `grid` |
+| `fine` (`fine-detail`, `detail`) | `0.12 mm` | `4` | `20%` | `rectilinear` |
+
+* **Effective volumetric flow:** `min(machine.max_volumetric_flow_mm3_s, material.max_volumetric_flow_mm3_s)` (clamped strictly at slice time).
+* **Parameter precedence:** Explicit CLI overrides (`--layer-height`, `--perimeters`, `--infill`, `--infill-pattern`) > `materials.toml` (temperatures & cooling) > machine `[print.materials.*]` (speeds, skin, fill, retraction policy) > preset defaults.
+
+</details>
+
+<div align="right"><a href="#readme-top">↑ Back to top</a></div>
+
+---
+
+## Build from Source
+
+SliceBear Phase 1 uses pure Rust crates with zero system GUI or C library dependencies.
+
+### Prerequisites
+
+* **Rust `1.82+`** and Cargo (2021 edition; see [Cargo.toml](Cargo.toml))
+
+### Build & Test
+
+```bash
+git clone https://github.com/Aureustaur/SliceBear.git
+cd SliceBear
+cargo test
+cargo build --release
+```
+
+The compiled CLI binary is written to `target/release/slicebear`.
+
+---
+
+## Command Line
+
+Slice an STL model directly from the workspace root (or pass `--config-dir` when invoking from elsewhere):
+
+```bash
+# Slice the bundled 100 mm test cube for Bearpole (Klipper Delta)
+cargo run --release -- slice tests/100mm_test_cube.stl \
+  --machine bearpole \
+  --material pla \
+  --preset functional \
+  -o out_bearpole.gcode
+
+# Slice for 3DLS (Marlin Leadscrew Cartesian) with explicit overrides
+cargo run --release -- slice tests/100mm_test_cube.stl \
+  --machine 3dls \
+  --material petg \
+  --preset strong \
+  --layer-height 0.20 \
+  --perimeters 3 \
+  --infill 25 \
+  --infill-pattern grid \
+  -o out_3dls.gcode
+```
+
+<details>
+<summary><strong>Full CLI Options Reference (<code>slicebear slice --help</code>) (Click to expand)</strong></summary>
+<br />
+
+| Argument / Flag | Default | Description |
+| :--- | :--- | :--- |
+| `<MODEL>` | *(required)* | Input STL file (binary or ASCII) |
+| `-o, --output <OUTPUT>` | *(required)* | Output G-code file path |
+| `--machine <MACHINE>` | `bearpole` | Machine profile ID: `bearpole` or `3dls` |
+| `--material <MATERIAL>` | `pla` | Material ID: `pla`, `pla_plus`, `petg`, `asa`, or `tpu` |
+| `--preset <PRESET>` | `functional` | Print preset: `draft`, `functional`, `strong`, or `fine` |
+| `--config-dir <CONFIG_DIR>` | `configs` | Directory containing `bearpole.toml`, `3dls.toml`, and `materials.toml` |
+| `--layer-height <MM>` | *(from preset)* | Override preset layer height in millimetres |
+| `--perimeters <COUNT>` | *(from preset)* | Override perimeter count (`1..=16`) |
+| `--infill <PCT>` | *(from preset)* | Override fill density as a percentage (`0..=100`; `0` = walls and skin only) |
+| `--infill-pattern <PATTERN>` | *(from preset)* | Override infill pattern: `rectilinear` or `grid` |
+| `--quiet` | `false` | Suppress the post-slice summary report |
+
+</details>
+
+<div align="right"><a href="#readme-top">↑ Back to top</a></div>
+
+---
+
+## Roadmap
+
+| Phase | Scope | Status |
+| :--- | :--- | :--- |
+| **Phase 1: Headless Core MVP** | TOML config reconciliation, STL import/placement, fixed-layer slicing, `i_overlay` perimeters & infill, delta cone & leadscrew guards, Klipper/Marlin G-code emitter, `slicebear` CLI | **Implemented** |
+| **Phase 2: Adaptive Slicing & Dispatch** | Curvature-based variable layer height, dynamic auto-infill (Gyroid / Adaptive Cubic / Lightning), CPAP overhang boost, Moonraker / OctoPrint network upload | Planned |
+| **Phase 3: Native Desktop UI** | Wayland-native `eframe`/`egui` app (`slicebear-ui`), drag-and-drop STL/3MF/OBJ import, GPU toolpath preview, auto-orientation & radial/box plate packing | Planned |
+| **Phase 4: Organic Supports** | Overhang & bridge analysis, collision-free organic tree support routing, material-tuned breakaway interface layers | Planned |
+
+See [docs/SPEC.md](docs/SPEC.md) for detailed architecture notes across all four phases.
+
+---
+
+## FAQ
+
+<details>
+<summary><strong>Does SliceBear make any network requests or store printer API keys?</strong></summary>
+<br />
+
+No. Phase 1 runs strictly offline on local STL and TOML files with zero network dependencies. The `[network]` blocks in `configs/bearpole.toml` and `configs/3dls.toml` record target printer endpoints for planned Phase 2 dispatch, and API keys are never stored in TOML — they are reserved for the `BEARPOLE_MOONRAKER_KEY` and `THREEDLS_OCTOPRINT_KEY` environment variables.
+
+</details>
+
+<details>
+<summary><strong>Why does Bearpole fail loudly on oversized or tall wide models?</strong></summary>
+<br />
+
+Klipper aborts prints mid-job with a `"Move out of range"` panic whenever a delta arm exceeds its endstop geometry — especially above `cone_start_z_mm` (`298.024 mm`) where the printable radius tapers toward zero at `max_z_mm` (`336.999 mm`). SliceBear derives this cone directly from the `[bounds]` and `[bounds.towers]` values, rejects hand-edited mismatches at startup, and audits every emitted move and chord midpoint before writing G-code.
+
+</details>
+
+<details>
+<summary><strong>Can I add another printer profile without recompiling?</strong></summary>
+<br />
+
+Yes. Machine kinematics, bed bounds, speeds, cooling curves, per-material print profiles, and start/end G-code templates live in TOML files inside `--config-dir`. Pass `--machine <id>` matching the filename `<id>.toml` and `[machine].id`.
+
+</details>
+
+<details>
+<summary><strong>How does SliceBear relate to ImageBear, CutBear, InkBear, BenchBear, and Kodiak?</strong></summary>
+<br />
+
+All six tools are part of the Bear Built local-first desktop ecosystem authored by Morgan Lowe and Aureus K'Tharr — sharing the same zero-bloat, offline-first Rust engineering standards while remaining independent repositories.
+
+</details>
+
+---
+
+## Contributing
+
+Bug reports, hardware profile notes, and pull requests are welcome at [github.com/Aureustaur/SliceBear](https://github.com/Aureustaur/SliceBear).
+
+1. Fork the repository and create a feature branch.
+2. Keep `crates/slicebear-core` strictly free of GUI dependencies (`eframe`, `egui`) and preserve hardware bounds checks.
+3. Run `cargo test` and `cargo fmt --all -- --check` before opening a Pull Request against `main`.
+
+## Security and Privacy
+
+SliceBear has no account system, telemetry, cloud backend, or shipped AI/ML runtime. All STL parsing, polygon planning, and G-code emission happen locally on disk. File parsers (`stl_io`) and TOML config/macro template handling are the primary input surfaces.
+
+Report a suspected vulnerability privately through [GitHub Security Advisories](https://github.com/Aureustaur/SliceBear/security/advisories/new).
+
+---
+
+## License & Acknowledgements
+
+Copyright © 2026 **Morgan Lowe** (Aureus K'Tharr). Licensed under the **MIT License** (see [Cargo.toml](Cargo.toml)).
+
+<details>
+<summary><strong>View Full Acknowledgements, AI Collaborators &amp; Open-Source Stack (Click to expand)</strong></summary>
+<br />
+
+### Primary Author & Systems Architecture
+* **Morgan Lowe** — Creator, systems architecture, hardware profile reconciliation, and engineering direction.
+* **Aureus K'Tharr** — Testing, packaging, branding, and systems engineering.
+
+### AI Model Collaborators
+*Note: SliceBear itself ships with zero AI, ML inference, or cloud calls. The models below assisted during development and verification only.*
+
+* **Google Gemini Models** — Google Antigravity agentic orchestration, Gemini Pro and Gemini Flash for architectural reasoning, geometry pipeline design, and verification workflows.
+* **OpenAI ChatGPT & Codex CLI** — Systems engineering, config reconciliation, refactoring, and core implementation.
+* **Anthropic Claude Models** — Deep analytical reasoning, architectural synthesis, and test scaffolding.
+* **Proton Lumo** — Privacy-first collaborative peer and debugging partner.
+* **Local Ollama Models** — `llama3.2:3b`, `qwen2.5-coder:7b`, and `qwen2.5-coder:14b` running offline on local hardware for code review, test scaffolding, and syntax verification.
+
+### Core Technologies, Languages & Runtimes
+* **Rust Ecosystem:** [Rust](https://www.rust-lang.org/) (2021 edition, MSRV `1.82`), [`i_overlay`](https://crates.io/crates/i_overlay), [`stl_io`](https://crates.io/crates/stl_io), `serde`, `toml`, `thiserror`, `clap`, and `anyhow` (with `eframe` / `egui` planned for Phase 3).
+* **Printer Firmware & Tooling:** Klipper + Moonraker (Bearpole), Marlin + OctoPrint (3DLS).
+
+### Reference Dev Machine ("Frank")
+| Component | Specification |
+| :--- | :--- |
+| **System** | ASUS ProArt PX13 (13-inch laptop) |
+| **CPU** | AMD Ryzen AI 9 HX 370 (12 cores / 24 threads, Radeon 890M iGPU) |
+| **GPU** | NVIDIA GeForce RTX 4050 Laptop GPU (6 GB VRAM) |
+| **Memory** | 32 GB System RAM |
+| **Storage** | 2 TB NVMe SSD |
+| **Operating System** | CachyOS Linux (Arch-based, KDE Plasma) |
+
+</details>
+
+<div align="center">
+  <br />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bear-built-logo-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/bear-built-logo-light.png" />
+    <img src="assets/bear-built-logo-dark.png" alt="Bear Built" width="180" />
+  </picture>
+  <p><strong>Created and Engineered by Aureus K'Tharr</strong></p>
+  <p><a href="#readme-top">↑ Back to top</a></p>
+</div>
