@@ -579,8 +579,11 @@ fn the_machine_default_fill_applies_when_nothing_else_does() {
         std::fs::copy(paths::config_file(name), dir.join(name)).unwrap();
     }
     let path = dir.join("3dls.toml");
+    // Windows checkouts may use CRLF; normalize before inserting the override
+    // so the test exercises the fill precedence, not the checkout's line endings.
     let text = std::fs::read_to_string(&path)
         .unwrap()
+        .replace("\r\n", "\n")
         .replace("[print]\n", "[print]\ninfill_density_pct = 33.0\n");
     std::fs::write(&path, text).unwrap();
 
