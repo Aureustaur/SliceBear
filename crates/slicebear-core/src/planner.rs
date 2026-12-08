@@ -69,6 +69,8 @@ pub struct PlannedPath {
     pub points: Vec<Point>,
     pub closed: bool,
     pub width_mm: f64,
+    /// True when the travel into this path leaves the part through a contour.
+    pub crosses_boundary: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +116,7 @@ pub fn plan(layers: &[RawLayer], settings: &PlanSettings) -> Vec<PlannedLayer> {
                         points,
                         closed: true,
                         width_mm: width,
+                        crosses_boundary: false,
                     });
                 }
             }
@@ -170,12 +173,14 @@ pub fn plan(layers: &[RawLayer], settings: &PlanSettings) -> Vec<PlannedLayer> {
                     points: vec![a, b],
                     closed: false,
                     width_mm: width,
+                    crosses_boundary: false,
                 })
                 .collect();
             paths.extend(order_group(group, cursor));
         }
 
         if !paths.is_empty() {
+            mark_boundary_crossings(&mut paths, &layer.shapes);
             planned.push(PlannedLayer {
                 index,
                 z: layer.z,
@@ -186,6 +191,18 @@ pub fn plan(layers: &[RawLayer], settings: &PlanSettings) -> Vec<PlannedLayer> {
 
     debug_assert!(planned.len() <= count);
     planned
+}
+
+/// Flag the paths whose travel leaves the part. The first path of a layer is left
+/// unflagged: the layer change retraction already covers it.
+fn mark_boundary_crossings(paths: &mut [PlannedPath], shapes: &[crate::geom::Shape]) {
+    let mut cursor: Option<Point> = None;
+    for path in paths.iter_mut() {
+        if let (Some(previous), Some(start)) = (cursor, path.points.first()) {
+            path.crosses_boundary = geom::segment_crosses_shapes(previous, *start, shapes);
+        }
+        cursor = path.points.last().copied();
+    }
 }
 
 /// A layer is solid when it is within the top/bottom skin count or when it exposes
@@ -249,8 +266,8 @@ mod tests {
             z,
             shapes: normalize(&[vec![
                 [-10.0, -10.0],
-                [10.0, 10.0],
                 [10.0, -10.0],
+                [10.0, 10.0],
                 [-10.0, 10.0],
             ]]),
             open_chains: 0,

@@ -70,6 +70,7 @@ max_volumetric_flow_mm3_s = 15.0         # [filament:Lion PLA Delta] / [filament
 base_retract_mm = 1.2                    # [firmware_retraction] retract_length
 retract_speed_mm_s = 35.0                # [firmware_retraction] retract_speed / unretract_speed
 retract_min_travel_mm = 2.0              # PrusaSlicer retract_before_travel
+retract_on_crossing_only = true          # [print:FLSun Super Racer] only_retract_when_crossing_perimeters = 1
 
 [cooling]
 type = "cpap"

@@ -130,6 +130,8 @@ pub struct Extruder {
     pub base_retract_mm: f64,
     pub retract_speed_mm_s: f64,
     pub retract_min_travel_mm: f64,
+    /// PrusaSlicer `only_retract_when_crossing_perimeters`.
+    pub retract_on_crossing_only: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -353,7 +355,7 @@ impl MachineProfile {
         )?;
 
         self.bounds.validate()?;
-        self.motion.validate(&m)?;
+        self.motion.validate(m)?;
         self.speeds.validate(&self.motion)?;
         self.extruder.validate()?;
         self.cooling.validate()?;
@@ -447,9 +449,18 @@ impl Motion {
                 self.max_print_speed_mm_s, self.max_speed_xy_mm_s
             ),
         )?;
+        // A delta moves Z with all three carriages, so Klipper's max_z_velocity may sit
+        // near max_velocity. A leadscrew Cartesian must stay in a low-speed regime.
+        let z_ceiling = match machine.kinematics {
+            Kinematics::Delta => self.max_speed_xy_mm_s,
+            Kinematics::Cartesian => 60.0,
+        };
         require(
-            self.max_speed_z_mm_s <= 60.0,
-            "motion.max_speed_z_mm_s above 60 mm/s is not credible for these machines",
+            self.max_speed_z_mm_s <= z_ceiling,
+            format!(
+                "motion.max_speed_z_mm_s ({}) exceeds the credible ceiling ({z_ceiling})",
+                self.max_speed_z_mm_s
+            ),
         )?;
         in_range(self.z_hop_mm, 0.0, 5.0, "motion.z_hop_mm")?;
         if !self.allow_z_hop {

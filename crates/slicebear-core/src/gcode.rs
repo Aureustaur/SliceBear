@@ -1,0 +1,653 @@
+//! G-code emission and audit.
+//!
+//! Every move is validated against the machine envelope *before* it is written, and
+//! [`audit`] re-parses the finished program as an independent check that no move and
+//! no Z feedrate violates the hardware limits.
+
+use crate::config::{Firmware, FlowLimit, Kinematics, Material};
+use crate::error::{Error, Result};
+use crate::geom::Point;
+use crate::machine::{Machine, Point3};
+use crate::mesh::ModelInfo;
+use crate::planner::{PlanSettings, PlannedLayer, Role};
+use crate::preset::Preset;
+
+pub struct GcodeInput<'a> {
+    pub machine: &'a Machine,
+    pub material: &'a Material,
+    pub material_id: &'a str,
+    pub preset: Preset,
+    pub flow: FlowLimit,
+    pub model: &'a ModelInfo,
+    pub settings: &'a PlanSettings,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Stats {
+    pub layers: usize,
+    pub moves: u64,
+    pub extrude_moves: u64,
+    pub travel_moves: u64,
+    pub retractions: u64,
+    pub path_mm: f64,
+    pub filament_mm: f64,
+    pub travel_mm: f64,
+    pub volume_mm3: f64,
+    pub max_radius_mm: f64,
+    pub max_x_mm: f64,
+    pub max_y_mm: f64,
+    pub max_z_mm: f64,
+}
+
+/// Independent re-parse of an emitted program.
+#[derive(Debug, Clone, Default)]
+pub struct Audit {
+    pub moves: u64,
+    pub extrude_moves: u64,
+    pub max_radius_mm: f64,
+    pub min_z_mm: f64,
+    pub max_z_mm: f64,
+    pub max_z_feed_mm_s: f64,
+    pub extrusion_mm: f64,
+}
+
+fn fmt_coord(value: f64) -> String {
+    let value = if value.abs() < 5e-4 { 0.0 } else { value };
+    format!("{value:.3}")
+}
+
+fn fmt_e(value: f64) -> String {
+    let value = if value.abs() < 5e-6 { 0.0 } else { value };
+    format!("{value:.5}")
+}
+
+fn fmt_feed(value: f64) -> String {
+    format!("{:.0}", value.round())
+}
+
+fn distance2(a: Point, b: Point) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+}
+
+/// Replace `{placeholder}` tokens in a G-code template.
+pub fn render_template(template: &str, values: &[(&str, String)]) -> String {
+    let mut out = String::with_capacity(template.len() + 16);
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        match after.find('}') {
+            Some(close) => {
+                let key = &after[..close];
+                if let Some((_, value)) = values.iter().find(|(name, _)| *name == key) {
+                    out.push_str(value);
+                } else {
+                    out.push('{');
+                    out.push_str(key);
+                    out.push('}');
+                }
+                rest = &after[close + 1..];
+            }
+            None => {
+                out.push_str(&rest[open..]);
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// Emit a complete program.
+pub fn emit(input: &GcodeInput, layers: &[PlannedLayer]) -> Result<(String, Stats)> {
+    let mut emitter = Emitter::new(input);
+    emitter.run(layers)?;
+    Ok((emitter.out, emitter.stats))
+}
+
+struct Emitter<'a> {
+    input: &'a GcodeInput<'a>,
+    out: String,
+    pos: Option<Point3>,
+    layer_z: f64,
+    retracted: bool,
+    hopped: bool,
+    had_extrusion: bool,
+    fan: i32,
+    filament_area: f64,
+    retract_mm: f64,
+    layer_index: usize,
+    stats: Stats,
+}
+
+impl<'a> Emitter<'a> {
+    fn new(input: &'a GcodeInput<'a>) -> Self {
+        let filament_area = std::f64::consts::PI * (input.machine.profile.machine.filament_diameter_mm * 0.5).powi(2);
+        let retract_mm = input
+            .material
+            .retract_mm(input.machine.profile.extruder.base_retract_mm);
+        Emitter {
+            input,
+            out: String::with_capacity(1 << 20),
+            pos: None,
+            layer_z: 0.0,
+            retracted: false,
+            hopped: false,
+            had_extrusion: false,
+            fan: i32::MIN,
+            filament_area,
+            retract_mm,
+            layer_index: 0,
+            stats: Stats::default(),
+        }
+    }
+
+    fn line(&mut self, line: impl AsRef<str>) {
+        self.out.push_str(line.as_ref());
+        self.out.push('\n');
+    }
+
+    fn comment(&mut self, text: impl AsRef<str>) {
+        self.out.push_str("; ");
+        self.out.push_str(text.as_ref());
+        self.out.push('\n');
+    }
+
+    fn run(&mut self, layers: &[PlannedLayer]) -> Result<()> {
+        self.header(layers.len());
+        let start = self.render(&self.input.machine.profile.gcode.start);
+        let end = self.render(&self.input.machine.profile.gcode.end);
+        self.out.push_str(&start);
+        self.out.push('\n');
+        self.line("M83 ; relative extrusion for the whole print");
+
+        for (index, layer) in layers.iter().enumerate() {
+            self.layer_index = index;
+            self.comment(format!("LAYER:{index}"));
+            self.comment(format!("Z:{:.3}", layer.z));
+            self.set_layer(layer.z)?;
+            self.set_fan(self.fan_pct(index))?;
+            for path in &layer.paths {
+                self.emit_path(path)?;
+            }
+            if index == 0 {
+                self.first_layer_temperature_drop();
+            }
+            self.stats.layers += 1;
+            self.stats.max_z_mm = self.stats.max_z_mm.max(layer.z);
+        }
+
+        self.out.push_str(&end);
+        self.out.push('\n');
+        Ok(())
+    }
+
+    fn render(&self, template: &str) -> String {
+        let material = self.input.material;
+        render_template(
+            template,
+            &[
+                ("bed_temp", format!("{:.0}", material.first_layer_bed_temp_c)),
+                (
+                    "nozzle_temp",
+                    format!("{:.0}", material.first_layer_nozzle_temp_c),
+                ),
+                ("machine", self.input.machine.profile.machine.name.clone()),
+                ("material", material.name.clone()),
+            ],
+        )
+    }
+
+    fn header(&mut self, layer_count: usize) {
+        let machine = &self.input.machine.profile.machine;
+        let material = self.input.material;
+        let kinematics = match machine.kinematics {
+            Kinematics::Delta => "delta",
+            Kinematics::Cartesian => "cartesian",
+        };
+        let firmware = match machine.firmware {
+            Firmware::Klipper => "klipper",
+            Firmware::Marlin => "marlin",
+        };
+        let settings = self.input.settings;
+        self.comment(format!("SliceBear {}", env!("CARGO_PKG_VERSION")));
+        self.comment(format!(
+            "machine: {} ({} / {})",
+            machine.name, kinematics, firmware
+        ));
+        self.comment(format!(
+            "material: {} (nozzle {:.0} C, first layer {:.0} C, bed {:.0} C)",
+            material.name,
+            material.nozzle_temp_c,
+            material.first_layer_nozzle_temp_c,
+            material.bed_temp_c
+        ));
+        self.comment(format!(
+            "preset: {} (layer {:.3} mm, first layer {:.3} mm, {} perimeters, {:.0}% {})",
+            self.input.preset.label(),
+            settings.layer_height_mm,
+            settings.first_layer_height_mm,
+            settings.perimeters,
+            settings.infill_density * 100.0,
+            settings.infill_pattern.label()
+        ));
+        self.comment(format!(
+            "extrusion: width {:.3} mm, first layer width {:.3} mm, filament {:.3} mm",
+            settings.width_mm, settings.first_layer_width_mm, machine.filament_diameter_mm
+        ));
+        self.comment(format!(
+            "flow limit: {:.3} mm3/s (machine {:.3}, material {:.3})",
+            self.input.flow.effective, self.input.flow.machine, self.input.flow.material
+        ));
+        self.comment(format!(
+            "envelope: {}",
+            self.input.machine.envelope_summary()
+        ));
+        self.comment(format!(
+            "z ceiling: {:.3} mm/s",
+            self.input.machine.max_z_feed_mm_s()
+        ));
+        self.comment(format!(
+            "model: {} ({} triangles, {:.3} x {:.3} x {:.3} mm)",
+            self.input.model.name,
+            self.input.model.triangles,
+            self.input.model.size_mm[0],
+            self.input.model.size_mm[1],
+            self.input.model.size_mm[2]
+        ));
+        self.comment(format!("layers: {layer_count}"));
+    }
+
+    fn first_layer_temperature_drop(&mut self) {
+        let material = self.input.material;
+        if (material.nozzle_temp_c - material.first_layer_nozzle_temp_c).abs() > 0.5 {
+            let value = format!("M104 S{:.0}", material.nozzle_temp_c);
+            self.line(value);
+        }
+        if (material.bed_temp_c - material.first_layer_bed_temp_c).abs() > 0.5 {
+            let value = format!("M140 S{:.0}", material.bed_temp_c);
+            self.line(value);
+        }
+    }
+
+    fn fan_pct(&self, index: usize) -> f64 {
+        let material = self.input.material;
+        let disable = material.disable_fan_first_layers as usize;
+        let full = material.full_fan_speed_layer as usize;
+        if index < disable {
+            return 0.0;
+        }
+        if full <= disable {
+            return material.fan_max_pct;
+        }
+        let span = (full - disable) as f64;
+        let t = ((index - disable) as f64 / span).min(1.0);
+        material.fan_min_pct + (material.fan_max_pct - material.fan_min_pct) * t
+    }
+
+    fn set_fan(&mut self, percent: f64) -> Result<()> {
+        let percent = percent.clamp(0.0, 100.0);
+        let value = (percent * 2.55).round() as i32;
+        if value == self.fan {
+            return Ok(());
+        }
+        self.fan = value;
+        let mut line = format!("M106 S{value}");
+        if self.input.machine.is_cpap() && value > 0 {
+            line.push_str(&format!(
+                " ; CPAP {:.1} deg",
+                self.input.machine.cpap_angle_deg(percent)
+            ));
+        }
+        self.line(line);
+        Ok(())
+    }
+
+    fn travel_feed_mm_min(&self) -> f64 {
+        self.input.machine.profile.motion.travel_speed_mm_s * 60.0
+    }
+
+    fn retract_feed_mm_min(&self) -> f64 {
+        self.input.machine.profile.extruder.retract_speed_mm_s * 60.0
+    }
+
+    fn set_layer(&mut self, z: f64) -> Result<()> {
+        // Seal the previous layer before the Z move so the seam cannot ooze.
+        if self.had_extrusion && !self.retracted {
+            self.retract()?;
+        }
+        self.hopped = false;
+        self.layer_z = z;
+        self.move_z(z)
+    }
+
+    fn move_z(&mut self, z: f64) -> Result<()> {
+        let feed = self.input.machine.max_z_feed_mm_min();
+        match self.pos {
+            Some(from) => {
+                if (from.z - z).abs() < 1e-9 {
+                    return Ok(());
+                }
+                let to = Point3::new(from.x, from.y, z);
+                self.input.machine.check_move(from, to)?;
+                self.line(format!("G0 Z{} F{}", fmt_coord(z), fmt_feed(feed)));
+                self.pos = Some(to);
+            }
+            None => {
+                // The start macro leaves the nozzle at an unknown height, so the first
+                // layer must always be commanded explicitly.
+                self.input
+                    .machine
+                    .check_point(Point3::new(0.0, 0.0, z))?;
+                self.line(format!("G0 Z{} F{}", fmt_coord(z), fmt_feed(feed)));
+                self.pos = Some(Point3::new(0.0, 0.0, z));
+            }
+        }
+        self.stats.moves += 1;
+        Ok(())
+    }
+
+    fn travel(&mut self, to: Point, crosses_boundary: bool) -> Result<()> {
+        let Some(from) = self.pos else {
+            return Ok(());
+        };
+        let distance = distance2([from.x, from.y], to);
+        if distance < 1e-9 {
+            return Ok(());
+        }
+        let mut from = from;
+        let extruder = &self.input.machine.profile.extruder;
+        let retract_min = extruder.retract_min_travel_mm;
+        let wants_retract = !extruder.retract_on_crossing_only || crosses_boundary;
+        if self.had_extrusion && distance > retract_min && wants_retract {
+            self.retract()?;
+            let hop = self.input.machine.profile.motion.z_hop_mm;
+            if self.input.machine.profile.motion.allow_z_hop && hop > 0.0 && !self.hopped {
+                self.move_z(self.layer_z + hop)?;
+                self.hopped = true;
+                from = self.pos.unwrap();
+            }
+        }
+        let target = Point3::new(to[0], to[1], from.z);
+        self.input.machine.check_move(from, target)?;
+        self.line(format!(
+            "G0 X{} Y{} F{}",
+            fmt_coord(to[0]),
+            fmt_coord(to[1]),
+            fmt_feed(self.travel_feed_mm_min())
+        ));
+        self.pos = Some(target);
+        self.stats.travel_moves += 1;
+        self.stats.travel_mm += distance;
+        self.stats.moves += 1;
+        self.stats.max_radius_mm = self.stats.max_radius_mm.max(target.radius());
+        self.stats.max_x_mm = self.stats.max_x_mm.max(target.x.abs());
+        self.stats.max_y_mm = self.stats.max_y_mm.max(target.y.abs());
+        Ok(())
+    }
+
+    fn ensure_ready(&mut self) -> Result<()> {
+        if self.hopped {
+            self.move_z(self.layer_z)?;
+            self.hopped = false;
+        }
+        if self.retracted {
+            self.unretract()?;
+        }
+        Ok(())
+    }
+
+    fn retract(&mut self) -> Result<()> {
+        if self.retracted {
+            return Ok(());
+        }
+        if self.retract_mm > 0.0 {
+            self.line(format!(
+                "G1 E-{} F{}",
+                fmt_e(self.retract_mm),
+                fmt_feed(self.retract_feed_mm_min())
+            ));
+            self.stats.retractions += 1;
+        }
+        self.retracted = true;
+        Ok(())
+    }
+
+    fn unretract(&mut self) -> Result<()> {
+        if !self.retracted {
+            return Ok(());
+        }
+        if self.retract_mm > 0.0 {
+            self.line(format!(
+                "G1 E{} F{}",
+                fmt_e(self.retract_mm),
+                fmt_feed(self.retract_feed_mm_min())
+            ));
+        }
+        self.retracted = false;
+        Ok(())
+    }
+
+    fn feed_for(&self, role: Role, width: f64, height: f64) -> f64 {
+        let profile = &self.input.machine.profile;
+        let base = match role {
+            Role::OuterPerimeter => profile.speeds.external_perimeter_mm_s,
+            Role::InnerPerimeter => profile.speeds.perimeter_mm_s,
+            Role::SolidInfill => profile.speeds.solid_infill_mm_s,
+            Role::SparseInfill => profile.speeds.infill_mm_s,
+        };
+        let mut speed = base
+            .min(profile.motion.max_print_speed_mm_s)
+            .min(profile.motion.max_speed_xy_mm_s);
+        if self.layer_index == 0 {
+            speed = speed.min(profile.speeds.first_layer_mm_s);
+        }
+        let bead_area = width * height;
+        if bead_area > 1e-12 {
+            speed = speed.min(self.input.flow.effective / bead_area);
+        }
+        speed.max(0.5)
+    }
+
+    fn emit_path(&mut self, path: &crate::planner::PlannedPath) -> Result<()> {
+        if path.points.is_empty() {
+            return Ok(());
+        }
+        self.travel(path.points[0], path.crosses_boundary)?;
+        let height = if self.layer_index == 0 {
+            self.input.settings.first_layer_height_mm
+        } else {
+            self.input.settings.layer_height_mm
+        };
+        if path.closed {
+            for i in 0..path.points.len() {
+                let to = path.points[(i + 1) % path.points.len()];
+                self.extrude(to, path.width_mm, height, path.role)?;
+            }
+        } else {
+            for to in path.points.iter().skip(1) {
+                self.extrude(*to, path.width_mm, height, path.role)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn extrude(&mut self, to: Point, width: f64, height: f64, role: Role) -> Result<()> {
+        self.ensure_ready()?;
+        let from = self.pos.unwrap_or(Point3::new(to[0], to[1], self.layer_z));
+        let length = distance2([from.x, from.y], to);
+        if length < 1e-9 {
+            return Ok(());
+        }
+        let target = Point3::new(to[0], to[1], self.layer_z);
+        self.input.machine.check_move(from, target)?;
+        let volume = length * width * height;
+        let filament = volume / self.filament_area;
+        let feed = self.feed_for(role, width, height);
+        self.line(format!(
+            "G1 X{} Y{} E{} F{}",
+            fmt_coord(to[0]),
+            fmt_coord(to[1]),
+            fmt_e(filament),
+            fmt_feed(feed * 60.0)
+        ));
+        self.pos = Some(target);
+        self.had_extrusion = true;
+        self.stats.extrude_moves += 1;
+        self.stats.moves += 1;
+        self.stats.path_mm += length;
+        self.stats.filament_mm += filament;
+        self.stats.volume_mm3 += volume;
+        self.stats.max_radius_mm = self.stats.max_radius_mm.max(target.radius());
+        self.stats.max_x_mm = self.stats.max_x_mm.max(target.x.abs());
+        self.stats.max_y_mm = self.stats.max_y_mm.max(target.y.abs());
+        Ok(())
+    }
+}
+
+/// Re-parse a finished program and verify it against the machine limits.
+pub fn audit(gcode: &str, machine: &Machine) -> Result<Audit> {
+    let mut absolute = true;
+    let mut pos = Point3::new(0.0, 0.0, 0.0);
+    let mut feed = 0.0;
+    let mut audit = Audit::default();
+    let mut min_z = f64::INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+
+    for (index, raw) in gcode.lines().enumerate() {
+        let code = raw.split(';').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        let mut tokens = code.split_whitespace();
+        let command = tokens.next().unwrap_or("").to_ascii_uppercase();
+        if command == "G90" {
+            absolute = true;
+            continue;
+        }
+        if command == "G91" {
+            absolute = false;
+            continue;
+        }
+        if command != "G0" && command != "G1" {
+            continue;
+        }
+
+        let mut x = None;
+        let mut y = None;
+        let mut z = None;
+        let mut e = None;
+        for token in tokens {
+            if token.len() < 2 {
+                continue;
+            }
+            let (key, value) = token.split_at(1);
+            let Ok(value) = value.parse::<f64>() else {
+                continue;
+            };
+            match key.to_ascii_uppercase().as_str() {
+                "X" => x = Some(value),
+                "Y" => y = Some(value),
+                "Z" => z = Some(value),
+                "E" => e = Some(value),
+                "F" => feed = value,
+                _ => {}
+            }
+        }
+
+        let target = Point3::new(
+            x.map(|v| if absolute { v } else { pos.x + v }).unwrap_or(pos.x),
+            y.map(|v| if absolute { v } else { pos.y + v }).unwrap_or(pos.y),
+            z.map(|v| if absolute { v } else { pos.z + v }).unwrap_or(pos.z),
+        );
+
+        if x.is_some() || y.is_some() || z.is_some() {
+            machine.check_point(target).map_err(|error| {
+                Error::bounds(format!("generated line {}: {error}", index + 1))
+            })?;
+            let distance = pos.distance(&target);
+            if distance > 1e-9 && feed > 0.0 {
+                let z_speed = feed / 60.0 * (target.z - pos.z).abs() / distance;
+                if z_speed > audit.max_z_feed_mm_s {
+                    audit.max_z_feed_mm_s = z_speed;
+                }
+                if z_speed > machine.max_z_feed_mm_s() + 1e-6 {
+                    return Err(Error::bounds(format!(
+                        "generated line {}: Z component {:.3} mm/s exceeds the {:.3} mm/s ceiling",
+                        index + 1,
+                        z_speed,
+                        machine.max_z_feed_mm_s()
+                    )));
+                }
+            }
+            audit.moves += 1;
+        }
+
+        if let Some(e) = e {
+            if e > 0.0 && (x.is_some() || y.is_some()) {
+                audit.extrusion_mm += e;
+                audit.extrude_moves += 1;
+            }
+        }
+
+        pos = target;
+        min_z = min_z.min(pos.z);
+        max_z = max_z.max(pos.z);
+        audit.max_radius_mm = audit.max_radius_mm.max(pos.radius());
+    }
+
+    audit.min_z_mm = if min_z.is_finite() { min_z } else { 0.0 };
+    audit.max_z_mm = if max_z.is_finite() { max_z } else { 0.0 };
+    Ok(audit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_rendering_substitutes_known_keys() {
+        let rendered = render_template(
+            "START_PRINT BED={bed_temp} EXTRUDER={nozzle_temp}",
+            &[("bed_temp", "65".into()), ("nozzle_temp", "225".into())],
+        );
+        assert_eq!(rendered, "START_PRINT BED=65 EXTRUDER=225");
+    }
+
+    #[test]
+    fn template_rendering_keeps_unknown_keys() {
+        let rendered = render_template("M117 {unknown}", &[]);
+        assert_eq!(rendered, "M117 {unknown}");
+    }
+
+    #[test]
+    fn audit_rejects_an_out_of_range_move() {
+        let machine = Machine::new(
+            crate::config::load_machine(&crate::paths::config_file("3dls.toml")).unwrap(),
+        )
+        .unwrap();
+        let error = audit("G90\nG1 X300 Y10 F3000\n", &machine).unwrap_err();
+        assert!(error.to_string().contains("outside"));
+    }
+
+    #[test]
+    fn audit_rejects_an_over_fast_z_move() {
+        let machine = Machine::new(
+            crate::config::load_machine(&crate::paths::config_file("3dls.toml")).unwrap(),
+        )
+        .unwrap();
+        let error = audit("G90\nG1 Z20 F6000\n", &machine).unwrap_err();
+        assert!(error.to_string().contains("Z component"));
+    }
+
+    #[test]
+    fn audit_accepts_a_capped_z_move() {
+        let machine = Machine::new(
+            crate::config::load_machine(&crate::paths::config_file("3dls.toml")).unwrap(),
+        )
+        .unwrap();
+        let audit = audit("G90\nG1 Z20 F720\n", &machine).unwrap();
+        assert!((audit.max_z_feed_mm_s - 12.0).abs() < 1e-6);
+    }
+}

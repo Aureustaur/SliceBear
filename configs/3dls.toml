@@ -30,8 +30,8 @@ max_speed_z_mm_s = 12.0                  # machine_max_feedrate_z; hard cap for 
 max_print_speed_mm_s = 150.0             # max_print_speed
 travel_speed_mm_s = 180.0                # travel_speed
 max_accel_mm_s2 = 1500.0                 # machine_max_acceleration_extruding / _travel
-allow_z_hop = false                      # leadscrew guard: never hop
-z_hop_mm = 0.0
+allow_z_hop = true                       # [printer:3DLS Bondtech] retract_lift = 0.2
+z_hop_mm = 0.2                           # hop Z moves stay at the 12 mm/s leadscrew ceiling
 
 [speeds]
 # [print:3DLS]
@@ -48,6 +48,7 @@ max_volumetric_flow_mm3_s = 22.0         # K1 ceramic melt-zone ceiling
 base_retract_mm = 0.8                    # [printer:3DLS Bondtech] retract_length
 retract_speed_mm_s = 40.0                # retract_speed / deretract_speed
 retract_min_travel_mm = 0.5              # retract_before_travel
+retract_on_crossing_only = false         # [print:3DLS] only_retract_when_crossing_perimeters = 0
 
 [cooling]
 type = "axial_70mm"

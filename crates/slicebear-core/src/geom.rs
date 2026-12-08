@@ -61,7 +61,7 @@ pub fn shape_area(shape: &Shape) -> f64 {
 }
 
 pub fn area(shapes: &[Shape]) -> f64 {
-    shapes.iter().map(|s| shape_area(s)).sum()
+    shapes.iter().map(shape_area).sum()
 }
 
 pub fn total_perimeter(shapes: &[Shape]) -> f64 {
@@ -202,6 +202,34 @@ fn circle(center: Point, radius: f64) -> Contour {
     ring
 }
 
+fn orientation(p: Point, q: Point, r: Point) -> f64 {
+    (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+}
+
+/// Proper segment crossing (touching endpoints do not count).
+fn segments_cross(a: Point, b: Point, c: Point, d: Point) -> bool {
+    let o1 = orientation(a, b, c);
+    let o2 = orientation(a, b, d);
+    let o3 = orientation(c, d, a);
+    let o4 = orientation(c, d, b);
+    (o1 > 0.0) != (o2 > 0.0) && (o3 > 0.0) != (o4 > 0.0)
+}
+
+/// Does the straight travel from `a` to `b` leave the part through any contour?
+/// Used to decide whether a travel needs a retraction.
+pub fn segment_crosses_shapes(a: Point, b: Point, shapes: &[Shape]) -> bool {
+    for contour in shapes.iter().flat_map(|shape| shape.iter()) {
+        for i in 0..contour.len() {
+            let c = contour[i];
+            let d = contour[(i + 1) % contour.len()];
+            if segments_cross(a, b, c, d) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Axis aligned bounds as `(min, max)`.
 pub fn bounds(shapes: &[Shape]) -> Option<(Point, Point)> {
     let mut min = [f64::INFINITY, f64::INFINITY];
@@ -268,6 +296,18 @@ mod tests {
         assert_eq!(shapes.len(), 1);
         assert_eq!(shapes[0].len(), 2);
         assert!((area(&shapes) - 84.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn travels_inside_a_shape_do_not_cross_it() {
+        let shapes = normalize(&[vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+        ]]);
+        assert!(!segment_crosses_shapes([2.0, 2.0], [8.0, 8.0], &shapes));
+        assert!(segment_crosses_shapes([2.0, 2.0], [20.0, 5.0], &shapes));
     }
 
     #[test]
