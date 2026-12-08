@@ -7,7 +7,7 @@ version = "0.1.1"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
-authors = ["Aureus K'Tharr"]
+authors = ["Morgan Lowe", "Aureus K'Tharr"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
