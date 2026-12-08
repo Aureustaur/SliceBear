@@ -13,7 +13,7 @@
 #                                                      [print:FLSun Super Racer PETG Speed],
 #                                                      [print:FLSun Super Racer TPU!!],
 #                                                      [filament:Lion PLA Delta], [filament:Lion PETG])
-#   The physical printer is [physical_printer:Bearpole]: moonraker, print_host 10.200.254.50.
+#   The physical printer is [physical_printer:Bearpole]: moonraker, on the local network.
 #
 # The preset names are user intents; this printer supplies its own proven values for them
 # in [print.presets.*] (draft from [print:FLSun Super Racer FAST], strong from STRONK) and
@@ -23,6 +23,9 @@
 # as fill, skin, speeds and retraction policy; a material block wins over its preset.
 #
 # All units are millimetres, seconds and degrees Celsius unless a unit is in the key name.
+#
+# This is a reference profile for one real machine. docs/PRINTERS.md documents the schema,
+# and examples/ ships generic templates when writing a profile for your own printer.
 
 [machine]
 id = "bearpole"
@@ -194,7 +197,7 @@ first_layer_height_mm = 0.30             # first_layer_height
 # Declarative until Phase 2 dispatch: Phase 1 never opens a socket. Transports are
 # "moonraker", "octoprint", or "local_export" (copy the G-code to output_dir, no network).
 protocol = "moonraker"
-host = "http://10.200.254.50"            # [physical_printer:Bearpole] print_host
+host = "http://bearpole.local"           # [physical_printer:Bearpole] print_host (placeholder)
 port = 7125                              # [server] port
 wake_on_upload = true                    # [power Printer/light/Camera_Axis] on_when_job_queued
 auto_start_print = false

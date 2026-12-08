@@ -9,7 +9,7 @@
 #
 # Reconciled against:
 #   reference/PrusaSlicer_config_bundle_wake-v2.ini   ([printer:3DLS Bondtech], [print:3DLS], [print:3DLS PETG])
-#   The physical printer is [physical_printer:3DLS]: octoprint, print_host 3dls.local.
+#   The physical printer is [physical_printer:3DLS]: octoprint, on the local network.
 #
 # The preset names are user intents; this printer supplies its own proven values for them
 # in [print.presets.*] (strong from [print:3DLS Strong]) and a preset without a block keeps
@@ -19,6 +19,9 @@
 # and retraction policy; a material block wins over the preset it was selected with.
 #
 # All units are millimetres, seconds and degrees Celsius unless a unit is in the key name.
+#
+# This is a reference profile for one real machine. docs/PRINTERS.md documents the schema,
+# and examples/ ships generic templates when writing a profile for your own printer.
 
 [machine]
 id = "3dls"
@@ -122,7 +125,7 @@ retract_on_crossing_only = true          # only_retract_when_crossing_perimeters
 # Declarative until Phase 2 dispatch: Phase 1 never opens a socket. Transports are
 # "moonraker", "octoprint", or "local_export" (copy the G-code to output_dir, no network).
 protocol = "octoprint"                   # [physical_printer:3DLS] host_type
-host = "http://3dls.local"               # [physical_printer:3DLS] print_host
+host = "http://printer.local"            # [physical_printer:3DLS] print_host (placeholder)
 # The OctoPrint API key is never stored in TOML. Provide it through the
 # THREEDLS_OCTOPRINT_KEY environment variable when network upload is implemented.
 #

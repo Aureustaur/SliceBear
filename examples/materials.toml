@@ -1,0 +1,52 @@
+# SliceBear material library for the example machines.
+#
+# Base values only: no per-machine overrides, so these profiles work for any
+# printer that references them. Add an `overrides.<machine-id>` table for values
+# you have actually proven on one machine (see configs/materials.toml for the
+# reference fleet's tuned examples).
+#
+# Fields the slicer uses today: temperatures, flow cap, fan band, first-layer fan
+# delay, retraction multiplier/override. `avoid_crossing_perimeters`,
+# `preferred_infill`, `support_z_gap_mm`, `auto_brim_mm` and
+# `first_layer_z_offset_mm` are parsed and validated but only used from Phase 2.
+#
+# The effective flow ceiling is min(machine.extruder.max_volumetric_flow_mm3_s,
+# material.max_volumetric_flow_mm3_s), clamped at slice time.
+
+[materials.pla]
+name = "PLA"
+nozzle_temp_c = 210
+first_layer_nozzle_temp_c = 215
+bed_temp_c = 60
+first_layer_bed_temp_c = 60
+max_volumetric_flow_mm3_s = 15.0
+fan_min_pct = 30
+fan_max_pct = 100
+bridge_fan_pct = 100
+disable_fan_first_layers = 2
+full_fan_speed_layer = 4
+retract_multiplier = 1.0
+avoid_crossing_perimeters = false
+preferred_infill = "rectilinear"
+support_z_gap_mm = 0.20
+auto_brim_mm = 0.0
+first_layer_z_offset_mm = 0.0
+
+[materials.petg]
+name = "PETG"
+nozzle_temp_c = 240
+first_layer_nozzle_temp_c = 245
+bed_temp_c = 80
+first_layer_bed_temp_c = 80
+max_volumetric_flow_mm3_s = 12.0
+fan_min_pct = 20
+fan_max_pct = 50
+bridge_fan_pct = 60
+disable_fan_first_layers = 3
+full_fan_speed_layer = 6
+retract_multiplier = 1.15
+avoid_crossing_perimeters = true
+preferred_infill = "grid"
+support_z_gap_mm = 0.25
+auto_brim_mm = 4.0
+first_layer_z_offset_mm = 0.04

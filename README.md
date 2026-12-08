@@ -6,7 +6,7 @@
 
   **Fast, deterministic, zero-bloat 3D slicing in Rust. Drop, Pick, Print — no account, no AI, no nonsense.**
 
-  [![Version: v0.1.1](https://img.shields.io/badge/Version-v0.1.1-success.svg)](https://github.com/Aureustaur/SliceBear/releases)
+  [![Version: v1.0.0](https://img.shields.io/badge/Version-v1.0.0-success.svg)](https://github.com/Aureustaur/SliceBear/releases)
   [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](#license--acknowledgements)
   [![Platform: Linux](https://img.shields.io/badge/Platform-Linux-orange.svg)](#build-from-source)
   [![Stack: Rust | i_overlay | egui](https://img.shields.io/badge/Stack-Rust_%7C_i__overlay_%7C_egui-red.svg)](#architecture)
@@ -16,14 +16,14 @@
 
   ---
 
-  [Why SliceBear](#why-slicebear) · [Bear Built Ecosystem](#bear-built-ecosystem) · [Architecture](#architecture) · [Hardware & Materials](#hardware-profiles--materials) · [Build](#build-from-source) · [CLI](#command-line) · [Roadmap](#roadmap) · [FAQ](#faq) · [Security](#security-and-privacy) · [License](#license--acknowledgements)
+  [Why SliceBear](#why-slicebear) · [Bear Built Ecosystem](#bear-built-ecosystem) · [Architecture](#architecture) · [Profiles & Materials](#reference-profiles--materials) · [Your Printer](#bring-your-own-printer) · [Build](#build-from-source) · [CLI](#command-line) · [Roadmap](#roadmap) · [FAQ](#faq) · [Security](#security-and-privacy) · [License](#license--acknowledgements)
 </div>
 
 ---
 
-SliceBear (`v0.1.1`) is a fast, deterministic 3D slicer written in Rust, purpose-built for a dedicated personal printer fleet: **Bearpole** (a modified FLSUN Super Racer delta running Klipper) and **3DLS** (a leadscrew Cartesian machine running Marlin). Every kinematic limit, thermal curve, retraction setting, and start/end G-code macro lives in clean, hardware-reconciled TOML files rather than buried UI dialogues.
+SliceBear (`v1.0.0`) is a fast, deterministic 3D slicer written in Rust for **any printer you can describe in TOML**: delta or Cartesian, Klipper or Marlin. Every kinematic limit, thermal curve, retraction setting, and start/end G-code macro lives in a machine profile rather than a buried UI dialogue, so adding a printer is a new file, not a new build. Two fully reconciled profiles ship as worked examples: **Bearpole** (a modified FLSUN Super Racer delta running Klipper) and **3DLS** (a leadscrew Cartesian machine running Marlin).
 
-SliceBear is completely local: no account, no cloud slicer, no AI/ML inference in the shipped software, and no telemetry. **Phase 1 (Headless Core MVP & CLI)** is implemented and test-verified today via `slicebear-core` and `slicebear-cli`; adaptive slicing, Moonraker/OctoPrint upload, the native Wayland `eframe`/`egui` desktop application, and organic tree supports are planned in Phases 2–4. See the [Goals and Features Specification](docs/SPEC.md) and [Build Instructions](INSTRUCTIONS.md) for the full design.
+SliceBear is completely local: no account, no cloud slicer, no AI/ML inference in the shipped software, and no telemetry. **Phase 1 (Headless Core MVP & CLI)** is implemented and test-verified today via `slicebear-core` and `slicebear-cli`; adaptive slicing, Moonraker/OctoPrint upload, the native Wayland `eframe`/`egui` desktop application, and organic tree supports are planned in Phases 2–4. See the [Goals and Features Specification](docs/SPEC.md) and [Agent Build Instructions](INSTRUCTIONS.md) for the full design.
 
 ## Bear Built Ecosystem
 
@@ -31,7 +31,7 @@ SliceBear sits alongside the Bear Built suite of local-first creative and hardwa
 
 | Application | Focus | Repository |
 | :--- | :--- | :--- |
-| **SliceBear** | Deterministic Rust 3D slicer and G-code engine for Bearpole (Klipper) and 3DLS (Marlin) | **This repository** |
+| **SliceBear** | Deterministic Rust 3D slicer: TOML machine profiles, Klipper/Marlin G-code, delta and Cartesian envelopes | **This repository** |
 | **[ImageBear](https://github.com/Aureustaur/ImageBear)** | Raster and vector image editing, text, layer styles, and animation (`editor-core`) | `Aureustaur/ImageBear` |
 | **[InkBear](https://github.com/Aureustaur/InkBear)** | Layer-based painting and illustration studio built on `editor-core` | `Aureustaur/InkBear` |
 | **[CutBear](https://github.com/Aureustaur/CutBear)** | Sign-vinyl cutting, nesting, preflight, and HP-GL / GP-GL / DMPL plotter output | `Aureustaur/CutBear` |
@@ -47,7 +47,7 @@ General-purpose 3D slicers accumulate hundreds of overlapping checkboxes to loos
 > **Core Philosophy:** "Drop, Pick, Print" — hardware-reconciled TOML profiles + pure-Rust 2D polygon planning + fail-closed envelope & feedrate auditing.
 
 * **Local and deterministic:** Identical inputs, configs, and presets produce byte-for-byte reproducible G-code with zero network dependencies, zero accounts, and zero telemetry.
-* **Hardware-reconciled TOML truth:** `configs/bearpole.toml`, `configs/3dls.toml`, and `configs/materials.toml` are cross-checked directly against the real Klipper, Moonraker, and PrusaSlicer reference configurations in `reference/`.
+* **Hardware-reconciled TOML truth:** `configs/bearpole.toml`, `configs/3dls.toml`, and `configs/materials.toml` are cross-checked directly against the real Klipper, Moonraker, and PrusaSlicer reference configurations in `reference/`, and `examples/` ships generic profiles that any other printer can start from.
 * **Fail-closed kinematic safety guards:** Bearpole checks every move — including sampled chord midpoints — against the Klipper-derived cylindrical/conical delta envelope and maps CPAP cooling to the ESC spin floor. 3DLS hard-caps Z feedrates to the `12 mm/s` leadscrew ceiling and enforces `allow_z_hop = false`.
 * **Decoupled core/UI architecture:** `slicebear-core` has zero GUI dependencies so headless CLI runs, integration tests, and the future `eframe`/`egui` Wayland interface share the exact same slicing and auditing pipeline.
 
@@ -59,7 +59,7 @@ General-purpose 3D slicers accumulate hundreds of overlapping checkboxes to loos
 
 ```mermaid
 flowchart TD
-    Cfg["TOML Configs<br/>(configs/bearpole.toml, 3dls.toml, materials.toml)"] --> Core["slicebear-core<br/>(Zero GUI Deps)"]
+    Cfg["TOML Configs<br/>(one .toml per machine + materials.toml;<br/>reference fleet in configs/, templates in examples/)"] --> Core["slicebear-core<br/>(Zero GUI Deps)"]
     Stl["Binary / ASCII STL Mesh"] --> Core
 
     subgraph Pipeline["Headless Slicing & Audit Pipeline"]
@@ -82,8 +82,10 @@ flowchart TD
 | :--- | :--- |
 | `crates/slicebear-core` | Pure-Rust slicing engine, config loader, polygon planner, kinematics guards, G-code emitter, and test suite |
 | `crates/slicebear-cli` | Thin CLI binary (`slicebear`) exposing `slicebear slice` with preset and override flags |
-| `configs/` | Hardware-tuned profiles (`bearpole.toml`, `3dls.toml`, `materials.toml`) |
-| `reference/` | **Local only, git-ignored** — ground-truth hardware configs (`printer_updated-v2.cfg`, `moonraker_updated-v2.conf`, `PrusaSlicer_config_bundle_wake-v2.ini`). They carry live Moonraker/OctoPrint API keys, so the folder is never committed or pushed; `configs/` is the distilled, shareable copy. |
+| `configs/` | Hardware-tuned reference profiles (`bearpole.toml`, `3dls.toml`, `materials.toml`) for the two machines this project was built on |
+| `examples/` | Generic Cartesian and delta profiles (either Marlin or Klipper) plus a starter material library — copy and adapt for your own printer |
+| `reference/` | **Local only, git-ignored** — ground-truth hardware configs and vendor exports (`printer_updated-v2.cfg`, `moonraker_updated-v2.conf`, `PrusaSlicer_config_bundle_wake-v2.ini`). Credentials never belong in TOML or in the repository; `configs/` is the distilled, shareable copy. |
+| `docs/PRINTERS.md` | Schema reference for writing your own machine profile: bounds, delta cone math, presets, materials |
 | `docs/SPEC.md` | Long-term architecture, smart automation design, and 4-phase roadmap |
 | `tests/` | Bundled `100mm_test_cube.stl` fixture and workspace integration tests |
 
@@ -108,9 +110,14 @@ flowchart TD
 
 ---
 
-## Hardware Profiles & Materials
+## Reference Profiles & Materials
 
-### Target Printer Fleet
+### Reference Printer Profiles
+
+The two profiles below are the real machines this project was developed and
+reconciled against. They are complete, fully tuned examples of the machine
+description format — not a requirement: any other printer joins as another TOML
+profile (see [Bring Your Own Printer](#bring-your-own-printer)).
 
 | Machine | Profile | Kinematics & Firmware | Extruder & Cooling | Envelope & Safety Limits |
 | :--- | :--- | :--- | :--- | :--- |
@@ -153,6 +160,36 @@ FAST]` and its `strong` from `STRONK`, 3DLS's `strong` from `[print:3DLS Strong]
 <div align="right"><a href="#readme-top">↑ Back to top</a></div>
 
 ---
+
+## Bring Your Own Printer
+
+A printer in SliceBear is a TOML file, so nothing here is tied to the two reference
+machines. `examples/` ships a generic Cartesian and a generic delta that already
+load, build their envelope, and slice the bundled test cube; either Marlin or
+Klipper drives either shape:
+
+```bash
+# Copy a template and rename it to the id you want
+cp -r examples my-printers
+mv my-printers/cartesian.toml my-printers/myprinter.toml
+$EDITOR my-printers/myprinter.toml   # [machine].id = "myprinter", name, real values
+
+cargo run --release -- slice tests/100mm_test_cube.stl \
+  --config-dir my-printers \
+  --machine myprinter \
+  --material pla \
+  -o cube.gcode
+```
+
+When a config directory holds exactly one machine profile, `--machine` can be
+omitted; when it holds several, the CLI lists them and asks. `--material`
+defaults to `pla` when the library defines it, otherwise to the library's only
+material. Every value is validated on load, delta geometry is recomputed against
+Klipper's own cone math, and every emitted move is audited before G-code is
+written.
+[`docs/PRINTERS.md`](docs/PRINTERS.md) documents the complete schema, the delta
+envelope derivation, the preset/material precedence chain, and the errors you are
+likely to hit while filling in a new profile.
 
 ## Build from Source
 
@@ -197,6 +234,12 @@ cargo run --release -- slice tests/100mm_test_cube.stl \
   --infill 25 \
   --infill-pattern grid \
   -o out_3dls.gcode
+
+# Slice for a machine of your own: the generic templates already work
+cargo run --release -- slice tests/100mm_test_cube.stl \
+  --config-dir examples \
+  --machine delta \
+  -o out_delta.gcode
 ```
 
 <details>
@@ -207,10 +250,10 @@ cargo run --release -- slice tests/100mm_test_cube.stl \
 | :--- | :--- | :--- |
 | `<MODEL>` | *(required)* | Input STL file (binary or ASCII) |
 | `-o, --output <OUTPUT>` | *(required)* | Output G-code file path |
-| `--machine <MACHINE>` | `bearpole` | Machine profile ID: `bearpole` or `3dls` |
-| `--material <MATERIAL>` | `pla` | Material ID: `pla`, `pla_plus`, `petg`, `asa`, or `tpu` |
+| `--machine <MACHINE>` | the only profile in `--config-dir` | Machine profile id: the file stem of `<id>.toml` in `--config-dir`. Required when the directory holds several machines. |
+| `--material <MATERIAL>` | `pla` when the library defines it, else the only material | Material id from `materials.toml` (`pla`, `pla_plus`, `petg`, `asa`, `tpu`, or any id your library defines) |
 | `--preset <PRESET>` | `functional` | Print preset: `draft`, `functional`, `strong`, or `fine` |
-| `--config-dir <CONFIG_DIR>` | `configs` | Directory containing `bearpole.toml`, `3dls.toml`, and `materials.toml` |
+| `--config-dir <CONFIG_DIR>` | `configs` | Directory containing `<machine>.toml` profiles and `materials.toml` |
 | `--layer-height <MM>` | *(from preset)* | Override preset layer height in millimetres |
 | `--perimeters <COUNT>` | *(from preset)* | Override perimeter count (`1..=16`) |
 | `--infill <PCT>` | *(from preset)* | Override fill density as a percentage (`0..=100`; `0` = walls and skin only) |
@@ -255,10 +298,10 @@ Klipper aborts prints mid-job with a `"Move out of range"` panic whenever a delt
 </details>
 
 <details>
-<summary><strong>Can I add another printer profile without recompiling?</strong></summary>
+<summary><strong>Can I add a printer without recompiling?</strong></summary>
 <br />
 
-Yes. Machine kinematics, bed bounds, speeds, cooling curves, per-material print profiles, and start/end G-code templates live in TOML files inside `--config-dir`. Pass `--machine <id>` matching the filename `<id>.toml` and `[machine].id`.
+Yes. A machine is a TOML file: `<id>.toml` next to `materials.toml` in `--config-dir`, selected with `--machine <id>` (or automatically when it is the only profile there). Kinematics, bed bounds, speed limits, cooling curve, presets, per-material print values and start/end G-code all live in that file. Start from [`examples/`](examples/) and follow [`docs/PRINTERS.md`](docs/PRINTERS.md).
 
 </details>
 
@@ -290,7 +333,7 @@ Report a suspected vulnerability privately through [GitHub Security Advisories](
 
 ## License & Acknowledgements
 
-Copyright © 2026 **Morgan Lowe** (Aureus K'Tharr). Licensed under the **MIT License** (see [Cargo.toml](Cargo.toml)).
+Copyright © 2026 **Morgan Lowe** (Aureus K'Tharr). Licensed under the **MIT License** (see [LICENSE](LICENSE)).
 
 <details>
 <summary><strong>View Full Acknowledgements, AI Collaborators &amp; Open-Source Stack (Click to expand)</strong></summary>

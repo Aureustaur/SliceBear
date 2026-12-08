@@ -1,6 +1,6 @@
 [package]
 name = "slicebear-core"
-description = "Deterministic headless slicing engine for the Bearpole delta and the 3DLS Cartesian"
+description = "Deterministic headless slicing engine for TOML-described delta and Cartesian printers (Klipper, Marlin)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

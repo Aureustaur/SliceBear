@@ -43,7 +43,7 @@ fn bearpole_matches_the_klipper_reference() {
 
     let network = profile.network.as_ref().unwrap();
     assert_eq!(network.port, Some(7125));
-    assert_eq!(network.host.as_deref(), Some("http://10.200.254.50"));
+    assert_eq!(network.host.as_deref(), Some("http://bearpole.local"));
 }
 
 #[test]
@@ -92,10 +92,10 @@ fn the_two_machines_are_distinct_printers() {
     // Each one talks to its own physical printer.
     let bearpole_net = bearpole.network.as_ref().unwrap();
     assert_eq!(bearpole_net.protocol, "moonraker");
-    assert_eq!(bearpole_net.host.as_deref(), Some("http://10.200.254.50"));
+    assert_eq!(bearpole_net.host.as_deref(), Some("http://bearpole.local"));
     let three_dls_net = three_dls.network.as_ref().unwrap();
     assert_eq!(three_dls_net.protocol, "octoprint");
-    assert_eq!(three_dls_net.host.as_deref(), Some("http://3dls.local"));
+    assert_eq!(three_dls_net.host.as_deref(), Some("http://printer.local"));
 }
 
 #[test]

@@ -1,5 +1,6 @@
-//! SliceBear core: a deterministic, headless slicing engine for the Bearpole delta
-//! (Klipper) and the 3DLS leadscrew Cartesian (Marlin).
+//! SliceBear core: a deterministic, headless slicing engine for 3D printers described by
+//! TOML machine profiles — delta and Cartesian kinematics, Klipper and Marlin G-code.
+//! The `configs/` profiles are the reference machines; `examples/` ships generics.
 //!
 //! Pipeline: TOML profiles -> STL import -> fixed-height slicing -> perimeter and
 //! infill planning with `i_overlay` -> envelope-checked G-code -> audit.
@@ -41,6 +42,11 @@ pub mod paths {
 
     pub fn config_file(name: &str) -> PathBuf {
         config_dir().join(name)
+    }
+
+    /// Generic, copyable machine profiles and their starter material library.
+    pub fn examples_dir() -> PathBuf {
+        project_root().join("examples")
     }
 
     pub fn test_model() -> PathBuf {

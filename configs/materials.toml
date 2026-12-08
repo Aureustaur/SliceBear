@@ -1,5 +1,9 @@
 # SliceBear material library.
 #
+# This is the reference fleet's library: the per-machine overrides below are keyed by
+# `bearpole` and `3dls`. examples/materials.toml carries the same schema with base values
+# only, for printers that have no tuned overrides yet.
+#
 # Base values are the machine-independent profile. Per-machine overrides carry the
 # values that were actually proven on that printer, so Bearpole and 3DLS each run
 # their own temperature and fan calibration from one shared file.

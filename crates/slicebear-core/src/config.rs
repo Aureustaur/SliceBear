@@ -173,13 +173,13 @@ pub struct PrintConfig {
     pub materials: BTreeMap<String, MaterialPrint>,
 }
 
-/// Canonical material id: case-, dash- and alias-insensitive. The material library and the
-/// per-material print profiles both key on this, so `--material pla+` cannot miss a
-/// `[print.materials.pla_plus]` block.
+/// Canonical material id: case-insensitive, with the common PLA+ spellings folded onto
+/// `pla_plus`. Any other id is kept as written (lower-cased), so a library can define names
+/// such as `pa-cf` or `petg-hf` and still be reached with `--material`.
 pub fn normalize_material_id(id: &str) -> String {
-    let key = id.trim().to_ascii_lowercase().replace('-', "_");
+    let key = id.trim().to_ascii_lowercase();
     match key.as_str() {
-        "pla+" | "plaplus" | "pla_plus" => "pla_plus".to_string(),
+        "pla+" | "plaplus" | "pla_plus" | "pla-plus" => "pla_plus".to_string(),
         _ => key,
     }
 }
@@ -395,7 +395,7 @@ pub const NETWORK_PROTOCOLS: [&str; 3] = ["moonraker", "octoprint", "local_expor
 pub struct Network {
     /// One of [`NETWORK_PROTOCOLS`].
     pub protocol: String,
-    /// Base URL for the HTTP transports, for example `http://3dls.local`.
+    /// Base URL for the HTTP transports, for example `http://printer.local`.
     #[serde(default)]
     pub host: Option<String>,
     #[serde(default)]
@@ -525,9 +525,21 @@ fn load_toml<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
 
 pub fn load_machine(path: &Path) -> Result<MachineProfile> {
     let profile: MachineProfile = load_toml(path)?;
+    // `--machine` finds the profile by file stem, while material overrides and reports key
+    // on `[machine].id`; two names for one machine would drift silently.
+    if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+        if profile.machine.id != stem {
+            return Err(Error::config(format!(
+                "{}: [machine].id is '{}' but the file is named '{}'; set [machine].id = \"{stem}\" or rename the file",
+                path.display(),
+                profile.machine.id,
+                stem
+            )));
+        }
+    }
     profile
         .validate()
-        .map_err(|e| Error::config(format!("{}: {e}", path.display())))?;
+        .map_err(|e| e.with_config_prefix(&path.display().to_string()))?;
     Ok(profile)
 }
 
@@ -535,7 +547,7 @@ pub fn load_materials(path: &Path) -> Result<MaterialLibrary> {
     let library: MaterialLibrary = load_toml(path)?;
     library
         .validate()
-        .map_err(|e| Error::config(format!("{}: {e}", path.display())))?;
+        .map_err(|e| e.with_config_prefix(&path.display().to_string()))?;
     Ok(library)
 }
 
@@ -552,20 +564,71 @@ pub fn machine_path(config_dir: &Path, machine_id: &str) -> Result<PathBuf> {
     }
 }
 
-/// Extract `{placeholder}` names from a G-code template.
-pub fn template_keys(template: &str) -> Vec<String> {
-    let mut keys = Vec::new();
+/// Sorted ids of the machine profiles in a config directory. `materials.toml` is the shared
+/// library, not a machine, so it is never reported.
+pub fn machine_ids(config_dir: &Path) -> Result<Vec<String>> {
+    let entries =
+        std::fs::read_dir(config_dir).map_err(|error| Error::io(config_dir.display(), error))?;
+    let mut ids = Vec::new();
+    for entry in entries {
+        let path = entry
+            .map_err(|error| Error::io(config_dir.display(), error))?
+            .path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if stem == "materials" {
+            continue;
+        }
+        // A TOML file without a `[machine]` table is not a profile: a notes or settings
+        // file beside the profiles must not block the automatic selection.
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        // Parse the document rather than sniff the text: `[ machine ]` is legal TOML, and
+        // a comment mentioning `[machine]` does not make a notes file a profile.
+        let Ok(document) = text.parse::<toml::Table>() else {
+            continue;
+        };
+        if document
+            .get("machine")
+            .and_then(toml::Value::as_table)
+            .is_none()
+        {
+            continue;
+        }
+        ids.push(stem.to_string());
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+/// Brace expressions in a template, in order, without their braces. Both the public
+/// `template_keys` helper and the validator scan through this, so they cannot drift.
+fn brace_expressions(template: &str) -> Vec<&str> {
+    let mut expressions = Vec::new();
     let mut rest = template;
     while let Some(open) = rest.find('{') {
         let after = &rest[open + 1..];
-        let Some(close) = after.find('}') else { break };
-        let key = &after[..close];
-        if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            keys.push(key.to_string());
-        }
+        let Some(close) = after.find('}') else {
+            break;
+        };
+        expressions.push(&after[..close]);
         rest = &after[close + 1..];
     }
-    keys
+    expressions
+}
+
+/// Extract `{placeholder}` names from a G-code template.
+pub fn template_keys(template: &str) -> Vec<String> {
+    brace_expressions(template)
+        .into_iter()
+        .filter(|key| !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .map(str::to_string)
+        .collect()
 }
 
 impl MachineProfile {
@@ -1013,10 +1076,12 @@ impl GcodeConfig {
         )?;
         require(!self.end.trim().is_empty(), "gcode.end must not be empty")?;
         for template in [&self.start, &self.end] {
-            for key in template_keys(template) {
+            // Every brace expression is checked, including non-identifier shapes such as
+            // `{bed temp}`: the renderer would otherwise emit it verbatim.
+            for expression in brace_expressions(template) {
                 require(
-                    TEMPLATE_KEYS.contains(&key.as_str()),
-                    format!("gcode template uses unknown placeholder '{{{key}}}'"),
+                    TEMPLATE_KEYS.contains(&expression),
+                    format!("gcode template uses unknown placeholder '{{{expression}}}'"),
                 )?;
             }
         }
@@ -1030,7 +1095,7 @@ impl MaterialLibrary {
         for (id, material) in &self.materials {
             material
                 .validate()
-                .map_err(|e| Error::config(format!("materials.{id}: {e}")))?;
+                .map_err(|e| e.with_config_prefix(&format!("materials.{id}")))?;
         }
         Ok(())
     }
@@ -1242,6 +1307,117 @@ mod tests {
     fn template_keys_are_extracted() {
         let keys = template_keys("START_PRINT BED={bed_temp} EXTRUDER={nozzle_temp}");
         assert_eq!(keys, vec!["bed_temp", "nozzle_temp"]);
+    }
+
+    #[test]
+    fn a_material_error_carries_one_prefix() {
+        let dir =
+            std::env::temp_dir().join(format!("slicebear-material-prefix-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("materials.toml");
+        let source =
+            std::fs::read_to_string(crate::paths::examples_dir().join("materials.toml")).unwrap();
+        let text = source.replacen("nozzle_temp_c = ", "nozzle_temp_c = 999  # ", 1);
+        std::fs::write(&path, text).unwrap();
+        let error = load_materials(&path).unwrap_err().to_string();
+        assert_eq!(error.matches("invalid configuration").count(), 1, "{error}");
+        assert!(error.contains("nozzle_temp_c"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_malformed_placeholder_is_rejected() {
+        let mut profile = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        profile.gcode.start = "M140 S{bed temp}".to_string();
+        let error = profile.validate().unwrap_err().to_string();
+        assert!(error.contains("bed temp"), "{error}");
+    }
+
+    #[test]
+    fn dashed_material_ids_survive_normalization() {
+        assert_eq!(normalize_material_id("PA-CF"), "pa-cf");
+        assert_eq!(normalize_material_id("petg-hf"), "petg-hf");
+        for alias in ["pla+", "PLA+", "plaplus", "pla_plus", "PLA-PLUS"] {
+            assert_eq!(normalize_material_id(alias), "pla_plus");
+        }
+    }
+
+    #[test]
+    fn a_dashed_material_id_is_reachable() {
+        let text = r#"
+[materials.pa-cf]
+name = "PA-CF"
+nozzle_temp_c = 260
+first_layer_nozzle_temp_c = 265
+bed_temp_c = 90
+first_layer_bed_temp_c = 90
+max_volumetric_flow_mm3_s = 10.0
+fan_min_pct = 20
+fan_max_pct = 60
+bridge_fan_pct = 50
+disable_fan_first_layers = 4
+full_fan_speed_layer = 8
+retract_multiplier = 1.0
+avoid_crossing_perimeters = true
+preferred_infill = "grid"
+support_z_gap_mm = 0.25
+auto_brim_mm = 5.0
+first_layer_z_offset_mm = 0.0
+"#;
+        let library: MaterialLibrary = toml::from_str(text).unwrap();
+        library.validate().unwrap();
+        assert_eq!(library.get("PA-CF").unwrap().name, "PA-CF");
+    }
+
+    #[test]
+    fn machine_ids_lists_profiles_and_skips_the_material_library() {
+        let ids = machine_ids(&crate::paths::config_dir()).unwrap();
+        assert!(ids.contains(&"bearpole".to_string()));
+        assert!(ids.contains(&"3dls".to_string()));
+        assert!(!ids.contains(&"materials".to_string()));
+        assert!(ids.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
+
+    #[test]
+    fn machine_ids_ignores_toml_files_that_are_not_profiles() {
+        let dir = std::env::temp_dir().join(format!("slicebear-config-ids-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.toml"), "[ui]\ntheme = \"dark\"\n").unwrap();
+        std::fs::write(
+            dir.join("notes.toml"),
+            "# [machine] in a comment is not a table\n",
+        )
+        .unwrap();
+        std::fs::copy(
+            crate::paths::config_file("3dls.toml"),
+            dir.join("3dls.toml"),
+        )
+        .unwrap();
+        let spaced = std::fs::read_to_string(crate::paths::config_file("3dls.toml"))
+            .unwrap()
+            .replacen("[machine]", "[ machine ]", 1);
+        std::fs::write(dir.join("spaced.toml"), spaced).unwrap();
+        std::fs::copy(
+            crate::paths::config_file("materials.toml"),
+            dir.join("materials.toml"),
+        )
+        .unwrap();
+        assert_eq!(
+            machine_ids(&dir).unwrap(),
+            vec!["3dls".to_string(), "spaced".to_string()]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_machine_id_must_match_its_file_stem() {
+        let dir = std::env::temp_dir().join(format!("slicebear-config-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("renamed.toml");
+        std::fs::copy(crate::paths::config_file("bearpole.toml"), &path).unwrap();
+        let error = load_machine(&path).unwrap_err().to_string();
+        assert!(error.contains("[machine].id"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

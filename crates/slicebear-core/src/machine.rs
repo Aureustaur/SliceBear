@@ -13,7 +13,7 @@
 //! The declared cone in the TOML is recomputed here and rejected if it does not
 //! match, so a hand edit cannot silently widen the printable envelope.
 
-use crate::config::{BoundShape, BoundsConfig, Firmware, Kinematics, MachineProfile};
+use crate::config::{BoundShape, BoundsConfig, Kinematics, MachineProfile};
 use crate::error::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -314,22 +314,12 @@ impl Machine {
                         "a delta_cone envelope requires kinematics = \"delta\"",
                     ));
                 }
-                if profile.machine.firmware != Firmware::Klipper {
-                    return Err(Error::config(
-                        "a delta_cone envelope requires firmware = \"klipper\"",
-                    ));
-                }
                 Envelope::Delta(DeltaEnvelope::from_config(&profile.bounds)?)
             }
             BoundShape::Box => {
                 if profile.machine.kinematics != Kinematics::Cartesian {
                     return Err(Error::config(
                         "a box envelope requires kinematics = \"cartesian\"",
-                    ));
-                }
-                if profile.machine.firmware != Firmware::Marlin {
-                    return Err(Error::config(
-                        "a box envelope requires firmware = \"marlin\"",
                     ));
                 }
                 Envelope::Box(BoxEnvelope {
@@ -455,7 +445,7 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::load_machine;
+    use crate::config::{load_machine, Firmware};
 
     fn bearpole() -> Machine {
         Machine::new(load_machine(&crate::paths::config_file("bearpole.toml")).unwrap()).unwrap()
@@ -539,6 +529,19 @@ mod tests {
         top.bounds.cone_top_radius_mm = Some(40.0);
         let error = DeltaEnvelope::from_config(&top.bounds).unwrap_err();
         assert!(error.to_string().contains("cone_top_radius_mm"));
+    }
+
+    #[test]
+    fn either_firmware_can_drive_either_envelope_shape() {
+        // The guards are geometric and the emitter only records the firmware in the header,
+        // so a Klipper Cartesian (Voron, Klipper Ender) and a Marlin delta are both valid.
+        let mut cartesian = load_machine(&crate::paths::config_file("3dls.toml")).unwrap();
+        cartesian.machine.firmware = Firmware::Klipper;
+        Machine::new(cartesian).unwrap();
+
+        let mut delta = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        delta.machine.firmware = Firmware::Marlin;
+        Machine::new(delta).unwrap();
     }
 
     #[test]

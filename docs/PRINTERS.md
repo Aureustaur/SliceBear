@@ -1,0 +1,337 @@
+# Adding your own printer
+
+SliceBear slices for any machine described by a TOML profile. The two profiles in
+`configs/` are the reference machines this project was built against; they are
+worked examples, not a requirement. `examples/` ships a generic Marlin Cartesian
+and a generic Klipper delta that already load and slice, so the fastest path is to
+copy one of those and replace its values.
+
+## How a machine is chosen
+
+A config directory holds:
+
+* `<id>.toml` — one machine profile per printer (`bearpole.toml`, `myprinter.toml`, …)
+* `materials.toml` — the shared material library
+
+`slicebear slice model.stl --config-dir <dir> --machine <id> -o out.gcode` loads
+`<dir>/<id>.toml`. If `--machine` is omitted and the directory holds exactly one
+machine profile, that machine is used; with several, the CLI lists them and asks
+for `--machine`. A `.toml` file without a `[machine]` table (notes, editor
+settings) is not a profile and does not count.
+
+`--material` also has a default: `pla` when `materials.toml` defines it, otherwise
+the only material the library defines. A library with several materials and no
+`pla` requires the flag.
+
+`[machine].id` is the id that appears in reports, G-code headers and material
+overrides, and it must equal the file stem: `load_machine` refuses a profile whose
+id and file name disagree, because a mismatch would silently stop material
+overrides from matching.
+
+## Start from a template
+
+```bash
+cp -r examples my-printers
+mv my-printers/cartesian.toml my-printers/myprinter.toml
+$EDITOR my-printers/myprinter.toml   # set [machine].id = "myprinter", name, real limits
+
+cargo run --release -- slice tests/100mm_test_cube.stl \
+  --config-dir my-printers \
+  --machine myprinter \
+  --material pla \
+  -o cube.gcode
+```
+
+The slice itself is the validation: the profile is parsed, range-checked, its
+envelope is rebuilt and cross-checked, the model is tested against that envelope,
+and every emitted move is audited before the file is written.
+
+## Minimal machine file
+
+```toml
+[machine]
+id = "myprinter"
+name = "My Printer"
+kinematics = "cartesian"          # or "delta"
+firmware = "marlin"               # or "klipper"
+nozzle_diameter_mm = 0.4
+filament_diameter_mm = 1.75
+extrusion_width_mm = 0.45
+first_layer_extrusion_width_mm = 0.54
+first_layer_height_mm = 0.2
+min_layer_height_mm = 0.08
+max_layer_height_mm = 0.28
+
+[bounds]
+shape = "box"                     # or "delta_cone"
+bed_x_mm = 235.0
+bed_y_mm = 235.0
+max_z_mm = 250.0
+
+[motion]
+max_speed_xy_mm_s = 250.0
+max_speed_z_mm_s = 10.0
+max_print_speed_mm_s = 120.0
+travel_speed_mm_s = 180.0
+max_accel_mm_s2 = 2000.0
+allow_z_hop = false
+z_hop_mm = 0.0
+
+[speeds]
+perimeter_mm_s = 50.0
+external_perimeter_mm_s = 35.0
+infill_mm_s = 70.0
+solid_infill_mm_s = 40.0
+first_layer_mm_s = 20.0
+
+[extruder]
+drive_type = "direct"
+model = "Generic direct drive"
+max_volumetric_flow_mm3_s = 10.0
+base_retract_mm = 0.6
+retract_speed_mm_s = 30.0
+retract_min_travel_mm = 1.0
+retract_on_crossing_only = false
+
+[cooling]
+type = "axial"
+min_spin_floor_pct = 0.0
+max_power_cap_pct = 100.0
+overhang_boost_pct = 100.0
+
+[print]
+top_solid_layers = 3
+bottom_solid_layers = 3
+infill_overlap_pct = 12.0
+
+[gcode]
+start = """
+G28
+M140 S{bed_temp}
+M104 S{nozzle_temp}
+M190 S{bed_temp}
+M109 S{nozzle_temp}
+G92 E0
+G1 Z2 F600
+"""
+end = """
+M104 S0
+M140 S0
+G28 X0 Y0
+M84
+"""
+```
+
+Every section is required except `[network]`, `[print.presets.*]` and
+`[print.materials.*]`.
+
+## `[machine]`
+
+| Key | Rule |
+| :--- | :--- |
+| `id`, `name` | non-empty strings |
+| `kinematics` | `"cartesian"` or `"delta"` |
+| `firmware` | `"marlin"` or `"klipper"`; recorded in the G-code header, independent of the envelope |
+| `nozzle_diameter_mm`, `filament_diameter_mm` | finite, positive |
+| `extrusion_width_mm` | `0.5x .. 2.5x` the nozzle diameter |
+| `first_layer_extrusion_width_mm` | `0.5x .. 3.0x` the nozzle diameter |
+| `min_layer_height_mm`, `max_layer_height_mm` | positive, `min <= max` |
+| `first_layer_height_mm` | within `min_layer_height_mm .. max_layer_height_mm` |
+
+Two rules keep each envelope honest: a `box` envelope requires
+`kinematics = "cartesian"`, and a `delta_cone` envelope requires
+`kinematics = "delta"`. Firmware is independent of the shape — Marlin and Klipper
+can drive either — and the header records which one you chose; the start and end
+templates must of course suit the firmware you run.
+
+`cartesian` covers every fixed-gantry box machine — bedslingers, CoreXY, CoreXZ,
+cantilever — because the slicer only needs the box envelope and the Z ceiling, not
+the belt layout. The delta cone uses Klipper's own geometry check, but the tower
+geometry is the same on Marlin, so a Marlin delta uses the same numbers.
+
+## `[bounds]`
+
+### Box (Cartesian)
+
+| Key | Rule |
+| :--- | :--- |
+| `shape` | `"box"` |
+| `bed_x_mm`, `bed_y_mm`, `max_z_mm` | finite, positive |
+
+The model is centred on `(bed_x/2, bed_y/2)` and every emitted move must stay
+inside `0..bed_x`, `0..bed_y`, `0..max_z`.
+
+### Delta cone
+
+| Key | Rule |
+| :--- | :--- |
+| `shape` | `"delta_cone"` |
+| `bed_radius_mm` | positive, at most `delta_radius_mm` |
+| `max_z_mm` | positive, at most the lowest tower endstop |
+| `delta_radius_mm`, `arm_length_mm` | positive, `arm_length_mm > delta_radius_mm` |
+| `cone_start_z_mm` | must match the derived cone start within `0.01 mm` |
+| `cone_top_radius_mm` | must match the derived cone radius at `max_z_mm` within `0.01 mm` |
+| `[bounds.towers]` | required: `a/b/c_angle_deg` and `a/b/c_position_endstop_mm` |
+
+The derivation is Klipper's own `delta` check; the tower geometry is identical on
+Marlin, so either firmware audits against the same numbers:
+
+```text
+root           = sqrt(arm_length^2 - delta_radius^2)
+abs_endstop_i  = position_endstop_i + root
+max_z          = min(position_endstop_i)
+limit_z        = min(abs_endstop_i - arm_length)
+allowed_radius = delta_radius - sqrt(arm_length^2 - (arm_length - (z - limit_z))^2)
+```
+
+`limit_z` is `cone_start_z_mm`; below it the printable radius is the bed radius,
+above it the cone tapers. On a real Klipper host these values come from
+`[printer] delta_radius`, `stepper_a/b/c arm_length` and `position_endstop`, or
+from `DELTA_CALIBRATE` + `SAVE_CONFIG`; on Marlin, `DELTA_DIAGONAL_ROD` and
+`M665`/`M666`. Tower angles must differ by at least one degree.
+
+## `[motion]`
+
+| Key | Rule |
+| :--- | :--- |
+| `max_speed_xy_mm_s` | positive |
+| `max_speed_z_mm_s` | positive; at most `max_speed_xy_mm_s` for a delta, at most `60` for a Cartesian |
+| `max_print_speed_mm_s`, `travel_speed_mm_s` | positive, at most `max_speed_xy_mm_s` |
+| `max_accel_mm_s2` | positive |
+| `allow_z_hop`, `z_hop_mm` | `z_hop_mm` must be `0` when `allow_z_hop = false`, at most `5 mm`, and at most `1 mm` on a Cartesian |
+
+The emitted Z feedrate ceiling is `min(max_speed_z_mm_s, travel_speed_mm_s)`; the
+post-emit audit rejects any Z move above it, including moves inside the start and
+end templates.
+
+## `[speeds]`
+
+`perimeter_mm_s`, `external_perimeter_mm_s`, `infill_mm_s`, `solid_infill_mm_s`
+and `first_layer_mm_s` must be positive and no faster than `max_speed_xy_mm_s`,
+and the external perimeter speed must not exceed the perimeter speed.
+
+## `[extruder]`
+
+| Key | Rule |
+| :--- | :--- |
+| `drive_type`, `model` | non-empty strings, documentation only |
+| `max_volumetric_flow_mm3_s` | `0.1 .. 60` |
+| `base_retract_mm` | `0 .. 10` |
+| `retract_speed_mm_s` | `1 .. 200` |
+| `retract_min_travel_mm` | `0 .. 20` |
+| `retract_on_crossing_only` | bool, the machine's default retraction policy |
+
+The effective flow ceiling is `min(machine, material)`; the material value comes
+from `materials.toml`.
+
+## `[cooling]`
+
+| Key | Rule |
+| :--- | :--- |
+| `type` | non-empty string; `"cpap"` (case-insensitive) selects the ESC-band mapping, anything else is a plain `M106` percentage |
+| `min_spin_floor_pct` | `0 .. 100`, below `max_power_cap_pct` |
+| `max_power_cap_pct` | `0 .. 100` |
+| `overhang_boost_pct` | `0 .. 100`; parsed and validated, not applied in Phase 1 |
+
+For a CPAP blower, a slicer fan command of `p` % becomes
+`floor + p/100 * (cap - floor)` ESC percent; zero still stops the blower.
+
+## `[print]` and the preset/material blocks
+
+`[print]` holds the machine-wide base: `top_solid_layers` and
+`bottom_solid_layers` (`1 .. 50`), `infill_overlap_pct` (`0 .. 90`), and
+optionally `infill_density_pct` (`0 .. 100`) and `infill_pattern`
+(`"rectilinear"` or `"grid"`).
+
+A preset block is keyed by one of the four intents — `draft`, `functional`,
+`strong`, `fine` — and carries any subset of the print fields:
+
+```toml
+[print.presets.strong]
+layer_height_mm = 0.2
+first_layer_height_mm = 0.25
+perimeters = 5
+infill_density_pct = 20.0
+infill_pattern = "grid"
+top_solid_layers = 10
+bottom_solid_layers = 10
+perimeter_mm_s = 60.0
+external_perimeter_mm_s = 60.0
+infill_mm_s = 100.0
+solid_infill_mm_s = 30.0
+first_layer_mm_s = 30.0
+travel_speed_mm_s = 100.0
+max_print_speed_mm_s = 80.0
+retract_on_crossing_only = true
+```
+
+`[print.materials.<id>]` carries the same fields and is applied after the preset.
+Material ids are the lower-case keys from `materials.toml` (`pla`, `pla_plus`,
+`petg`, `asa`, `tpu`, or any id your library defines, such as `pa-cf`); the
+`pla+`, `plaplus` and `PLA-PLUS` spellings all resolve to `pla_plus`, and a block
+whose key is not already canonical is rejected. Every `[print.materials.<id>]`
+key must also exist in `materials.toml`, or its temperatures would silently fall
+back to the machine defaults. Block layer heights must be inside the machine's
+`min_layer_height_mm .. max_layer_height_mm`; perimeters are `1 .. 16`; speeds are
+positive.
+
+Resolution order, each stage overriding the previous one:
+
+1. the machine's base `[print]`
+2. the generic preset defaults (`preset.rs`)
+3. `[print.presets.<selected preset>]`
+4. `[print.materials.<selected material>]`
+5. explicit CLI flags (`--layer-height`, `--perimeters`, `--infill`,
+   `--infill-pattern`)
+
+Temperatures and cooling come from `materials.toml`, where an
+`[materials.<id>.overrides.<machine-id>]` table can tune a filament for one
+printer.
+
+## `materials.toml`
+
+Each material needs `name`, `nozzle_temp_c` and `first_layer_nozzle_temp_c`
+(`150 .. 300`), `bed_temp_c` and `first_layer_bed_temp_c` (`0 .. 130`),
+`max_volumetric_flow_mm3_s` (`0.1 .. 60`), `fan_min_pct`/`fan_max_pct`
+(`0 .. 100`, min at most max), `bridge_fan_pct`, `disable_fan_first_layers`,
+`full_fan_speed_layer`, `retract_multiplier` (`0 .. 3`), optional
+`retract_override_mm` (`0 .. 5`), `avoid_crossing_perimeters`,
+`preferred_infill`, `support_z_gap_mm` (`0 .. 1`), `auto_brim_mm` (`0 .. 20`) and
+`first_layer_z_offset_mm` (`-0.2 .. 0.2`).
+
+## `[network]` (optional)
+
+Phase 1 never opens a socket. The block records where a future dispatch would
+send the G-code: `protocol` is one of `moonraker`, `octoprint` or `local_export`.
+`moonraker` needs `host` and `port`, `octoprint` needs `host`, and `local_export`
+needs `output_dir` (a literal path; `~` is not expanded). API keys never belong in
+TOML — they are read from the environment when dispatch is implemented.
+
+## `[gcode]`
+
+`start` and `end` must be non-empty. Only `{bed_temp}`, `{nozzle_temp}`,
+`{machine}`, `{material}` and `{safe_z}` may appear as placeholders; any other
+brace expression is a configuration error. The templates are audited like
+generated code, so a `G1 Z…` in a start macro must respect the machine's Z
+ceiling (see `[motion]`).
+
+## Common errors
+
+| Message | Cause |
+| :--- | :--- |
+| `a box envelope requires kinematics = "cartesian"` | `shape = "box"` paired with `kinematics = "delta"` |
+| `a delta_cone envelope requires kinematics = "delta"` | `shape = "delta_cone"` paired with `kinematics = "cartesian"` |
+| `[machine].id is … but the file is named …` | the profile file stem and `[machine].id` disagree |
+| `print.materials.<id>: no such material in materials.toml` | a per-material block with no library entry |
+| `cone_start_z_mm (…) does not match the hardware cone start` | hand-written cone values that disagree with the tower geometry |
+| `max_z_mm (…) exceeds the lowest tower endstop` | ceiling above what the carriages can reach |
+| `arm_length_mm (…) must exceed delta_radius_mm` | impossible delta geometry |
+| `motion.max_speed_z_mm_s (…) exceeds the credible ceiling (60)` | a Cartesian Z speed above the leadscrew guard |
+| `speeds.external_perimeter_mm_s should not exceed speeds.perimeter_mm_s` | external walls faster than inner walls |
+| `print.presets.<id>: not a preset` | a preset block key other than the four intents |
+| `print.materials.<id>: key must be the canonical id` | a material block key that would never be matched |
+| `gcode template uses unknown placeholder` | a `{…}` name not in the allowed list |
+| `the model does not fit the … envelope` | the part is outside the bed or the delta cone |
+
+Run a slice on a small model after every edit; the profile is validated and the
+model is tested against the derived envelope before G-code is written.

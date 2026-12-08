@@ -1,11 +1,14 @@
 # SliceBear — Agent Build Instructions
 
 ## 1. Project Context
-You are building **SliceBear**, a fast, deterministic, zero-bloat 3D slicer written in Rust, purpose-built for two personal printers: **Bearpole** (Klipper Delta) and **3DLS** (Marlin Leadscrew Cartesian).
+You are building **SliceBear**, a fast, deterministic, zero-bloat 3D slicer written in Rust. It slices for any machine described by a TOML profile; **Bearpole** (Klipper delta) and **3DLS** (Marlin leadscrew Cartesian) are the two reference machines the profiles were reconciled against, and the repository also ships generic templates in `examples/`.
 
-Read `SliceBear - Custom Rust Slicer Goals and Features.md` first for the full architecture and long-term roadmap.
+Read [docs/SPEC.md](docs/SPEC.md) first for the full architecture and long-term roadmap.
 
 ### Reference Files in This Folder (Source of Truth)
+
+The three vendor files are git-ignored and exist only in a checkout on the machine that owns the printers; they are never committed, and credentials stay out of the repository.
+
 * `printer_updated-v2.cfg` — Ground truth for Bearpole's exact Klipper kinematics, delta radius, Z-limits, CPAP fan configuration, and macros.
 * `moonraker_updated-v2.conf` — Ground truth for Bearpole's Moonraker API host, ports, and power/wake behavior.
 * `PrusaSlicer_config_bundle_wake-v2.ini` — Ground truth for proven print speeds, retractions, temperatures, start/end G-code, and 3DLS/Bearpole settings.

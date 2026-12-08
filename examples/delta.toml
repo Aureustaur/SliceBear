@@ -1,0 +1,123 @@
+# SliceBear machine profile: a generic Klipper delta printer.
+#
+# This is a starting point, not a tuned profile. Copy it into your own config
+# directory under the id you want (`mydelta.toml`), then replace every value with
+# your printer's real geometry and limits. See docs/PRINTERS.md for the whole schema.
+#
+# A delta_cone envelope requires kinematics = "delta"; either firmware is accepted.
+# The cone below is derived from Klipper's own math and is recomputed at load time:
+#   abs_endstop_i  = position_endstop_i + sqrt(arm_length^2 - delta_radius^2)
+#   max_z          = min(position_endstop_i)
+#   limit_z        = min(abs_endstop_i - arm_length)
+#   allowed_radius = delta_radius - sqrt(arm_length^2 - (arm_length - (z - limit_z))^2)
+# The declared cone_start_z_mm and cone_top_radius_mm must match that derivation
+# within 0.01 mm, so a hand edit cannot silently widen the printable envelope.
+
+[machine]
+id = "delta"
+name = "Generic Delta"
+kinematics = "delta"
+firmware = "klipper"               # or "marlin"
+nozzle_diameter_mm = 0.4
+filament_diameter_mm = 1.75
+extrusion_width_mm = 0.45              # 112% of the nozzle
+first_layer_extrusion_width_mm = 0.63  # 140% of extrusion_width_mm
+first_layer_height_mm = 0.25
+min_layer_height_mm = 0.08
+max_layer_height_mm = 0.28
+
+[bounds]
+shape = "delta_cone"
+bed_radius_mm = 130.0                  # printable disc, must not exceed delta_radius_mm
+max_z_mm = 300.0                       # must not exceed the lowest tower endstop
+delta_radius_mm = 150.0                # Klipper SAVE_CONFIG [printer] delta_radius
+arm_length_mm = 320.0                  # Klipper SAVE_CONFIG stepper_a/b/c arm_length
+cone_start_z_mm = 262.665879           # 300 + sqrt(320^2 - 150^2) - 320
+cone_top_radius_mm = 0.0               # the cone closes exactly at max_z_mm here
+
+[bounds.towers]
+# Three equal towers: the generic case. DELTA_CALIBRATE usually moves the angles.
+a_angle_deg = 210.0
+b_angle_deg = 330.0
+c_angle_deg = 90.0
+a_position_endstop_mm = 300.0
+b_position_endstop_mm = 300.0
+c_position_endstop_mm = 300.0
+
+[motion]
+max_speed_xy_mm_s = 300.0
+max_speed_z_mm_s = 200.0               # a delta moves Z with all three carriages
+max_print_speed_mm_s = 150.0
+travel_speed_mm_s = 250.0
+max_accel_mm_s2 = 3000.0
+allow_z_hop = false
+z_hop_mm = 0.0
+
+[speeds]
+perimeter_mm_s = 100.0
+external_perimeter_mm_s = 60.0
+infill_mm_s = 120.0
+solid_infill_mm_s = 50.0
+first_layer_mm_s = 30.0
+
+[extruder]
+drive_type = "direct"
+model = "Generic direct drive"
+max_volumetric_flow_mm3_s = 12.0
+base_retract_mm = 1.0
+retract_speed_mm_s = 35.0
+retract_min_travel_mm = 2.0
+retract_on_crossing_only = false
+
+[cooling]
+# Set type = "cpap" for a CPAP blower: fan percentages are then mapped into the
+# [min_spin_floor_pct, max_power_cap_pct] ESC band instead of a plain M106.
+type = "axial"
+min_spin_floor_pct = 0.0
+max_power_cap_pct = 100.0
+overhang_boost_pct = 100.0       # parsed and range-checked, not applied in Phase 1
+
+[print]
+top_solid_layers = 4
+bottom_solid_layers = 3
+infill_overlap_pct = 20.0
+
+# Optional: proven values for one of the four presets (draft, functional, strong,
+# fine). A preset without a block keeps the generic defaults from preset.rs.
+#
+# [print.presets.draft]
+# layer_height_mm = 0.24
+# perimeters = 3
+# infill_density_pct = 10.0
+# infill_pattern = "grid"
+
+# Optional: print values for one material, applied after the preset block.
+#
+# [print.materials.petg]
+# perimeters = 3
+# infill_density_pct = 25.0
+
+[gcode]
+# Only these placeholders are allowed: {bed_temp}, {nozzle_temp}, {machine},
+# {material}, {safe_z}. This example assumes a START_PRINT-style macro is not
+# needed; add your own macro call with {bed_temp} and {nozzle_temp} if it is.
+start = """
+G28
+M140 S{bed_temp}
+M104 S{nozzle_temp}
+M190 S{bed_temp}
+M109 S{nozzle_temp}
+G92 E0
+G1 Z5 F6000
+G1 X0 Y0 F3000
+G92 E0
+G1 E2 F300
+G92 E0
+"""
+end = """
+M104 S0
+M140 S0
+G1 E-1 F1800
+G28
+M84
+"""

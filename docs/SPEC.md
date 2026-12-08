@@ -1,12 +1,12 @@
 # **SliceBear: Custom Rust Slicer — Goals and Features**
 
-High-performance, fleet-targeted 3D slicing engine and native desktop interface.
+High-performance, profile-driven 3D slicing engine and native desktop interface.
 
 # **1\. Project Overview & Core Philosophy**
 
 ## **Purpose**
 
-SliceBear is a fast, deterministic, zero-bloat desktop 3D slicer written entirely in Rust. Unlike general-purpose slicers designed to loosely accommodate hundreds of third-party machines, SliceBear is purpose-built to extract maximum mechanical and volumetric performance from a dedicated personal printer fleet: the custom Bearpole delta and the 3DLS leadscrew Cartesian.
+SliceBear is a fast, deterministic, zero-bloat desktop 3D slicer written entirely in Rust. Unlike general-purpose slicers designed to loosely accommodate hundreds of third-party machines, every SliceBear printer is a strict TOML profile that is validated and cross-checked against its declared geometry, so an unseen machine still slices through the same fail-closed pipeline. The reference fleet the engine was developed against is the custom Bearpole delta and the 3DLS leadscrew Cartesian; any other printer joins as another profile ([PRINTERS.md](PRINTERS.md)).
 
 ## **Design Philosophy: "Drop, Pick, Print"**
 
@@ -23,6 +23,8 @@ Mainstream slicing suites suffer from feature sprawl, exposing hundreds of overl
 * Core Modularity: Headless CLI core decoupled from the UI layer to allow fully automated scripting, batch processing, regression benchmarking, and remote slicing.
 
 # **2\. Target Hardware Profiles**
+
+The two machines below are the reference profiles the engine and its guards were reconciled against. They demonstrate the full machine schema; they are not a whitelist. A new printer is a new TOML profile (see [PRINTERS.md](PRINTERS.md)).
 
 ## **Bearpole (Modified FLSUN Super Racer Delta — Klipper)**
 
@@ -74,7 +76,7 @@ Users can drag single or multiple mesh files (STL, 3MF, OBJ) directly into the n
 
 The primary control panel avoids tabs, sub-windows, and hidden settings. It exposes only four mission-critical selectors alongside one global automation switch:
 
-* Machine Selector: Bearpole (Klipper Delta) or 3DLS (Marlin Cartesian).  
+* Machine Selector: any machine profile in the config directory (the reference fleet ships Bearpole, Klipper delta, and 3DLS, Marlin Cartesian).  
 * Material Selector: PLA, PLA+, PETG, ASA, or TPU.  
 * Preset Selector: Fast Draft, Functional, Strong, or Fine Detail.  
 * Smart Auto-Prepare: Toggle switch activating automated part placement, orientation optimization, dynamic infill allocation, and tree support synthesis.
@@ -142,7 +144,7 @@ The application is strictly divided into two discrete components:
 4. 2D Boolean & Offset Engine: Perimeter generation, gap filling, and inset operations using `i_overlay` and `clipper2`.  
 5. Support Routing: Voxel-based clearance verification generating collision-free organic tree trunks and interface nodes.  
 6. Infill & Path Synthesis: Domain-specific infill generation, travel path optimization, and seam placement.  
-7. Machine-Aware Emitter: Dynamic velocity, acceleration, CPAP cooling, and extrusion formatting tailored to Klipper or Marlin syntax.  
+7. Machine-Aware Emitter: Dynamic velocity, acceleration, CPAP cooling, extrusion formatting, and a Klipper/Marlin-labelled header for any profile.  
 8. Network Sender: Asynchronous payload dispatch via Moonraker HTTP APIs or local storage export.
 
 ## **Phased Milestones**
@@ -152,7 +154,7 @@ The application is strictly divided into two discrete components:
 * Implement STL and 3MF import pipelines.  
 * Deliver fixed layer slicing, perimeter offsetting, and standard infill patterns.  
 * Structure baseline TOML engine profiles for the five core materials.  
-* Build G-code emission for Bearpole (Klipper) and 3DLS (Marlin), including cylindrical envelope checking for delta kinematics.
+* Build G-code emission for Cartesian and delta machines on either Klipper or Marlin (the reference fleet is Bearpole and 3DLS), including the delta cone envelope check.
 
 ### **Phase 2: Adaptive Slicing & Machine Integration**
 
