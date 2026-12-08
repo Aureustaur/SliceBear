@@ -198,7 +198,38 @@ from `DELTA_CALIBRATE` + `SAVE_CONFIG`; on Marlin, `DELTA_DIAGONAL_ROD` and
 | `max_speed_z_mm_s` | positive; at most `max_speed_xy_mm_s` for a delta, at most `60` for a Cartesian |
 | `max_print_speed_mm_s`, `travel_speed_mm_s` | positive, at most `max_speed_xy_mm_s` |
 | `max_accel_mm_s2` | positive |
-| `allow_z_hop`, `z_hop_mm` | `z_hop_mm` must be `0` when `allow_z_hop = false`, at most `5 mm`, and at most `1 mm` on a Cartesian |
+| `allow_z_hop`, `z_hop_mm` | Legacy vertical hop: `z_hop_mm` must be `0` when `allow_z_hop = false`, at most `5 mm`, and at most `1 mm` on a Cartesian |
+
+A `[motion.zhop]` block replaces the legacy scalar hop:
+
+```toml
+[motion.zhop]
+type = "spiral"          # "vertical" | "sloped" | "spiral"
+height_mm = 0.3
+spiral_radius_mm = 0.4   # required for spiral
+quantize_to_leadscrew = false
+leadscrew_step_mm = 0.04
+```
+
+`sloped` ramps Z over the first and last 20% of the travel. `spiral` adds a small
+inward helix at each end; if the helix would leave the envelope, the emitter falls
+back to a vertical hop. `quantize_to_leadscrew` snaps layer planes and hop heights
+to the step, keeps each layer inside the machine's minimum/maximum height, and adds
+legal layers when a raw remainder would otherwise stop short of the model top.
+
+Arc fitting is configured separately:
+
+```toml
+[motion.arc_fitting]
+enabled = true
+chordal_tolerance_mm = 0.008
+min_radius_mm = 1.0
+max_radius_mm = 1000.0
+```
+
+A run becomes `G2`/`G3` only when every point and every original segment midpoint
+stays within the chordal tolerance. Otherwise it stays `G1`. The post-emit audit
+samples each arc against the machine envelope and checks its feedrate.
 
 The emitted Z feedrate ceiling is `min(max_speed_z_mm_s, travel_speed_mm_s)`; the
 post-emit audit rejects any Z move above it, including moves inside the start and
@@ -278,17 +309,20 @@ the previous layer, or starts at the rear (maximum Y) side of the perimeter.
 
 `print.perimeter_engine = "arachne"` enables sampled variable-width paths for simple
 elongated thin walls, using a fixed one-to-four bead count across each feature, plus
-single-hole annular walls. It remains experimental: branching polygons, multiple holes,
-and transitions where the bead count changes along a feature still use classic insets.
-Sections outside the configured minimum and maximum bead widths fall back to classic
-insets instead of being clamped into paths that could overfill or leave the model.
+single-hole annular walls and features with multiple stable material intervals (such as
+a plate with parallel slots). It remains experimental: branching polygons, topology
+transitions, and bead-count changes along a feature still use classic insets. Sections
+outside the configured minimum and maximum bead widths fall back to classic insets
+instead of being clamped into paths that could overfill or leave the model.
 Variable-width extrusion and the volumetric-flow speed cap use a rounded bead
 cross-section model. Keep `"classic"` for production profiles until full medial-axis
 handling is implemented and validated.
 The desktop UI exposes wall order, perimeter engine, odd-layer overhang reversal, and
 scarf enable, position, length and step controls. Use **Save Stage 5 settings to profile**
 to persist them into the selected printer's `[print]` and `[seam]` sections for future
-desktop and CLI runs.
+desktop and CLI runs. For a one-off run, the same controls are available as
+`--wall-ordering`, `--perimeter-engine`, `--reverse-on-odd-overhangs`, `--scarf-seams`
+(alias `--scarf`), `--scarf-length`, `--scarf-steps`, and `--seam-position`.
 
 A preset block is keyed by one of the four intents — `draft`, `functional`,
 `strong`, `fine` — and carries any subset of the print fields:

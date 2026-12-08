@@ -75,8 +75,21 @@ max_speed_z_mm_s = 200.0                 # [printer] max_z_velocity
 max_print_speed_mm_s = 180.0             # PrusaSlicer max_print_speed
 travel_speed_mm_s = 280.0                # PrusaSlicer travel_speed
 max_accel_mm_s2 = 4000.0                 # [printer] max_accel
-allow_z_hop = false                      # PrusaSlicer retract_lift = 0 (no hop proven on this machine)
+allow_z_hop = false                      # legacy scalar hop; [motion.zhop] below is the active form
 z_hop_mm = 0.0
+
+[motion.arc_fitting]
+enabled = true                           # Klipper delta: G2/G3 keeps the planner buffer fed
+chordal_tolerance_mm = 0.008
+min_radius_mm = 1.0
+max_radius_mm = 1000.0
+
+[motion.zhop]
+type = "spiral"                          # Klipper delta: small helical lift, no Z pause
+height_mm = 0.3
+spiral_radius_mm = 0.4
+quantize_to_leadscrew = false
+leadscrew_step_mm = 0.04
 # The emitter still retracts before every layer-change Z move, even though
 # PrusaSlicer's retract_layer_change = 0: one retraction per layer is cheap and
 # keeps the seam from oozing.

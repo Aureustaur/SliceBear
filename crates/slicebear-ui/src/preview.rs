@@ -4,6 +4,7 @@
 //! geometry pipeline: what the user sees is exactly the program that will be written.
 
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, StrokeKind};
+use slicebear_core::arc_fitting::{sample_arc, ArcDirection};
 use slicebear_core::placement::PackedPart;
 
 #[derive(Debug, Clone, Copy)]
@@ -17,6 +18,8 @@ pub struct Segment {
     pub a: [f64; 2],
     pub b: [f64; 2],
     pub extruding: bool,
+    pub arc: bool,
+    pub sloped: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -37,6 +40,7 @@ impl ToolpathPreview {
         let mut current = PreviewLayer::default();
         let mut x = 0.0;
         let mut y = 0.0;
+        let mut z = 0.0;
         let mut last_e = 0.0;
         let mut absolute_e = true;
         let mut has_position = false;
@@ -82,28 +86,63 @@ impl ToolpathPreview {
                 last_e = word_value(line, 'E').unwrap_or(last_e);
                 continue;
             }
-            if command != "G0" && command != "G1" {
+            let is_arc = command == "G2" || command == "G3";
+            if !is_arc && command != "G0" && command != "G1" {
                 continue;
             }
             let next_x = word_value(line, 'X');
             let next_y = word_value(line, 'Y');
+            let next_z = word_value(line, 'Z');
             let e = word_value(line, 'E');
-            let has_xy = next_x.is_some() || next_y.is_some();
-            if has_xy {
+            let i = word_value(line, 'I');
+            let j = word_value(line, 'J');
+            let has_xy = next_x.is_some() || next_y.is_some() || (is_arc && i.is_some());
+            let extruding = e.is_some_and(|value| {
+                if absolute_e {
+                    value > last_e + 1e-9
+                } else {
+                    value > 1e-9
+                }
+            });
+            if is_arc && has_xy {
+                let nx = next_x.unwrap_or(x);
+                let ny = next_y.unwrap_or(y);
+                if has_position {
+                    if let (Some(i), Some(j)) = (i, j) {
+                        let center = [x + i, y + j];
+                        let direction = if command == "G2" {
+                            ArcDirection::Clockwise
+                        } else {
+                            ArcDirection::CounterClockwise
+                        };
+                        let mut previous = [x, y];
+                        for sample in sample_arc([x, y], [nx, ny], center, direction, 0.25) {
+                            let segment = Segment {
+                                a: previous,
+                                b: sample,
+                                extruding,
+                                arc: true,
+                                sloped: false,
+                            };
+                            current.segments.push(segment);
+                            update_bounds(&mut preview.bounds, segment);
+                            previous = sample;
+                        }
+                    }
+                }
+                x = nx;
+                y = ny;
+                has_position = true;
+            } else if has_xy {
                 let nx = next_x.unwrap_or(x);
                 let ny = next_y.unwrap_or(y);
                 if has_position && (x - nx).abs().max((y - ny).abs()) > 1e-9 {
-                    let extruding = e.is_some_and(|value| {
-                        if absolute_e {
-                            value > last_e + 1e-9
-                        } else {
-                            value > 1e-9
-                        }
-                    });
                     let segment = Segment {
                         a: [x, y],
                         b: [nx, ny],
                         extruding,
+                        arc: false,
+                        sloped: !extruding && next_z.is_some_and(|value| (value - z).abs() > 1e-9),
                     };
                     current.segments.push(segment);
                     update_bounds(&mut preview.bounds, segment);
@@ -111,6 +150,9 @@ impl ToolpathPreview {
                 x = nx;
                 y = ny;
                 has_position = true;
+            }
+            if let Some(value) = next_z {
+                z = value;
             }
             if let Some(e) = e {
                 last_e = e;
@@ -129,8 +171,12 @@ impl ToolpathPreview {
             return;
         };
         for segment in &layer.segments {
-            let (color, width) = if segment.extruding {
+            let (color, width) = if segment.extruding && segment.arc {
+                (Color32::from_rgb(108, 210, 255), 1.3_f32)
+            } else if segment.extruding {
                 (Color32::from_rgb(255, 174, 82), 1.2_f32)
+            } else if segment.sloped {
+                (Color32::from_rgb(176, 132, 220), 0.9_f32)
             } else {
                 (Color32::from_rgb(55, 82, 110), 0.7_f32)
             };
@@ -432,6 +478,33 @@ mod tests {
         assert_eq!(preview.layers.len(), 1);
         assert_eq!(preview.layers[0].segments.len(), 1);
         assert!(!preview.layers[0].segments[0].extruding);
+    }
+
+    #[test]
+    fn parses_g2_g3_arcs_as_arc_segments() {
+        let preview =
+            ToolpathPreview::parse(";LAYER:0\n;Z:0.2\nG0 X10 Y10\nG3 X20 Y10 I5 J0 E1.0\n");
+        let segments = &preview.layers[0].segments;
+        assert!(segments.len() > 2);
+        assert!(segments.iter().all(|segment| segment.arc));
+        assert!(segments.iter().all(|segment| segment.extruding));
+        // G3 from (10,10) to (20,10) with I5 J0 is a counter-clockwise lower half
+        // circle, so the preview must expand down to y = 5.
+        let bounds = preview.bounds.unwrap();
+        assert!((bounds[0] - 10.0).abs() < 1e-6);
+        assert!((bounds[1] - 5.0).abs() < 0.01);
+        assert!((bounds[2] - 20.0).abs() < 1e-6);
+        assert!((bounds[3] - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn marks_z_changing_travel_as_sloped() {
+        let preview = ToolpathPreview::parse("G0 X10 Y10 Z0.2\nG0 X20 Y10 Z0.5 F6000\n");
+        let segments = &preview.layers[0].segments;
+        assert_eq!(segments.len(), 1);
+        assert!(segments[0].sloped);
+        assert!(!segments[0].arc);
+        assert!(!segments[0].extruding);
     }
 
     #[test]

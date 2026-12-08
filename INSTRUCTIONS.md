@@ -40,7 +40,7 @@ Phase 1 (headless core MVP and CLI) is complete and stays the default. Phase 2 a
 2. **Mesh Import:** Load binary and ASCII `.stl` files (using `stl_io`), center the mesh on the build plate (origin `(0, 0)` for Bearpole delta, `(bed_x/2, bed_y/2)` for 3DLS), and drop `min_z` to `0.0`.
 3. **Slicing:** Intersect mesh triangles with horizontal Z-planes to produce closed 2D contours per layer. Fixed spacing remains the default; adaptive spacing is the Phase 2 extension.
 4. **2D Offsetting & Infill:** Use `i_overlay` (preferred, pure Rust) to generate outer and inner perimeters, top/bottom solid skin layers, and the selected infill pattern.
-5. **Hardware Safety Guards:** Enforce the delta conical/cylindrical envelope on every move, apply the CPAP fan curve with its minimum spin floor, cap 3DLS Z feedrates to the leadscrew limit, and respect `allow_z_hop = false`.
+5. **Hardware Safety Guards:** Enforce the delta conical/cylindrical envelope on every move, apply the CPAP fan curve with its minimum spin floor, cap 3DLS Z feedrates to the leadscrew limit, and honour the per-profile `[motion.zhop]` hop mode and leadscrew quantization.
 6. **G-code Emitter:** Emit clean, valid Klipper or Marlin G-code with accurate volumetric `E` extrusion math, retraction, fan commands, and the reconciled start/end macros. Audit the finished program before writing it.
 
 ### Target CLI Interface

@@ -4,6 +4,39 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## Unreleased
+
+Stage 5 perimeter quality controls and Stage 6 motion.
+
+### Added
+
+- Selectable perimeter ordering: inner/outer, outer/inner, or innermost-outermost-remaining.
+- Experimental `arachne` perimeter engine with sampled variable-width centerlines for thin
+  walls, annular walls and stable multi-interval features. Branching or unstable features
+  fall back to classic insets rather than emitting under-width or disconnected paths.
+- Experimental scarf seams with nearest, aligned or rear placement, configurable length
+  and Z-ramp steps, plus variable-width extrusion and flow-capped speed for thin walls.
+- Desktop controls for all Stage 5 settings, with an atomic profile save that preserves
+  comments and unrelated fields.
+- CLI overrides: `--wall-ordering`, `--perimeter-engine`, `--reverse-on-odd-overhangs`,
+  `--scarf-seams` / `--scarf`, `--scarf-length`, `--scarf-steps`, and `--seam-position`.
+
+### Stage 6 motion
+
+- G2/G3 circular arc fitting with chordal and radius limits, per-profile opt-in, and
+  line fallback when a run is not safely circular. Bearpole enables it; 3DLS keeps G1
+  segments.
+- Sloped and spiral Z-hop modes with envelope checks, a travel-speed feed cap, and a
+  safe vertical fallback when the helix would leave the machine envelope.
+- Leadscrew Z quantization for 3DLS, including layer planes, hops, and the model top,
+  with every layer kept between the machine minimum and maximum height.
+- Arc sampling in the post-emit audit and arc/sloped-hop colours in the desktop preview.
+
+### Compatibility
+
+- Defaults remain `inner_outer`, `classic` perimeters, no odd-layer reversal and no scarf
+  seams, so existing profiles keep their previous toolpaths.
+
 ## v1.3.0 — 2026-12-08
 
 Phase 4 tree-support generation and a packaged desktop application.

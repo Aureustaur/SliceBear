@@ -5,6 +5,7 @@
 //! Pipeline: TOML profiles -> STL import -> fixed-height slicing -> perimeter and
 //! infill planning with `i_overlay` -> envelope-checked G-code -> audit.
 
+pub mod arc_fitting;
 pub mod config;
 pub mod dispatch;
 pub mod error;
@@ -205,12 +206,40 @@ fn slice_impl(
             height,
         )
     };
+    // Snap the slice planes, not only the emitted Z words: otherwise the reported layer
+    // heights and the physical layer heights disagree on a leadscrew machine.
+    let mut planes = if let Some(zhop) = machine
+        .profile
+        .motion
+        .zhop
+        .as_ref()
+        .filter(|zhop| zhop.quantize_to_leadscrew)
+    {
+        quantize_planes(
+            &planes,
+            zhop.leadscrew_step_mm,
+            machine.profile.machine.min_layer_height_mm,
+            machine.profile.machine.max_layer_height_mm,
+            height,
+        )
+    } else {
+        planes
+    };
+    planes.retain(|z| *z > 1e-9);
+    // A plane exactly on the top face yields no contours. Keep the final slice just
+    // below the top; the emitted final layer is set to the true (quantized) height below.
+    if let Some(last) = planes.last_mut() {
+        if *last >= height - 1e-9 {
+            *last = (height - 0.001).max(0.0);
+        }
+    }
     let mut raw_layers = slicer::slice_mesh(&model, &planes);
     // The final plane is sliced a whisker below the top face (a plane exactly on the
     // face collapses to degenerate contours); it is printed at the true model height.
     if let Some(last) = raw_layers.last_mut() {
-        last.z = height;
+        last.z = machine.profile.motion.quantize_z_floor(height);
     }
+    raw_layers.dedup_by(|a, b| (a.z - b.z).abs() < 1e-9);
     let open_chains: usize = raw_layers.iter().map(|layer| layer.open_chains).sum();
 
     let settings = PlanSettings {
@@ -349,6 +378,63 @@ fn slice_impl(
         output_bytes,
         dispatch,
     })
+}
+
+/// Quantize layer planes to physical leadscrew steps while keeping every layer between
+/// the machine's minimum and maximum height. Quantizing absolute planes independently can
+/// turn a legal 0.28 mm layer into 0.32 mm after rounding; quantizing each gap avoids that.
+fn quantize_planes(planes: &[f64], step_mm: f64, min_mm: f64, max_mm: f64, top: f64) -> Vec<f64> {
+    if step_mm <= 0.0 {
+        return planes.to_vec();
+    }
+    let min_steps = ((min_mm / step_mm).ceil() as i64).max(1);
+    let max_steps = ((max_mm / step_mm).floor() as i64).max(min_steps);
+    let mut quantized = Vec::with_capacity(planes.len());
+    let mut previous_raw = 0.0;
+    let mut previous_quantized = 0.0;
+    for raw in planes {
+        let delta = (*raw - previous_raw).max(0.0);
+        let steps = ((delta / step_mm).round() as i64).clamp(min_steps, max_steps);
+        let z = previous_quantized + steps as f64 * step_mm;
+        quantized.push(z);
+        previous_raw = *raw;
+        previous_quantized = z;
+    }
+
+    // Rounding every raw gap down (for example 0.30 -> 0.28) would leave the top
+    // short. Fill the remainder with legal grid steps so the final layer still reaches
+    // the model, without ever emitting a height outside the machine's range.
+    let top = (top / step_mm).floor() * step_mm;
+    if let Some(&tail) = quantized.last() {
+        let mut last = tail;
+        let mut gap_steps = ((top - last) / step_mm).round() as i64;
+        if gap_steps > 0 {
+            let mut appended = Vec::new();
+            while gap_steps > max_steps {
+                appended.push(max_steps);
+                gap_steps -= max_steps;
+            }
+            if gap_steps >= min_steps {
+                appended.push(gap_steps);
+            } else if let Some(previous) = appended.pop() {
+                // The remainder alone is too thin. Split the last legal layer and the
+                // remainder into two layers that are both inside the range.
+                let total = previous + gap_steps;
+                let first = (total / 2).clamp(min_steps, max_steps);
+                let second = total - first;
+                if (min_steps..=max_steps).contains(&second) {
+                    appended.extend([first, second]);
+                } else {
+                    appended.push(previous);
+                }
+            }
+            for units in appended {
+                last += units as f64 * step_mm;
+                quantized.push(last);
+            }
+        }
+    }
+    quantized
 }
 
 fn resolve_params(profile: &MachineProfile, request: &SliceRequest) -> Result<PresetParams> {

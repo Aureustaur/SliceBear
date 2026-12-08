@@ -79,6 +79,42 @@ fn write_ascii_cube(path: &PathBuf, size: f64) {
     write_ascii_box(path, size, size, size);
 }
 
+/// A high-resolution watertight cylinder, used to exercise G2/G3 arc fitting.
+fn write_ascii_smooth_cylinder(path: &PathBuf, radius: f64, height: f64, segments: usize) {
+    let mut text = String::from("solid cylinder\n");
+    let ring: Vec<[f64; 3]> = (0..segments)
+        .map(|index| {
+            let angle = std::f64::consts::TAU * index as f64 / segments as f64;
+            [radius * angle.cos(), radius * angle.sin(), 0.0]
+        })
+        .collect();
+    let mut triangle = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| {
+        text.push_str("facet normal 0 0 0\n  outer loop\n");
+        for point in [a, b, c] {
+            text.push_str(&format!(
+                "    vertex {} {} {}\n",
+                point[0], point[1], point[2]
+            ));
+        }
+        text.push_str("  endloop\nendfacet\n");
+    };
+    for index in 0..segments {
+        let next = (index + 1) % segments;
+        let a = ring[index];
+        let b = ring[next];
+        triangle(a, b, [b[0], b[1], height]);
+        triangle(a, [b[0], b[1], height], [a[0], a[1], height]);
+        triangle([0.0, 0.0, 0.0], b, a);
+        triangle(
+            [0.0, 0.0, height],
+            [a[0], a[1], height],
+            [b[0], b[1], height],
+        );
+    }
+    text.push_str("endsolid cylinder\n");
+    std::fs::write(path, text).unwrap();
+}
+
 /// A watertight square frame, used to exercise single-hole annular paths end to end.
 fn write_ascii_ring(path: &PathBuf, outer: f64, wall: f64, height: f64) {
     let half = outer * 0.5;
@@ -333,13 +369,81 @@ fn slices_the_bundled_100mm_cube_on_3dls() {
     assert!(gcode.contains("M104 S205"));
     assert!(!gcode.contains("AUTO_SHUTDOWN"));
     assert!(gcode.contains("; flow limit: 22.000 mm3/s"));
-    // INSTRUCTIONS.md 3.5: the 3DLS never hops the leadscrew, so the only Z moves
-    // are the layer changes themselves.
+    // A sloped hop changes X, Y and Z in one move, so pure `G0 Z` lines are only the
+    // layer changes.
     let z_moves = gcode
         .lines()
         .filter(|line| line.starts_with("G0 Z"))
         .count();
-    assert_eq!(z_moves, report.layers, "unexpected z-hop moves");
+    assert_eq!(z_moves, report.layers, "unexpected vertical z-hop moves");
+    assert!(
+        report.stats.hop_moves > 0,
+        "the sloped stage 6 hop must run"
+    );
+    // Every emitted Z word and reported layer height must land on a 0.04 mm step.
+    for line in gcode.lines().filter(|line| line.starts_with("; Z:")) {
+        let z = line[4..].trim().parse::<f64>().unwrap();
+        let steps = z / 0.04;
+        assert!(
+            (steps - steps.round()).abs() < 1e-6,
+            "reported layer Z {z} is not on a leadscrew step"
+        );
+    }
+    for line in gcode.lines().filter(|line| {
+        line.starts_with("G0 ") || line.starts_with("G1 ") || line.starts_with("G0 Z")
+    }) {
+        for token in line.split_whitespace() {
+            if let Some(value) = token.strip_prefix('Z') {
+                if let Ok(z) = value.parse::<f64>() {
+                    let steps = z / 0.04;
+                    assert!(
+                        (steps - steps.round()).abs() < 1e-6,
+                        "Z {z} is not on a leadscrew step in {line}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bear_pole_emits_audited_g2_g3_arcs_for_a_cylinder() {
+    let dir = work_dir("arc-cylinder");
+    let model = dir.join("cylinder.stl");
+    write_ascii_smooth_cylinder(&model, 10.0, 10.0, 128);
+    let output = dir.join("cylinder.gcode");
+    let report = slice(&SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Functional,
+        output: output.clone(),
+        overrides: Overrides::default(),
+        dispatch: false,
+    })
+    .unwrap();
+    assert!(
+        report.stats.arc_moves > 0,
+        "the profiled arc fitter did not run"
+    );
+    let gcode = std::fs::read_to_string(output).unwrap();
+    assert!(
+        gcode
+            .lines()
+            .any(|line| line.starts_with("G2 ") || line.starts_with("G3 ")),
+        "no G2/G3 command was emitted"
+    );
+    for line in gcode
+        .lines()
+        .filter(|line| line.starts_with("G2 ") || line.starts_with("G3 "))
+    {
+        assert!(
+            line.contains(" I") && line.contains(" J") && line.contains(" E"),
+            "{line}"
+        );
+    }
+    assert_clean_gcode(&gcode);
 }
 
 #[test]
@@ -805,26 +909,12 @@ fn adaptive_short_part_keeps_every_emitted_layer_in_range() {
     .unwrap();
     assert!(report.adaptive);
     let gcode = std::fs::read_to_string(&output).unwrap();
-    let mut zs = Vec::new();
-    for line in gcode.lines() {
-        let Some(rest) = line
-            .strip_prefix("G0 ")
-            .or_else(|| line.strip_prefix("G1 "))
-        else {
-            continue;
-        };
-        for token in rest.split_whitespace() {
-            if let Some(value) = token.strip_prefix('Z') {
-                if let Ok(z) = value.parse::<f64>() {
-                    // The 3DLS end macro lifts Z far above the 0.5 mm part; that is not
-                    // a printed layer and must not count as one.
-                    if z <= 0.5 + 1e-6 {
-                        zs.push(z);
-                    }
-                }
-            }
-        }
-    }
+    // Hop moves also contain Z words; the layer markers are the layer heights.
+    let zs: Vec<f64> = gcode
+        .lines()
+        .filter_map(|line| line.strip_prefix("; Z:"))
+        .filter_map(|value| value.parse::<f64>().ok())
+        .collect();
     assert!(zs.len() >= 2, "expected at least two emitted layers");
     for pair in zs.windows(2) {
         let delta = pair[1] - pair[0];
@@ -880,7 +970,10 @@ fn adaptive_watertight_cube_emits_the_reported_layer_range() {
         .fold(f64::NEG_INFINITY, f64::max);
     assert!((min - report.layer_height_min_mm).abs() < 2e-3);
     assert!((max - report.layer_height_max_mm).abs() < 2e-3);
-    assert!(min >= 0.07 - 1e-9 && max <= 0.30 + 1e-9);
+    assert!(
+        min >= 0.07 - 1e-9 && max <= 0.30 + 1e-9,
+        "adaptive layer spacing {min:.3}..{max:.3} mm"
+    );
 }
 
 #[test]

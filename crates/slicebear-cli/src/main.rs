@@ -22,7 +22,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Slice an STL file into machine-specific G-code.
+    /// Slice an STL, OBJ or 3MF mesh into machine-specific G-code.
     Slice(SliceArgs),
 }
 
@@ -84,6 +84,34 @@ struct SliceArgs {
     /// Generate organic tree supports for overhangs.
     #[arg(long)]
     supports: bool,
+
+    /// Perimeter sequence: inner-outer, outer-inner or inner-outer-inner.
+    #[arg(long, value_name = "ORDER")]
+    wall_ordering: Option<String>,
+
+    /// Perimeter engine: classic or arachne (experimental variable-width thin walls).
+    #[arg(long, value_name = "ENGINE")]
+    perimeter_engine: Option<String>,
+
+    /// Reverse closed outer walls on odd layers where they cross a new overhang.
+    #[arg(long)]
+    reverse_on_odd_overhangs: bool,
+
+    /// Enable experimental scarf seams on closed outer perimeters.
+    #[arg(long, alias = "scarf")]
+    scarf_seams: bool,
+
+    /// Scarf length in millimetres (1-30).
+    #[arg(long, value_name = "MM")]
+    scarf_length: Option<f64>,
+
+    /// Number of Z-ramp steps in a scarf seam (4-64).
+    #[arg(long, value_name = "COUNT")]
+    scarf_steps: Option<u32>,
+
+    /// Seam placement: nearest, aligned or rear.
+    #[arg(long, value_name = "POSITION")]
+    seam_position: Option<String>,
 
     /// Copy or upload the finished G-code using the machine's [network] transport.
     #[arg(long, alias = "upload")]
@@ -170,6 +198,31 @@ fn run(args: SliceArgs) -> Result<()> {
         }
         None => None,
     };
+    let wall_ordering = stage_five_choice(
+        args.wall_ordering,
+        "wall-ordering",
+        &["inner_outer", "outer_inner", "inner_outer_inner"],
+    )?;
+    let perimeter_engine = stage_five_choice(
+        args.perimeter_engine,
+        "perimeter-engine",
+        &["classic", "arachne"],
+    )?;
+    let seam_position = stage_five_choice(
+        args.seam_position,
+        "seam-position",
+        &["nearest", "aligned", "rear"],
+    )?;
+    if let Some(length) = args.scarf_length {
+        if !(1.0..=30.0).contains(&length) {
+            anyhow::bail!("--scarf-length must be between 1 and 30 mm");
+        }
+    }
+    if let Some(steps) = args.scarf_steps {
+        if !(4..=64).contains(&steps) {
+            anyhow::bail!("--scarf-steps must be between 4 and 64");
+        }
+    }
 
     let request = SliceRequest {
         model: args.model,
@@ -186,13 +239,13 @@ fn run(args: SliceArgs) -> Result<()> {
             adaptive: args.adaptive,
             overhang_cooling: args.overhang_cooling,
             supports: args.supports,
-            wall_ordering: None,
-            perimeter_engine: None,
-            reverse_on_odd_overhangs: None,
-            scarf_seams: None,
-            scarf_length_mm: None,
-            scarf_steps: None,
-            seam_position: None,
+            wall_ordering,
+            perimeter_engine,
+            reverse_on_odd_overhangs: args.reverse_on_odd_overhangs.then_some(true),
+            scarf_seams: args.scarf_seams.then_some(true),
+            scarf_length_mm: args.scarf_length,
+            scarf_steps: args.scarf_steps,
+            seam_position,
         },
         dispatch: args.dispatch,
     };
@@ -202,6 +255,26 @@ fn run(args: SliceArgs) -> Result<()> {
         print_report(&report);
     }
     Ok(())
+}
+
+/// Accept either CLI spelling (`inner-outer`) or profile spelling (`inner_outer`).
+fn stage_five_choice(
+    value: Option<String>,
+    flag: &str,
+    allowed: &[&str],
+) -> Result<Option<String>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let normalized = value.replace('-', "_");
+    if allowed.contains(&normalized.as_str()) {
+        Ok(Some(normalized))
+    } else {
+        anyhow::bail!(
+            "--{flag} must be one of {} (got '{value}')",
+            allowed.join(", ")
+        )
+    }
 }
 
 fn print_report(report: &SliceReport) {
@@ -396,5 +469,38 @@ first_layer_z_offset_mm = 0.0
         assert!(error.contains("--material"), "{error}");
         assert!(error.contains("asa, petg"), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stage_five_choices_accept_cli_and_profile_spellings() {
+        assert_eq!(
+            stage_five_choice(
+                Some("inner-outer-inner".to_string()),
+                "wall-ordering",
+                &["inner_outer", "outer_inner", "inner_outer_inner"],
+            )
+            .unwrap()
+            .as_deref(),
+            Some("inner_outer_inner")
+        );
+        assert_eq!(
+            stage_five_choice(
+                Some("arachne".to_string()),
+                "perimeter-engine",
+                &["classic", "arachne"]
+            )
+            .unwrap()
+            .as_deref(),
+            Some("arachne")
+        );
+        let error = stage_five_choice(
+            Some("left".to_string()),
+            "seam-position",
+            &["nearest", "aligned", "rear"],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("--seam-position"), "{error}");
+        assert!(error.contains("nearest, aligned, rear"), "{error}");
     }
 }

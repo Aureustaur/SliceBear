@@ -134,6 +134,48 @@ pub struct Motion {
     pub max_accel_mm_s2: f64,
     pub allow_z_hop: bool,
     pub z_hop_mm: f64,
+    #[serde(default)]
+    pub arc_fitting: ArcFittingConfig,
+    #[serde(default)]
+    pub zhop: Option<ZHopConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ArcFittingConfig {
+    pub enabled: bool,
+    pub chordal_tolerance_mm: f64,
+    pub min_radius_mm: f64,
+    pub max_radius_mm: f64,
+}
+
+impl Default for ArcFittingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            chordal_tolerance_mm: 0.008,
+            min_radius_mm: 1.0,
+            max_radius_mm: 1000.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZHopConfig {
+    #[serde(rename = "type")]
+    pub hop_type: String,
+    pub height_mm: f64,
+    #[serde(default)]
+    pub spiral_radius_mm: f64,
+    #[serde(default)]
+    pub quantize_to_leadscrew: bool,
+    #[serde(default = "default_leadscrew_step")]
+    pub leadscrew_step_mm: f64,
+}
+
+fn default_leadscrew_step() -> f64 {
+    0.04
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -908,6 +950,51 @@ impl BoundsConfig {
 }
 
 impl Motion {
+    /// The hop height in effect. A `[motion.zhop]` block replaces the older scalar
+    /// `allow_z_hop` / `z_hop_mm` pair without breaking existing profiles.
+    pub fn hop_height_mm(&self) -> f64 {
+        self.zhop
+            .as_ref()
+            .map(|zhop| zhop.height_mm)
+            .unwrap_or(if self.allow_z_hop { self.z_hop_mm } else { 0.0 })
+    }
+
+    pub fn hop_type(&self) -> &str {
+        self.zhop
+            .as_ref()
+            .map(|zhop| zhop.hop_type.as_str())
+            .unwrap_or("vertical")
+    }
+
+    pub fn spiral_radius_mm(&self) -> f64 {
+        self.zhop
+            .as_ref()
+            .map(|zhop| zhop.spiral_radius_mm)
+            .unwrap_or(0.0)
+    }
+
+    /// Snap a Z coordinate to the configured leadscrew step. The stage 6 option lives
+    /// under `[motion.zhop]`, because the hop is the only Z move that is not already a
+    /// layer plane.
+    pub fn quantize_z(&self, z: f64) -> f64 {
+        match &self.zhop {
+            Some(zhop) if zhop.quantize_to_leadscrew && zhop.leadscrew_step_mm > 0.0 => {
+                (z / zhop.leadscrew_step_mm).round() * zhop.leadscrew_step_mm
+            }
+            _ => z,
+        }
+    }
+
+    /// Floor variant for the model top: a final plane must not move above the part.
+    pub fn quantize_z_floor(&self, z: f64) -> f64 {
+        match &self.zhop {
+            Some(zhop) if zhop.quantize_to_leadscrew && zhop.leadscrew_step_mm > 0.0 => {
+                (z / zhop.leadscrew_step_mm).floor() * zhop.leadscrew_step_mm
+            }
+            _ => z,
+        }
+    }
+
     fn validate(&self, machine: &MachineInfo) -> Result<()> {
         positive(self.max_speed_xy_mm_s, "motion.max_speed_xy_mm_s")?;
         positive(self.max_speed_z_mm_s, "motion.max_speed_z_mm_s")?;
@@ -952,6 +1039,54 @@ impl Motion {
             machine.kinematics == Kinematics::Delta || self.z_hop_mm <= 1.0,
             "a Cartesian machine may not hop more than 1 mm",
         )?;
+        if self.arc_fitting.enabled {
+            in_range(
+                self.arc_fitting.chordal_tolerance_mm,
+                0.001,
+                0.1,
+                "motion.arc_fitting.chordal_tolerance_mm",
+            )?;
+            positive(
+                self.arc_fitting.min_radius_mm,
+                "motion.arc_fitting.min_radius_mm",
+            )?;
+            positive(
+                self.arc_fitting.max_radius_mm,
+                "motion.arc_fitting.max_radius_mm",
+            )?;
+            require(
+                self.arc_fitting.min_radius_mm < self.arc_fitting.max_radius_mm,
+                "motion.arc_fitting.min_radius_mm must be less than max_radius_mm",
+            )?;
+        }
+        if let Some(zhop) = &self.zhop {
+            require(
+                matches!(zhop.hop_type.as_str(), "vertical" | "sloped" | "spiral"),
+                "motion.zhop.type must be 'vertical', 'sloped' or 'spiral'",
+            )?;
+            in_range(zhop.height_mm, 0.0, 5.0, "motion.zhop.height_mm")?;
+            in_range(
+                zhop.spiral_radius_mm,
+                0.0,
+                5.0,
+                "motion.zhop.spiral_radius_mm",
+            )?;
+            if zhop.hop_type == "spiral" && zhop.height_mm > 0.0 {
+                positive(zhop.spiral_radius_mm, "motion.zhop.spiral_radius_mm")?;
+            }
+            if zhop.quantize_to_leadscrew {
+                in_range(
+                    zhop.leadscrew_step_mm,
+                    0.001,
+                    1.0,
+                    "motion.zhop.leadscrew_step_mm",
+                )?;
+            }
+            require(
+                machine.kinematics == Kinematics::Delta || zhop.height_mm <= 1.0,
+                "a Cartesian machine may not hop more than 1 mm",
+            )?;
+        }
         Ok(())
     }
 }
@@ -1556,6 +1691,36 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("seam.position"));
+    }
+
+    #[test]
+    fn stage_six_motion_profiles_validate() {
+        let bearpole = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        assert!(bearpole.motion.arc_fitting.enabled);
+        assert_eq!(bearpole.motion.hop_type(), "spiral");
+        assert!((bearpole.motion.hop_height_mm() - 0.3).abs() < 1e-9);
+
+        let three_dls = load_machine(&crate::paths::config_file("3dls.toml")).unwrap();
+        assert!(!three_dls.motion.arc_fitting.enabled);
+        assert_eq!(three_dls.motion.hop_type(), "sloped");
+        assert!((three_dls.motion.quantize_z(0.31) - 0.32).abs() < 1e-9);
+        assert!((three_dls.motion.quantize_z_floor(0.31) - 0.28).abs() < 1e-9);
+
+        let mut bad = bearpole.clone();
+        bad.motion.zhop.as_mut().unwrap().hop_type = "teleport".to_string();
+        assert!(bad
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("motion.zhop.type"));
+
+        let mut bad = three_dls.clone();
+        bad.motion.zhop.as_mut().unwrap().leadscrew_step_mm = 0.0;
+        assert!(bad
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("leadscrew_step_mm"));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! [`audit`] re-parses the finished program as an independent check that no move and
 //! no Z feedrate violates the hardware limits.
 
+use crate::arc_fitting::{self, ArcDirection, FittedGeometry};
 use crate::config::{Firmware, FlowLimit, Kinematics, Material};
 use crate::error::{Error, Result};
 use crate::geom::Point;
@@ -40,6 +41,8 @@ pub struct Stats {
     pub max_z_mm: f64,
     pub overhang_paths: u64,
     pub fan_boosts: u64,
+    pub arc_moves: u64,
+    pub hop_moves: u64,
 }
 
 /// Independent re-parse of an emitted program.
@@ -227,8 +230,9 @@ impl<'a> Emitter<'a> {
         for (index, layer) in layers.iter().enumerate() {
             self.layer_index = index;
             self.comment(format!("LAYER:{index}"));
-            self.comment(format!("Z:{:.3}", layer.z));
-            self.set_layer(layer.z)?;
+            let layer_z = self.quantize_z(layer.z);
+            self.comment(format!("Z:{layer_z:.3}"));
+            self.set_layer(layer_z)?;
             let base_fan = self.fan_pct(index);
             self.set_fan(base_fan)?;
             for path in &layer.paths {
@@ -348,6 +352,34 @@ impl<'a> Emitter<'a> {
                 self.input.machine.profile.cooling.overhang_boost_pct
             ));
         }
+        let motion = &self.input.machine.profile.motion;
+        if motion.arc_fitting.enabled {
+            self.comment(format!(
+                "arc fitting: on (chordal tolerance {:.3} mm, radius {:.1}..{:.1} mm)",
+                motion.arc_fitting.chordal_tolerance_mm,
+                motion.arc_fitting.min_radius_mm,
+                motion.arc_fitting.max_radius_mm
+            ));
+        }
+        if motion.hop_height_mm() > 0.0 {
+            self.comment(format!(
+                "z-hop: {} {:.3} mm{}",
+                motion.hop_type(),
+                motion.hop_height_mm(),
+                if motion
+                    .zhop
+                    .as_ref()
+                    .is_some_and(|zhop| zhop.quantize_to_leadscrew)
+                {
+                    format!(
+                        " (leadscrew step {:.3} mm)",
+                        motion.zhop.as_ref().unwrap().leadscrew_step_mm
+                    )
+                } else {
+                    String::new()
+                }
+            ));
+        }
         self.comment(format!(
             "model: {} ({} triangles, {:.3} x {:.3} x {:.3} mm)",
             self.input.model.name,
@@ -423,17 +455,22 @@ impl<'a> Emitter<'a> {
         self.input.machine.profile.extruder.retract_speed_mm_s * 60.0
     }
 
+    fn quantize_z(&self, z: f64) -> f64 {
+        self.input.machine.profile.motion.quantize_z(z)
+    }
+
     fn set_layer(&mut self, z: f64) -> Result<()> {
         // Seal the previous layer before the Z move so the seam cannot ooze.
         if self.had_extrusion && !self.retracted {
             self.retract()?;
         }
         self.hopped = false;
-        self.layer_z = z;
-        self.move_z(z)
+        self.layer_z = self.quantize_z(z);
+        self.move_z(self.layer_z)
     }
 
     fn move_z(&mut self, z: f64) -> Result<()> {
+        let z = self.quantize_z(z);
         let feed = self.input.machine.max_z_feed_mm_min();
         match self.pos {
             Some(from) => {
@@ -466,30 +503,78 @@ impl<'a> Emitter<'a> {
         if distance < 1e-9 {
             return Ok(());
         }
-        let mut from = from;
         let extruder = &self.input.machine.profile.extruder;
         let retract_min = extruder.retract_min_travel_mm;
         let wants_retract = !extruder.retract_on_crossing_only || crosses_boundary;
+        let motion = &self.input.machine.profile.motion;
+        let hop_height = motion.hop_height_mm();
         if self.had_extrusion && distance > retract_min && wants_retract {
             self.retract()?;
-            let hop = self.input.machine.profile.motion.z_hop_mm;
-            if self.input.machine.profile.motion.allow_z_hop && hop > 0.0 && !self.hopped {
-                self.move_z(self.layer_z + hop)?;
-                self.hopped = true;
-                from = self.pos.unwrap();
+            if hop_height > 0.0 {
+                let target = Point3::new(to[0], to[1], self.layer_z);
+                match motion.hop_type() {
+                    "sloped" => return self.sloped_travel(from, target, hop_height),
+                    "spiral" if motion.spiral_radius_mm() > 0.0 => {
+                        return self.spiral_travel(
+                            from,
+                            target,
+                            hop_height,
+                            motion.spiral_radius_mm(),
+                        )
+                    }
+                    _ => {
+                        if let Some(high) = self.hop_target(hop_height) {
+                            self.move_z(high)?;
+                            self.stats.hop_moves += 1;
+                            self.hopped = true;
+                        }
+                    }
+                }
             }
         }
+        let from = self.pos.unwrap_or(from);
         let target = Point3::new(to[0], to[1], from.z);
+        self.travel_to(target, self.travel_feed_mm_min(), false)?;
+        Ok(())
+    }
+
+    /// Move without extrusion. The Z component is capped so a sloped move cannot
+    /// exceed the machine's audited Z feedrate ceiling. Hop segments are counted apart
+    /// from ordinary travel so existing per-layer travel estimates stay meaningful.
+    fn travel_to(&mut self, target: Point3, feed_mm_min: f64, hop: bool) -> Result<()> {
+        let Some(from) = self.pos else {
+            return Ok(());
+        };
+        let target = Point3::new(
+            round_coord(target.x),
+            round_coord(target.y),
+            self.quantize_z(target.z),
+        );
+        let distance = from.distance(&target);
+        if distance < 1e-9 {
+            return Ok(());
+        }
         self.input.machine.check_move(from, target)?;
-        self.line(format!(
-            "G0 X{} Y{} F{}",
-            fmt_coord(to[0]),
-            fmt_coord(to[1]),
-            fmt_feed(self.travel_feed_mm_min())
-        ));
+        let mut feed = feed_mm_min;
+        if (target.z - from.z).abs() > 1e-9 {
+            let z_component = (target.z - from.z).abs() / distance;
+            // F is written as an integer. Round the capped feed down so the Z component
+            // can never exceed the ceiling after formatting.
+            feed = (feed.min(self.input.machine.max_z_feed_mm_min() / z_component)).floor();
+        }
+        let mut command = format!("G0 X{} Y{}", fmt_coord(target.x), fmt_coord(target.y));
+        if (target.z - from.z).abs() > 1e-6 {
+            command.push_str(&format!(" Z{}", fmt_coord(target.z)));
+        }
+        command.push_str(&format!(" F{}", fmt_feed(feed)));
+        self.line(command);
         self.pos = Some(target);
-        self.stats.travel_moves += 1;
-        self.stats.travel_mm += distance;
+        if hop {
+            self.stats.hop_moves += 1;
+        } else {
+            self.stats.travel_moves += 1;
+        }
+        self.stats.travel_mm += distance2([from.x, from.y], [target.x, target.y]);
         self.stats.moves += 1;
         self.stats.max_radius_mm = self.stats.max_radius_mm.max(target.radius());
         self.stats.max_x_mm = self.stats.max_x_mm.max(target.x.abs());
@@ -497,9 +582,126 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    fn hop_target(&self, height: f64) -> Option<f64> {
+        let ceiling = self.input.machine.profile.bounds.max_z_mm;
+        let target = self.quantize_z((self.layer_z + height).min(ceiling));
+        (target > self.layer_z + 1e-9).then_some(target)
+    }
+
+    fn sloped_travel(&mut self, from: Point3, target: Point3, height: f64) -> Result<()> {
+        let Some(high) = self.hop_target(height) else {
+            return self.vertical_fallback(from, target, height);
+        };
+        let distance = distance2([from.x, from.y], [target.x, target.y]);
+        if distance < 1e-9 {
+            return Ok(());
+        }
+        let ramp = (distance * 0.2).clamp(0.2, distance * 0.5);
+        let t = ramp / distance;
+        let lift = Point3::new(
+            round_coord(from.x + (target.x - from.x) * t),
+            round_coord(from.y + (target.y - from.y) * t),
+            high,
+        );
+        let lower = Point3::new(
+            round_coord(from.x + (target.x - from.x) * (1.0 - t)),
+            round_coord(from.y + (target.y - from.y) * (1.0 - t)),
+            high,
+        );
+        self.travel_to(lift, self.travel_feed_mm_min(), true)?;
+        self.travel_to(lower, self.travel_feed_mm_min(), true)?;
+        self.travel_to(target, self.travel_feed_mm_min(), true)?;
+        self.stats.travel_moves += 1;
+        self.hopped = false;
+        Ok(())
+    }
+
+    /// A small helix at each end of the travel. The helix starts and ends at the nozzle
+    /// position, so it does not add a horizontal jump to the first travel segment.
+    fn spiral_travel(
+        &mut self,
+        from: Point3,
+        target: Point3,
+        height: f64,
+        radius: f64,
+    ) -> Result<()> {
+        let Some(high) = self.hop_target(height) else {
+            return self.vertical_fallback(from, target, height);
+        };
+        let helix = |center: Point3, start_z: f64, end_z: f64| {
+            // Keep the loop inside the point's own radius from the bed centre. A loop
+            // that points outward would push a part at the bed edge out of the envelope.
+            let radial = center.radius();
+            let outward = if radial > 1e-9 {
+                [center.x / radial, center.y / radial]
+            } else {
+                [1.0, 0.0]
+            };
+            let circle_center = [
+                center.x - outward[0] * radius,
+                center.y - outward[1] * radius,
+            ];
+            let start_angle = outward[1].atan2(outward[0]);
+            (0..=24)
+                .map(|index| {
+                    let t = index as f64 / 24.0;
+                    let angle = start_angle + std::f64::consts::TAU * t;
+                    Point3::new(
+                        circle_center[0] + radius * angle.cos(),
+                        circle_center[1] + radius * angle.sin(),
+                        start_z + (end_z - start_z) * t,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let up = helix(from, self.layer_z, high);
+        let down = helix(target, high, self.layer_z);
+        let safe = up
+            .iter()
+            .chain(down.iter())
+            .all(|point| self.input.machine.check_point(*point).is_ok());
+        if !safe {
+            return self.vertical_fallback(from, target, height);
+        }
+        for point in up {
+            self.travel_to(point, self.travel_feed_mm_min(), true)?;
+        }
+        self.travel_to(
+            Point3::new(target.x, target.y, high),
+            self.travel_feed_mm_min(),
+            true,
+        )?;
+        for point in down {
+            self.travel_to(point, self.travel_feed_mm_min(), true)?;
+        }
+        self.stats.travel_moves += 1;
+        self.hopped = false;
+        Ok(())
+    }
+
+    fn vertical_fallback(&mut self, from: Point3, target: Point3, height: f64) -> Result<()> {
+        if let Some(high) = self.hop_target(height) {
+            self.move_z(high)?;
+            self.stats.hop_moves += 1;
+            self.hopped = true;
+        }
+        let from = self.pos.unwrap_or(from);
+        self.travel_to(
+            Point3::new(target.x, target.y, from.z),
+            self.travel_feed_mm_min(),
+            false,
+        )?;
+        if self.hopped {
+            self.move_z(self.layer_z)?;
+            self.hopped = false;
+        }
+        Ok(())
+    }
+
     fn ensure_ready(&mut self) -> Result<()> {
         if self.hopped {
             self.move_z(self.layer_z)?;
+            self.stats.hop_moves += 1;
             self.hopped = false;
         }
         if self.retracted {
@@ -566,6 +768,17 @@ impl<'a> Emitter<'a> {
     fn emit_path(&mut self, path: &crate::planner::PlannedPath, height: f64) -> Result<()> {
         if path.points.is_empty() {
             return Ok(());
+        }
+        let uniform_width = path.point_widths_mm.is_empty()
+            || path
+                .point_widths_mm
+                .iter()
+                .all(|width| (width - path.width_mm).abs() <= 1e-6);
+        if self.input.machine.profile.motion.arc_fitting.enabled
+            && !path.scarf_seam
+            && uniform_width
+        {
+            return self.emit_fitted_path(path, height);
         }
         self.travel(path.points[0], path.crosses_boundary)?;
         if path.closed {
@@ -647,6 +860,105 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    fn emit_fitted_path(&mut self, path: &crate::planner::PlannedPath, height: f64) -> Result<()> {
+        self.travel(path.points[0], path.crosses_boundary)?;
+        let width = if path.point_widths_mm.is_empty() {
+            path.width_mm
+        } else {
+            path.point_widths_mm.iter().sum::<f64>() / path.point_widths_mm.len() as f64
+        };
+        let moves = arc_fitting::fit_path(
+            &path.points,
+            path.closed,
+            &self.input.machine.profile.motion.arc_fitting,
+        );
+        for fitted in moves {
+            match fitted.geometry {
+                FittedGeometry::Line => {
+                    self.extrude(fitted.to, width, height, path.role)?;
+                }
+                FittedGeometry::Arc {
+                    center,
+                    direction,
+                    radius_mm,
+                    sweep_rad,
+                    length_mm,
+                } => {
+                    self.extrude_arc(
+                        fitted.to, center, direction, radius_mm, sweep_rad, length_mm, width,
+                        height, path.role,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extrude_arc(
+        &mut self,
+        to: Point,
+        center: Point,
+        direction: ArcDirection,
+        radius_mm: f64,
+        sweep_rad: f64,
+        length_mm: f64,
+        width: f64,
+        height: f64,
+        role: Role,
+    ) -> Result<()> {
+        self.ensure_ready()?;
+        let to = [round_coord(to[0]), round_coord(to[1])];
+        let from = self.pos.unwrap_or(Point3::new(to[0], to[1], self.layer_z));
+        if (from.z - self.layer_z).abs() > 1e-6 {
+            self.move_z(self.layer_z)?;
+        }
+        let from = self.pos.unwrap_or(from);
+        let target = Point3::new(to[0], to[1], self.layer_z);
+        // The fitted geometry carries both the radius/sweep and their product. Use the
+        // product for extrusion volume and keep the components for the safety checks.
+        let expected = radius_mm * sweep_rad;
+        if length_mm <= 1e-9 || (expected - length_mm).abs() > 1e-6 {
+            return Ok(());
+        }
+        let samples = arc_fitting::sample_arc([from.x, from.y], to, center, direction, 0.5);
+        let mut previous = from;
+        for sample in samples {
+            let point = Point3::new(sample[0], sample[1], self.layer_z);
+            self.input.machine.check_move(previous, point)?;
+            previous = point;
+        }
+        self.input.machine.check_move(from, target)?;
+        let volume = length_mm * bead_cross_section_mm2(width, height);
+        let filament = volume / self.filament_area;
+        let feed = self.feed_for(role, width, height);
+        let code = match direction {
+            ArcDirection::Clockwise => "G2",
+            ArcDirection::CounterClockwise => "G3",
+        };
+        self.line(format!(
+            "{code} X{} Y{} I{} J{} E{} F{}",
+            fmt_coord(to[0]),
+            fmt_coord(to[1]),
+            fmt_coord(center[0] - from.x),
+            fmt_coord(center[1] - from.y),
+            fmt_e(filament),
+            fmt_feed(feed * 60.0)
+        ));
+        self.pos = Some(target);
+        self.had_extrusion = true;
+        self.stats.extrude_moves += 1;
+        self.stats.arc_moves += 1;
+        self.stats.moves += 1;
+        self.stats.path_mm += length_mm;
+        self.stats.filament_mm += filament;
+        self.stats.volume_mm3 += volume;
+        self.stats.max_radius_mm = self.stats.max_radius_mm.max(target.radius());
+        self.stats.max_x_mm = self.stats.max_x_mm.max(target.x.abs());
+        self.stats.max_y_mm = self.stats.max_y_mm.max(target.y.abs());
+        Ok(())
+    }
+
     fn extrude(&mut self, to: Point, width: f64, height: f64, role: Role) -> Result<()> {
         self.extrude_at_z(to, width, height, role, self.layer_z, 1.0)
     }
@@ -662,6 +974,7 @@ impl<'a> Emitter<'a> {
     ) -> Result<()> {
         self.ensure_ready()?;
         let to = [round_coord(to[0]), round_coord(to[1])];
+        let z = self.quantize_z(z);
         let from = self.pos.unwrap_or(Point3::new(to[0], to[1], self.layer_z));
         let xy_length = distance2([from.x, from.y], to);
         let dz = z - from.z;
@@ -724,7 +1037,8 @@ pub fn audit(gcode: &str, machine: &Machine) -> Result<Audit> {
             absolute = false;
             continue;
         }
-        if command != "G0" && command != "G1" {
+        let is_arc = command == "G2" || command == "G3";
+        if !is_arc && command != "G0" && command != "G1" {
             continue;
         }
 
@@ -732,6 +1046,8 @@ pub fn audit(gcode: &str, machine: &Machine) -> Result<Audit> {
         let mut y = None;
         let mut z = None;
         let mut e = None;
+        let mut i = None;
+        let mut j = None;
         for token in tokens {
             if token.len() < 2 {
                 continue;
@@ -745,6 +1061,8 @@ pub fn audit(gcode: &str, machine: &Machine) -> Result<Audit> {
                 "Y" => y = Some(value),
                 "Z" => z = Some(value),
                 "E" => e = Some(value),
+                "I" => i = Some(value),
+                "J" => j = Some(value),
                 "F" => feed = value,
                 _ => {}
             }
@@ -758,6 +1076,75 @@ pub fn audit(gcode: &str, machine: &Machine) -> Result<Audit> {
             z.map(|v| if absolute { v } else { pos.z + v })
                 .unwrap_or(pos.z),
         );
+
+        if is_arc {
+            let (Some(i), Some(j)) = (i, j) else {
+                return Err(Error::bounds(format!(
+                    "generated line {}: arc is missing I or J",
+                    index + 1
+                )));
+            };
+            if (target.z - pos.z).abs() > 1e-6 {
+                return Err(Error::bounds(format!(
+                    "generated line {}: helical arcs are not supported",
+                    index + 1
+                )));
+            }
+            let center = [pos.x + i, pos.y + j];
+            let direction = if command == "G2" {
+                ArcDirection::Clockwise
+            } else {
+                ArcDirection::CounterClockwise
+            };
+            let Some((_radius, _sweep)) =
+                arc_fitting::arc_sweep([pos.x, pos.y], [target.x, target.y], center, direction)
+            else {
+                return Err(Error::bounds(format!(
+                    "generated line {}: arc endpoint does not lie on the I/J circle",
+                    index + 1
+                )));
+            };
+            let samples = arc_fitting::sample_arc(
+                [pos.x, pos.y],
+                [target.x, target.y],
+                center,
+                direction,
+                0.25,
+            );
+            let mut previous = pos;
+            for sample in samples {
+                let point = Point3::new(sample[0], sample[1], pos.z);
+                machine.check_move(previous, point).map_err(|error| {
+                    Error::bounds(format!("generated line {}: {error}", index + 1))
+                })?;
+                audit.max_radius_mm = audit.max_radius_mm.max(point.radius());
+                previous = point;
+            }
+            if feed > 0.0 {
+                let speed = feed / 60.0;
+                audit.max_xy_feed_mm_s = audit.max_xy_feed_mm_s.max(speed);
+                if speed > machine.profile.motion.max_speed_xy_mm_s + 1e-6 {
+                    return Err(Error::bounds(format!(
+                        "generated line {}: arc feed {:.3} mm/s exceeds the {:.3} mm/s XY ceiling",
+                        index + 1,
+                        speed,
+                        machine.profile.motion.max_speed_xy_mm_s
+                    )));
+                }
+            }
+            audit.moves += 1;
+            if let Some(e) = e {
+                if e > 0.0 {
+                    audit.extrusion_mm += e;
+                    audit.extrude_moves += 1;
+                }
+            }
+            pos = target;
+            min_z = min_z.min(pos.z);
+            max_z = max_z.max(pos.z);
+            audit.max_radius_mm = audit.max_radius_mm.max(pos.radius());
+            continue;
+        }
 
         if x.is_some() || y.is_some() || z.is_some() {
             machine
@@ -893,6 +1280,23 @@ mod tests {
         .unwrap();
         let error = audit("G90\nG1 X10 Y10 F20000\n", &machine).unwrap_err();
         assert!(error.to_string().contains("XY component"));
+    }
+
+    #[test]
+    fn audit_samples_an_arc_instead_of_only_its_endpoint() {
+        let machine = Machine::new(
+            crate::config::load_machine(&crate::paths::config_file("3dls.toml")).unwrap(),
+        )
+        .unwrap();
+        // A full circle whose start and end are both inside the box, but whose radius
+        // leaves the bed. Only arc sampling can catch this.
+        let error = audit(
+            "G90\nG1 X10 Y10 F3000\nG3 X10 Y10 I300 J0 F3000\n",
+            &machine,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("outside"), "{error}");
     }
 
     #[test]

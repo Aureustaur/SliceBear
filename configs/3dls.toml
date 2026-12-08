@@ -50,8 +50,20 @@ max_speed_z_mm_s = 12.0                  # machine_max_feedrate_z; hard cap for 
 max_print_speed_mm_s = 150.0             # max_print_speed
 travel_speed_mm_s = 180.0                # travel_speed
 max_accel_mm_s2 = 1500.0                 # machine_max_acceleration_extruding / _travel
-allow_z_hop = false                      # INSTRUCTIONS.md 3.5 pins this off for the leadscrew
-z_hop_mm = 0.0                           # PrusaSlicer retract_lift = 0.2 is deliberately not adopted
+allow_z_hop = false                      # legacy scalar hop; [motion.zhop] below is the active form
+z_hop_mm = 0.0
+
+[motion.arc_fitting]
+enabled = false                          # Marlin: decimation only, keep linear G1 segments
+chordal_tolerance_mm = 0.005
+min_radius_mm = 1.0
+max_radius_mm = 1000.0
+
+[motion.zhop]
+type = "sloped"                          # leadscrew: ramp Z instead of a vertical stop
+height_mm = 0.3
+quantize_to_leadscrew = true
+leadscrew_step_mm = 0.04
 
 [speeds]
 # [print:3DLS]

@@ -453,9 +453,11 @@ fn place_contour_seam(
     }
 }
 
-/// Recover an elongated feature with a small fixed number of variable-width parallel
-/// centerlines. This bounded approximation accepts exactly one cross-section interval at
-/// each station; branches and topology changes stay on the classic inset path.
+/// Recover elongated features as sampled variable-width centerlines. Each sampled
+/// cross-section may contain multiple disjoint material intervals (for example, a plate
+/// with parallel slots), provided their count and bead widths stay stable along the
+/// sweep. A topology or bead-count transition falls back to classic insets for the whole
+/// feature rather than emitting disconnected, zero-length, or under-width branches.
 fn narrow_wall_centerlines(
     shape: &crate::geom::Shape,
     nozzle: f64,
@@ -463,7 +465,7 @@ fn narrow_wall_centerlines(
     min_width: f64,
     max_width: f64,
 ) -> Option<Vec<PlannedPath>> {
-    if shape.len() != 1 || shape[0].len() < 3 {
+    if shape.is_empty() || shape.iter().any(|ring| ring.len() < 3) {
         return None;
     }
     let contour = &shape[0];
@@ -505,72 +507,117 @@ fn narrow_wall_centerlines(
     if end - start < minor_width {
         return None;
     }
-    let count = ((end - start) / step).ceil().clamp(1.0, 20_000.0) as usize;
-    let mut sections = Vec::with_capacity(count + 1);
-    let mut section_min_width = f64::INFINITY;
-    let mut section_max_width: f64 = 0.0;
-    for index in 0..=count {
-        let station = if index == count {
+    let station_count = ((end - start) / step).ceil().clamp(1.0, 20_000.0) as usize;
+    if (end - start) / step > 20_000.0 {
+        return None;
+    }
+    let mut sections: Vec<(f64, Vec<(f64, f64)>)> = Vec::with_capacity(station_count + 1);
+    for index in 0..=station_count {
+        let station = if index == station_count {
             end
         } else {
             (start + index as f64 * step).min(end)
         };
         let mut crossings = Vec::new();
-        for edge in 0..contour.len() {
-            let a = contour[edge];
-            let b = contour[(edge + 1) % contour.len()];
-            let da = projection(a, axis);
-            let db = projection(b, axis);
-            if (da <= station && db > station) || (db <= station && da > station) {
-                let t = (station - da) / (db - da);
-                let intersection = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-                crossings.push(projection(intersection, normal));
+        for boundary in shape {
+            for edge in 0..boundary.len() {
+                let a = boundary[edge];
+                let b = boundary[(edge + 1) % boundary.len()];
+                let da = projection(a, axis);
+                let db = projection(b, axis);
+                if (da <= station && db > station) || (db <= station && da > station) {
+                    let t = (station - da) / (db - da);
+                    let intersection = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                    crossings.push(projection(intersection, normal));
+                }
             }
         }
         crossings.sort_by(f64::total_cmp);
-        if crossings.len() != 2 {
+        if crossings.len() < 2 || crossings.len() % 2 != 0 {
             return None;
         }
-        let width = crossings[1] - crossings[0];
-        // Never recover a feature by silently widening it beyond its actual section or
-        // by pretending a too-small section can accept the configured minimum bead. In
-        // either case the generated path would spill outside the model or overfill it.
-        if width < min_width || width > max_width * 4.0 {
+        let intervals: Vec<_> = crossings.chunks(2).map(|pair| (pair[0], pair[1])).collect();
+        if sections
+            .first()
+            .is_some_and(|previous| previous.1.len() != intervals.len())
+        {
             return None;
         }
-        section_min_width = section_min_width.min(width);
-        section_max_width = section_max_width.max(width);
-        sections.push((station, crossings[0], crossings[1]));
+        for (lower, upper) in &intervals {
+            let width = upper - lower;
+            // Never recover a feature by silently widening it beyond its actual
+            // section or pretending a too-small section accepts the minimum bead.
+            let middle = [
+                axis[0] * station + normal[0] * (lower + upper) * 0.5,
+                axis[1] * station + normal[1] * (lower + upper) * 0.5,
+            ];
+            if width < min_width
+                || width > max_width * 4.0
+                || !geom::point_in_shapes(middle, std::slice::from_ref(shape))
+            {
+                return None;
+            }
+        }
+        sections.push((station, intervals));
     }
     if sections.len() < 2 {
         return None;
     }
-    let bead_count = (section_max_width / max_width).ceil().max(1.0) as usize;
-    if bead_count > 4 || section_min_width / (bead_count as f64) < min_width {
+
+    let interval_count = sections[0].1.len();
+    let mut maximum_widths = vec![0.0_f64; interval_count];
+    let mut minimum_widths = vec![f64::INFINITY; interval_count];
+    for (_, intervals) in &sections {
+        for (index, (lower, upper)) in intervals.iter().enumerate() {
+            let width = upper - lower;
+            maximum_widths[index] = maximum_widths[index].max(width);
+            minimum_widths[index] = minimum_widths[index].min(width);
+        }
+    }
+
+    let bead_counts: Vec<usize> = maximum_widths
+        .iter()
+        .map(|width| (width / max_width).ceil().max(1.0) as usize)
+        .collect();
+    if bead_counts
+        .iter()
+        .enumerate()
+        .any(|(index, count)| *count > 4 || minimum_widths[index] / (*count as f64) < min_width)
+    {
         return None;
     }
-    let mut tracks = vec![
-        (
-            Vec::with_capacity(sections.len()),
-            Vec::with_capacity(sections.len())
-        );
-        bead_count
-    ];
-    for (station, lower, upper) in sections {
-        let section_width = upper - lower;
-        let bead_width = section_width / bead_count as f64;
-        for (lane, (points, widths)) in tracks.iter_mut().enumerate() {
-            let middle = lower + bead_width * (lane as f64 + 0.5);
-            points.push([
-                axis[0] * station + normal[0] * middle,
-                axis[1] * station + normal[1] * middle,
-            ]);
-            widths.push(bead_width);
+    let mut tracks: Vec<Vec<(Vec<Point>, Vec<f64>)>> = bead_counts
+        .iter()
+        .map(|count| {
+            (0..*count)
+                .map(|_| {
+                    (
+                        Vec::with_capacity(sections.len()),
+                        Vec::with_capacity(sections.len()),
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    for (station, intervals) in sections {
+        for (index, (lower, upper)) in intervals.into_iter().enumerate() {
+            let bead_count = bead_counts[index];
+            let section_width = upper - lower;
+            let bead_width = section_width / bead_count as f64;
+            for (lane, (points, widths)) in tracks[index].iter_mut().enumerate() {
+                let middle = lower + bead_width * (lane as f64 + 0.5);
+                points.push([
+                    axis[0] * station + normal[0] * middle,
+                    axis[1] * station + normal[1] * middle,
+                ]);
+                widths.push(bead_width);
+            }
         }
     }
     Some(
         tracks
             .into_iter()
+            .flatten()
             .map(|(points, point_widths_mm)| PlannedPath {
                 role: Role::OuterPerimeter,
                 points,
@@ -1025,7 +1072,7 @@ mod tests {
         assert!(planned_variable_paths.iter().all(|path| !path.closed));
         let layer = RawLayer {
             z: 0.2,
-            shapes,
+            shapes: shapes.clone(),
             open_chains: 0,
         };
         let mut arachne = settings();
@@ -1071,7 +1118,7 @@ mod tests {
     }
 
     #[test]
-    fn arachne_keeps_branching_regions_on_classic_perimeters() {
+    fn arachne_falls_back_when_a_branch_narrows_below_one_bead() {
         let shapes = normalize(&[vec![
             [-0.2, -5.0],
             [0.2, -5.0],
@@ -1085,17 +1132,57 @@ mod tests {
         ]]);
         let layer = RawLayer {
             z: 0.2,
-            shapes,
+            shapes: shapes.clone(),
             open_chains: 0,
         };
         let mut arachne = settings();
         arachne.arachne = true;
+        // The Y junction needs two beads at its widest, but each arm narrows below the
+        // 0.26 mm bead floor. Splitting the path would leave an unprinted gap, so the
+        // whole feature must stay on classic insets.
         let planned = plan(&[layer], &arachne, None);
-        assert!(planned[0].paths.iter().any(|path| path.closed));
+        let variable: Vec<_> = planned[0]
+            .paths
+            .iter()
+            .filter(|path| path.role == Role::OuterPerimeter && !path.point_widths_mm.is_empty())
+            .collect();
+        assert!(variable.is_empty());
         assert!(planned[0]
             .paths
             .iter()
-            .all(|path| path.point_widths_mm.is_empty()));
+            .any(|path| path.role == Role::OuterPerimeter
+                && path.closed
+                && path.point_widths_mm.is_empty()));
+    }
+
+    #[test]
+    fn arachne_recovers_multiple_stable_intervals_around_holes() {
+        let shapes = normalize(&[
+            vec![[-10.0, -2.1], [10.0, -2.1], [10.0, 2.1], [-10.0, 2.1]],
+            vec![[-9.99, -1.2], [-9.99, -0.5], [9.99, -0.5], [9.99, -1.2]],
+            vec![[-9.99, 0.5], [-9.99, 1.2], [9.99, 1.2], [9.99, 0.5]],
+        ]);
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].len(), 3);
+
+        let paths = narrow_wall_centerlines(&shapes[0], 0.4, 0.45, 0.26, 0.54).unwrap();
+        assert_eq!(paths.len(), 6);
+        for path in &paths {
+            assert!(!path.closed);
+            assert_eq!(path.points.len(), path.point_widths_mm.len());
+            assert!(path
+                .points
+                .windows(2)
+                .all(|pair| geom::distance(pair[0], pair[1]) > 1e-9));
+            assert!(path
+                .points
+                .iter()
+                .all(|point| geom::point_in_shapes(*point, &shapes)));
+            assert!(path
+                .point_widths_mm
+                .iter()
+                .all(|width| (0.44..=0.51).contains(width)));
+        }
     }
 
     #[test]

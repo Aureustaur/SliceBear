@@ -48,7 +48,7 @@ General-purpose 3D slicers accumulate hundreds of overlapping checkboxes to loos
 
 * **Local and deterministic:** Identical inputs, configs, and presets produce byte-for-byte reproducible G-code with zero accounts and zero telemetry. Slicing itself never touches the network; dispatch to a printer or watched folder is opt-in.
 * **Hardware-reconciled TOML truth:** `configs/bearpole.toml`, `configs/3dls.toml`, and `configs/materials.toml` are cross-checked directly against the real Klipper, Moonraker, and PrusaSlicer reference configurations in `reference/`, and `examples/` ships generic profiles that any other printer can start from.
-* **Fail-closed kinematic safety guards:** Bearpole checks every move — including sampled chord midpoints — against the Klipper-derived cylindrical/conical delta envelope and maps CPAP cooling to the ESC spin floor. 3DLS hard-caps Z feedrates to the `12 mm/s` leadscrew ceiling and enforces `allow_z_hop = false`.
+* **Fail-closed kinematic safety guards:** Bearpole checks every move — including sampled arc and chord midpoints — against the Klipper-derived cylindrical/conical delta envelope and maps CPAP cooling to the ESC spin floor. 3DLS hard-caps Z feedrates to the `12 mm/s` leadscrew ceiling, uses a sloped hop, and snaps every Z position to the `0.04 mm` leadscrew step.
 * **Decoupled core/UI architecture:** `slicebear-core` has zero GUI dependencies so headless CLI runs, integration tests, and the native `slicebear-ui` share the exact same slicing and auditing pipeline.
 
 ---
@@ -104,7 +104,8 @@ flowchart TD
 * `planner.rs` — Outer/inner perimeter ordering, top/bottom solid skin detection, infill-pattern selection, overhang flags, infill chaining, and travel checks.
 * `preset.rs` — User-facing intent presets (`draft`, `functional`, `strong`, `fine`) and alias parsing.
 * `machine.rs` — Klipper delta cone verification (`limit_z` and tower geometry cross-check), Cartesian box bounds, chord sampling, Z feedrate caps, and CPAP ESC mapping.
-* `gcode.rs` — Volumetric `E` math, firmware/linear retraction, start/end macro rendering, overhang fan boosts, statistics, and post-emit G-code auditing.
+* `arc_fitting.rs` — Polyline-to-G2/G3 fitting with chordal tolerance, radius limits, and a line fallback; also provides arc sampling for the audit and preview.
+* `gcode.rs` — Volumetric `E` math, firmware/linear retraction, start/end macro rendering, G2/G3 arcs, sloped/spiral Z-hop, leadscrew Z quantization, overhang fan boosts, statistics, and post-emit G-code auditing.
 * `dispatch.rs` — Opt-in local-folder copy, Moonraker upload/wake/start, and OctoPrint upload; API keys come from the environment only.
 * `error.rs` — Typed `Error` variants (`Config`, `Bounds`, `Io`, etc.) via `thiserror`.
 
@@ -125,8 +126,8 @@ profile (see [Bring Your Own Printer](#bring-your-own-printer)).
 
 | Machine | Profile | Kinematics & Firmware | Extruder & Cooling | Envelope & Safety Limits |
 | :--- | :--- | :--- | :--- | :--- |
-| **Bearpole** (`bearpole`) | [configs/bearpole.toml](configs/bearpole.toml) | FLSUN Super Racer Delta · Klipper + Moonraker | BIQU H2 V2S direct-drive (`0.4 mm` nozzle, `1.2 mm` retract @ `35 mm/s`) + EBB36 Gen2 + BTT Eddy + CPAP blower (`12%..40%` ESC band) | `r = 130.0 mm` bed (`delta_radius = 151.773 mm`, `arm_length = 315.0 mm`), conical taper `Z = 298.024..336.999 mm`, `15.0 mm3/s` flow cap, `allow_z_hop = false` |
-| **3DLS** (`3dls`) | [configs/3dls.toml](configs/3dls.toml) | Leadscrew Cartesian · Marlin + OctoPrint | Bondtech dual-drive + Creality K1 ceramic hotend (`0.4 mm` nozzle, `0.8 mm` retract @ `40 mm/s`) + `70 mm` axial fan (`0%..100%`) | `235.0 x 235.0 x 210.0 mm` box, hard `12.0 mm/s` Z-leadscrew feed cap, `22.0 mm3/s` flow cap, `allow_z_hop = false` |
+| **Bearpole** (`bearpole`) | [configs/bearpole.toml](configs/bearpole.toml) | FLSUN Super Racer Delta · Klipper + Moonraker | BIQU H2 V2S direct-drive (`0.4 mm` nozzle, `1.2 mm` retract @ `35 mm/s`) + EBB36 Gen2 + BTT Eddy + CPAP blower (`12%..40%` ESC band) | `r = 130.0 mm` bed (`delta_radius = 151.773 mm`, `arm_length = 315.0 mm`), conical taper `Z = 298.024..336.999 mm`, `15.0 mm3/s` flow cap, `0.008 mm` arc fitting, spiral Z-hop |
+| **3DLS** (`3dls`) | [configs/3dls.toml](configs/3dls.toml) | Leadscrew Cartesian · Marlin + OctoPrint | Bondtech dual-drive + Creality K1 ceramic hotend (`0.4 mm` nozzle, `0.8 mm` retract @ `40 mm/s`) + `70 mm` axial fan (`0%..100%`) | `235.0 x 235.0 x 210.0 mm` box, hard `12.0 mm/s` Z-leadscrew feed cap, `0.04 mm` Z quantization, `22.0 mm3/s` flow cap, sloped Z-hop |
 
 ### Built-In Material Profiles
 
@@ -285,6 +286,13 @@ cargo run --release -- slice tests/100mm_test_cube.stl \
 | `--infill-pattern <PATTERN>` | *(from preset)* | Override infill pattern: `rectilinear`, `grid`, `gyroid`, `adaptive-cubic`, `lightning`, or `auto` |
 | `--adaptive` | `false` | Enable surface-slope adaptive layer heights (also `[print].adaptive_layer_height`) |
 | `--overhang-cooling` | `false` | Enable CPAP fan boosts on overhang paths (also `[cooling].overhang_boost_enabled`) |
+| `--wall-ordering <ORDER>` | *(from profile)* | Perimeter sequence: `inner-outer`, `outer-inner`, or `inner-outer-inner` |
+| `--perimeter-engine <ENGINE>` | *(from profile)* | `classic` insets or the experimental `arachne` variable-width thin-wall engine |
+| `--reverse-on-odd-overhangs` | `false` | Reverse closed outer walls on odd layers where they cross a new overhang |
+| `--scarf-seams`, `--scarf` | `false` | Enable experimental scarf seams on closed outer perimeters (also `[seam].enabled`) |
+| `--scarf-length <MM>` | *(from profile)* | Scarf ramp length in millimetres (`1..=30`) |
+| `--scarf-steps <COUNT>` | *(from profile)* | Number of Z-ramp steps in a scarf seam (`4..=64`) |
+| `--seam-position <POSITION>` | *(from profile)* | Seam placement: `nearest`, `aligned`, or `rear` |
 | `--dispatch`, `--upload` | `false` | After slicing, send through the profile's `[network]` transport |
 | `--quiet` | `false` | Suppress the post-slice summary report |
 
