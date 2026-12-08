@@ -1,0 +1,626 @@
+//! Build-plate preparation for the desktop UI: deterministic auto-orientation and
+//! boundary-aware packing for both Cartesian boxes and circular delta beds.
+//!
+//! The slicer itself remains headless. This module only chooses a rigid rotation and a
+//! translation for each imported triangle soup; the resulting parts are merged into the
+//! same mesh the existing slice pipeline already understands.
+
+use crate::error::{Error, Result};
+use crate::machine::{Envelope, Machine};
+use crate::mesh::{Mesh, Vec3};
+
+pub const DEFAULT_PART_GAP_MM: f64 = 2.0;
+
+#[derive(Debug, Clone)]
+pub struct Orientation {
+    /// Column-vector rotation applied before the part is dropped onto the bed.
+    pub matrix: [[f64; 3]; 3],
+    pub overhang_mm2: f64,
+    pub contact_mm2: f64,
+    pub center_of_mass_height_mm: f64,
+    pub height_mm: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PackedPart {
+    pub name: String,
+    /// Mesh in final bed coordinates, with its lowest point at z = 0.
+    pub mesh: Mesh,
+    pub footprint_mm: [f64; 2],
+    /// For a box this is the lower-left footprint corner; for a delta bed it is the
+    /// centre of the part's bounding circle.
+    pub position_mm: [f64; 2],
+    pub orientation: Orientation,
+}
+
+/// Evaluate the 24 proper axis-aligned rotations of a mesh and return the one with the
+/// smallest unsupported overhang area. Ties prefer more bed contact, then a lower centre
+/// of mass, then a shorter part. Iteration order is fixed, so equal models choose the same
+/// orientation on every run.
+pub fn orient(
+    mesh: &Mesh,
+    name: impl Into<String>,
+    overhang_threshold_deg: f64,
+) -> Result<PackedPart> {
+    if !(0.0..89.0).contains(&overhang_threshold_deg) {
+        return Err(Error::config(format!(
+            "overhang threshold must be within 0..89 degrees (got {overhang_threshold_deg})"
+        )));
+    }
+    let mut best: Option<(Orientation, Mesh)> = None;
+    for matrix in rotations() {
+        let mut oriented = mesh.transformed(&matrix, [0.0, 0.0, 0.0])?;
+        oriented.drop_to_bed();
+        let orientation = measure(&oriented, matrix, overhang_threshold_deg);
+        let replace = best
+            .as_ref()
+            .is_none_or(|(current, _)| better(&orientation, current));
+        if replace {
+            best = Some((orientation, oriented));
+        }
+    }
+    let (orientation, mesh) = best.ok_or_else(|| Error::mesh("no stable orientation found"))?;
+    let (min, max) = mesh.bounds();
+    Ok(PackedPart {
+        name: name.into(),
+        footprint_mm: [max[0] - min[0], max[1] - min[1]],
+        position_mm: [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5],
+        mesh,
+        orientation,
+    })
+}
+
+/// Orient (when enabled) and pack every model onto the machine's bed.
+///
+/// Cartesian beds use a descending-area shelf pack. Delta beds use a deterministic
+/// centre-out ring search with each part represented by its circumscribed footprint
+/// circle, which is deliberately conservative around the circular envelope.
+pub fn pack_parts(
+    models: Vec<(String, Mesh)>,
+    machine: &Machine,
+    gap_mm: f64,
+    auto_orient: bool,
+) -> Result<Vec<PackedPart>> {
+    if models.is_empty() {
+        return Err(Error::mesh("add at least one model before packing"));
+    }
+    let gap = if gap_mm.is_finite() {
+        gap_mm.max(0.0)
+    } else {
+        DEFAULT_PART_GAP_MM
+    };
+    let threshold = machine.profile.print.critical_overhang_deg;
+    let mut parts = Vec::with_capacity(models.len());
+    for (name, mesh) in models {
+        let part = if auto_orient {
+            orient(&mesh, name, threshold)?
+        } else {
+            identity_part(&mesh, name, threshold)?
+        };
+        parts.push(part);
+    }
+    match &machine.envelope {
+        Envelope::Box(_) => pack_box(&mut parts, machine, gap),
+        Envelope::Delta(_) => pack_delta(&mut parts, machine, gap),
+    }
+}
+
+/// Flatten a packed plate into the single triangle soup consumed by `slice_mesh`.
+pub fn merge_parts(parts: &[PackedPart]) -> Result<Mesh> {
+    let mut iter = parts.iter();
+    let first = iter
+        .next()
+        .ok_or_else(|| Error::mesh("the build plate is empty"))?;
+    let mut merged = first.mesh.clone();
+    for part in iter {
+        merged.merge(&part.mesh);
+    }
+    Ok(merged)
+}
+
+fn identity_part(mesh: &Mesh, name: String, threshold: f64) -> Result<PackedPart> {
+    let mut mesh = mesh.clone();
+    mesh.drop_to_bed();
+    let orientation = measure(&mesh, IDENTITY, threshold);
+    let (min, max) = mesh.bounds();
+    Ok(PackedPart {
+        name,
+        footprint_mm: [max[0] - min[0], max[1] - min[1]],
+        position_mm: [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5],
+        mesh,
+        orientation,
+    })
+}
+
+const IDENTITY: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+const BED_EPS: f64 = 1e-6;
+
+fn better(candidate: &Orientation, current: &Orientation) -> bool {
+    let overhang = candidate.overhang_mm2 - current.overhang_mm2;
+    if overhang.abs() > 1e-6 {
+        return overhang < 0.0;
+    }
+    let contact = candidate.contact_mm2 - current.contact_mm2;
+    if contact.abs() > 1e-6 {
+        return contact > 0.0;
+    }
+    let com = candidate.center_of_mass_height_mm - current.center_of_mass_height_mm;
+    if com.abs() > 1e-6 {
+        return com < 0.0;
+    }
+    candidate.height_mm < current.height_mm
+}
+
+fn measure(mesh: &Mesh, matrix: [[f64; 3]; 3], threshold_deg: f64) -> Orientation {
+    let (min, max) = mesh.bounds();
+    let floor = min[2] + BED_EPS;
+    let cos_threshold = threshold_deg.to_radians().cos();
+    let mut overhang = 0.0;
+    let mut contact = 0.0;
+    let mut volume = 0.0;
+    let mut weighted_z = 0.0;
+    for triangle in &mesh.triangles {
+        let area = triangle_area(triangle);
+        if area <= 1e-12 {
+            continue;
+        }
+        let normal = normal(triangle);
+        let bottom = triangle.iter().all(|vertex| vertex[2] <= floor);
+        if bottom {
+            contact += area;
+        } else if normal[2] < -cos_threshold {
+            overhang += area;
+        }
+        let signed = dot(triangle[0], cross(triangle[1], triangle[2])) / 6.0;
+        volume += signed;
+        weighted_z += signed * (triangle[0][2] + triangle[1][2] + triangle[2][2]) / 4.0;
+    }
+    let com_height = if volume.abs() > 1e-9 {
+        weighted_z / volume
+    } else {
+        (min[2] + max[2]) * 0.5
+    };
+    Orientation {
+        matrix,
+        overhang_mm2: overhang,
+        contact_mm2: contact,
+        center_of_mass_height_mm: com_height.max(0.0),
+        height_mm: max[2] - min[2],
+    }
+}
+
+fn triangle_area(triangle: &[[f64; 3]; 3]) -> f64 {
+    0.5 * length(cross(
+        [
+            triangle[1][0] - triangle[0][0],
+            triangle[1][1] - triangle[0][1],
+            triangle[1][2] - triangle[0][2],
+        ],
+        [
+            triangle[2][0] - triangle[0][0],
+            triangle[2][1] - triangle[0][1],
+            triangle[2][2] - triangle[0][2],
+        ],
+    ))
+}
+
+fn normal(triangle: &[[f64; 3]; 3]) -> Vec3 {
+    let normal = cross(
+        [
+            triangle[1][0] - triangle[0][0],
+            triangle[1][1] - triangle[0][1],
+            triangle[1][2] - triangle[0][2],
+        ],
+        [
+            triangle[2][0] - triangle[0][0],
+            triangle[2][1] - triangle[0][1],
+            triangle[2][2] - triangle[0][2],
+        ],
+    );
+    let magnitude = length(normal);
+    if magnitude <= 1e-12 {
+        [0.0, 0.0, 0.0]
+    } else {
+        [
+            normal[0] / magnitude,
+            normal[1] / magnitude,
+            normal[2] / magnitude,
+        ]
+    }
+}
+
+fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn dot(a: Vec3, b: Vec3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn length(vector: Vec3) -> f64 {
+    dot(vector, vector).sqrt()
+}
+
+/// Every proper signed-permutation matrix. These are the 24 rotations that map an
+/// axis-aligned model onto an axis-aligned model without reflecting it.
+fn rotations() -> Vec<[[f64; 3]; 3]> {
+    let permutations = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let mut matrices = Vec::with_capacity(24);
+    for permutation in permutations {
+        let parity = permutation_parity(permutation);
+        for sign_bits in 0..8 {
+            let signs = [
+                if sign_bits & 1 == 0 { 1.0 } else { -1.0 },
+                if sign_bits & 2 == 0 { 1.0 } else { -1.0 },
+                if sign_bits & 4 == 0 { 1.0 } else { -1.0 },
+            ];
+            if parity * (signs[0] * signs[1] * signs[2]) < 0.0 {
+                continue;
+            }
+            let mut matrix = [[0.0; 3]; 3];
+            for row in 0..3 {
+                matrix[row][permutation[row]] = signs[row];
+            }
+            matrices.push(matrix);
+        }
+    }
+    matrices.sort_by(|a, b| {
+        a.iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .find_map(|(left, right)| left.partial_cmp(right).filter(|order| order.is_ne()))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    matrices
+}
+
+fn permutation_parity(permutation: [usize; 3]) -> f64 {
+    let inversions = (0..3)
+        .flat_map(|left| (left + 1..3).map(move |right| (left, right)))
+        .filter(|(left, right)| permutation[*left] > permutation[*right])
+        .count();
+    if inversions % 2 == 0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+fn pack_box(parts: &mut [PackedPart], machine: &Machine, gap: f64) -> Result<Vec<PackedPart>> {
+    let Envelope::Box(boxed) = &machine.envelope else {
+        return Err(Error::config("box packing requires a box envelope"));
+    };
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by(|left, right| {
+        let a = &parts[*left];
+        let b = &parts[*right];
+        b.footprint_mm[1]
+            .total_cmp(&a.footprint_mm[1])
+            .then_with(|| {
+                (b.footprint_mm[0] * b.footprint_mm[1])
+                    .total_cmp(&(a.footprint_mm[0] * a.footprint_mm[1]))
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let mut positions = vec![[0.0; 2]; parts.len()];
+    let mut x = 0.0;
+    let mut y = 0.0;
+    let mut row_depth = 0.0;
+    for index in order {
+        let [width, depth] = parts[index].footprint_mm;
+        if width > boxed.bed_x_mm + BED_EPS || depth > boxed.bed_y_mm + BED_EPS {
+            return Err(Error::bounds(format!(
+                "{} ({:.1} x {:.1} mm) does not fit the {:.1} x {:.1} mm bed",
+                parts[index].name, width, depth, boxed.bed_x_mm, boxed.bed_y_mm
+            )));
+        }
+        if x > 0.0 && x + width > boxed.bed_x_mm + BED_EPS {
+            y += row_depth + gap;
+            x = 0.0;
+            row_depth = 0.0;
+        }
+        if y + depth > boxed.bed_y_mm + BED_EPS {
+            return Err(Error::bounds(format!(
+                "the packed plate needs {:.1} x {:.1} mm; the {} bed is {:.1} x {:.1} mm",
+                width,
+                y + depth,
+                machine.profile.machine.name,
+                boxed.bed_x_mm,
+                boxed.bed_y_mm
+            )));
+        }
+        positions[index] = [x, y];
+        x += width + gap;
+        row_depth = row_depth.max(depth);
+    }
+    let group_width = positions
+        .iter()
+        .zip(parts.iter())
+        .map(|(position, part)| position[0] + part.footprint_mm[0])
+        .fold(0.0, f64::max);
+    let group_depth = positions
+        .iter()
+        .zip(parts.iter())
+        .map(|(position, part)| position[1] + part.footprint_mm[1])
+        .fold(0.0, f64::max);
+    let shift = [
+        (boxed.bed_x_mm - group_width).max(0.0) * 0.5,
+        (boxed.bed_y_mm - group_depth).max(0.0) * 0.5,
+    ];
+    for (index, position) in positions.iter().enumerate() {
+        place_at_corner(
+            &mut parts[index],
+            position[0] + shift[0],
+            position[1] + shift[1],
+        )?;
+    }
+    check_parts(parts, machine)?;
+    Ok(parts.to_vec())
+}
+
+fn pack_delta(parts: &mut [PackedPart], machine: &Machine, gap: f64) -> Result<Vec<PackedPart>> {
+    let Envelope::Delta(delta) = &machine.envelope else {
+        return Err(Error::config("delta packing requires a delta envelope"));
+    };
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by(|left, right| {
+        let a = bounding_radius(&parts[*left]);
+        let b = bounding_radius(&parts[*right]);
+        b.total_cmp(&a)
+            .then_with(|| parts[*left].name.cmp(&parts[*right].name))
+    });
+    let step = gap.max(1.0);
+    let mut centers: Vec<([f64; 2], f64)> = Vec::with_capacity(parts.len());
+    for index in order {
+        let radius = bounding_radius(&parts[index]);
+        if radius > delta.bed_radius_mm + BED_EPS {
+            return Err(Error::bounds(format!(
+                "{} needs a {:.1} mm footprint radius; the {} bed has {:.1} mm",
+                parts[index].name, radius, machine.profile.machine.name, delta.bed_radius_mm
+            )));
+        }
+        let mut chosen = None;
+        let max_ring = ((delta.bed_radius_mm * 2.0 / step).ceil() as usize).max(1);
+        'rings: for ring in 0..=max_ring {
+            let ring_radius = ring as f64 * step;
+            let slots = if ring == 0 {
+                1
+            } else {
+                ((std::f64::consts::TAU * ring_radius / step).ceil() as usize).max(1)
+            };
+            for slot in 0..slots {
+                let angle = std::f64::consts::TAU * slot as f64 / slots as f64;
+                let center = [ring_radius * angle.cos(), ring_radius * angle.sin()];
+                let center_radius = (center[0] * center[0] + center[1] * center[1]).sqrt();
+                if center_radius + radius > delta.bed_radius_mm + BED_EPS {
+                    continue;
+                }
+                if centers.iter().all(|(other, other_radius)| {
+                    let distance =
+                        ((center[0] - other[0]).powi(2) + (center[1] - other[1]).powi(2)).sqrt();
+                    distance >= radius + other_radius + gap - BED_EPS
+                }) {
+                    chosen = Some(center);
+                    break 'rings;
+                }
+            }
+        }
+        let center = chosen.ok_or_else(|| {
+            Error::bounds(format!(
+                "{} does not fit the remaining space on the {} bed",
+                parts[index].name, machine.profile.machine.name
+            ))
+        })?;
+        centers.push((center, radius));
+        place_at_center(&mut parts[index], center)?;
+    }
+    check_parts(parts, machine)?;
+    Ok(parts.to_vec())
+}
+
+fn bounding_radius(part: &PackedPart) -> f64 {
+    part.footprint_mm[0].hypot(part.footprint_mm[1]) * 0.5
+}
+
+fn place_at_corner(part: &mut PackedPart, x: f64, y: f64) -> Result<()> {
+    let (min, _) = part.mesh.bounds();
+    part.mesh.translate([x - min[0], y - min[1], -min[2]]);
+    part.position_mm = [x, y];
+    Ok(())
+}
+
+fn place_at_center(part: &mut PackedPart, center: [f64; 2]) -> Result<()> {
+    let (min, max) = part.mesh.bounds();
+    part.mesh.translate([
+        center[0] - (min[0] + max[0]) * 0.5,
+        center[1] - (min[1] + max[1]) * 0.5,
+        -min[2],
+    ]);
+    part.position_mm = center;
+    Ok(())
+}
+
+fn check_parts(parts: &[PackedPart], machine: &Machine) -> Result<()> {
+    for part in parts {
+        machine.check_model(&part.mesh).map_err(|error| {
+            Error::bounds(format!(
+                "{} does not fit the {} envelope: {error}",
+                part.name, machine.profile.machine.name
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::load_machine;
+
+    fn cube(size: f64) -> Mesh {
+        let s = size * 0.5;
+        let vertices = [
+            [-s, -s, 0.0],
+            [s, -s, 0.0],
+            [s, s, 0.0],
+            [-s, s, 0.0],
+            [-s, -s, size],
+            [s, -s, size],
+            [s, s, size],
+            [-s, s, size],
+        ];
+        let faces = [
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ];
+        Mesh::new(
+            faces
+                .iter()
+                .map(|face| face.map(|index| vertices[index]))
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    fn cuboid(min: Vec3, max: Vec3) -> Mesh {
+        let [x0, y0, z0] = min;
+        let [x1, y1, z1] = max;
+        let vertices = [
+            [x0, y0, z0],
+            [x1, y0, z0],
+            [x1, y1, z0],
+            [x0, y1, z0],
+            [x0, y0, z1],
+            [x1, y0, z1],
+            [x1, y1, z1],
+            [x0, y1, z1],
+        ];
+        let faces = [
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ];
+        Mesh::new(
+            faces
+                .iter()
+                .map(|face| face.map(|index| vertices[index]))
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    fn machine(name: &str) -> Machine {
+        Machine::new(load_machine(&crate::paths::config_file(name)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn rotations_are_proper_and_unique() {
+        let rotations = rotations();
+        assert_eq!(rotations.len(), 24);
+        for matrix in rotations {
+            let determinant = matrix[0][0]
+                * (matrix[1][1] * matrix[2][2] - matrix[1][2] * matrix[2][1])
+                - matrix[0][1] * (matrix[1][0] * matrix[2][2] - matrix[1][2] * matrix[2][0])
+                + matrix[0][2] * (matrix[1][0] * matrix[2][1] - matrix[1][1] * matrix[2][0]);
+            assert!((determinant - 1.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn orientation_keeps_the_best_overhang_and_contact() {
+        let part = orient(&cube(20.0), "cube", 45.0).unwrap();
+        assert!(part.orientation.contact_mm2 > 399.0);
+        assert!(part.orientation.overhang_mm2 < 1e-6);
+        let (min, max) = part.mesh.bounds();
+        assert!(min[2].abs() < 1e-9);
+        assert!((max[2] - 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn auto_orientation_improves_a_cantilever() {
+        let mut mesh = cuboid([-5.0, -5.0, 0.0], [5.0, 5.0, 20.0]);
+        mesh.merge(&cuboid([5.0, -5.0, 15.0], [35.0, 5.0, 20.0]));
+        let identity = measure(&mesh, IDENTITY, 45.0);
+        assert!(identity.overhang_mm2 > 100.0);
+        let best = orient(&mesh, "cantilever", 45.0).unwrap();
+        assert!(
+            best.orientation.overhang_mm2 < identity.overhang_mm2 - 1.0,
+            "expected an orientation with less overhang; identity={:.1}, best={:.1}",
+            identity.overhang_mm2,
+            best.orientation.overhang_mm2
+        );
+    }
+
+    #[test]
+    fn box_packing_fits_multiple_parts_and_merges() {
+        let machine = machine("3dls.toml");
+        let models = vec![
+            ("a".to_string(), cube(20.0)),
+            ("b".to_string(), cube(20.0)),
+            ("c".to_string(), cube(20.0)),
+            ("d".to_string(), cube(20.0)),
+        ];
+        let parts = pack_parts(models, &machine, 2.0, true).unwrap();
+        assert_eq!(parts.len(), 4);
+        for part in &parts {
+            let (min, max) = part.mesh.bounds();
+            assert!(min[0] >= -1e-6 && max[0] <= 235.0 + 1e-6);
+            assert!(min[1] >= -1e-6 && max[1] <= 235.0 + 1e-6);
+        }
+        let merged = merge_parts(&parts).unwrap();
+        assert_eq!(merged.triangles.len(), 48);
+    }
+
+    #[test]
+    fn delta_packing_keeps_parts_inside_the_bed() {
+        let machine = machine("bearpole.toml");
+        let models = vec![
+            ("a".to_string(), cube(20.0)),
+            ("b".to_string(), cube(20.0)),
+            ("c".to_string(), cube(20.0)),
+        ];
+        let parts = pack_parts(models, &machine, 2.0, true).unwrap();
+        for part in &parts {
+            let radius = bounding_radius(part);
+            assert!(part.position_mm[0].hypot(part.position_mm[1]) + radius <= 130.0 + 1e-6);
+        }
+    }
+
+    #[test]
+    fn an_oversized_part_is_rejected() {
+        let machine = machine("3dls.toml");
+        let error =
+            pack_parts(vec![("huge".to_string(), cube(300.0))], &machine, 2.0, true).unwrap_err();
+        assert!(error.to_string().contains("does not fit") || error.to_string().contains("bed"));
+    }
+}

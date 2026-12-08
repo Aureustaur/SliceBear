@@ -1,0 +1,12 @@
+[package]
+name = "slicebear-ui"
+description = "Native Wayland desktop interface for the SliceBear slicer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+slicebear-core = { path = "../slicebear-core" }
+eframe.workspace = true

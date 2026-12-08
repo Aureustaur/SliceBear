@@ -6,7 +6,7 @@
 
   **Fast, deterministic, zero-bloat 3D slicing in Rust. Drop, Pick, Print — no account, no AI, no nonsense.**
 
-  [![Version: v1.1.0](https://img.shields.io/badge/Version-v1.1.0-success.svg)](https://github.com/Aureustaur/SliceBear/releases)
+  [![Version: v1.2.0](https://img.shields.io/badge/Version-v1.2.0-success.svg)](https://github.com/Aureustaur/SliceBear/releases)
   [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](#license--acknowledgements)
   [![Platform: Linux | macOS | Windows](https://img.shields.io/badge/Platform-Linux_%7C_macOS_%7C_Windows-orange.svg)](#build-from-source)
   [![Stack: Rust | i_overlay](https://img.shields.io/badge/Stack-Rust_%7C_i__overlay-red.svg)](#architecture)
@@ -21,9 +21,9 @@
 
 ---
 
-SliceBear (`v1.1.0`) is a fast, deterministic 3D slicer written in Rust for **any printer you can describe in TOML**: delta or Cartesian, Klipper or Marlin. Every kinematic limit, thermal curve, retraction setting, and start/end G-code macro lives in a machine profile rather than a buried UI dialogue, so adding a printer is a new file, not a new build. Two fully reconciled profiles ship as worked examples: **Bearpole** (a modified FLSUN Super Racer delta running Klipper) and **3DLS** (a leadscrew Cartesian machine running Marlin).
+SliceBear (`v1.2.0`) is a fast, deterministic 3D slicer written in Rust for **any printer you can describe in TOML**: delta or Cartesian, Klipper or Marlin. Every kinematic limit, thermal curve, retraction setting, and start/end G-code macro lives in a machine profile rather than a buried UI dialogue, so adding a printer is a new file, not a new build. Two fully reconciled profiles ship as worked examples: **Bearpole** (a modified FLSUN Super Racer delta running Klipper) and **3DLS** (a leadscrew Cartesian machine running Marlin).
 
-SliceBear is completely local by default: no account, no cloud slicer, no AI/ML inference in the shipped software, and no telemetry. **Phase 1 (Headless Core MVP & CLI)** and **Phase 2 (Adaptive Slicing & Dispatch)** are implemented and test-verified via `slicebear-core` and `slicebear-cli`. Phase 2 adds surface-slope adaptive layers, auto-selected Gyroid / Adaptive Cubic / Lightning infill, opt-in CPAP overhang cooling, and opt-in local, Moonraker or OctoPrint dispatch. The native Wayland `eframe`/`egui` application and organic tree supports remain Phases 3–4. See the [Goals and Features Specification](docs/SPEC.md) and [Agent Build Instructions](INSTRUCTIONS.md) for the full design.
+SliceBear is completely local by default: no account, no cloud slicer, no AI/ML inference in the shipped software, and no telemetry. **Phase 1 (Headless Core MVP & CLI)**, **Phase 2 (Adaptive Slicing & Dispatch)** and **Phase 3 (Native Desktop UI & Smart Placement)** are implemented and test-verified. Phase 3 adds `slicebear-ui`, a native `eframe`/`egui` Wayland application with drag-and-drop STL/OBJ/3MF import, asynchronous slicing, a layer-by-layer audited toolpath preview, auto-orientation scoring and circular/rectangular plate packing. Organic tree supports remain Phase 4. See the [Goals and Features Specification](docs/SPEC.md) and [Agent Build Instructions](INSTRUCTIONS.md) for the full design.
 
 ## Bear Built Ecosystem
 
@@ -49,18 +49,18 @@ General-purpose 3D slicers accumulate hundreds of overlapping checkboxes to loos
 * **Local and deterministic:** Identical inputs, configs, and presets produce byte-for-byte reproducible G-code with zero accounts and zero telemetry. Slicing itself never touches the network; dispatch to a printer or watched folder is opt-in.
 * **Hardware-reconciled TOML truth:** `configs/bearpole.toml`, `configs/3dls.toml`, and `configs/materials.toml` are cross-checked directly against the real Klipper, Moonraker, and PrusaSlicer reference configurations in `reference/`, and `examples/` ships generic profiles that any other printer can start from.
 * **Fail-closed kinematic safety guards:** Bearpole checks every move — including sampled chord midpoints — against the Klipper-derived cylindrical/conical delta envelope and maps CPAP cooling to the ESC spin floor. 3DLS hard-caps Z feedrates to the `12 mm/s` leadscrew ceiling and enforces `allow_z_hop = false`.
-* **Decoupled core/UI architecture:** `slicebear-core` has zero GUI dependencies so headless CLI runs, integration tests, and the future `eframe`/`egui` Wayland interface share the exact same slicing and auditing pipeline.
+* **Decoupled core/UI architecture:** `slicebear-core` has zero GUI dependencies so headless CLI runs, integration tests, and the native `slicebear-ui` share the exact same slicing and auditing pipeline.
 
 ---
 
 ## Architecture
 
-`slicebear-core` runs a deterministic headless pipeline from TOML validation and STL placement through post-emission G-code auditing:
+`slicebear-core` runs a deterministic headless pipeline from TOML validation and mesh placement through post-emission G-code auditing:
 
 ```mermaid
 flowchart TD
     Cfg["TOML Configs<br/>(one .toml per machine + materials.toml;<br/>reference fleet in configs/, templates in examples/)"] --> Core["slicebear-core<br/>(Zero GUI Deps)"]
-    Stl["Binary / ASCII STL Mesh"] --> Core
+    Stl["STL / OBJ / 3MF Mesh"] --> Core
 
     subgraph Pipeline["Headless Slicing & Audit Pipeline"]
         direction TB
@@ -72,7 +72,7 @@ flowchart TD
 
     Core --> Pipeline
     CLI["slicebear-cli (Implemented)<br/>(slicebear slice ...)"] --> Core
-    UI["slicebear-ui (Planned Phase 3)<br/>(eframe / egui on Wayland)"] -.-> Core
+    UI["slicebear-ui (Implemented)<br/>(eframe / egui on Wayland)"] -.-> Core
     A --> D["6. Optional Dispatch<br/>(local folder, Moonraker, or OctoPrint)"]
     D --> Out["Audited Klipper / Marlin G-code"]
 ```
@@ -83,6 +83,7 @@ flowchart TD
 | :--- | :--- |
 | `crates/slicebear-core` | Pure-Rust slicing engine, config loader, polygon planner, kinematics guards, G-code emitter, and test suite |
 | `crates/slicebear-cli` | Thin CLI binary (`slicebear`) exposing `slicebear slice` with preset and override flags |
+| `crates/slicebear-ui` | Native Wayland desktop application (`slicebear-ui`) with drag-and-drop import, auto-orientation, plate packing and toolpath preview |
 | `configs/` | Hardware-tuned reference profiles (`bearpole.toml`, `3dls.toml`, `materials.toml`) for the two machines this project was built on |
 | `examples/` | Generic Cartesian and delta profiles (either Marlin or Klipper) plus a starter material library — copy and adapt for your own printer |
 | `reference/` | **Local only, git-ignored** — ground-truth hardware configs and vendor exports (`printer_updated-v2.cfg`, `moonraker_updated-v2.conf`, `PrusaSlicer_config_bundle_wake-v2.ini`). Credentials never belong in TOML or in the repository; `configs/` is the distilled, shareable copy. |
@@ -95,7 +96,8 @@ flowchart TD
 <br />
 
 * `config.rs` — Strict `serde`/`toml` deserialization, validation, machine-specific material overrides, `FlowLimit` clamping, and start/end template key checks.
-* `mesh.rs` — Binary and ASCII `.stl` loading via `stl_io`, build-plate centering (`(0, 0)` for delta, `(bed_x/2, bed_y/2)` for Cartesian), and `min_z = 0.0` placement.
+* `mesh.rs` — Binary and ASCII `.stl` loading via `stl_io`, Wavefront `.obj` parsing, 3MF build-item/transform extraction, build-plate centering (`(0, 0)` for delta, `(bed_x/2, bed_y/2)` for Cartesian), and `min_z = 0.0` placement.
+* `placement.rs` — 24-candidate auto-orientation scoring (overhang, bed contact, centre of mass, height), Cartesian shelf packing and circular delta ring packing, plus the merged-mesh handoff to the slicer.
 * `slicer.rs` — Horizontal Z-plane triangle intersection and contour chain assembly.
 * `geom.rs` — 2D polygon normalization, boolean differences, and perimeter insets powered by `i_overlay`.
 * `infill.rs` — Horizontal, diagonal and phased scanlines plus a marching-squares Gyroid isocontour.
@@ -195,7 +197,7 @@ likely to hit while filling in a new profile.
 
 ## Build from Source
 
-SliceBear uses pure Rust crates with zero system GUI or C library dependencies; the optional HTTPS dispatch client uses Rustls.
+The core, CLI and geometry pipeline use pure Rust crates. The optional HTTPS dispatch client uses Rustls. The native UI uses `eframe`/`egui` with the `glow` renderer and the platform's Wayland/X11/OpenGL stack; it is not required for headless slicing.
 
 ### Prerequisites
 
@@ -210,7 +212,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-The compiled CLI binary is written to `target/release/slicebear`.
+The compiled CLI binary is written to `target/release/slicebear`, and the native desktop application to `target/release/slicebear-ui`.
 
 ### Releases
 
@@ -223,9 +225,21 @@ matching changelog section; otherwise the workflow stops before building.
 
 ---
 
+## Native Desktop UI
+
+```bash
+cargo run --release -p slicebear-ui
+```
+
+The application reads machine profiles from `configs/` (or `SLICEBEAR_CONFIG_DIR`), accepts STL, OBJ and 3MF files by drag-and-drop, auto-orients and packs the plate, and slices in a background worker. After a slice it shows the audited G-code as a layer-by-layer toolpath preview; the output path is editable in the control panel.
+
+> The UI is a presentation layer only. The slicer and all envelope/feedrate auditing remain in `slicebear-core`, so the CLI and desktop application produce the same G-code for the same model and settings.
+
+---
+
 ## Command Line
 
-Slice an STL model directly from the workspace root (or pass `--config-dir` when invoking from elsewhere):
+Slice an STL, OBJ or 3MF model directly from the workspace root (or pass `--config-dir` when invoking from elsewhere):
 
 ```bash
 # Slice the bundled 100 mm test cube for Bearpole (Klipper Delta)
@@ -259,7 +273,7 @@ cargo run --release -- slice tests/100mm_test_cube.stl \
 
 | Argument / Flag | Default | Description |
 | :--- | :--- | :--- |
-| `<MODEL>` | *(required)* | Input STL file (binary or ASCII) |
+| `<MODEL>` | *(required)* | Input mesh: STL (binary or ASCII), OBJ, or 3MF |
 | `-o, --output <OUTPUT>` | *(required)* | Output G-code file path |
 | `--machine <MACHINE>` | the only profile in `--config-dir` | Machine profile id: the file stem of `<id>.toml` in `--config-dir`. Required when the directory holds several machines. |
 | `--material <MATERIAL>` | `pla` when the library defines it, else the only material | Material id from `materials.toml` (`pla`, `pla_plus`, `petg`, `asa`, `tpu`, or any id your library defines) |
@@ -286,7 +300,7 @@ cargo run --release -- slice tests/100mm_test_cube.stl \
 | :--- | :--- | :--- |
 | **Phase 1: Headless Core MVP** | TOML config reconciliation, STL import/placement, fixed-layer slicing, `i_overlay` perimeters & infill, delta cone & leadscrew guards, Klipper/Marlin G-code emitter, `slicebear` CLI | **Implemented** |
 | **Phase 2: Adaptive Slicing & Dispatch** | Surface-slope adaptive layer height, auto-selected Gyroid / Adaptive Cubic / Lightning infill, opt-in CPAP overhang boost, opt-in local / Moonraker / OctoPrint dispatch | **Implemented** |
-| **Phase 3: Native Desktop UI** | Wayland-native `eframe`/`egui` app (`slicebear-ui`), drag-and-drop STL/3MF/OBJ import, GPU toolpath preview, auto-orientation & radial/box plate packing | Planned |
+| **Phase 3: Native Desktop UI** | Wayland-native `eframe`/`egui` app (`slicebear-ui`), drag-and-drop STL/3MF/OBJ import, GPU toolpath preview, auto-orientation & radial/box plate packing | **Implemented** |
 | **Phase 4: Organic Supports** | Overhang & bridge analysis, collision-free organic tree support routing, material-tuned breakaway interface layers | Planned |
 
 See [docs/SPEC.md](docs/SPEC.md) for detailed architecture notes across all four phases.
@@ -367,7 +381,7 @@ Copyright © 2026 **Morgan Lowe** (Aureus K'Tharr). Licensed under the **MIT Lic
 * **Local Ollama Models** — `llama3.2:3b`, `qwen2.5-coder:7b`, and `qwen2.5-coder:14b` running offline on local hardware for code review, test scaffolding, and syntax verification.
 
 ### Core Technologies, Languages & Runtimes
-* **Rust Ecosystem:** [Rust](https://www.rust-lang.org/) (2021 edition, MSRV `1.88`), [`i_overlay`](https://crates.io/crates/i_overlay), [`stl_io`](https://crates.io/crates/stl_io), `serde`, `toml`, `thiserror`, `clap`, `anyhow`, and `ureq` (with `eframe` / `egui` planned for Phase 3).
+* **Rust Ecosystem:** [Rust](https://www.rust-lang.org/) (2021 edition, MSRV `1.88`), [`i_overlay`](https://crates.io/crates/i_overlay), [`stl_io`](https://crates.io/crates/stl_io), `serde`, `toml`, `thiserror`, `clap`, `anyhow`, `ureq`, `zip` and `quick-xml`; the optional desktop UI uses `eframe` / `egui`.
 * **Printer Firmware & Tooling:** Klipper + Moonraker (Bearpole), Marlin + OctoPrint (3DLS).
 
 ### Reference Dev Machine ("Frank")

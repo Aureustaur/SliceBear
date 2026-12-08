@@ -24,7 +24,7 @@ Before writing any Rust code:
 
 ---
 
-## 3. Step 2: Phase 2 Scope (Adaptive Slicing & Machine Integration)
+## 3. Step 2: Phase 2 Scope (Complete in 1.1.0)
 Phase 1 (headless core MVP and CLI) is complete and stays the default. Phase 2 adds the following without changing the output of a plain fixed-layer, offline slice:
 
 * **Surface-slope adaptive layer height.** Compute layer heights from local surface horizontalness: fine layers (down to the machine minimum, normally `0.08 mm`) on shallow/horizontal surfaces, coarse layers up to the machine maximum (normally `0.28–0.32 mm`) on vertical shells, with bounded transitions. It is opt-in through `[print].adaptive_layer_height = true` or `--adaptive`.
@@ -32,7 +32,7 @@ Phase 1 (headless core MVP and CLI) is complete and stays the default. Phase 2 a
 * **CPAP overhang boost (opt-in).** Mark paths whose points lie in the current layer but not the previous one, and raise the part-cooling fan to `overhang_boost_pct` while printing them. It is enabled by `[cooling].overhang_boost_enabled = true` or `--overhang-cooling`; leaving it off preserves the fixed-layer fan program. Do not disable normal fan scheduling or the existing CPAP floor/cap mapping.
 * **Opt-in dispatch.** `slicebear slice --dispatch` (alias `--upload`) sends the audited G-code through `[network]`: `local_export` copies to `output_dir`, `moonraker` uploads via `/server/files/upload`, and `octoprint` uploads via `/api/files/local`. Read API keys only from `<MACHINE>_<PROTOCOL>_KEY` in the environment. Never store a key in TOML, G-code, diagnostics, or the repository. `wake_on_upload` and `auto_start_print` are opt-in; Moonraker wake uses `power_device`, OctoPrint wake uses `M80`.
 * **Preserve Phase 1 contracts.** A plain slice without `--adaptive`, `--overhang-cooling` or `--dispatch` must keep the fixed-layer output, exact layer counts, determinism, and offline behavior of 1.0.1. Do not rewrite the audit, envelope guards, or config precedence to make Phase 2 easier.
-* **Out of scope for this step:** the `eframe`/`egui` GUI, organic tree supports, smart auto-orientation, and plate packing. Those are Phases 3–4; do not start them.
+* **Phase 3 is now in scope:** the native `eframe`/`egui` GUI, drag-and-drop import, smart auto-orientation and plate packing. Organic tree supports remain Phase 4.
 
 ### Phase 1 Baseline (still required)
 
@@ -57,9 +57,36 @@ slicebear slice model.stl --machine 3dls --material petg --preset strong --dispa
 
 ---
 
-## 4. Coding & Verification Rules
-* **Keep dependencies lean:** Prefer pure Rust crates (`stl_io`, `i_overlay`, `serde`, `toml`, `clap`, `anyhow`, `thiserror`, `ureq`). The network client is the only Phase 2 dependency addition; keep it behind explicit dispatch.
+## 4. Step 3: Phase 3 Scope (Native UI & Smart Placement)
+
+Phase 2 is complete and keeps its behavior. Phase 3 adds a presentation layer and plate preparation without moving slicing logic into the UI:
+
+* **`slicebear-ui`:** a native `eframe`/`egui` application using the `glow` renderer and Wayland/X11 backends. It may own window state, file selection, background-job orchestration, and painting; it must call `slicebear-core` for import, placement, slicing and auditing.
+* **Mesh import:** accept STL (binary/ASCII), OBJ and 3MF (units, build items, transforms, nested components). Verify finite geometry and reject malformed packages with a clear error. Never trust a 3MF package's entry count or model size without a bound.
+* **Live feedback:** drag-and-drop files, import and slice off the render thread, show progress/errors, and render the resulting audited G-code as a layer-selectable toolpath preview over the correct circular or rectangular bed.
+* **Smart preparation:** evaluate the 24 proper axis-aligned orientations (overhang minimization, bed contact, centre-of-mass height), then pack parts with a boundary-aware shelf algorithm for Cartesian beds or a centre-out ring algorithm for delta beds. Keep candidate and tie-break order deterministic.
+* **Slicing contract:** `slice_mesh` may centre a single unprepared mesh; `slice_packed` must not re-centre a prepared plate. Both use the existing `slice` pipeline, `machine.check_model` envelope validation, and audit.
+* **Core modularity:** keep `slicebear-core` GUI-free. Configuration remains strict TOML; a missing `[print].critical_overhang_deg` defaults to `45` degrees.
+* **Out of scope for this step:** organic tree supports (Phase 4), automatic non-manifold repair beyond import validation, and a fully streaming pre-slice toolpath generator. The preview is built from the audited G-code that will be written.
+
+### Target UI Interface
+
+```bash
+# Run the native UI from the workspace root
+cargo run --release -p slicebear-ui
+
+# Headless/CLI behavior is unchanged
+cargo run --release -- slice model.stl --machine 3dls --preset functional -o out.gcode
+```
+
+The default config directory is `configs/`; `SLICEBEAR_CONFIG_DIR` overrides it. The UI writes to its editable output path only when the user presses **Slice plate**.
+
+---
+
+## 5. Coding & Verification Rules
+* **Keep dependencies lean:** Prefer pure Rust crates (`stl_io`, `i_overlay`, `serde`, `toml`, `clap`, `anyhow`, `thiserror`, `ureq`). Phase 3 adds `zip`/`quick-xml` for 3MF on the core side and `eframe`/`egui` only to `slicebear-ui`; do not make the core depend on the GUI stack.
 * **Preserve determinism:** No hash-map iteration in toolpath order, no timestamps or random names in G-code, and stable tie-breaking in nearest-neighbour ordering.
+* **Write unit tests** for 3MF units/build-item transforms and OBJ import, orientation scoring on a cantilever, circular and rectangular packing, the packed-plate slice path, and toolpath preview layer parsing. Also keep the Phase 1/2 tests listed below green.
 * **Write unit tests** for:
   * TOML config parsing, flow-cap clamping, infill-pattern parsing and auto resolution.
   * Delta cylindrical/conical bounds checking (both passing and out-of-bounds cases).
@@ -68,4 +95,4 @@ slicebear slice model.stl --machine 3dls --material petg --preset strong --dispa
   * Each new infill pattern producing non-empty, in-part paths.
   * Overhang detection and CPAP fan boosts on a stepped model.
   * Local-export copy, plus Moonraker and OctoPrint requests against a local TCP mock (never a real printer).
-* **Definition of Done for Phase 2:** `cargo test --locked --workspace` passes, `cargo fmt --all --check` is clean, `cargo clippy --locked --all-targets -- -D warnings` is clean, fixed-layer layer counts are unchanged, and a 20mm cube slices cleanly on both reference machines with and without Phase 2 flags. Report the checks actually run and any limitations.
+* **Definition of Done (through Phase 3):** `cargo test --locked --workspace` passes, `cargo fmt --all --check` is clean, `cargo clippy --locked --all-targets -- -D warnings` is clean, fixed-layer layer counts are unchanged, a 20mm cube slices cleanly on both reference machines with and without Phase 2 flags, and a packed two-part plate slices through the UI-facing core path. Launch the native application in a bounded harness (not the user's live desktop) or report that runtime launch could not be verified. Report the checks actually run and any limitations.

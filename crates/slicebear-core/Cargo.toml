@@ -1,6 +1,6 @@
 [package]
 name = "slicebear-core"
-description = "Deterministic headless slicing engine for TOML-described delta and Cartesian printers (Klipper, Marlin)"
+description = "Deterministic headless slicing engine for TOML-described delta and Cartesian printers (STL/OBJ/3MF, Klipper/Marlin)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,8 @@ thiserror.workspace = true
 stl_io.workspace = true
 i_overlay.workspace = true
 ureq.workspace = true
+zip.workspace = true
+quick-xml.workspace = true
 
 [lib]
 name = "slicebear_core"

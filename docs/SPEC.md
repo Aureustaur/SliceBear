@@ -138,7 +138,7 @@ The application is strictly divided into two discrete components:
 
 ## **Core Processing Pipeline**
 
-1. Mesh Loader: Parsing and topology repair via `stl_io` and custom `threemf` extractors.  
+1. Mesh Loader: Parsing via `stl_io`, a custom OBJ triangulator, and a custom 3MF ZIP/XML extractor with unit, build-item and component-transform handling.  
 2. Geometry Automation: Auto-orientation analysis and circular/rectangular build plate nesting.  
 3. Adaptive Z-Slicer: Ray-plane intersection producing raw polygonal layer slices with adaptive Z-spacing.  
 4. 2D Boolean & Offset Engine: Perimeter generation, gap filling, and inset operations using `i_overlay` and `clipper2`.  
@@ -163,11 +163,13 @@ The application is strictly divided into two discrete components:
 * CPAP overhang cooling: paths over the previous layer's absent material receive the configured `overhang_boost_pct`; the existing floor/cap ESC mapping remains.
 * Opt-in dispatch: audited G-code can be copied to a local folder, uploaded to Moonraker, or uploaded to OctoPrint, with optional wake and start. API keys come only from the environment. Plain slices remain offline and fixed-layer by default.
 
-### **Phase 3: GUI & Smart Placement**
+### **Phase 3: GUI & Smart Placement (Implemented in v1.2.0)**
 
 * Construct the native `eframe`/`egui` desktop application under Wayland.  
 * Implement viewport drag-and-drop file ingestion and real-time toolpath rendering.  
 * Deploy auto-orientation scoring and circular/rectangular multi-part plate packing.
+
+Status: `slicebear-ui` provides asynchronous STL/OBJ/3MF import, placement scoring over the 24 proper axis-aligned rotations, Cartesian/delta packing, and a layer-selectable preview of the audited G-code. The preview is generated after slicing (the emitter writes one audited program), not by a second geometry pipeline. Support-volume scoring and organic tree synthesis remain Phase 4.
 
 ### **Phase 4: Organic Supports**
 

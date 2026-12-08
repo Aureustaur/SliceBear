@@ -4,9 +4,11 @@ use std::path::PathBuf;
 
 use slicebear_core::config::load_machine;
 use slicebear_core::machine::Machine;
+use slicebear_core::mesh::Mesh;
 use slicebear_core::paths;
+use slicebear_core::placement::{merge_parts, pack_parts};
 use slicebear_core::preset::Preset;
-use slicebear_core::{slice, slice_file, Overrides, SliceReport, SliceRequest};
+use slicebear_core::{slice, slice_file, slice_packed, Overrides, SliceReport, SliceRequest};
 
 /// A work directory that removes itself, so repeated runs leave no debris.
 struct TempDir(PathBuf);
@@ -316,6 +318,46 @@ fn twenty_mm_cube_slices_on_both_machines() {
             "{machine}: positive extrusion"
         );
     }
+}
+
+#[test]
+fn a_packed_two_part_plate_slices_through_the_ui_pipeline() {
+    let dir = work_dir("packed-plate");
+    let model = dir.join("cube20.stl");
+    write_ascii_cube(&model, 20.0);
+    let mesh = Mesh::load(&model).unwrap();
+    let machine = Machine::new(load_machine(&paths::config_file("3dls.toml")).unwrap()).unwrap();
+    let parts = pack_parts(
+        vec![
+            ("left".to_string(), mesh.clone()),
+            ("right".to_string(), mesh),
+        ],
+        &machine,
+        2.0,
+        true,
+    )
+    .unwrap();
+    let merged = merge_parts(&parts).unwrap();
+    assert_eq!(merged.triangles.len(), 24);
+    let output = dir.join("plate.gcode");
+    let request = SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "3dls".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: output.clone(),
+        overrides: Overrides::default(),
+        dispatch: false,
+    };
+    let report = slice_packed(&request, merged, "two parts").unwrap();
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    assert_eq!(report.model.name, "two parts");
+    assert_eq!(report.model.triangles, 24);
+    assert!(report.layers > 50);
+    assert!(report.stats.max_x_mm <= 235.0);
+    assert!(report.audit.max_xy_feed_mm_s <= 300.0 + 1e-6);
+    assert_clean_gcode(&gcode);
 }
 
 #[test]

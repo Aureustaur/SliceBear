@@ -13,6 +13,7 @@ pub mod geom;
 pub mod infill;
 pub mod machine;
 pub mod mesh;
+pub mod placement;
 pub mod planner;
 pub mod preset;
 pub mod slicer;
@@ -22,7 +23,8 @@ pub use dispatch::DispatchReport;
 pub use error::{Error, Result};
 pub use gcode::{Audit, Stats};
 pub use machine::{Machine, Point3};
-pub use mesh::ModelInfo;
+pub use mesh::{Mesh, ModelInfo};
+pub use placement::{orient, pack_parts, PackedPart};
 pub use planner::{InfillPattern, PlanSettings, PlannedLayer};
 pub use preset::{Preset, PresetParams};
 
@@ -103,8 +105,45 @@ pub struct SliceReport {
     pub dispatch: Option<DispatchReport>,
 }
 
-/// Slice a model and write the G-code.
+/// Slice a model from disk and write the G-code.
 pub fn slice(request: &SliceRequest) -> Result<SliceReport> {
+    let model = mesh::Mesh::load(&request.model)?;
+    let file_name = request
+        .model
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| request.model.display().to_string());
+    slice_mesh(request, model, file_name)
+}
+
+/// Slice a mesh that has not yet been placed. The CLI's [`slice`] is the one-file wrapper
+/// around this function; `slice_packed` is the corresponding entry point for the UI's
+/// already positioned plate.
+pub fn slice_mesh(
+    request: &SliceRequest,
+    model: mesh::Mesh,
+    file_name: impl Into<String>,
+) -> Result<SliceReport> {
+    slice_impl(request, model, file_name, true)
+}
+
+/// Slice a mesh whose parts are already positioned on the bed. Auto-orientation and
+/// packing in [`placement`] produce this form, so the pipeline must not centre the merged
+/// plate again (that would undo the packing).
+pub fn slice_packed(
+    request: &SliceRequest,
+    model: mesh::Mesh,
+    file_name: impl Into<String>,
+) -> Result<SliceReport> {
+    slice_impl(request, model, file_name, false)
+}
+
+fn slice_impl(
+    request: &SliceRequest,
+    mut model: mesh::Mesh,
+    file_name: impl Into<String>,
+    place: bool,
+) -> Result<SliceReport> {
     let profile = config::load_machine(&config::machine_path(
         &request.config_dir,
         &request.machine_id,
@@ -127,13 +166,9 @@ pub fn slice(request: &SliceRequest) -> Result<SliceReport> {
         request.overrides.overhang_cooling || machine.profile.cooling.overhang_boost_enabled;
     let mut params = resolve_params(&machine.profile, request)?;
 
-    let mut model = mesh::Mesh::load(&request.model)?;
-    let file_name = request
-        .model
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| request.model.display().to_string());
-    model.place(machine.target_center());
+    if place {
+        model.place(machine.target_center());
+    }
     let info = model.info(file_name);
     check_footprint(&machine, &model)?;
     if params.infill_pattern == InfillPattern::Auto {

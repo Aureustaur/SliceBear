@@ -1,0 +1,25 @@
+//! SliceBear's native desktop entry point.
+//!
+//! The binary deliberately contains no slicing logic: it starts an eframe window and the
+//! application state machine owns imports, packing and background jobs.
+
+mod app;
+mod preview;
+
+use eframe::egui;
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("SliceBear")
+            .with_app_id("slicebear")
+            .with_inner_size([1280.0, 820.0])
+            .with_min_inner_size([900.0, 600.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "SliceBear",
+        options,
+        Box::new(|cc| Ok(Box::new(app::SliceBearApp::new(cc)))),
+    )
+}

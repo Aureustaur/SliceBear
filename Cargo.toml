@@ -1,9 +1,9 @@
 [workspace]
-members = ["crates/slicebear-core", "crates/slicebear-cli"]
+members = ["crates/slicebear-core", "crates/slicebear-cli", "crates/slicebear-ui"]
 resolver = "2"
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -18,3 +18,6 @@ i_overlay = "9"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 ureq = "2.12"
+zip = "2.2"
+quick-xml = "0.37"
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }

@@ -156,6 +156,11 @@ pub struct PrintConfig {
     pub top_solid_layers: u32,
     pub bottom_solid_layers: u32,
     pub infill_overlap_pct: f64,
+    /// Downward-facing surfaces steeper than this angle from vertical are scored as
+    /// overhangs by the auto-orientation pass. 45 degrees is the conventional FDM
+    /// threshold and is used when a profile does not state one.
+    #[serde(default = "default_overhang_angle")]
+    pub critical_overhang_deg: f64,
     /// Surface-slope adaptive layer height. Off by default so existing fixed-layer
     /// profiles and deterministic fixtures keep their exact output; enable it here or
     /// with `--adaptive`.
@@ -181,6 +186,10 @@ pub struct PrintConfig {
     /// material id (see [`normalize_material_id`]).
     #[serde(default)]
     pub materials: BTreeMap<String, MaterialPrint>,
+}
+
+fn default_overhang_angle() -> f64 {
+    45.0
 }
 
 /// Canonical material id: case-insensitive, with the common PLA+ spellings folded onto
@@ -958,6 +967,12 @@ impl PrintConfig {
             0.0,
             90.0,
             "print.infill_overlap_pct",
+        )?;
+        in_range(
+            self.critical_overhang_deg,
+            0.0,
+            89.0,
+            "print.critical_overhang_deg",
         )?;
         if let Some(value) = self.infill_density_pct {
             in_range(value, 0.0, 100.0, "print.infill_density_pct")?;

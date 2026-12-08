@@ -4,6 +4,43 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## v1.2.0 — 2026-12-08
+
+Phase 3: native desktop UI and smart plate preparation. Headless slicing and its
+fixed-layer offline defaults are unchanged.
+
+### Added
+
+- `slicebear-ui`, a native `eframe`/`egui` Wayland application with drag-and-drop
+  STL, OBJ and 3MF ingestion, asynchronous background slicing, machine/material/preset
+  selectors, an editable G-code path and a layer-by-layer toolpath preview.
+- Wavefront OBJ import and a 3MF core-geometry reader: units, build items, transforms,
+  nested components, entry-count/size guards and deterministic triangle output.
+- `placement`: deterministic auto-orientation over 24 proper axis-aligned rotations,
+  scoring unsupported overhang area, planar bed contact, centre-of-mass height and part
+  height; Cartesian shelf packing and circular delta-bed ring packing with configurable
+  part gaps.
+- `slice_mesh` / `slice_packed` core entry points so a prepared or packed plate can use
+  the existing slice, plan, emit and audit pipeline without re-centring the layout.
+- `[print].critical_overhang_deg` (default `45` degrees) for machine-specific orientation
+  scoring.
+- UI and geometry tests for OBJ/3MF import, orientation improvement, both packing shapes,
+  the packed-plate slice path and G-code preview parsing.
+
+### Changed
+
+- The workspace version is `1.2.0` and the desktop application is built alongside the
+  CLI (`target/release/slicebear-ui`).
+- CLI mesh input now accepts STL, OBJ and 3MF; the existing STL path and fixed-layer
+  G-code behavior remain the default.
+
+### Compatibility
+
+- `slicebear-core` still has no GUI dependency. The new UI is optional; headless builds,
+  CLI scripts and existing machine/material profiles continue to work.
+- A configuration without `critical_overhang_deg` uses `45` degrees, so no profile edit is
+  required.
+
 ## v1.1.0 — 2026-12-08
 
 Phase 2: adaptive slicing and opt-in machine dispatch. Fixed-layer, offline

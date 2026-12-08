@@ -28,7 +28,7 @@ enum Command {
 
 #[derive(Args)]
 struct SliceArgs {
-    /// Input STL file (binary or ASCII).
+    /// Input mesh: STL (binary or ASCII), OBJ, or 3MF.
     model: PathBuf,
 
     /// Machine profile id: the file stem of `<id>.toml` in --config-dir. Omit it when the
