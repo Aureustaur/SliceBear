@@ -1,0 +1,44 @@
+[machine]
+name = "Bearpole"
+kinematics = "delta"
+firmware = "klipper"
+nozzle_diameter_mm = 0.4
+filament_diameter_mm = 1.75
+
+[bounds]
+shape = "delta_cone"
+bed_radius_mm = 130.0
+max_z_mm = 325.0          # Hard safety ceiling below delta arm limit
+cone_start_z_mm = 270.0   # Height where printable radius begins tapering
+cone_top_radius_mm = 50.0 # Safe printable radius at max_z_mm
+
+[motion]
+max_speed_xy_mm_s = 300.0
+max_speed_z_mm_s = 200.0
+travel_speed_mm_s = 350.0
+max_accel_mm_s2 = 6000.0
+allow_z_hop = true
+z_hop_mm = 0.4
+
+[extruder]
+drive_type = "direct"
+model = "BIQU H2 V2S"
+max_volumetric_flow_mm3_s = 18.0
+base_retract_mm = 0.5
+retract_speed_mm_s = 40.0
+
+[cooling]
+type = "cpap"
+min_spin_floor_pct = 20   # Matches SYNC_CPAP_ESC spin floor
+max_power_cap_pct = 85    # Matches CPAP power cap
+overhang_boost_pct = 100
+
+[network]
+protocol = "moonraker"
+host = "http://bearpole.local:7125"
+wake_on_upload = true
+auto_start_print = false
+
+[gcode]
+start = "START_PRINT BED={bed_temp} EXTRUDER={nozzle_temp}"
+end = "END_PRINT"

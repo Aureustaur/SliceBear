@@ -1,0 +1,54 @@
+[machine]
+name = "3DLS"
+kinematics = "cartesian"
+firmware = "marlin"
+nozzle_diameter_mm = 0.4
+filament_diameter_mm = 1.75
+
+[bounds]
+shape = "box"
+bed_x_mm = 220.0
+bed_y_mm = 220.0
+max_z_mm = 250.0
+
+[motion]
+max_speed_xy_mm_s = 150.0
+max_speed_z_mm_s = 8.0    # Leadscrew-safe Z ceiling
+travel_speed_mm_s = 180.0
+max_accel_mm_s2 = 1500.0
+allow_z_hop = false       # Prevents leadscrew binding/whip
+z_hop_mm = 0.0
+
+[extruder]
+drive_type = "direct"
+model = "Bondtech + Creality K1 Hotend"
+max_volumetric_flow_mm3_s = 22.0
+base_retract_mm = 0.6
+retract_speed_mm_s = 35.0
+
+[cooling]
+type = "axial_70mm"
+min_spin_floor_pct = 0
+max_power_cap_pct = 100
+overhang_boost_pct = 100
+
+[network]
+protocol = "local_export"
+output_dir = "~/gcode/3dls"
+
+[gcode]
+start = """
+G28
+M140 S{bed_temp}
+M104 S{nozzle_temp}
+M190 S{bed_temp}
+M109 S{nozzle_temp}
+"""
+end = """
+M104 S0
+M140 S0
+G91
+G1 Z10 F480
+G90
+M84
+"""

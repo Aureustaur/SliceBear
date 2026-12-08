@@ -1,0 +1,175 @@
+# **SliceBear: Custom Rust Slicer — Goals and Features**
+
+High-performance, fleet-targeted 3D slicing engine and native desktop interface.
+
+# **1\. Project Overview & Core Philosophy**
+
+## **Purpose**
+
+SliceBear is a fast, deterministic, zero-bloat desktop 3D slicer written entirely in Rust. Unlike general-purpose slicers designed to loosely accommodate hundreds of third-party machines, SliceBear is purpose-built to extract maximum mechanical and volumetric performance from a dedicated personal printer fleet: the custom Bearpole delta and the 3DLS leadscrew Cartesian.
+
+## **Design Philosophy: "Drop, Pick, Print"**
+
+Mainstream slicing suites suffer from feature sprawl, exposing hundreds of overlapping parameters across nested modal dialogues. SliceBear eliminates this friction:
+
+* Zero Deep Menus: The visual interface exposes only essential parameters, high-level intents, and automated controls.  
+* TOML-Driven Configuration: All granular machine kinematics, PID bounds, acceleration profiles, and firmware hooks reside in clean, version-controlled TOML files.  
+* Intelligent Automation: Toolpath generation adapts dynamically to geometry, material characteristics, and kinematic limits rather than requiring manual parameter overrides for every print.
+
+## **Platform Target**
+
+* Desktop Environment: Native Linux application targeting CachyOS, KDE Plasma 6, and Wayland environments.  
+* GUI Stack: Built with Rust using `eframe` and `egui` for instant startup times, high-density telemetry displays, and minimal resource utilization.  
+* Core Modularity: Headless CLI core decoupled from the UI layer to allow fully automated scripting, batch processing, regression benchmarking, and remote slicing.
+
+# **2\. Target Hardware Profiles**
+
+## **Bearpole (Modified FLSUN Super Racer Delta — Klipper)**
+
+* Hardware Specification:  
+  * Motion System: High-speed delta kinematics controlled by Klipper via Raspberry Pi host.  
+  * Toolhead & Board: BIQU H2 V2S direct-drive extruder mounted with a BigTreeTech EBB36 Gen2 CAN bus toolhead board.  
+  * Probing & Leveling: BTT Eddy V2/Duo eddy-current surface scanner.  
+  * Cooling: High-static-pressure CPAP blower routed through an ultra-lightweight carbon effector duct.  
+* Machine-Specific Intelligence:  
+  * Delta Boundary Protection: Real-time cylindrical and conical envelope verification during toolpath planning to completely eliminate Klipper "Move out of range" panics at extreme Z-heights or plate radii.  
+  * CPAP Fan Curve Calibration: Tailored non-linear blower control accounting for minimum motor spin floors, aggressive overhang scaling, and automated micro-pauses during rapid cooling transitions.  
+  * Moonraker Integration: Native HTTP socket integration enabling direct background uploads, automated print starting, and pre-execution heater/chamber wake-up macros.
+
+## **3DLS (Leadscrew Cartesian — Marlin)**
+
+* Hardware Specification:  
+  * Motion System: Rigid leadscrew-driven Cartesian frame running custom Marlin firmware.  
+  * Hotend & Drive: High-flow Creality K1 ceramic hotend coupled with a Bondtech dual-drive extruder assembly.  
+  * Cooling: High-volume 70mm axial part-cooling fan assembly.  
+* Machine-Specific Intelligence:  
+  * Leadscrew Motion Guard: Hard-capped Z-traverse velocities and conservative non-planar Z-hop transitions to prevent mechanical binding, skipped steps, and leadscrew whipping.  
+  * Volumetric Flow Throttling: Strict hotend melt-zone model limiting maximum extrusion rates based on the thermal replenishment capacity of the K1 ceramic block.  
+  * Precision Retraction: Direct-drive retraction curves pinned to a 0.6mm baseline with pressure-advance awareness.  
+  * Perimeter Travel Avoidance: Deterministic internal travel routing to eliminate stringing without over-relying on aggressive retractions.
+
+## **Fleet Extensibility**
+
+Machine profiles are entirely isolated into modular TOML definitions. Adding future hardware variations requires no interface modifications, schema re-engineering, or source recompilation.
+
+# **3\. Material Profiles (Built-In & Pre-Tuned)**
+
+All filament calibrations are deeply integrated into the slicing engine, mapping physical rheology directly to printer kinematics.
+
+| Filament | Flow & Speed Profile | Thermal & Bed Strategy | Cooling Strategy | Travel & Perimeter Rules |
+| :---- | :---- | :---- | :---- | :---- |
+| PLA | High speed; maximum volumetric baseline up to hotend limits | Standard bed adhesion; 60C bed, 205-215C nozzle | 100% active cooling; CPAP dynamic overhang boost | Standard retraction; rapid non-print traversals |
+| PLA+ | Tuned high-flow; optimized for inter-layer shear strength | Elevated thermal targets; 60C bed, 215-225C nozzle | High cooling; dynamically throttled on narrow cross-sections | Standard retraction; prioritized outer-wall surface finish |
+| PETG | Moderate flow; speed capped to prevent shear thinning | Moderate bed temperature; 75-85C bed; compensated Z-squish | Minimal to 30% fan; bridge-triggered cooling bursts | 0.6mm retraction; avoid crossing perimeters strictly enforced |
+| ASA | High flow; continuous thermal delivery | High bed temperature; 100-110C bed; chamber heat soak | Zero fan baseline; micro-cooling (5-10%) on overhangs \>60 deg | Auto-enables brim or draft shield based on footprint size |
+| TPU | Low volumetric cap (\<4 mm3/s); uniform linear speed | Standard cold/warm bed; 35-50C bed; zero first-layer squish | Moderate, continuous cooling to maintain sharp corners | Zero or 0.2mm micro-retraction; zero perimeter crossings |
+
+# **4\. User Interface & Ease-of-Use Features**
+
+## **Drag-and-Drop Mesh Import**
+
+Users can drag single or multiple mesh files (STL, 3MF, OBJ) directly into the native Wayland viewport. The engine ingests files asynchronously, performing instant topological verification, non-manifold repair, and automatic planar alignment.
+
+## **Streamlined Controls**
+
+The primary control panel avoids tabs, sub-windows, and hidden settings. It exposes only four mission-critical selectors alongside one global automation switch:
+
+* Machine Selector: Bearpole (Klipper Delta) or 3DLS (Marlin Cartesian).  
+* Material Selector: PLA, PLA+, PETG, ASA, or TPU.  
+* Preset Selector: Fast Draft, Functional, Strong, or Fine Detail.  
+* Smart Auto-Prepare: Toggle switch activating automated part placement, orientation optimization, dynamic infill allocation, and tree support synthesis.
+
+## **Direct Upload to Machine**
+
+* Moonraker Integration: Fully integrated network pipeline for Bearpole. Provides a one-click "Slice & Send" action with selectable triggers for immediate print execution, pre-flight bed meshing, or upload-only operations.  
+* 3DLS Dispatch: Streamlined export system with direct targets for local media mounting, serial connection, or network print servers (OctoPrint).
+
+## **Live Preview Pipeline**
+
+A multi-threaded, GPU-accelerated layer preview provides immediate feedback prior to dispatch. Color-coded visualizations differentiate inner perimeters, external surfaces, dynamic infill distributions, variable layer interfaces, and organic support anchors.
+
+# **5\. Smart Automation & Geometry Engine**
+
+## **Smart Placement & Auto-Orientation**
+
+Upon model ingestion, the geometry engine evaluates candidate print orientations across three distinct objective functions:
+
+* Overhang Minimization: Minimizing unsupportable surface areas exceeding the machine-specific critical overhang threshold.  
+* Bed Adhesion Optimization: Maximizing planar contact area at the base while evaluating the center-of-mass height to prevent mechanical detachment.  
+* Support Volume Reduction: Orienting features to allow self-supporting internal bridges over external support structures.
+
+Once oriented, parts are packed onto the target build area using boundary-aware algorithms:
+
+* Bearpole: Radial packing algorithms optimized for circular build plates.  
+* 3DLS: 2D bin-packing optimized for rectangular bounding limits.
+
+## **Auto-Selected Best Infill**
+
+The engine discards the concept of a single static infill pattern across a model. By analyzing local geometry, wall distances, mechanical profile targets, and the active material, SliceBear selects and blends optimal internal patterns:
+
+* Gyroid: Automatically assigned to structural parts and TPU profiles to guarantee uniform isotropic strength and flexible recovery without internal wall collisions.  
+* Adaptive Cubic & Lightning: Assigned to large cosmetic models or Fast Draft presets, concentrating material strictly near top surfaces to reduce print times and filament mass.  
+* Rectilinear & Grid: Applied to functional, planar prismatic geometries requiring maximum directional rigidity.
+
+## **Variable Layer Height (Adaptive Slicing)**
+
+SliceBear evaluates the local surface slope (delta Z / delta XY) across the entire boundary representation of the mesh:
+
+* Shallow Curvature & Domes: Automatically scales down to minimal layer heights (down to 0.08mm) to eliminate stair-stepping artifacts.  
+* Vertical Planar Shells: Automatically expands layer heights up to 0.28mm to drastically reduce print times.  
+* Transition Smoothing: Employs mathematical transition constraints to prevent sudden volumetric flow spikes across adjacent layers.
+
+## **Organic (Tree) Supports & Smart Support Selection**
+
+* Overhang Evaluation: Geometric scan detecting unsupportable downward-facing polygons, cross-referenced with material bridging capabilities. Self-supporting arches and linear bridges are excluded from support generation.  
+* Collision-Free Tree Branching: Generates organic tree structures that route cleanly around model perimeters, anchoring exclusively to the build plate wherever mathematically feasible.  
+* Contact Interface Optimization: Uses material-dependent interface separation gaps (e.g., larger air gaps for PETG, dense flat interfaces for PLA) to provide effortless breakaway performance and immaculate surface finishes.
+
+# **6\. Technical Architecture & Development Roadmap**
+
+## **System Architecture**
+
+The application is strictly divided into two discrete components:
+
+* `slicebear-core`: Pure Rust headless slicing engine exposing an API and CLI interface. Free of GUI dependencies; manages linear algebra, polygon operations, kinematic mapping, and G-code generation.  
+* `slicebear-ui`: High-performance Linux GUI built with `eframe` and `egui`, interfacing with `slicebear-core` via message-passing channels to ensure the render thread never blocks during slicing.
+
+## **Core Processing Pipeline**
+
+1. Mesh Loader: Parsing and topology repair via `stl_io` and custom `threemf` extractors.  
+2. Geometry Automation: Auto-orientation analysis and circular/rectangular build plate nesting.  
+3. Adaptive Z-Slicer: Ray-plane intersection producing raw polygonal layer slices with adaptive Z-spacing.  
+4. 2D Boolean & Offset Engine: Perimeter generation, gap filling, and inset operations using `i_overlay` and `clipper2`.  
+5. Support Routing: Voxel-based clearance verification generating collision-free organic tree trunks and interface nodes.  
+6. Infill & Path Synthesis: Domain-specific infill generation, travel path optimization, and seam placement.  
+7. Machine-Aware Emitter: Dynamic velocity, acceleration, CPAP cooling, and extrusion formatting tailored to Klipper or Marlin syntax.  
+8. Network Sender: Asynchronous payload dispatch via Moonraker HTTP APIs or local storage export.
+
+## **Phased Milestones**
+
+### **Phase 1: Headless Core MVP**
+
+* Implement STL and 3MF import pipelines.  
+* Deliver fixed layer slicing, perimeter offsetting, and standard infill patterns.  
+* Structure baseline TOML engine profiles for the five core materials.  
+* Build G-code emission for Bearpole (Klipper) and 3DLS (Marlin), including cylindrical envelope checking for delta kinematics.
+
+### **Phase 2: Adaptive Slicing & Machine Integration**
+
+* Implement curvature-based variable layer height engine.  
+* Build the dynamic auto-infill selection pipeline.  
+* Integrate CPAP fan curves and K1 melt-zone volumetric flow throttles.  
+* Establish asynchronous Moonraker API upload and macro dispatch.
+
+### **Phase 3: GUI & Smart Placement**
+
+* Construct the native `eframe`/`egui` desktop application under Wayland.  
+* Implement viewport drag-and-drop file ingestion and real-time toolpath rendering.  
+* Deploy auto-orientation scoring and circular/rectangular multi-part plate packing.
+
+### **Phase 4: Organic Supports**
+
+* Implement overhang angle classification and bridge detection routines.  
+* Develop collision-free organic tree support generation.  
+* Implement material-specific support interface layering and clean breakaway calibration.
+
