@@ -156,11 +156,13 @@ impl SliceBearApp {
                     .and_then(|exe| exe.parent().map(|parent| parent.join("configs")));
                 let user_configs = std::env::var_os("XDG_DATA_HOME")
                     .map(PathBuf::from)
-                    .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+                    .or_else(|| {
+                        std::env::var_os("HOME")
+                            .map(|home| PathBuf::from(home).join(".local/share"))
+                    })
                     .map(|data| data.join("slicebear/configs"));
-                let usable = |path: &Path| {
-                    config::machine_ids(path).is_ok_and(|ids| !ids.is_empty())
-                };
+                let usable =
+                    |path: &Path| config::machine_ids(path).is_ok_and(|ids| !ids.is_empty());
                 if usable(&cwd_configs) {
                     cwd_configs
                 } else if let Some(path) = installed_configs.filter(|path| usable(path)) {

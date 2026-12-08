@@ -216,16 +216,17 @@ fn slice_impl(
         bottom_solid_layers: machine.profile.print.bottom_solid_layers,
         infill_overlap_pct: machine.profile.print.infill_overlap_pct,
     };
-    let mut support_settings = support::SupportSettings::from_config(
-        &machine.profile,
-        &material,
-        params.layer_height_mm,
-    );
+    let mut support_settings =
+        support::SupportSettings::from_config(&machine.profile, &material, params.layer_height_mm);
     support_settings.enabled |= request.overrides.supports;
     let support_regions = if support_settings.enabled {
         let overhangs = support::classify_overhangs(&raw_layers, &support_settings);
         let trees = support::grow_trees(&raw_layers, &overhangs, &machine, &support_settings);
-        Some(support::support_regions_per_layer(&trees, &raw_layers, &support_settings))
+        Some(support::support_regions_per_layer(
+            &trees,
+            &raw_layers,
+            &support_settings,
+        ))
     } else {
         None
     };

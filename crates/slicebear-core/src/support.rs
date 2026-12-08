@@ -195,13 +195,7 @@ pub fn grow_trees(
                     continue;
                 }
                 let center = clamp_to_bed(center, machine);
-                trees.push(grow_one(
-                    layers,
-                    over.index,
-                    center,
-                    tip_radius,
-                    settings,
-                ));
+                trees.push(grow_one(layers, over.index, center, tip_radius, settings));
             }
         }
     }
@@ -231,10 +225,7 @@ fn grow_one(
         stack.push((plane, radius, tip_center));
     }
     let _ = bottom;
-    SupportTree {
-        stack,
-        top_layer,
-    }
+    SupportTree { stack, top_layer }
 }
 
 fn disc_hits_model(
@@ -260,12 +251,10 @@ fn disc_hits_model(
 /// Cartesian bed, |p| <= radius on a delta.
 fn clamp_to_bed(center: Point, machine: &Machine) -> Point {
     match &machine.envelope {
-        crate::machine::Envelope::Box(boxed) => {
-            [
-                center[0].clamp(0.0, boxed.bed_x_mm),
-                center[1].clamp(0.0, boxed.bed_y_mm),
-            ]
-        }
+        crate::machine::Envelope::Box(boxed) => [
+            center[0].clamp(0.0, boxed.bed_x_mm),
+            center[1].clamp(0.0, boxed.bed_y_mm),
+        ],
         crate::machine::Envelope::Delta(delta) => {
             let r = (center[0] * center[0] + center[1] * center[1]).sqrt();
             let limit = (delta.bed_radius_mm * 0.98).max(0.0);

@@ -87,7 +87,10 @@ pub fn plan(
     let mut first_emitted = true;
 
     for (index, layer) in layers.iter().enumerate() {
-        let support_shapes = support.and_then(|all| all.get(index)).cloned().unwrap_or_default();
+        let support_shapes = support
+            .and_then(|all| all.get(index))
+            .cloned()
+            .unwrap_or_default();
         if layer.shapes.is_empty() && support_shapes.is_empty() {
             continue;
         }
@@ -241,9 +244,16 @@ pub fn plan(
         if !support_shapes.is_empty() {
             let support_region = inset(&support_shapes, width * 0.35);
             let spacing = width * 2.0;
-            let segments = infill::scanlines(&support_region, std::f64::consts::FRAC_PI_4, spacing, width * 0.2);
+            let segments = infill::scanlines(
+                &support_region,
+                std::f64::consts::FRAC_PI_4,
+                spacing,
+                width * 0.2,
+            );
             let support_paths = chain_segments(segments, &support_region, width, spacing)
-                .into_iter().map(|points| infill_path(points, Role::Support, width)).collect();
+                .into_iter()
+                .map(|points| infill_path(points, Role::Support, width))
+                .collect();
             paths.extend(order_group(support_paths, cursor));
         }
 
