@@ -27,7 +27,8 @@ checksums.
   after the start macro and records it in the header; Klipper machines ignore it
   because their start macro sets pressure advance. 3DLS PLA carries a starting
   value to calibrate.
-- Single-part plates are sliced exactly as before, with no object commands.
+- Every plate is tagged, including a single part, so the adaptive mesh covers
+  it. A merged plate passed to `slice_packed` has no parts and stays untagged.
 
 ### Desktop app
 

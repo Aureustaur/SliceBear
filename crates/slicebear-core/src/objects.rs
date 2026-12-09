@@ -1,26 +1,33 @@
 //! Per-part identity for firmware object tagging.
 //!
 //! The plate is sliced as one merged mesh, so the emitter cannot see which part a path
-//! belongs to. Each packed part gets the convex hull of its XY footprint; a path is
-//! assigned to the hull that contains its first point, or to the nearest hull when it
-//! lies just outside (a brim, for example). Support paths stay untagged because they are
-//! printed for the plate, not for one part.
+//! belongs to. Each part gets the convex hull of its XY footprint; a path is assigned to
+//! the hull that contains its first point, or to the nearest hull when it lies just
+//! outside (a brim, for example). Support paths stay untagged because they are printed
+//! for the plate, not for one part.
 
+use crate::mesh::Mesh;
 use crate::placement::PackedPart;
 
 /// One part on the plate, as the firmware sees it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct PlateObject {
     /// Firmware-safe name: letters, digits and underscores only.
     pub name: String,
-    /// Convex hull of the footprint, counter-clockwise, at most 32 points.
+    /// Convex hull of the footprint, at most 32 points.
     pub hull: Vec<[f64; 2]>,
-    pub center: [f64; 2],
     pub min: [f64; 2],
     pub max: [f64; 2],
 }
 
 impl PlateObject {
+    pub fn center(&self) -> [f64; 2] {
+        [
+            (self.min[0] + self.max[0]) * 0.5,
+            (self.min[1] + self.max[1]) * 0.5,
+        ]
+    }
+
     /// Klipper `POLYGON=` value: `[[x,y],[x,y],...]`, three decimals, no spaces.
     pub fn polygon(&self) -> String {
         let points: Vec<String> = self
@@ -33,50 +40,66 @@ impl PlateObject {
 
     /// Klipper `CENTER=` value.
     pub fn center_text(&self) -> String {
-        format!("{:.3},{:.3}", self.center[0], self.center[1])
+        let center = self.center();
+        format!("{:.3},{:.3}", center[0], center[1])
     }
 }
 
-/// Build one object per packed part, in plate order.
+/// One object per packed part, in plate order.
 pub fn from_parts(parts: &[PackedPart]) -> Vec<PlateObject> {
     parts
         .iter()
         .enumerate()
-        .map(|(index, part)| {
-            let mut points: Vec<[f64; 2]> = part
-                .mesh
-                .triangles
-                .iter()
-                .flat_map(|triangle| triangle.iter().map(|point| [point[0], point[1]]))
-                .collect();
-            let hull = convex_hull(&mut points);
-            let (min, max) = part.mesh.bounds();
-            PlateObject {
-                name: format!("part_{}", index + 1),
-                center: [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5],
-                min: [min[0], min[1]],
-                max: [max[0], max[1]],
-                hull,
-            }
-        })
+        .map(|(index, part)| object(format!("part_{}", index + 1), &part.mesh))
         .collect()
+}
+
+/// A single model is one part.
+pub fn from_mesh(mesh: &Mesh) -> PlateObject {
+    object("part_1".to_string(), mesh)
+}
+
+fn object(name: String, mesh: &Mesh) -> PlateObject {
+    let (min, max) = mesh.bounds();
+    let mut points: Vec<[f64; 2]> = mesh
+        .triangles
+        .iter()
+        .flat_map(|triangle| triangle.iter().map(|point| [point[0], point[1]]))
+        .collect();
+    let hull = convex_hull(&mut points);
+    // A footprint with no area (a vertical edge or a point) still needs a polygon.
+    let hull = if hull.len() >= 3 {
+        hull
+    } else {
+        vec![
+            [min[0], min[1]],
+            [max[0], min[1]],
+            [max[0], max[1]],
+            [min[0], max[1]],
+        ]
+    };
+    PlateObject {
+        name,
+        hull,
+        min: [min[0], min[1]],
+        max: [max[0], max[1]],
+    }
 }
 
 /// Index of the object that owns a point: the hull that contains it, else the nearest
 /// hull. `None` only when there are no objects.
 pub fn object_at(objects: &[PlateObject], point: [f64; 2]) -> Option<usize> {
-    let mut best: Option<(usize, f64)> = None;
-    for (index, object) in objects.iter().enumerate() {
-        let distance = distance_to_hull(&object.hull, point);
-        if best.is_none_or(|(_, best_distance)| distance < best_distance - 1e-9) {
-            best = Some((index, distance));
-        }
-    }
-    best.map(|(index, _)| index)
+    objects
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            distance_to_hull(&a.hull, point).total_cmp(&distance_to_hull(&b.hull, point))
+        })
+        .map(|(index, _)| index)
 }
 
-/// Monotone-chain convex hull. The input is sorted and deduplicated in place. A
-/// degenerate footprint falls back to its bounding box so the polygon is always valid.
+/// Monotone-chain convex hull. The input is sorted and deduplicated in place. Fewer than
+/// three points means the footprint has no area; the caller then uses its bounding box.
 fn convex_hull(points: &mut Vec<[f64; 2]>) -> Vec<[f64; 2]> {
     points.sort_by(|a, b| {
         a[0].partial_cmp(&b[0])
@@ -84,13 +107,10 @@ fn convex_hull(points: &mut Vec<[f64; 2]>) -> Vec<[f64; 2]> {
             .then(a[1].partial_cmp(&b[1]).unwrap_or(std::cmp::Ordering::Equal))
     });
     points.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9);
-    let mut hull: Vec<[f64; 2]> = Vec::with_capacity(points.len() + 1);
-    if points.len() < 3 {
-        return bounding_box(points);
-    }
     let cross = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| {
         (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
     };
+    let mut hull: Vec<[f64; 2]> = Vec::with_capacity(points.len() + 1);
     for pass in 0..2 {
         let start = hull.len();
         let iter: Box<dyn Iterator<Item = &[f64; 2]>> = if pass == 0 {
@@ -108,9 +128,6 @@ fn convex_hull(points: &mut Vec<[f64; 2]>) -> Vec<[f64; 2]> {
         }
         hull.pop();
     }
-    if hull.len() < 3 {
-        return bounding_box(points);
-    }
     // Klipper accepts long polygons, but a 32-point outline is plenty for a mesh
     // footprint and keeps the DEFINE line readable.
     if hull.len() > 32 {
@@ -120,30 +137,8 @@ fn convex_hull(points: &mut Vec<[f64; 2]>) -> Vec<[f64; 2]> {
     hull
 }
 
-fn bounding_box(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
-    let (mut min, mut max) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-    for point in points {
-        min[0] = min[0].min(point[0]);
-        min[1] = min[1].min(point[1]);
-        max[0] = max[0].max(point[0]);
-        max[1] = max[1].max(point[1]);
-    }
-    if !min[0].is_finite() {
-        return Vec::new();
-    }
-    vec![
-        [min[0], min[1]],
-        [max[0], min[1]],
-        [max[0], max[1]],
-        [min[0], max[1]],
-    ]
-}
-
 /// Zero inside the hull, else the distance to its nearest edge.
 fn distance_to_hull(hull: &[[f64; 2]], point: [f64; 2]) -> f64 {
-    if hull.len() < 3 {
-        return f64::INFINITY;
-    }
     let mut inside = false;
     let mut nearest = f64::INFINITY;
     for index in 0..hull.len() {
@@ -179,7 +174,6 @@ fn distance_to_segment(a: [f64; 2], b: [f64; 2], point: [f64; 2]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::Mesh;
 
     fn box_mesh(min: [f64; 3], max: [f64; 3]) -> Mesh {
         let mut mesh = Mesh {
@@ -237,11 +231,19 @@ mod tests {
         assert_eq!(objects[0].name, "part_1");
         assert_eq!(objects[1].name, "part_2");
         assert_eq!(objects[0].hull.len(), 4, "a box footprint is four corners");
-        assert_eq!(objects[0].center, [5.0, 5.0]);
+        assert_eq!(objects[0].center(), [5.0, 5.0]);
         assert_eq!(
             objects[0].polygon(),
             "[[0.000,0.000],[10.000,0.000],[10.000,10.000],[0.000,10.000]]"
         );
+    }
+
+    #[test]
+    fn a_single_mesh_is_one_object() {
+        let object = from_mesh(&box_mesh([2.0, 3.0, 0.0], [12.0, 13.0, 5.0]));
+        assert_eq!(object.name, "part_1");
+        assert_eq!(object.center(), [7.0, 8.0]);
+        assert_eq!(object.hull.len(), 4);
     }
 
     #[test]
@@ -275,10 +277,12 @@ mod tests {
 
     #[test]
     fn a_degenerate_footprint_falls_back_to_its_box() {
-        let mut points = vec![[1.0, 1.0], [1.0, 1.0], [2.0, 2.0]];
-        let hull = convex_hull(&mut points);
-        assert_eq!(hull.len(), 4);
-        assert_eq!(hull[0], [1.0, 1.0]);
-        assert_eq!(hull[2], [2.0, 2.0]);
+        let mut mesh = box_mesh([1.0, 1.0, 0.0], [2.0, 2.0, 5.0]);
+        // Keep only the two triangles of one vertical face: no footprint area.
+        mesh.triangles.truncate(2);
+        let object = from_mesh(&mesh);
+        assert_eq!(object.hull.len(), 4);
+        assert_eq!(object.hull[0], [1.0, 1.0]);
+        assert_eq!(object.hull[2], [2.0, 2.0]);
     }
 }

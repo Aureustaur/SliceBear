@@ -132,50 +132,54 @@ pub fn slice(request: &SliceRequest) -> Result<SliceReport> {
 }
 
 /// Slice a mesh that has not yet been placed. The CLI's [`slice`] is the one-file wrapper
-/// around this function; `slice_packed` is the corresponding entry point for the UI's
+/// around this function; [`slice_plate`] is the corresponding entry point for the UI's
 /// already positioned plate.
 pub fn slice_mesh(
     request: &SliceRequest,
     model: mesh::Mesh,
     file_name: impl Into<String>,
 ) -> Result<SliceReport> {
-    slice_impl(request, model, file_name, true, Vec::new())
+    slice_impl(request, model, file_name, true, None)
 }
 
 /// Slice a mesh whose parts are already positioned on the bed. Auto-orientation and
 /// packing in [`placement`] produce this form, so the pipeline must not centre the merged
-/// plate again (that would undo the packing).
+/// plate again (that would undo the packing). A merged plate has lost its parts, so it
+/// cannot be tagged: use [`slice_plate`] to keep one object per part.
 pub fn slice_packed(
     request: &SliceRequest,
     model: mesh::Mesh,
     file_name: impl Into<String>,
 ) -> Result<SliceReport> {
-    slice_impl(request, model, file_name, false, Vec::new())
+    slice_impl(request, model, file_name, false, Some(Vec::new()))
 }
 
 /// Slice a packed plate and keep the identity of each part, so the firmware can cancel
-/// or exclude one object. A plate with a single part is sliced exactly like
-/// [`slice_packed`], because object tagging only pays off when there is more than one.
+/// or exclude one object and mesh only the printed area.
 pub fn slice_plate(
     request: &SliceRequest,
     parts: &[placement::PackedPart],
     file_name: impl Into<String>,
 ) -> Result<SliceReport> {
     let model = placement::merge_parts(parts)?;
-    let objects = if parts.len() > 1 {
-        objects::from_parts(parts)
-    } else {
-        Vec::new()
-    };
-    slice_impl(request, model, file_name, false, objects)
+    slice_impl(
+        request,
+        model,
+        file_name,
+        false,
+        Some(objects::from_parts(parts)),
+    )
 }
 
+/// `objects` is `None` when the model is one part: the object is then derived from the
+/// placed mesh. `Some` carries the caller's list, which may be empty when the parts are
+/// unknown.
 fn slice_impl(
     request: &SliceRequest,
     mut model: mesh::Mesh,
     file_name: impl Into<String>,
     place: bool,
-    objects: Vec<objects::PlateObject>,
+    objects: Option<Vec<objects::PlateObject>>,
 ) -> Result<SliceReport> {
     let profile = config::load_machine(&config::machine_path(
         &request.config_dir,
@@ -202,6 +206,7 @@ fn slice_impl(
     if place {
         model.place(machine.target_center());
     }
+    let objects = objects.unwrap_or_else(|| vec![objects::from_mesh(&model)]);
     let info = model.info(file_name);
     check_footprint(&machine, &model)?;
     if params.infill_pattern == InfillPattern::Auto {

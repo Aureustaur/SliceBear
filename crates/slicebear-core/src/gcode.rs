@@ -412,7 +412,12 @@ impl<'a> Emitter<'a> {
         let end = self.render(&self.input.machine.profile.gcode.end);
         self.out.push_str(&start);
         self.out.push('\n');
-        self.bed_mesh();
+        // The start macro homes and heats, so the mesh runs after it. The macro must not
+        // mesh too, or the bed is probed twice.
+        if self.input.machine.profile.probe.mesh_in_gcode {
+            let command = self.bed_mesh_command();
+            self.line(format!("{command} ; bed mesh"));
+        }
         self.line("M83 ; relative extrusion for the whole print");
         self.linear_advance();
         self.declare_objects();
@@ -495,11 +500,11 @@ impl<'a> Emitter<'a> {
 
     /// True when the mesh covers only the printed objects: Klipper, an Eddy probe, the
     /// adaptive flag and at least one defined object. Without objects Klipper falls back
-    /// to the full bed, so the plain command is used instead.
+    /// to the full bed, so the plain command is used instead. Only called when
+    /// `probe.mesh_in_gcode` is set.
     fn adaptive_mesh(&self) -> bool {
         let probe = &self.input.machine.profile.probe;
-        probe.mesh_in_gcode
-            && probe.probe_type == "eddy"
+        probe.probe_type == "eddy"
             && probe.adaptive_mesh
             && self.input.machine.profile.machine.firmware == Firmware::Klipper
             && !self.input.objects.is_empty()
@@ -521,16 +526,6 @@ impl<'a> Emitter<'a> {
             }
             Firmware::Marlin => "G29".to_string(),
         }
-    }
-
-    /// Run the bed mesh after the start macro, which homes and heats. The start macro
-    /// must not mesh when `probe.mesh_in_gcode` is set, or the bed is probed twice.
-    fn bed_mesh(&mut self) {
-        if !self.input.machine.profile.probe.mesh_in_gcode {
-            return;
-        }
-        let command = self.bed_mesh_command();
-        self.line(format!("{command} ; bed mesh"));
     }
 
     /// Klipper needs every object defined before the first `EXCLUDE_OBJECT_START`, and

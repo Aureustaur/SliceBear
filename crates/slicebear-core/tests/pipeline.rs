@@ -603,17 +603,45 @@ fn a_two_part_plate_defines_klipper_objects_and_eddy_mesh_metadata() {
 }
 
 #[test]
-fn a_single_part_plate_meshes_the_whole_bed() {
+fn a_single_part_plate_is_tagged_and_meshed_adaptively() {
     let dir = work_dir("single-part-mesh");
     let model = dir.join("cube20.stl");
     write_ascii_cube(&model, 20.0);
     let (_, gcode) = slice_cube("bearpole", "pla", Preset::Draft, &model, "single");
+    assert!(gcode.contains("; objects: 1 (part_1)"));
+    assert!(gcode.contains("EXCLUDE_OBJECT_DEFINE NAME=part_1 CENTER="));
+    assert!(gcode.contains("EXCLUDE_OBJECT_START NAME=part_1"));
+    assert!(gcode.contains("EXCLUDE_OBJECT_END NAME=part_1"));
+    assert!(gcode.contains("BED_MESH_CALIBRATE ADAPTIVE=1 ADAPTIVE_MARGIN=5.0 ; bed mesh"));
+    assert_clean_gcode(&gcode);
+}
+
+#[test]
+fn a_merged_plate_without_objects_meshes_the_whole_bed() {
+    let dir = work_dir("merged-mesh");
+    let model = dir.join("cube20.stl");
+    write_ascii_cube(&model, 20.0);
+    let mesh = Mesh::load(&model).unwrap();
+    let output = dir.join("merged.gcode");
+    let request = SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: output.clone(),
+        overrides: Overrides::default(),
+        dispatch: false,
+    };
+    slice_packed(&request, mesh, "merged").unwrap();
+    let gcode = std::fs::read_to_string(&output).unwrap();
     assert!(gcode.contains("; bed mesh: BED_MESH_CALIBRATE (in G-code"));
     assert!(gcode.contains("BED_MESH_CALIBRATE ; bed mesh"));
     assert!(
         !gcode.contains("ADAPTIVE=1"),
-        "one part defines no objects, so Klipper meshes the full bed"
+        "a merged plate has no objects, so Klipper meshes the full bed"
     );
+    assert!(!gcode.contains("EXCLUDE_OBJECT"));
     assert_clean_gcode(&gcode);
 }
 
