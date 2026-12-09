@@ -17,6 +17,12 @@ use crate::preview::{draw_bed, BedShape, ToolpathPreview};
 
 const TOP_PITCH: f32 = 0.02;
 const FRONT_PITCH: f32 = 1.54;
+/// Looking from the right side of the printer.
+const SIDE_YAW: f32 = -std::f32::consts::FRAC_PI_2;
+/// Looking up from under the plate. The clamps keep the pole just out of reach.
+const BOTTOM_PITCH: f32 = std::f32::consts::PI - 0.02;
+const PITCH_MIN: f32 = 0.02;
+const PITCH_MAX: f32 = std::f32::consts::PI - 0.02;
 
 struct MachineChoice {
     id: String,
@@ -755,6 +761,45 @@ impl SliceBearApp {
         self.view_pan = egui::Vec2::ZERO;
         self.orbit_focus = None;
         self.fit_view(bed);
+    }
+
+    /// Jump to a named camera direction and fit the scene.
+    fn set_view(&mut self, bed: BedShape, yaw: f32, pitch: f32) {
+        self.view_yaw = yaw;
+        self.view_pitch = pitch.clamp(PITCH_MIN, PITCH_MAX);
+        self.orbit_focus = None;
+        self.fit_view(bed);
+    }
+
+    /// Camera shortcuts, as in PrusaSlicer: 0 Iso, 1 Top, 3 Front, 4 Right,
+    /// 5 Bottom, F fit all, Z fit the selected part.
+    fn apply_view_keys(&mut self, ui: &egui::Ui, bed: BedShape) {
+        let pressed: Vec<ViewPreset> = ui.input(|input| {
+            [
+                egui::Key::Num0,
+                egui::Key::Num1,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Num5,
+                egui::Key::F,
+                egui::Key::Z,
+            ]
+            .into_iter()
+            .filter(|key| input.key_pressed(*key))
+            .filter_map(view_preset_for_key)
+            .collect()
+        });
+        for preset in pressed {
+            match preset {
+                ViewPreset::Iso => self.reset_view(bed),
+                ViewPreset::Top => self.set_view(bed, 0.0, TOP_PITCH),
+                ViewPreset::Front => self.set_view(bed, 0.0, FRONT_PITCH),
+                ViewPreset::Right => self.set_view(bed, SIDE_YAW, FRONT_PITCH),
+                ViewPreset::Bottom => self.set_view(bed, 0.0, BOTTOM_PITCH),
+                ViewPreset::Fit => self.fit_view(bed),
+                ViewPreset::FitSelected => self.fit_selected(bed),
+            }
+        }
     }
 
     /// Scale the view around the cursor when one is available, so wheel zoom keeps the
@@ -2056,28 +2101,31 @@ impl SliceBearApp {
                 if can_snap {
                     if ui
                         .button("Iso")
-                        .on_hover_text("Isometric camera and fit")
+                        .on_hover_text("Isometric camera and fit (0)")
                         .clicked()
                     {
                         self.reset_view(bed);
                     }
                     if ui
                         .button("Top")
-                        .on_hover_text("Look straight down and fit")
+                        .on_hover_text("Look straight down and fit (1)")
                         .clicked()
                     {
-                        self.view_yaw = 0.0;
-                        self.view_pitch = TOP_PITCH;
-                        self.fit_view(bed);
+                        self.set_view(bed, 0.0, TOP_PITCH);
                     }
                     if ui
                         .button("Front")
-                        .on_hover_text("Look from the front and fit")
+                        .on_hover_text("Look from the front and fit (3)")
                         .clicked()
                     {
-                        self.view_yaw = 0.0;
-                        self.view_pitch = FRONT_PITCH;
-                        self.fit_view(bed);
+                        self.set_view(bed, 0.0, FRONT_PITCH);
+                    }
+                    if ui
+                        .button("Side")
+                        .on_hover_text("Look from the right side and fit (4)")
+                        .clicked()
+                    {
+                        self.set_view(bed, SIDE_YAW, FRONT_PITCH);
                     }
                 }
                 if ui
@@ -2100,11 +2148,11 @@ impl SliceBearApp {
                         .color(Color32::from_gray(145)),
                 );
                 let hint = if layers_visible && self.layers_3d {
-                    "Drag orbit  ·  Shift/right-drag pan  ·  Wheel zoom  ·  Double-click reset"
+                    "Drag orbit  ·  Shift/right-drag pan  ·  Wheel zoom  ·  Keys 0/1/3/4/5"
                 } else if layers_visible {
                     "Drag or right-drag to pan  ·  Wheel to zoom  ·  Arrow keys change layer"
                 } else {
-                    "Drag orbit  ·  Shift/right-drag pan  ·  Wheel zoom  ·  Double-click reset"
+                    "Drag orbit  ·  Shift/right-drag pan  ·  Wheel zoom  ·  Keys 0/1/3/4/5"
                 };
                 ui.label(RichText::new(hint).small().color(Color32::from_gray(125)));
             });
@@ -2160,6 +2208,9 @@ impl SliceBearApp {
             let has_view = show_layers || !self.packed.is_empty();
             let is_3d =
                 (!show_layers && !self.packed.is_empty()) || (show_layers && self.layers_3d);
+            if has_view && is_3d && !ui.ctx().wants_keyboard_input() {
+                self.apply_view_keys(ui, bed);
+            }
             if has_view {
                 if response.hovered() {
                     let scroll = ui.input(|input| {
@@ -2181,7 +2232,8 @@ impl SliceBearApp {
                             self.orbit_focus = self.orbit_point(bed, rect);
                         }
                         self.view_yaw += delta.x * 0.008;
-                        self.view_pitch = (self.view_pitch + delta.y * 0.008).clamp(0.02, 1.55);
+                        self.view_pitch =
+                            (self.view_pitch + delta.y * 0.008).clamp(PITCH_MIN, PITCH_MAX);
                         if let Some(focus) = self.orbit_focus {
                             self.pin_orbit_focus(focus, bed, rect);
                         }
@@ -2766,6 +2818,31 @@ impl eframe::App for SliceBearApp {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewPreset {
+    Iso,
+    Top,
+    Front,
+    Right,
+    Bottom,
+    Fit,
+    FitSelected,
+}
+
+/// Map a camera shortcut to its preset, following PrusaSlicer's number keys.
+fn view_preset_for_key(key: egui::Key) -> Option<ViewPreset> {
+    match key {
+        egui::Key::Num0 => Some(ViewPreset::Iso),
+        egui::Key::Num1 => Some(ViewPreset::Top),
+        egui::Key::Num3 => Some(ViewPreset::Front),
+        egui::Key::Num4 => Some(ViewPreset::Right),
+        egui::Key::Num5 => Some(ViewPreset::Bottom),
+        egui::Key::F => Some(ViewPreset::Fit),
+        egui::Key::Z => Some(ViewPreset::FitSelected),
+        _ => None,
+    }
+}
+
 fn camera_screen_offset(
     point: [f32; 3],
     center: [f32; 2],
@@ -2968,8 +3045,9 @@ mod tests {
     use super::{
         camera_screen_offset, fit_transform, format_bytes, format_filament, format_slice_time,
         format_travel, network_destination, orbit_focus_from_pan, orbit_pan_for_focus,
-        prepare_saved_target, resolve_save_target, updated_stage5_profile, SavePrompt,
-        Stage5Settings, FRONT_PITCH, TOP_PITCH,
+        prepare_saved_target, resolve_save_target, updated_stage5_profile, view_preset_for_key,
+        SavePrompt, Stage5Settings, ViewPreset, BOTTOM_PITCH, FRONT_PITCH, PITCH_MAX, PITCH_MIN,
+        SIDE_YAW, TOP_PITCH,
     };
     use eframe::egui;
 
@@ -3033,6 +3111,57 @@ mod tests {
             "the top view must not show height as screen height"
         );
         assert!(front.y.abs() > 35.0, "the front view must show height");
+    }
+
+    #[test]
+    fn camera_keys_map_to_the_expected_presets() {
+        assert_eq!(view_preset_for_key(egui::Key::Num0), Some(ViewPreset::Iso));
+        assert_eq!(view_preset_for_key(egui::Key::Num1), Some(ViewPreset::Top));
+        assert_eq!(
+            view_preset_for_key(egui::Key::Num3),
+            Some(ViewPreset::Front)
+        );
+        assert_eq!(
+            view_preset_for_key(egui::Key::Num4),
+            Some(ViewPreset::Right)
+        );
+        assert_eq!(
+            view_preset_for_key(egui::Key::Num5),
+            Some(ViewPreset::Bottom)
+        );
+        assert_eq!(view_preset_for_key(egui::Key::F), Some(ViewPreset::Fit));
+        assert_eq!(
+            view_preset_for_key(egui::Key::Z),
+            Some(ViewPreset::FitSelected)
+        );
+        assert_eq!(view_preset_for_key(egui::Key::Num2), None);
+    }
+
+    #[test]
+    fn camera_presets_stay_inside_the_orbit_clamp() {
+        let presets = [TOP_PITCH, FRONT_PITCH, BOTTOM_PITCH];
+        assert!(
+            presets
+                .iter()
+                .all(|pitch| (PITCH_MIN..=PITCH_MAX).contains(pitch)),
+            "every preset pitch must be reachable by a drag"
+        );
+        assert!(
+            presets[2] > std::f32::consts::FRAC_PI_2,
+            "the bottom view looks up from under the plate"
+        );
+    }
+
+    #[test]
+    fn the_side_view_puts_the_y_axis_to_the_right() {
+        let centre = [0.0, 0.0];
+        let side = camera_screen_offset([0.0, 25.0, 0.0], centre, SIDE_YAW, FRONT_PITCH, 4.0);
+        assert!(side.x > 50.0, "+Y must sit right of centre: {side:?}");
+        let depth = camera_screen_offset([20.0, 0.0, 0.0], centre, SIDE_YAW, FRONT_PITCH, 4.0);
+        assert!(
+            depth.x.abs() < 1.0,
+            "depth must not move a point sideways: {depth:?}"
+        );
     }
 
     fn test_network(

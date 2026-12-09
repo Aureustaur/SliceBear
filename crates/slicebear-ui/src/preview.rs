@@ -15,11 +15,43 @@ const BED_GRID_MAJOR: Color32 = Color32::from_rgb(126, 146, 166);
 const BED_OUTLINE: Color32 = Color32::from_rgb(168, 194, 214);
 
 /// One-centimetre grid lines, with a brighter line every five centimetres.
-fn bed_grid_stroke(mm: usize) -> Stroke {
-    if mm.is_multiple_of(50) {
-        Stroke::new(0.8_f32, BED_GRID_MAJOR)
+fn bed_grid_stroke(mm: f64) -> Stroke {
+    if (mm - (mm / 50.0).round() * 50.0).abs() < 1e-6 {
+        Stroke::new(0.9_f32, BED_GRID_MAJOR)
     } else {
         Stroke::new(0.5_f32, BED_GRID)
+    }
+}
+
+/// Half-length of the chord where a line at `offset` from the centre crosses a
+/// circle of `radius`. `None` when the line misses the circle. This clips the square
+/// grid to a round delta plate without a second render target.
+fn circle_chord_half(radius: f64, offset: f64) -> Option<f64> {
+    let inner = radius * radius - offset * offset;
+    (inner > 1e-9).then(|| inner.sqrt())
+}
+
+/// Origin axes: +X red, +Y green, +Z blue. They show which way the plate faces.
+fn draw_bed_axes_3d(painter: &egui::Painter, project: &dyn Fn([f64; 3]) -> Pos2, bed: BedShape) {
+    let length = match bed {
+        BedShape::Box { .. } => 30.0,
+        BedShape::Delta { radius_mm } => (radius_mm * 0.35).min(40.0),
+    };
+    let origin = project([0.0, 0.0, 0.0]);
+    for (end, color, label) in [
+        ([length, 0.0, 0.0], Color32::from_rgb(232, 84, 84), "X"),
+        ([0.0, length, 0.0], Color32::from_rgb(96, 200, 112), "Y"),
+        ([0.0, 0.0, length], Color32::from_rgb(96, 152, 240), "Z"),
+    ] {
+        let tip = project(end);
+        painter.line_segment([origin, tip], Stroke::new(2.0_f32, color));
+        painter.text(
+            tip + egui::vec2(3.0, -3.0),
+            egui::Align2::LEFT_BOTTOM,
+            label,
+            egui::FontId::monospace(12.0),
+            color,
+        );
     }
 }
 
@@ -52,7 +84,7 @@ fn draw_bed_plate_3d(
                         project([x, bed_min[1], 0.0]),
                         project([x, bed_min[1] + bed_dims[1], 0.0]),
                     ],
-                    bed_grid_stroke(mm),
+                    bed_grid_stroke(x),
                 );
             }
             for mm in (0..=bed_dims[1] as usize).step_by(10) {
@@ -62,52 +94,41 @@ fn draw_bed_plate_3d(
                         project([bed_min[0], y, 0.0]),
                         project([bed_min[0] + bed_dims[0], y, 0.0]),
                     ],
-                    bed_grid_stroke(mm),
+                    bed_grid_stroke(y),
                 );
             }
             painter.add(egui::Shape::closed_line(corners.to_vec(), outline));
         }
         BedShape::Delta { radius_mm } => {
-            let ring = |fraction: f64| -> Vec<Pos2> {
+            let ring = || -> Vec<Pos2> {
                 (0..=96)
                     .map(|index| {
                         let angle = std::f64::consts::TAU * index as f64 / 96.0;
-                        project([
-                            radius_mm * fraction * angle.cos(),
-                            radius_mm * fraction * angle.sin(),
-                            0.0,
-                        ])
+                        project([radius_mm * angle.cos(), radius_mm * angle.sin(), 0.0])
                     })
                     .collect()
             };
-            painter.add(egui::Shape::convex_polygon(
-                ring(1.0),
-                BED_FILL,
-                Stroke::NONE,
-            ));
-            for fraction in [0.25, 0.5, 0.75] {
-                painter.add(egui::Shape::closed_line(
-                    ring(fraction),
-                    Stroke::new(0.5_f32, BED_GRID),
-                ));
-            }
-            for angle in [0.0, 0.25, 0.5, 0.75] {
-                let direction = std::f64::consts::TAU * angle;
+            painter.add(egui::Shape::convex_polygon(ring(), BED_FILL, Stroke::NONE));
+            // The same square grid as a box plate, cut to the round plate edge.
+            let count = (radius_mm / 10.0).floor() as i64;
+            for step in -count..=count {
+                let offset = step as f64 * 10.0;
+                let Some(half) = circle_chord_half(radius_mm, offset) else {
+                    continue;
+                };
                 painter.line_segment(
-                    [
-                        project([0.0, 0.0, 0.0]),
-                        project([
-                            radius_mm * direction.cos(),
-                            radius_mm * direction.sin(),
-                            0.0,
-                        ]),
-                    ],
-                    Stroke::new(0.5_f32, BED_GRID),
+                    [project([offset, -half, 0.0]), project([offset, half, 0.0])],
+                    bed_grid_stroke(offset),
+                );
+                painter.line_segment(
+                    [project([-half, offset, 0.0]), project([half, offset, 0.0])],
+                    bed_grid_stroke(offset),
                 );
             }
-            painter.add(egui::Shape::closed_line(ring(1.0), outline));
+            painter.add(egui::Shape::closed_line(ring(), outline));
         }
     }
+    draw_bed_axes_3d(painter, project, bed);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -380,14 +401,12 @@ pub fn draw_bed(painter: &egui::Painter, rect: Rect, bed: BedShape, zoom: f32, p
             painter.rect_filled(plate, 2.0, BED_FILL);
             let mut x = 10.0;
             while x < width_mm {
-                let mm = x.round() as usize;
-                transform.line(painter, [x, 0.0], [x, height_mm], bed_grid_stroke(mm));
+                transform.line(painter, [x, 0.0], [x, height_mm], bed_grid_stroke(x));
                 x += 10.0;
             }
             let mut y = 10.0;
             while y < height_mm {
-                let mm = y.round() as usize;
-                transform.line(painter, [0.0, y], [width_mm, y], bed_grid_stroke(mm));
+                transform.line(painter, [0.0, y], [width_mm, y], bed_grid_stroke(y));
                 y += 10.0;
             }
             painter.rect_stroke(plate, 1.0, outline, StrokeKind::Inside);
@@ -872,6 +891,30 @@ mod tests {
             (zoomed_edge.x - normal.x) > (edge.x - normal.x) * 1.9,
             "zoom must increase the distance from the view centre"
         );
+    }
+
+    #[test]
+    fn delta_grid_lines_are_clipped_to_the_plate() {
+        let radius = 125.0;
+        let centre = circle_chord_half(radius, 0.0).expect("the centre line crosses the plate");
+        assert!((centre - radius).abs() < 1e-9);
+        let offset = 60.0;
+        let half = circle_chord_half(radius, offset).expect("an inner line crosses the plate");
+        let reach = offset * offset + half * half;
+        assert!(
+            (reach - radius * radius).abs() < 1e-6,
+            "the chord must end on the plate edge"
+        );
+        assert!(circle_chord_half(radius, radius + 5.0).is_none());
+    }
+
+    #[test]
+    fn the_grid_is_major_every_five_centimetres() {
+        assert_eq!(bed_grid_stroke(0.0).width, 0.9);
+        assert_eq!(bed_grid_stroke(10.0).width, 0.5);
+        assert_eq!(bed_grid_stroke(50.0).width, 0.9);
+        assert_eq!(bed_grid_stroke(-50.0).width, 0.9);
+        assert_eq!(bed_grid_stroke(70.0).width, 0.5);
     }
 
     #[test]
