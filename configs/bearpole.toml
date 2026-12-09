@@ -129,6 +129,10 @@ fan_lead_time_ms = 80.0                  # VESC CPAP turbine spin-up; boost is a
 # objects when the G-code defines them with EXCLUDE_OBJECT_DEFINE.
 type = "eddy"
 adaptive_mesh = true
+# SliceBear writes BED_MESH_CALIBRATE ADAPTIVE=1 after START_PRINT, so START_PRINT must
+# not mesh the bed itself. Remove its BED_MESH_CALIBRATE line, or set this to false.
+mesh_in_gcode = true
+adaptive_margin_mm = 5.0
 
 [print]
 # Defaults for PLA on this machine, from [print:FLSun Super Racer].

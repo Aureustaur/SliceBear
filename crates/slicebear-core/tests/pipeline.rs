@@ -564,8 +564,19 @@ fn a_two_part_plate_defines_klipper_objects_and_eddy_mesh_metadata() {
     assert!(gcode.contains("EXCLUDE_OBJECT_START NAME=part_2"));
     assert!(gcode.contains("EXCLUDE_OBJECT_END NAME=part_1"));
     assert!(gcode.contains("EXCLUDE_OBJECT_END NAME=part_2"));
-    assert!(gcode.contains("; eddy adaptive mesh: x "));
-    assert!(gcode.contains("; eddy mesh command: BED_MESH_CALIBRATE ADAPTIVE=1"));
+    assert!(gcode.contains("; bed mesh area: x "));
+    assert!(gcode.contains(
+        "; bed mesh: BED_MESH_CALIBRATE ADAPTIVE=1 ADAPTIVE_MARGIN=5.0 (in G-code; the start macro must not mesh)"
+    ));
+    assert!(gcode.contains("BED_MESH_CALIBRATE ADAPTIVE=1 ADAPTIVE_MARGIN=5.0 ; bed mesh"));
+
+    // The mesh runs after the start macro (which homes and heats) and before layer 0.
+    let start_macro = gcode.find("START_PRINT").unwrap();
+    let mesh = gcode
+        .find("BED_MESH_CALIBRATE ADAPTIVE=1 ADAPTIVE_MARGIN=5.0 ; bed mesh")
+        .unwrap();
+    let first_layer = gcode.find("; LAYER:0").unwrap();
+    assert!(start_macro < mesh && mesh < first_layer);
 
     // The definitions come before the first start, and the first start inside layer 0.
     let define = gcode.find("EXCLUDE_OBJECT_DEFINE NAME=part_1").unwrap();
@@ -588,6 +599,21 @@ fn a_two_part_plate_defines_klipper_objects_and_eddy_mesh_metadata() {
         }
     }
     assert!(open.is_none(), "an object block is left open");
+    assert_clean_gcode(&gcode);
+}
+
+#[test]
+fn a_single_part_plate_meshes_the_whole_bed() {
+    let dir = work_dir("single-part-mesh");
+    let model = dir.join("cube20.stl");
+    write_ascii_cube(&model, 20.0);
+    let (_, gcode) = slice_cube("bearpole", "pla", Preset::Draft, &model, "single");
+    assert!(gcode.contains("; bed mesh: BED_MESH_CALIBRATE (in G-code"));
+    assert!(gcode.contains("BED_MESH_CALIBRATE ; bed mesh"));
+    assert!(
+        !gcode.contains("ADAPTIVE=1"),
+        "one part defines no objects, so Klipper meshes the full bed"
+    );
     assert_clean_gcode(&gcode);
 }
 

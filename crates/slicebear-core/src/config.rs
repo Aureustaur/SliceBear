@@ -61,7 +61,13 @@ pub struct MachineProfile {
 pub struct ProbeConfig {
     #[serde(rename = "type")]
     pub probe_type: String,
+    /// Probe only the area of the defined objects instead of the whole bed.
     pub adaptive_mesh: bool,
+    /// Run the mesh from the G-code. The start macro must then not mesh, or the bed is
+    /// probed twice.
+    pub mesh_in_gcode: bool,
+    /// Margin around the printed objects, in mm.
+    pub adaptive_margin_mm: f64,
 }
 
 impl Default for ProbeConfig {
@@ -69,6 +75,8 @@ impl Default for ProbeConfig {
         ProbeConfig {
             probe_type: "none".to_string(),
             adaptive_mesh: false,
+            mesh_in_gcode: false,
+            adaptive_margin_mm: 5.0,
         }
     }
 }
@@ -930,6 +938,16 @@ impl MachineProfile {
         require(
             matches!(self.probe.probe_type.as_str(), "none" | "bltouch" | "eddy"),
             "probe.type must be 'none', 'bltouch' or 'eddy'",
+        )?;
+        in_range(
+            self.probe.adaptive_margin_mm,
+            0.0,
+            50.0,
+            "probe.adaptive_margin_mm",
+        )?;
+        require(
+            !self.probe.mesh_in_gcode || self.probe.probe_type != "none",
+            "probe.mesh_in_gcode needs a probe: set probe.type to 'bltouch' or 'eddy'",
         )?;
         self.gcode.validate()?;
         Ok(())

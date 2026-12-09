@@ -412,6 +412,7 @@ impl<'a> Emitter<'a> {
         let end = self.render(&self.input.machine.profile.gcode.end);
         self.out.push_str(&start);
         self.out.push('\n');
+        self.bed_mesh();
         self.line("M83 ; relative extrusion for the whole print");
         self.linear_advance();
         self.declare_objects();
@@ -490,6 +491,46 @@ impl<'a> Emitter<'a> {
         self.out.push_str(&end);
         self.out.push('\n');
         Ok(())
+    }
+
+    /// True when the mesh covers only the printed objects: Klipper, an Eddy probe, the
+    /// adaptive flag and at least one defined object. Without objects Klipper falls back
+    /// to the full bed, so the plain command is used instead.
+    fn adaptive_mesh(&self) -> bool {
+        let probe = &self.input.machine.profile.probe;
+        probe.mesh_in_gcode
+            && probe.probe_type == "eddy"
+            && probe.adaptive_mesh
+            && self.input.machine.profile.machine.firmware == Firmware::Klipper
+            && !self.input.objects.is_empty()
+    }
+
+    /// The mesh command this file runs. Klipper probes with `BED_MESH_CALIBRATE`,
+    /// Marlin with `G29`.
+    fn bed_mesh_command(&self) -> String {
+        match self.input.machine.profile.machine.firmware {
+            Firmware::Klipper => {
+                if self.adaptive_mesh() {
+                    format!(
+                        "BED_MESH_CALIBRATE ADAPTIVE=1 ADAPTIVE_MARGIN={:.1}",
+                        self.input.machine.profile.probe.adaptive_margin_mm
+                    )
+                } else {
+                    "BED_MESH_CALIBRATE".to_string()
+                }
+            }
+            Firmware::Marlin => "G29".to_string(),
+        }
+    }
+
+    /// Run the bed mesh after the start macro, which homes and heats. The start macro
+    /// must not mesh when `probe.mesh_in_gcode` is set, or the bed is probed twice.
+    fn bed_mesh(&mut self) {
+        if !self.input.machine.profile.probe.mesh_in_gcode {
+            return;
+        }
+        let command = self.bed_mesh_command();
+        self.line(format!("{command} ; bed mesh"));
     }
 
     /// Klipper needs every object defined before the first `EXCLUDE_OBJECT_START`, and
@@ -690,11 +731,13 @@ impl<'a> Emitter<'a> {
                 .map(|object| object.name.as_str())
                 .collect();
             self.comment(format!("objects: {} ({})", names.len(), names.join(", ")));
-            let probe = &self.input.machine.profile.probe;
-            if probe.probe_type == "eddy"
-                && probe.adaptive_mesh
-                && machine.firmware == Firmware::Klipper
-            {
+        }
+        if self.input.machine.profile.probe.mesh_in_gcode {
+            self.comment(format!(
+                "bed mesh: {} (in G-code; the start macro must not mesh)",
+                self.bed_mesh_command()
+            ));
+            if self.adaptive_mesh() {
                 let min_x = self
                     .input
                     .objects
@@ -720,10 +763,9 @@ impl<'a> Emitter<'a> {
                     .map(|object| object.max[1])
                     .fold(f64::NEG_INFINITY, f64::max);
                 self.comment(format!(
-                    "eddy adaptive mesh: x {min_x:.3}..{max_x:.3}, y {min_y:.3}..{max_y:.3} ({} object(s))",
-                    names.len()
+                    "bed mesh area: x {min_x:.3}..{max_x:.3}, y {min_y:.3}..{max_y:.3} ({} object(s))",
+                    self.input.objects.len()
                 ));
-                self.comment("eddy mesh command: BED_MESH_CALIBRATE ADAPTIVE=1 ADAPTIVE_MARGIN=5");
             }
         }
         self.comment(format!(

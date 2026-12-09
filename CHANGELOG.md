@@ -13,10 +13,13 @@ checksums.
   untagged), and the emitter writes Klipper `EXCLUDE_OBJECT_DEFINE`,
   `EXCLUDE_OBJECT_START` and `EXCLUDE_OBJECT_END`, so one object can be cancelled
   from the printer screen.
-- New `[probe]` block: `type` (`none`, `bltouch` or `eddy`) and `adaptive_mesh`.
-  On Bearpole (`eddy`, adaptive) the header records the printed area and the
-  `BED_MESH_CALIBRATE ADAPTIVE=1` command the start macro should run; the start
-  macro itself is unchanged because `START_PRINT` already meshes.
+- New `[probe]` block: `type` (`none`, `bltouch` or `eddy`), `adaptive_mesh`,
+  `mesh_in_gcode` and `adaptive_margin_mm`.
+- With `mesh_in_gcode` the file runs the mesh itself after the start macro (which
+  homes and heats): `BED_MESH_CALIBRATE ADAPTIVE=1 ADAPTIVE_MARGIN=<mm>` on
+  Klipper when the plate defines objects, plain `BED_MESH_CALIBRATE` when it does
+  not, and `G29` on Marlin. The header records the command and the probed area.
+  Bearpole sets it, so its `START_PRINT` must drop its own mesh command.
 - Marlin gets the same identity as `M486 A"part_N"` after the start macro,
   `M486 S<n>` when the printed object changes and `M486 S-1` before the end
   macro, so the printer can skip an object.
