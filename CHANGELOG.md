@@ -16,6 +16,10 @@ checksums.
   prints cap down.
 - The part info of the selected model shows this estimate under
   **Auto-orientation**, with the overhang area, contact area and height below it.
+- An overhang no longer counts as a full column to the bed. Each overhang face is
+  sampled at its three corners and its centroid, and every sample drops to the
+  highest upward-facing surface under it. An overhang that rests on the part
+  costs nothing, and one over a 2 mm ledge needs only a 2 mm column.
 
 ## v1.7.0 — 2026-12-09
 

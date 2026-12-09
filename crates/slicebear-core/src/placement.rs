@@ -16,10 +16,12 @@ pub struct Orientation {
     /// Column-vector rotation applied before the part is dropped onto the bed.
     pub matrix: [[f64; 3]; 3],
     pub overhang_mm2: f64,
-    /// Estimated support material: every overhang triangle times its height above the
-    /// bed (mm³). A large overhang low on the part needs little support; the same
-    /// overhang high up needs a tall column. This over-counts where an overhang sits
-    /// above the part itself, so read it as a cost, not a measurement.
+    /// Estimated support material (mm³). Every overhang triangle adds its area times the
+    /// mean distance from the facet down to the highest upward-facing surface below it,
+    /// and the bed counts as the lowest surface. So an overhang that rests on the part
+    /// costs nothing, one over a 2 mm ledge needs a 2 mm column, and only an overhang over
+    /// air pays the full height. Each facet is sampled at its three corners and its
+    /// centroid, so read the value as a cost, not a measurement.
     pub support_mm3: f64,
     pub contact_mm2: f64,
     pub center_of_mass_height_mm: f64,
@@ -171,28 +173,30 @@ fn measure(mesh: &Mesh, matrix: [[f64; 3]; 3], threshold_deg: f64) -> Orientatio
     let floor = min[2] + BED_EPS;
     let cos_threshold = threshold_deg.to_radians().cos();
     let mut overhang = 0.0;
-    let mut support = 0.0;
     let mut contact = 0.0;
     let mut volume = 0.0;
     let mut weighted_z = 0.0;
+    let mut upward = Vec::with_capacity(mesh.triangles.len());
+    let mut facets: Vec<([[f64; 3]; 3], f64)> = Vec::new();
     for triangle in &mesh.triangles {
         let area = triangle_area(triangle);
+        let normal = normal(triangle);
+        upward.push(normal[2] > 1e-6);
         if area <= 1e-12 {
             continue;
         }
-        let normal = normal(triangle);
         let bottom = triangle.iter().all(|vertex| vertex[2] <= floor);
         if bottom {
             contact += area;
         } else if normal[2] < -cos_threshold {
             overhang += area;
-            let centroid_z = (triangle[0][2] + triangle[1][2] + triangle[2][2]) / 3.0;
-            support += area * centroid_z.max(0.0);
+            facets.push((*triangle, area));
         }
         let signed = dot(triangle[0], cross(triangle[1], triangle[2])) / 6.0;
         volume += signed;
         weighted_z += signed * (triangle[0][2] + triangle[1][2] + triangle[2][2]) / 4.0;
     }
+    let support = support_volume(mesh, &upward, &facets);
     let com_height = if volume.abs() > 1e-9 {
         weighted_z / volume
     } else {
@@ -206,6 +210,142 @@ fn measure(mesh: &Mesh, matrix: [[f64; 3]; 3], threshold_deg: f64) -> Orientatio
         center_of_mass_height_mm: com_height.max(0.0),
         height_mm: max[2] - min[2],
     }
+}
+
+/// Support material under the overhang facets. Each facet is sampled at its three corners
+/// and its centroid, and every sample drops to the highest upward-facing surface below it.
+fn support_volume(mesh: &Mesh, upward: &[bool], facets: &[([[f64; 3]; 3], f64)]) -> f64 {
+    if facets.is_empty() {
+        return 0.0;
+    }
+    let supports = Supports::new(mesh, upward);
+    let mut support = 0.0;
+    for (triangle, area) in facets {
+        let corner_sum: Vec3 = [
+            triangle[0][0] + triangle[1][0] + triangle[2][0],
+            triangle[0][1] + triangle[1][1] + triangle[2][1],
+            triangle[0][2] + triangle[1][2] + triangle[2][2],
+        ];
+        let centroid = [
+            corner_sum[0] / 3.0,
+            corner_sum[1] / 3.0,
+            corner_sum[2] / 3.0,
+        ];
+        let mut column = 0.0;
+        for sample in [triangle[0], triangle[1], triangle[2], centroid] {
+            column += (sample[2] - supports.highest_below(mesh, sample)).max(0.0);
+        }
+        support += area * column / 4.0;
+    }
+    support
+}
+
+/// Upward-facing triangles binned on a coarse XY grid, so a sample only tests the
+/// triangles near its column instead of the whole mesh.
+struct Supports {
+    min: [f64; 2],
+    cell: f64,
+    cols: usize,
+    rows: usize,
+    cells: Vec<Vec<u32>>,
+}
+
+const GRID_SPAN: usize = 64;
+
+impl Supports {
+    fn new(mesh: &Mesh, upward: &[bool]) -> Self {
+        let (min, max) = mesh.bounds();
+        let extent = (max[0] - min[0]).max(max[1] - min[1]).max(1e-3);
+        let cell = (extent / GRID_SPAN as f64).max(1e-3);
+        let cols = span_count(max[0] - min[0], cell);
+        let rows = span_count(max[1] - min[1], cell);
+        let mut cells = vec![Vec::new(); cols * rows];
+        for (index, triangle) in mesh.triangles.iter().enumerate() {
+            if !upward.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            let x = axis_span(min[0], cell, cols, triangle, 0);
+            let y = axis_span(min[1], cell, rows, triangle, 1);
+            for row in y.0..=y.1 {
+                for col in x.0..=x.1 {
+                    cells[row * cols + col].push(index as u32);
+                }
+            }
+        }
+        Self {
+            min: [min[0], min[1]],
+            cell,
+            cols,
+            rows,
+            cells,
+        }
+    }
+
+    /// The highest upward-facing surface under `point`, or the bed (z = 0) when the
+    /// column meets no surface.
+    fn highest_below(&self, mesh: &Mesh, point: Vec3) -> f64 {
+        let col = clamp_index((point[0] - self.min[0]) / self.cell, self.cols);
+        let row = clamp_index((point[1] - self.min[1]) / self.cell, self.rows);
+        let mut highest = 0.0;
+        for &index in &self.cells[row * self.cols + col] {
+            if let Some(z) = plane_height(&mesh.triangles[index as usize], point) {
+                if z <= point[2] + 1e-6 && z > highest {
+                    highest = z;
+                }
+            }
+        }
+        highest
+    }
+}
+
+fn span_count(extent: f64, cell: f64) -> usize {
+    ((extent / cell).ceil() as usize).clamp(1, GRID_SPAN + 1)
+}
+
+fn clamp_index(value: f64, len: usize) -> usize {
+    (value.floor().max(0.0) as usize).min(len - 1)
+}
+
+fn axis_span(
+    min: f64,
+    cell: f64,
+    len: usize,
+    triangle: &[[f64; 3]; 3],
+    axis: usize,
+) -> (usize, usize) {
+    let low = triangle
+        .iter()
+        .fold(f64::INFINITY, |acc, v| acc.min(v[axis]));
+    let high = triangle
+        .iter()
+        .fold(f64::NEG_INFINITY, |acc, v| acc.max(v[axis]));
+    (
+        clamp_index((low - min) / cell, len),
+        clamp_index((high - min) / cell, len),
+    )
+}
+
+/// Height of the triangle's plane at the (x, y) of `point`, when that point lies inside the
+/// triangle's XY projection. Vertical triangles give `None`.
+fn plane_height(triangle: &[[f64; 3]; 3], point: Vec3) -> Option<f64> {
+    let [a, b, c] = *triangle;
+    let d1 = (b[0] - a[0]) * (point[1] - a[1]) - (b[1] - a[1]) * (point[0] - a[0]);
+    let d2 = (c[0] - b[0]) * (point[1] - b[1]) - (c[1] - b[1]) * (point[0] - b[0]);
+    let d3 = (a[0] - c[0]) * (point[1] - c[1]) - (a[1] - c[1]) * (point[0] - c[0]);
+    let epsilon = 1e-9;
+    let inside = (d1 >= -epsilon && d2 >= -epsilon && d3 >= -epsilon)
+        || (d1 <= epsilon && d2 <= epsilon && d3 <= epsilon);
+    if !inside {
+        return None;
+    }
+    let normal = cross(
+        [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
+        [c[0] - a[0], c[1] - a[1], c[2] - a[2]],
+    );
+    if normal[2].abs() <= 1e-12 {
+        return None;
+    }
+    Some(a[2] - (normal[0] * (point[0] - a[0]) + normal[1] * (point[1] - a[1])) / normal[2])
 }
 
 fn triangle_area(triangle: &[[f64; 3]; 3]) -> f64 {
@@ -626,6 +766,21 @@ mod tests {
     }
 
     #[test]
+    fn a_taller_pedestal_under_an_overhang_shortens_the_column() {
+        // A 20 x 20 slab at z = 12 over a pedestal. A 2 mm pedestal leaves a 10 mm
+        // column, and an 8 mm pedestal leaves 4 mm, instead of the 12 mm to the bed.
+        let slab = cuboid([-10.0, -10.0, 12.0], [10.0, 10.0, 14.0]);
+        let mut low = cuboid([-15.0, -15.0, 0.0], [15.0, 15.0, 2.0]);
+        low.merge(&slab);
+        let mut tall = cuboid([-15.0, -15.0, 0.0], [15.0, 15.0, 8.0]);
+        tall.merge(&slab);
+        let low_column = measure(&low, IDENTITY, 45.0).support_mm3;
+        let tall_column = measure(&tall, IDENTITY, 45.0).support_mm3;
+        assert!((low_column - 4000.0).abs() < 10.0, "low {low_column}");
+        assert!((tall_column - 1600.0).abs() < 10.0, "tall {tall_column}");
+    }
+
+    #[test]
     fn support_volume_decides_between_equal_overhang_areas() {
         let low = orientation(400.0, 400.0);
         let high = orientation(4000.0, 400.0);
@@ -642,13 +797,12 @@ mod tests {
         let identity = measure(&mesh, IDENTITY, 45.0);
         assert!((identity.support_mm3 - 4000.0).abs() < 10.0);
         let best = orient(&mesh, "mushroom", 45.0).unwrap();
-        // Cap down. A small residual stays because the two-box test mesh keeps the faces
-        // where the stem meets the cap, and one of them now points down.
+        // Cap down. The down-facing face where the stem meets the cap rests on the cap,
+        // so the column under it is zero.
         assert!(
-            best.orientation.support_mm3 < identity.support_mm3 / 10.0,
-            "support {}, identity {}",
-            best.orientation.support_mm3,
-            identity.support_mm3
+            best.orientation.support_mm3 < 1.0,
+            "support {}",
+            best.orientation.support_mm3
         );
         assert!(best.orientation.contact_mm2 > 399.0);
     }

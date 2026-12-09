@@ -938,7 +938,7 @@ impl SliceBearApp {
         ui.add_space(4.0);
         ui.label(RichText::new("Auto-orientation").strong());
         ui.label(support).on_hover_text(
-            "Overhang area times height above the bed. The lowest estimate wins; overhang area, bed contact, centre of mass and height break ties.",
+            "Each overhang face adds its area times the mean drop to the highest surface under it, and the bed is the lowest surface. The lowest estimate wins; overhang area, bed contact, centre of mass and height break ties.",
         );
         ui.label(RichText::new(detail).small().color(Color32::from_gray(150)));
         let current = self.transforms[index];
