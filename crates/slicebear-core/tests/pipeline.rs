@@ -1406,6 +1406,120 @@ fn a_round_part_wider_than_the_delta_bed_is_rejected() {
 }
 
 #[test]
+fn arc_fitting_emits_g2_on_bearpole_and_keeps_lines_on_3dls() {
+    let dir = work_dir("arc-fitting");
+    let model = dir.join("disc.stl");
+    write_ascii_cylinder(&model, 15.0, 10.0);
+
+    let curved = dir.join("curved.gcode");
+    slice(&SliceRequest {
+        model: model.clone(),
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Functional,
+        output: curved.clone(),
+        overrides: Overrides::default(),
+        dispatch: false,
+    })
+    .unwrap();
+    let gcode = std::fs::read_to_string(&curved).unwrap();
+    let arcs = gcode
+        .lines()
+        .filter(|line| line.starts_with("G2 ") || line.starts_with("G3 "))
+        .count();
+    assert!(arcs > 0, "a disc should emit G2/G3 arcs on Klipper");
+
+    let linear = dir.join("linear.gcode");
+    slice(&SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "3dls".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Functional,
+        output: linear.clone(),
+        overrides: Overrides::default(),
+        dispatch: false,
+    })
+    .unwrap();
+    let gcode = std::fs::read_to_string(&linear).unwrap();
+    assert!(
+        !gcode
+            .lines()
+            .any(|line| line.starts_with("G2 ") || line.starts_with("G3 ")),
+        "Marlin keeps linear G1 segments"
+    );
+}
+
+#[test]
+fn decimation_shortens_a_3dls_polyline_without_moving_it() {
+    let dir = work_dir("decimation");
+    let config_dir = dir.join("configs");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let source = paths::config_dir();
+    std::fs::copy(
+        source.join("materials.toml"),
+        config_dir.join("materials.toml"),
+    )
+    .unwrap();
+    let machine_text = std::fs::read_to_string(source.join("3dls.toml")).unwrap();
+    let model = dir.join("disc.stl");
+    write_ascii_cylinder(&model, 15.0, 10.0);
+
+    // One profile keeps the 0.005 mm decimation. The other turns it off by asking for a
+    // zero tolerance, so the same part runs through the emitter with every point kept.
+    let with_decimation = dir.join("decimated.gcode");
+    std::fs::write(config_dir.join("3dls.toml"), &machine_text).unwrap();
+    slice(&SliceRequest {
+        model: model.clone(),
+        config_dir: config_dir.clone(),
+        machine_id: "3dls".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Functional,
+        output: with_decimation.clone(),
+        overrides: Overrides::default(),
+        dispatch: false,
+    })
+    .unwrap();
+
+    let plain = dir.join("plain.gcode");
+    std::fs::write(
+        config_dir.join("3dls.toml"),
+        machine_text.replacen(
+            "chordal_tolerance_mm = 0.005",
+            "chordal_tolerance_mm = 0.0000001",
+            1,
+        ),
+    )
+    .unwrap();
+    slice(&SliceRequest {
+        model,
+        config_dir,
+        machine_id: "3dls".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Functional,
+        output: plain.clone(),
+        overrides: Overrides::default(),
+        dispatch: false,
+    })
+    .unwrap();
+
+    let count = |path: &std::path::PathBuf| {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("G1 ") && line.contains(" E"))
+            .count()
+    };
+    let decimated = count(&with_decimation);
+    let plain = count(&plain);
+    assert!(
+        decimated < plain,
+        "decimation kept {decimated} moves, plain run kept {plain}"
+    );
+}
+
+#[test]
 fn stage_five_header_records_ordering_scarf_and_overhang_reversal() {
     let dir = work_dir("stage5-header");
     let model = dir.join("cube.stl");

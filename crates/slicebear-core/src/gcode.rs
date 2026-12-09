@@ -979,10 +979,11 @@ impl<'a> Emitter<'a> {
                 .point_widths_mm
                 .iter()
                 .all(|width| (width - path.width_mm).abs() <= 1e-6);
-        if self.input.machine.profile.motion.arc_fitting.enabled
-            && !path.scarf_seam
-            && uniform_width
-        {
+        // Every uniform-width path goes through the fitter. On a machine with arc
+        // fitting it becomes G2/G3 arcs; on 3DLS the fitter only drops collinear
+        // points and keeps linear G1 segments. Scarf seams and variable-width
+        // Arachne beads need their own point-by-point emission.
+        if !path.scarf_seam && uniform_width {
             return self.emit_fitted_path(path, height);
         }
         self.travel(path.points[0], path.crosses_boundary)?;

@@ -4,6 +4,18 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## Unreleased
+
+Stage 6 kinematics, motion and Z-axis protection.
+
+### Motion
+
+- Arc fitting replaces co-circular polyline runs with `G2`/`G3` moves when the
+  machine enables it, within the profile chord tolerance. A 30 mm disc gives 280 arc
+  moves on Bearpole.
+- Polyline decimation drops points that stay inside the chord tolerance, so a Marlin
+  machine keeps linear `G1` segments but emits fewer of them.
+
 ## v1.4.0 — 2026-12-09
 
 Stage 5 perimeter quality controls.

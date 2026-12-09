@@ -36,16 +36,11 @@ pub struct FittedMove {
 }
 
 /// Fit a path to lines and circular arcs. A closed path gets one closing move back to
-/// its first point. With fitting disabled every original point becomes a line move.
+/// its first point. With fitting disabled the polyline is decimated and every kept point
+/// becomes a line move, which is what the Marlin profile asks for.
 pub fn fit_path(points: &[Point], closed: bool, config: &ArcFittingConfig) -> Vec<FittedMove> {
-    let mut chain = deduplicate(points);
-    if chain.len() < 2 {
-        return Vec::new();
-    }
-    if closed {
-        chain.push(chain[0]);
-    }
     if !config.enabled {
+        let chain = decimate(points, config.chordal_tolerance_mm, closed);
         return chain
             .windows(2)
             .map(|pair| FittedMove {
@@ -53,6 +48,13 @@ pub fn fit_path(points: &[Point], closed: bool, config: &ArcFittingConfig) -> Ve
                 geometry: FittedGeometry::Line,
             })
             .collect();
+    }
+    let mut chain = deduplicate(points);
+    if chain.len() < 2 {
+        return Vec::new();
+    }
+    if closed {
+        chain.push(chain[0]);
     }
 
     let mut moves = Vec::new();
@@ -83,6 +85,62 @@ pub fn fit_path(points: &[Point], closed: bool, config: &ArcFittingConfig) -> Ve
         }
     }
     moves
+}
+
+/// Remove polyline points that stay within `tolerance` of the line between their kept
+/// neighbours (Douglas and Peucker). Corners and small features survive because a point
+/// that sits further than the tolerance from the chord is always kept. A closed loop
+/// keeps its first point and its return to that point.
+pub fn decimate(points: &[Point], tolerance: f64, closed: bool) -> Vec<Point> {
+    let mut chain = deduplicate(points);
+    if chain.len() < 3 {
+        return chain;
+    }
+    if closed && distance(chain[0], *chain.last().unwrap()) > 1e-9 {
+        chain.push(chain[0]);
+    }
+    let last_index = chain.len() - 1;
+    let mut keep = vec![false; chain.len()];
+    keep[0] = true;
+    keep[last_index] = true;
+    let tolerance = tolerance.max(1e-6);
+    let mut stack = vec![(0, last_index)];
+    while let Some((first, last)) = stack.pop() {
+        if last <= first + 1 {
+            continue;
+        }
+        let mut worst = 0.0;
+        let mut split = first;
+        for (index, point) in chain.iter().enumerate().take(last).skip(first + 1) {
+            let error = distance_to_segment(*point, chain[first], chain[last]);
+            if error > worst {
+                worst = error;
+                split = index;
+            }
+        }
+        if worst > tolerance {
+            keep[split] = true;
+            stack.push((first, split));
+            stack.push((split, last));
+        }
+    }
+    chain
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(point, keep)| keep.then_some(point))
+        .collect()
+}
+
+fn distance_to_segment(point: Point, start: Point, end: Point) -> f64 {
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    let length_squared = dx * dx + dy * dy;
+    if length_squared < 1e-18 {
+        return distance(point, start);
+    }
+    let t = (((point[0] - start[0]) * dx + (point[1] - start[1]) * dy) / length_squared)
+        .clamp(0.0, 1.0);
+    distance(point, [start[0] + dx * t, start[1] + dy * t])
 }
 
 /// Radius and directed sweep of the arc from `from` to `to` around `center`.
@@ -332,6 +390,73 @@ mod tests {
         assert!(moves
             .iter()
             .all(|mv| matches!(mv.geometry, FittedGeometry::Line)));
+    }
+
+    #[test]
+    fn decimation_drops_collinear_points_but_keeps_corners() {
+        let square = vec![
+            [0.0, 0.0],
+            [5.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 5.0],
+            [10.0, 10.0],
+            [5.0, 10.0],
+            [0.0, 10.0],
+            [0.0, 5.0],
+        ];
+        let kept = decimate(&square, 0.008, true);
+        assert_eq!(
+            kept.len(),
+            5,
+            "four corners and the closing point: {kept:?}"
+        );
+        for corner in [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]] {
+            assert!(kept.contains(&corner), "corner {corner:?} was dropped");
+        }
+    }
+
+    #[test]
+    fn decimation_stays_within_the_chord_tolerance() {
+        // A dense sampling of a large circle: neighbouring chords are far below the
+        // 0.008 mm tolerance, so the filter must drop most of them.
+        let points = circle_points(50.0, 0.0, std::f64::consts::TAU, 512);
+        let kept = decimate(&points, 0.008, true);
+        assert!(
+            kept.len() < points.len(),
+            "a smooth circle should lose points"
+        );
+        for point in &points {
+            let error = kept
+                .windows(2)
+                .map(|pair| distance_to_segment(*point, pair[0], pair[1]))
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                error <= 0.008 + 1e-9,
+                "point {point:?} is {error} mm from the decimated path"
+            );
+        }
+    }
+
+    #[test]
+    fn a_disabled_fitter_decimates_and_keeps_lines_only() {
+        let mut off = config();
+        off.enabled = false;
+        let points = circle_points(10.0, 0.0, std::f64::consts::TAU, 64);
+        let moves = fit_path(&points, true, &off);
+        assert!(
+            moves
+                .iter()
+                .all(|mv| matches!(mv.geometry, FittedGeometry::Line)),
+            "3DLS must keep linear G1 segments"
+        );
+        assert!(
+            moves.len() < points.len(),
+            "decimation should remove points: {} of {}",
+            moves.len(),
+            points.len()
+        );
+        let last = moves.last().unwrap();
+        assert!(distance(last.to, points[0]) < 1e-9, "the loop must close");
     }
 
     #[test]
