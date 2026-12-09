@@ -8,9 +8,15 @@ use eframe::egui::{self, Align2, Color32, FontId, Id, LayerId, Order, RichText, 
 use slicebear_core::machine::Envelope;
 use slicebear_core::mesh::Mesh;
 use slicebear_core::placement::{merge_parts, pack_parts, PackedPart, DEFAULT_PART_GAP_MM};
-use slicebear_core::{config, slice_packed, Machine, Overrides, Preset, SliceReport, SliceRequest};
+use slicebear_core::{
+    config, dispatch, slice_packed, DispatchReport, Machine, Overrides, Preset, SliceReport,
+    SliceRequest,
+};
 
 use crate::preview::{draw_bed, BedShape, ToolpathPreview};
+
+const TOP_PITCH: f32 = 0.02;
+const FRONT_PITCH: f32 = 1.54;
 
 struct MachineChoice {
     id: String,
@@ -102,6 +108,7 @@ impl LoadedModel {
 type LoadMessage = Result<LoadedModel, String>;
 type SliceMessage = Result<(SliceReport, ToolpathPreview), String>;
 type PackMessage = (u64, Result<Vec<PackedPart>, String>);
+type DispatchMessage = Result<DispatchReport, String>;
 
 enum UndoAction {
     Remove {
@@ -118,6 +125,61 @@ struct SavePrompt {
     saved: PathBuf,
     target: String,
     error: Option<String>,
+}
+
+fn resolve_save_target(prompt: &SavePrompt) -> Result<PathBuf, String> {
+    let text = prompt.target.trim();
+    if text.is_empty() {
+        return Err("Type a file name".to_string());
+    }
+    let mut target = PathBuf::from(text);
+    if target.extension().is_none() {
+        target.set_extension("gcode");
+    }
+    if target.is_relative() {
+        if let Some(folder) = prompt.saved.parent() {
+            target = folder.join(target);
+        }
+    }
+    if target.file_name().is_none() {
+        return Err("Choose a file name".to_string());
+    }
+    Ok(target)
+}
+
+/// A short label for the profile's dispatch target. The label never contains an API key.
+fn network_destination(network: &config::Network) -> Option<String> {
+    match network.protocol.as_str() {
+        "local_export" => network
+            .output_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|folder| !folder.is_empty())
+            .map(|folder| format!("Local folder: {folder}")),
+        "moonraker" => network
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .map(|host| match network.port {
+                Some(port) => format!("Moonraker at {host}, port {port}"),
+                None => format!("Moonraker at {host}"),
+            }),
+        "octoprint" => network
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .map(|host| match network.port {
+                Some(port) => format!("OctoPrint at {host}, port {port}"),
+                None => format!("OctoPrint at {host}"),
+            }),
+        _ => None,
+    }
+}
+
+fn send_destination(profile: &slicebear_core::MachineProfile) -> Option<String> {
+    profile.network.as_ref().and_then(network_destination)
 }
 
 struct Stage5Settings<'a> {
@@ -255,6 +317,8 @@ pub struct SliceBearApp {
     view_pitch: f32,
     view_zoom: f32,
     view_pan: egui::Vec2,
+    /// World point kept under the canvas centre while an orbit drag is active.
+    orbit_focus: Option<[f32; 3]>,
     view_rect: egui::Rect,
     gap_mm: f64,
     output: String,
@@ -286,6 +350,7 @@ pub struct SliceBearApp {
     slice_output: Option<PathBuf>,
     slice_seq: u64,
     save_prompt: Option<SavePrompt>,
+    dispatch_rx: Option<Receiver<DispatchMessage>>,
     browse_open: bool,
     browse_dir: PathBuf,
     browse_name: String,
@@ -460,6 +525,7 @@ impl SliceBearApp {
             view_pitch: 0.75,
             view_zoom: 1.0,
             view_pan: egui::Vec2::ZERO,
+            orbit_focus: None,
             view_rect: egui::Rect::NOTHING,
             gap_mm: DEFAULT_PART_GAP_MM,
             output,
@@ -491,6 +557,7 @@ impl SliceBearApp {
             slice_output: None,
             slice_seq: 0,
             save_prompt: None,
+            dispatch_rx: None,
             browse_open: false,
             browse_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             browse_name: "slicebear-output.gcode".to_string(),
@@ -533,8 +600,77 @@ impl SliceBearApp {
         self.packed.get(self.selected?)
     }
 
+    fn bed_center_extent(bed: BedShape) -> ([f32; 2], f32) {
+        match bed {
+            BedShape::Box {
+                width_mm,
+                height_mm,
+            } => (
+                [width_mm as f32 * 0.5, height_mm as f32 * 0.5],
+                width_mm.max(height_mm) as f32,
+            ),
+            BedShape::Delta { radius_mm } => ([0.0, 0.0], 2.0 * radius_mm as f32),
+        }
+    }
+
+    /// Depth plane used to choose the orbit target. The target should sit near the
+    /// middle of what the user sees, not always on the bed.
+    fn orbit_reference_z(&self) -> f32 {
+        if self.show_layers {
+            if let Some(preview) = &self.preview {
+                if let Some(layer) = preview.layers.last() {
+                    return layer.z as f32 * 0.5;
+                }
+            }
+        }
+        let mut bounds: Option<([f64; 3], [f64; 3])> = None;
+        for part in &self.packed {
+            let (min, max) = part.mesh.bounds();
+            bounds = Some(match bounds {
+                None => (min, max),
+                Some((low, high)) => (
+                    [low[0].min(min[0]), low[1].min(min[1]), low[2].min(min[2])],
+                    [
+                        high[0].max(max[0]),
+                        high[1].max(max[1]),
+                        high[2].max(max[2]),
+                    ],
+                ),
+            });
+        }
+        bounds
+            .map(|(min, max)| ((min[2] + max[2]) * 0.5) as f32)
+            .unwrap_or(0.0)
+    }
+
+    /// The world point on the screen-centre ray nearest the middle of the scene.
+    /// Keeping this point fixed turns a screen pan into an orbit target.
+    fn orbit_point(&self, bed: BedShape, rect: egui::Rect) -> Option<[f32; 3]> {
+        let (center, extent) = Self::bed_center_extent(bed);
+        let scale = (rect.width().min(rect.height()) * 0.68 / extent.max(1.0)) * self.view_zoom;
+        orbit_focus_from_pan(
+            self.view_pan,
+            center,
+            self.orbit_reference_z(),
+            self.view_yaw,
+            self.view_pitch,
+            scale,
+        )
+    }
+
+    /// Replace the screen pan with the offset that keeps `focus` at the canvas centre.
+    fn pin_orbit_focus(&mut self, focus: [f32; 3], bed: BedShape, rect: egui::Rect) {
+        let (center, extent) = Self::bed_center_extent(bed);
+        let scale = (rect.width().min(rect.height()) * 0.68 / extent.max(1.0)) * self.view_zoom;
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        self.view_pan = orbit_pan_for_focus(focus, center, self.view_yaw, self.view_pitch, scale);
+    }
+
     /// Zoom so the loaded part, or the sliced toolpath, fills most of the canvas.
     fn fit_view(&mut self, bed: BedShape) {
+        self.orbit_focus = None;
         let layers_visible = self.show_layers && self.preview.is_some();
         let bounds = if let Some(preview) = self.preview.as_ref().filter(|_| layers_visible) {
             let max_z = preview.layers.last().map(|layer| layer.z).unwrap_or(0.0);
@@ -577,10 +713,12 @@ impl SliceBearApp {
         );
         self.view_zoom = zoom;
         self.view_pan = pan;
+        self.orbit_focus = None;
     }
 
     /// Zoom and centre the model selected in the Models list.
     fn fit_selected(&mut self, bed: BedShape) {
+        self.orbit_focus = None;
         let Some((min, max)) = self.selected_packed_part().map(|part| part.mesh.bounds()) else {
             return;
         };
@@ -601,6 +739,7 @@ impl SliceBearApp {
         self.view_pitch = 0.75;
         self.view_zoom = 1.0;
         self.view_pan = egui::Vec2::ZERO;
+        self.orbit_focus = None;
         self.fit_view(bed);
     }
 
@@ -620,6 +759,7 @@ impl SliceBearApp {
             self.view_pan = from_center + (self.view_pan - from_center) * (next / previous);
         }
         self.view_zoom = next;
+        self.orbit_focus = None;
     }
 
     fn mark_settings_stale(&mut self) {
@@ -1046,6 +1186,37 @@ impl SliceBearApp {
         self.slice_started = None;
         self.slice_canceled = false;
         self.slice_output = None;
+    }
+
+    fn drain_dispatch(&mut self) {
+        let result = self.dispatch_rx.as_ref().map(Receiver::try_recv);
+        let Some(result) = result else {
+            return;
+        };
+        match result {
+            Ok(Ok(report)) => {
+                self.dispatch_rx = None;
+                let mut message = format!("Sent {} to {}", report.filename, report.target);
+                if report.woke {
+                    message.push_str("; printer woken");
+                }
+                if report.started {
+                    message.push_str("; print started");
+                }
+                self.set_notice(Notice::Info(message));
+            }
+            Ok(Err(error)) => {
+                self.dispatch_rx = None;
+                self.set_notice(Notice::Error(format!("Cannot send: {error}")));
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.dispatch_rx = None;
+                self.set_notice(Notice::Error(
+                    "The send stopped without a result".to_string(),
+                ));
+            }
+        }
     }
 
     fn drain_slice(&mut self) {
@@ -1852,7 +2023,7 @@ impl SliceBearApp {
                         .clicked()
                     {
                         self.view_yaw = 0.0;
-                        self.view_pitch = 1.54;
+                        self.view_pitch = TOP_PITCH;
                         self.fit_view(bed);
                     }
                     if ui
@@ -1861,7 +2032,7 @@ impl SliceBearApp {
                         .clicked()
                     {
                         self.view_yaw = 0.0;
-                        self.view_pitch = 0.02;
+                        self.view_pitch = FRONT_PITCH;
                         self.fit_view(bed);
                     }
                 }
@@ -1962,16 +2133,27 @@ impl SliceBearApp {
                     let delta = ui.input(|input| input.pointer.delta());
                     let shift = ui.input(|input| input.modifiers.shift);
                     if is_3d && !shift {
+                        if self.orbit_focus.is_none() {
+                            self.orbit_focus = self.orbit_point(bed, rect);
+                        }
                         self.view_yaw += delta.x * 0.008;
                         self.view_pitch = (self.view_pitch + delta.y * 0.008).clamp(0.02, 1.55);
+                        if let Some(focus) = self.orbit_focus {
+                            self.pin_orbit_focus(focus, bed, rect);
+                        }
                     } else {
+                        self.orbit_focus = None;
                         self.view_pan += delta;
                     }
                 }
                 if response.dragged_by(egui::PointerButton::Middle)
                     || response.dragged_by(egui::PointerButton::Secondary)
                 {
+                    self.orbit_focus = None;
                     self.view_pan += ui.input(|input| input.pointer.delta());
+                }
+                if response.drag_stopped() {
+                    self.orbit_focus = None;
                 }
                 if response.double_clicked() {
                     self.reset_view(bed);
@@ -2287,29 +2469,17 @@ impl SliceBearApp {
     }
 
     fn save_as(&mut self, mut prompt: SavePrompt, ctx: &egui::Context) {
-        let text = prompt.target.trim();
-        if text.is_empty() {
-            prompt.error = Some("Type a file name".to_string());
-            self.save_prompt = Some(prompt);
-            return;
-        }
-        let mut target = PathBuf::from(text);
-        if target.extension().is_none() {
-            target.set_extension("gcode");
-        }
-        if target.is_relative() {
-            if let Some(folder) = prompt.saved.parent() {
-                target = folder.join(target);
+        let target = match resolve_save_target(&prompt) {
+            Ok(target) => target,
+            Err(error) => {
+                prompt.error = Some(error);
+                self.save_prompt = Some(prompt);
+                return;
             }
-        }
+        };
         if target == prompt.saved {
             self.save_prompt = None;
             self.set_notice(Notice::Info(format!("Saved {}", target.display())));
-            return;
-        }
-        if target.file_name().is_none() {
-            prompt.error = Some("Choose a file name".to_string());
-            self.save_prompt = Some(prompt);
             return;
         }
         if let Some(folder) = target
@@ -2344,15 +2514,108 @@ impl SliceBearApp {
         }
     }
 
+    fn send_as(&mut self, mut prompt: SavePrompt, ctx: &egui::Context) {
+        let Some(profile) = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.machine(&self.machine_id))
+            .map(|machine| machine.profile.clone())
+        else {
+            prompt.error = Some("The selected machine profile is not loaded".to_string());
+            self.save_prompt = Some(prompt);
+            return;
+        };
+        let Some(destination) = send_destination(&profile) else {
+            prompt.error = Some("This machine profile has no send destination".to_string());
+            self.save_prompt = Some(prompt);
+            return;
+        };
+        if self.dispatch_rx.is_some() {
+            prompt.error = Some("Wait for the current send to finish".to_string());
+            self.save_prompt = Some(prompt);
+            return;
+        }
+        let target = match resolve_save_target(&prompt) {
+            Ok(target) => target,
+            Err(error) => {
+                prompt.error = Some(error);
+                self.save_prompt = Some(prompt);
+                return;
+            }
+        };
+        if target != prompt.saved {
+            if let Some(folder) = target
+                .parent()
+                .filter(|folder| !folder.as_os_str().is_empty())
+            {
+                if let Err(error) = std::fs::create_dir_all(folder) {
+                    prompt.error = Some(format!("Cannot create {}: {error}", folder.display()));
+                    self.save_prompt = Some(prompt);
+                    return;
+                }
+            }
+            if let Err(error) = std::fs::copy(&prompt.saved, &target) {
+                prompt.error = Some(format!("Cannot save {}: {error}", target.display()));
+                self.save_prompt = Some(prompt);
+                return;
+            }
+            let _ = std::fs::remove_file(&prompt.saved);
+            if let Some(report) = &mut self.report {
+                report.output = target.clone();
+            }
+            self.output = target.display().to_string();
+            self.output_auto = false;
+            if let Some(name) = target.file_name() {
+                self.browse_name = name.to_string_lossy().to_string();
+            }
+        }
+        let gcode = match std::fs::read_to_string(&target) {
+            Ok(gcode) => gcode,
+            Err(error) => {
+                prompt.error = Some(format!("Cannot read {}: {error}", target.display()));
+                self.save_prompt = Some(prompt);
+                return;
+            }
+        };
+        let file_name = target
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "slice.gcode".to_string());
+        let (tx, rx) = mpsc::channel();
+        self.dispatch_rx = Some(rx);
+        self.save_prompt = None;
+        self.set_notice(Notice::Info(format!(
+            "Sending {file_name} to {destination}..."
+        )));
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result =
+                dispatch::send(&profile, &gcode, &target).map_err(|error| error.to_string());
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
     fn draw_save_window(&mut self, ctx: &egui::Context) {
         let Some(mut prompt) = self.save_prompt.take() else {
             return;
         };
+        let destination = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.machine(&self.machine_id))
+            .and_then(|machine| send_destination(&machine.profile));
         let mut save = false;
+        let mut send = false;
         let mut close = false;
         let mut open_folder = false;
         let mut copy_path = false;
-        egui::Window::new("Save slice")
+        let title = if destination.is_some() {
+            "Save or send slice"
+        } else {
+            "Save slice (save only)"
+        };
+        egui::Window::new(title)
             .id(Id::new("save-slice"))
             .collapsible(false)
             .resizable(false)
@@ -2360,7 +2623,23 @@ impl SliceBearApp {
             .order(Order::Foreground)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.label("The slice is saved. Change the name or folder and click Save as. Click Keep this name to keep the current file.");
+                if let Some(destination) = &destination {
+                    ui.label("The slice is saved. Change the name or folder and click Save as. Click Send as to save and send it. Click Keep this name to keep the current file.");
+                    ui.label(
+                        RichText::new(format!("Send destination: {destination}"))
+                            .small()
+                            .color(Color32::from_gray(185)),
+                    );
+                } else {
+                    ui.label("The slice is saved. Change the name or folder and click Save as. Click Keep this name to keep the current file.");
+                    ui.label(
+                        RichText::new(
+                            "Save only: this machine profile has no send destination.",
+                        )
+                        .small()
+                        .color(Color32::from_gray(185)),
+                    );
+                }
                 ui.label(
                     RichText::new(prompt.saved.display().to_string())
                         .small()
@@ -2381,6 +2660,15 @@ impl SliceBearApp {
                     if ui.button("Save as").clicked() {
                         save = true;
                     }
+                    if let Some(destination) = &destination {
+                        if ui
+                            .button("Send as")
+                            .on_hover_text(format!("Save and send to {destination}"))
+                            .clicked()
+                        {
+                            send = true;
+                        }
+                    }
                     if ui.button("Open folder").clicked() {
                         open_folder = true;
                     }
@@ -2394,6 +2682,10 @@ impl SliceBearApp {
             });
         if save {
             self.save_as(prompt, ctx);
+            return;
+        }
+        if send {
+            self.send_as(prompt, ctx);
             return;
         }
         if copy_path {
@@ -2446,6 +2738,7 @@ impl eframe::App for SliceBearApp {
         self.drain_loads();
         self.drain_packs();
         self.drain_slice();
+        self.drain_dispatch();
         self.handle_drop(ctx);
         self.process_shortcuts(ctx);
         let (repack, slice, _, _) = self.side_panel(ctx);
@@ -2467,6 +2760,62 @@ impl eframe::App for SliceBearApp {
             ctx.request_repaint_after(due.saturating_duration_since(std::time::Instant::now()));
         }
     }
+}
+
+fn camera_screen_offset(
+    point: [f32; 3],
+    center: [f32; 2],
+    yaw: f32,
+    pitch: f32,
+    scale: f32,
+) -> egui::Vec2 {
+    let d = [point[0] - center[0], point[1] - center[1], point[2]];
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    let rx = d[0] * cy - d[1] * sy;
+    let ry = d[0] * sy + d[1] * cy;
+    let py = ry * cp + d[2] * sp;
+    egui::vec2(rx * scale, -py * scale)
+}
+
+/// Find the point on the centre ray nearest the scene's middle depth. The screen pan
+/// moves the ray; keeping this point fixed makes orbit use that panned target.
+fn orbit_focus_from_pan(
+    pan: egui::Vec2,
+    center: [f32; 2],
+    reference_z: f32,
+    yaw: f32,
+    pitch: f32,
+    scale: f32,
+) -> Option<[f32; 3]> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    let u = [cy, -sy, 0.0];
+    let v = [sy * cp, cy * cp, sp];
+    let w = [-sy * sp, -cy * sp, cp];
+    let p0 = [
+        center[0] - pan.x / scale * u[0] + pan.y / scale * v[0],
+        center[1] - pan.x / scale * u[1] + pan.y / scale * v[1],
+        -pan.x / scale * u[2] + pan.y / scale * v[2],
+    ];
+    let reference = [center[0], center[1], reference_z];
+    let t = (reference[0] - p0[0]) * w[0]
+        + (reference[1] - p0[1]) * w[1]
+        + (reference[2] - p0[2]) * w[2];
+    Some([p0[0] + t * w[0], p0[1] + t * w[1], p0[2] + t * w[2]])
+}
+
+fn orbit_pan_for_focus(
+    focus: [f32; 3],
+    center: [f32; 2],
+    yaw: f32,
+    pitch: f32,
+    scale: f32,
+) -> egui::Vec2 {
+    -camera_screen_offset(focus, center, yaw, pitch, scale)
 }
 
 /// Camera zoom and screen pan that make a bounding box fill the canvas and sit in its
@@ -2613,8 +2962,10 @@ fn preset_label(preset: Preset) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        fit_transform, format_bytes, format_filament, format_slice_time, format_travel,
-        updated_stage5_profile, Stage5Settings,
+        camera_screen_offset, fit_transform, format_bytes, format_filament, format_slice_time,
+        format_travel, network_destination, orbit_focus_from_pan, orbit_pan_for_focus,
+        resolve_save_target, updated_stage5_profile, SavePrompt, Stage5Settings, FRONT_PITCH,
+        TOP_PITCH,
     };
     use eframe::egui;
 
@@ -2646,6 +2997,108 @@ mod tests {
             part_pan.length() > 0.0,
             "an off-centre part must be panned into view"
         );
+    }
+
+    #[test]
+    fn orbit_keeps_a_panned_target_at_the_view_centre() {
+        let center = [0.0, 0.0];
+        let scale = 4.0;
+        let pan = egui::vec2(80.0, -40.0);
+        let focus = orbit_focus_from_pan(pan, center, 12.5, 0.65, 0.75, scale)
+            .expect("a valid camera has a focus point");
+        let before = camera_screen_offset(focus, center, 0.65, 0.75, scale) + pan;
+        assert!(
+            before.length() < 1e-4,
+            "the focus starts at the centre: {before:?}"
+        );
+        let new_pan = orbit_pan_for_focus(focus, center, 1.1, 0.45, scale);
+        let after = camera_screen_offset(focus, center, 1.1, 0.45, scale) + new_pan;
+        assert!(
+            after.length() < 1e-4,
+            "the focus stays at the centre after orbit: {after:?}"
+        );
+    }
+
+    #[test]
+    fn top_and_front_pitch_are_not_reversed() {
+        let center = [0.0, 0.0];
+        let top = camera_screen_offset([0.0, 0.0, 10.0], center, 0.0, TOP_PITCH, 4.0);
+        let front = camera_screen_offset([0.0, 0.0, 10.0], center, 0.0, FRONT_PITCH, 4.0);
+        assert!(
+            top.y.abs() < 1.0,
+            "the top view must not show height as screen height"
+        );
+        assert!(front.y.abs() > 35.0, "the front view must show height");
+    }
+
+    fn test_network(
+        protocol: &str,
+        host: Option<&str>,
+        port: Option<u16>,
+        output_dir: Option<&str>,
+    ) -> slicebear_core::config::Network {
+        slicebear_core::config::Network {
+            protocol: protocol.to_string(),
+            host: host.map(str::to_string),
+            port,
+            output_dir: output_dir.map(str::to_string),
+            wake_on_upload: false,
+            auto_start_print: false,
+            power_device: None,
+        }
+    }
+
+    #[test]
+    fn send_destinations_name_the_real_transport_only() {
+        assert_eq!(
+            network_destination(&test_network(
+                "local_export",
+                None,
+                None,
+                Some("/media/usb")
+            )),
+            Some("Local folder: /media/usb".to_string())
+        );
+        assert_eq!(
+            network_destination(&test_network(
+                "moonraker",
+                Some("http://bearpole.local"),
+                Some(7125),
+                None
+            )),
+            Some("Moonraker at http://bearpole.local, port 7125".to_string())
+        );
+        assert_eq!(
+            network_destination(&test_network(
+                "octoprint",
+                Some("http://printer.local"),
+                None,
+                None
+            )),
+            Some("OctoPrint at http://printer.local".to_string())
+        );
+        assert_eq!(
+            network_destination(&test_network("local_export", None, None, Some("  "))),
+            None
+        );
+    }
+
+    #[test]
+    fn save_target_adds_an_extension_and_uses_the_saved_folder() {
+        let prompt = SavePrompt {
+            saved: std::path::PathBuf::from("/tmp/slicebear/old.gcode"),
+            target: "new part".to_string(),
+            error: None,
+        };
+        assert_eq!(
+            resolve_save_target(&prompt).unwrap(),
+            std::path::PathBuf::from("/tmp/slicebear/new part.gcode")
+        );
+        let empty = SavePrompt {
+            target: "  ".to_string(),
+            ..prompt
+        };
+        assert!(resolve_save_target(&empty).is_err());
     }
 
     #[test]
