@@ -6,6 +6,19 @@ checksums.
 
 ## Unreleased
 
+### Object tagging
+
+- A plate with more than one part now keeps the identity of each part. The
+  planner tags every path with the part whose footprint holds it (support stays
+  untagged), and the emitter writes Klipper `EXCLUDE_OBJECT_DEFINE`,
+  `EXCLUDE_OBJECT_START` and `EXCLUDE_OBJECT_END`, so one object can be cancelled
+  from the printer screen.
+- New `[probe]` block: `type` (`none`, `bltouch` or `eddy`) and `adaptive_mesh`.
+  On Bearpole (`eddy`, adaptive) the header records the printed area and the
+  `BED_MESH_CALIBRATE ADAPTIVE=1` command the start macro should run; the start
+  macro itself is unchanged because `START_PRINT` already meshes.
+- Single-part plates are sliced exactly as before, with no object commands.
+
 ### Desktop app
 
 - `slicebear-ui --version` (or `-V`) prints the crate version and exits without

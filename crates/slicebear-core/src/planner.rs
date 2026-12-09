@@ -36,7 +36,7 @@ impl Role {
 // The pattern is part of the configuration surface, so it lives with the config types.
 pub use crate::config::InfillPattern;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PlanSettings {
     pub layer_height_mm: f64,
     pub first_layer_height_mm: f64,
@@ -69,6 +69,9 @@ pub struct PlanSettings {
     pub avoid_crossing_perimeters: bool,
     /// Printable area, used to clip the brim.
     pub plate: Option<PlateBoundary>,
+    /// Parts on the plate, used to tag each path with its object. Empty when the plate
+    /// holds one part or the caller does not want object tagging.
+    pub objects: Vec<crate::objects::PlateObject>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +122,8 @@ pub struct PlannedPath {
     /// True when the path spans open air between two supported ends.
     pub bridge: bool,
     pub scarf_seam: bool,
+    /// Index into the plate's objects, when the plate holds more than one part.
+    pub object: Option<usize>,
     /// Per-vertex overhang flags for an open path; empty when the whole path shares the
     /// summary `overhang` flag. A closed loop is one run, so it keeps the summary.
     pub point_overhang: Vec<bool>,
@@ -205,6 +210,7 @@ pub fn plan(
                             overhang: false,
                             bridge: false,
                             scarf_seam: false,
+                            object: None,
                             point_overhang: Vec::new(),
                             point_widths_mm: Vec::new(),
                         });
@@ -277,6 +283,7 @@ pub fn plan(
                         overhang: false,
                         bridge: false,
                         scarf_seam: settings.scarf_seams && ring == 0,
+                        object: None,
                         point_overhang: Vec::new(),
                         point_widths_mm: Vec::new(),
                     });
@@ -449,6 +456,16 @@ pub fn plan(
         }
 
         if !paths.is_empty() {
+            // Object tagging: a path belongs to the part whose footprint holds it. Support
+            // is printed for the plate, so it stays untagged.
+            if !settings.objects.is_empty() {
+                for path in &mut paths {
+                    if matches!(path.role, Role::Support | Role::SupportInterface) {
+                        continue;
+                    }
+                    path.object = crate::objects::object_at(&settings.objects, path.points[0]);
+                }
+            }
             mark_boundary_crossings(&mut paths, &layer.shapes);
             let overhang = if first_emitted {
                 Vec::new()
@@ -764,6 +781,7 @@ fn narrow_wall_centerlines(
                 overhang: false,
                 bridge: false,
                 scarf_seam: false,
+                object: None,
                 point_overhang: Vec::new(),
                 point_widths_mm,
             })
@@ -860,6 +878,7 @@ fn narrow_ring_centerlines(
             overhang: false,
             bridge: false,
             scarf_seam: false,
+            object: None,
             point_overhang: Vec::new(),
             point_widths_mm: widths,
         });
@@ -968,6 +987,7 @@ fn infill_path(points: Vec<Point>, role: Role, width: f64) -> PlannedPath {
         overhang: false,
         bridge: false,
         scarf_seam: false,
+        object: None,
         point_overhang: Vec::new(),
         point_widths_mm: Vec::new(),
     }
@@ -1147,6 +1167,7 @@ mod tests {
             first_layer_z_offset_mm: 0.0,
             avoid_crossing_perimeters: false,
             plate: None,
+            objects: Vec::new(),
         }
     }
 
@@ -1308,6 +1329,7 @@ mod tests {
             overhang: false,
             bridge: false,
             scarf_seam: true,
+            object: None,
             point_overhang: Vec::new(),
             point_widths_mm: Vec::new(),
         };

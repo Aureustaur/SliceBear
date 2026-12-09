@@ -14,6 +14,7 @@ pub mod geom;
 pub mod infill;
 pub mod machine;
 pub mod mesh;
+pub mod objects;
 pub mod placement;
 pub mod planner;
 pub mod preset;
@@ -138,7 +139,7 @@ pub fn slice_mesh(
     model: mesh::Mesh,
     file_name: impl Into<String>,
 ) -> Result<SliceReport> {
-    slice_impl(request, model, file_name, true)
+    slice_impl(request, model, file_name, true, Vec::new())
 }
 
 /// Slice a mesh whose parts are already positioned on the bed. Auto-orientation and
@@ -149,7 +150,24 @@ pub fn slice_packed(
     model: mesh::Mesh,
     file_name: impl Into<String>,
 ) -> Result<SliceReport> {
-    slice_impl(request, model, file_name, false)
+    slice_impl(request, model, file_name, false, Vec::new())
+}
+
+/// Slice a packed plate and keep the identity of each part, so the firmware can cancel
+/// or exclude one object. A plate with a single part is sliced exactly like
+/// [`slice_packed`], because object tagging only pays off when there is more than one.
+pub fn slice_plate(
+    request: &SliceRequest,
+    parts: &[placement::PackedPart],
+    file_name: impl Into<String>,
+) -> Result<SliceReport> {
+    let model = placement::merge_parts(parts)?;
+    let objects = if parts.len() > 1 {
+        objects::from_parts(parts)
+    } else {
+        Vec::new()
+    };
+    slice_impl(request, model, file_name, false, objects)
 }
 
 fn slice_impl(
@@ -157,6 +175,7 @@ fn slice_impl(
     mut model: mesh::Mesh,
     file_name: impl Into<String>,
     place: bool,
+    objects: Vec<objects::PlateObject>,
 ) -> Result<SliceReport> {
     let profile = config::load_machine(&config::machine_path(
         &request.config_dir,
@@ -305,6 +324,7 @@ fn slice_impl(
         first_layer_z_offset_mm: material.first_layer_z_offset_mm.clamp(-0.2, 0.2),
         avoid_crossing_perimeters: material.avoid_crossing_perimeters,
         plate: Some(machine.plate()),
+        objects: objects.clone(),
     };
     let mut support_settings =
         support::SupportSettings::from_config(&machine.profile, &material, params.layer_height_mm);
@@ -344,6 +364,7 @@ fn slice_impl(
         settings: &settings,
         adaptive,
         overhang_cooling,
+        objects: &objects,
     };
     let (gcode, stats) = gcode::emit(&input, &planned)?;
     let audit = gcode::audit(&gcode, &machine)?;

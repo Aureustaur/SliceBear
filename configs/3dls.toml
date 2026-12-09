@@ -90,6 +90,11 @@ overhang_boost_pct = 100.0               # fan target on overhangs when enabled
 overhang_boost_enabled = false           # opt in with --overhang-cooling
 fan_lead_time_ms = 350.0                 # dual 4010 radial fans spin up slowly; boost earlier
 
+[probe]
+# BLTouch on the stock 3DLS toolhead. Marlin meshes the whole bed, so no adaptive mesh.
+type = "bltouch"
+adaptive_mesh = false
+
 [print]
 # Defaults for PLA on this machine, from [print:3DLS].
 # infill_density_pct / infill_pattern are optional here: setting them makes a machine-wide

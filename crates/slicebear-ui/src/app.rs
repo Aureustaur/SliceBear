@@ -9,7 +9,7 @@ use slicebear_core::machine::Envelope;
 use slicebear_core::mesh::Mesh;
 use slicebear_core::placement::{merge_parts, pack_parts, PackedPart, DEFAULT_PART_GAP_MM};
 use slicebear_core::{
-    config, dispatch, slice_packed, DispatchReport, Machine, Overrides, Preset, SliceReport,
+    config, dispatch, slice_plate, DispatchReport, Machine, Overrides, Preset, SliceReport,
     SliceRequest,
 };
 
@@ -1677,13 +1677,11 @@ impl SliceBearApp {
             ));
             return;
         }
-        let mesh = match merge_parts(&self.packed) {
-            Ok(mesh) => mesh,
-            Err(error) => {
-                self.set_notice(Notice::Error(error.to_string()));
-                return;
-            }
-        };
+        if let Err(error) = merge_parts(&self.packed) {
+            self.set_notice(Notice::Error(error.to_string()));
+            return;
+        }
+        let parts = self.packed.clone();
         if let Some(parent) = output
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -1750,7 +1748,7 @@ impl SliceBearApp {
         )));
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = slice_packed(&request, mesh, name)
+            let result = slice_plate(&request, &parts, name)
                 .map(|report| {
                     let gcode = std::fs::read_to_string(&report.output).unwrap_or_default();
                     let preview = ToolpathPreview::parse(&gcode);

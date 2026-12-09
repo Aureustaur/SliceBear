@@ -124,6 +124,12 @@ overhang_boost_pct = 100.0               # fan target on overhangs when enabled
 overhang_boost_enabled = false           # opt in with --overhang-cooling
 fan_lead_time_ms = 80.0                  # VESC CPAP turbine spin-up; boost is applied this early
 
+[probe]
+# BTT Eddy V2/Duo eddy-current scanner on the toolhead. Klipper meshes only the printed
+# objects when the G-code defines them with EXCLUDE_OBJECT_DEFINE.
+type = "eddy"
+adaptive_mesh = true
+
 [print]
 # Defaults for PLA on this machine, from [print:FLSun Super Racer].
 # infill_density_pct / infill_pattern are optional here: setting them makes a machine-wide

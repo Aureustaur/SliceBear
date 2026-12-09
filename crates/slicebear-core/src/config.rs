@@ -48,8 +48,29 @@ pub struct MachineProfile {
     #[serde(default)]
     pub seam: SeamConfig,
     #[serde(default)]
+    pub probe: ProbeConfig,
+    #[serde(default)]
     pub network: Option<Network>,
     pub gcode: GcodeConfig,
+}
+
+/// The bed probe. `eddy` is the BTT Eddy V2/Duo eddy-current scanner, which can mesh
+/// only the printed objects when Klipper has their `EXCLUDE_OBJECT` definitions.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProbeConfig {
+    #[serde(rename = "type")]
+    pub probe_type: String,
+    pub adaptive_mesh: bool,
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        ProbeConfig {
+            probe_type: "none".to_string(),
+            adaptive_mesh: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -900,6 +921,10 @@ impl MachineProfile {
         if let Some(network) = &self.network {
             network.validate()?;
         }
+        require(
+            matches!(self.probe.probe_type.as_str(), "none" | "bltouch" | "eddy"),
+            "probe.type must be 'none', 'bltouch' or 'eddy'",
+        )?;
         self.gcode.validate()?;
         Ok(())
     }

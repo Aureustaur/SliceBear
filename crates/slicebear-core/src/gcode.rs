@@ -22,6 +22,8 @@ pub struct GcodeInput<'a> {
     pub settings: &'a PlanSettings,
     pub adaptive: bool,
     pub overhang_cooling: bool,
+    /// Parts on the plate, for firmware object tagging. Empty for a single part.
+    pub objects: &'a [crate::objects::PlateObject],
 }
 
 #[derive(Debug, Clone, Default)]
@@ -362,6 +364,8 @@ struct Emitter<'a> {
     filament_area: f64,
     retract_mm: f64,
     layer_index: usize,
+    /// Object whose block is open, for `EXCLUDE_OBJECT_START` and `M486 S`.
+    current_object: Option<usize>,
     stats: Stats,
 }
 
@@ -385,6 +389,7 @@ impl<'a> Emitter<'a> {
             filament_area,
             retract_mm,
             layer_index: 0,
+            current_object: None,
             stats: Stats::default(),
         }
     }
@@ -402,6 +407,7 @@ impl<'a> Emitter<'a> {
 
     fn run(&mut self, layers: &[PlannedLayer]) -> Result<()> {
         self.header(layers.len());
+        self.define_objects();
         let start = self.render(&self.input.machine.profile.gcode.start);
         let end = self.render(&self.input.machine.profile.gcode.end);
         self.out.push_str(&start);
@@ -454,6 +460,7 @@ impl<'a> Emitter<'a> {
             let commands = plan_fan_commands(&steps, lead_s);
             self.stats.overhang_paths += boosted_runs;
             for (run, fan) in runs.iter().zip(commands.iter()) {
+                self.select_object(run.object);
                 if (*fan - f64::from(self.fan)).abs() > 0.5 {
                     self.set_fan(*fan)?;
                     if *fan > base_fan + 0.5 {
@@ -472,9 +479,58 @@ impl<'a> Emitter<'a> {
             self.stats.max_z_mm = self.stats.max_z_mm.max(layer.z);
         }
 
+        self.close_object();
         self.out.push_str(&end);
         self.out.push('\n');
         Ok(())
+    }
+
+    /// Klipper needs every object defined before the first `EXCLUDE_OBJECT_START`, and
+    /// the definitions are what make `BED_MESH_CALIBRATE ADAPTIVE=1` probe only the
+    /// printed area. Marlin gets its object list after the start macro instead.
+    fn define_objects(&mut self) {
+        let objects = self.input.objects;
+        if objects.is_empty() {
+            return;
+        }
+        if self.input.machine.profile.machine.firmware != Firmware::Klipper {
+            return;
+        }
+        for object in objects {
+            self.line(format!(
+                "EXCLUDE_OBJECT_DEFINE NAME={} CENTER={} POLYGON={}",
+                object.name,
+                object.center_text(),
+                object.polygon()
+            ));
+        }
+    }
+
+    /// Open the block for one object, closing the previous one first. A path with no
+    /// object (support) closes the block and prints outside every object.
+    fn select_object(&mut self, object: Option<usize>) {
+        if object == self.current_object {
+            return;
+        }
+        self.close_object();
+        if let Some(index) = object {
+            if let Some(plate_object) = self.input.objects.get(index) {
+                if self.input.machine.profile.machine.firmware == Firmware::Klipper {
+                    self.line(format!("EXCLUDE_OBJECT_START NAME={}", plate_object.name));
+                }
+            }
+        }
+        self.current_object = object;
+    }
+
+    fn close_object(&mut self) {
+        if let Some(index) = self.current_object.take() {
+            if let Some(plate_object) = self.input.objects.get(index) {
+                if self.input.machine.profile.machine.firmware == Firmware::Klipper {
+                    self.line(format!("EXCLUDE_OBJECT_END NAME={}", plate_object.name));
+                }
+            }
+        }
     }
 
     fn render(&self, template: &str) -> String {
@@ -585,6 +641,50 @@ impl<'a> Emitter<'a> {
             "flow limit: {:.3} mm3/s (machine {:.3}, material {:.3})",
             self.input.flow.effective, self.input.flow.machine, self.input.flow.material
         ));
+        if !self.input.objects.is_empty() {
+            let names: Vec<&str> = self
+                .input
+                .objects
+                .iter()
+                .map(|object| object.name.as_str())
+                .collect();
+            self.comment(format!("objects: {} ({})", names.len(), names.join(", ")));
+            let probe = &self.input.machine.profile.probe;
+            if probe.probe_type == "eddy"
+                && probe.adaptive_mesh
+                && machine.firmware == Firmware::Klipper
+            {
+                let min_x = self
+                    .input
+                    .objects
+                    .iter()
+                    .map(|object| object.min[0])
+                    .fold(f64::INFINITY, f64::min);
+                let max_x = self
+                    .input
+                    .objects
+                    .iter()
+                    .map(|object| object.max[0])
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let min_y = self
+                    .input
+                    .objects
+                    .iter()
+                    .map(|object| object.min[1])
+                    .fold(f64::INFINITY, f64::min);
+                let max_y = self
+                    .input
+                    .objects
+                    .iter()
+                    .map(|object| object.max[1])
+                    .fold(f64::NEG_INFINITY, f64::max);
+                self.comment(format!(
+                    "eddy adaptive mesh: x {min_x:.3}..{max_x:.3}, y {min_y:.3}..{max_y:.3} ({} object(s))",
+                    names.len()
+                ));
+                self.comment("eddy mesh command: BED_MESH_CALIBRATE ADAPTIVE=1 ADAPTIVE_MARGIN=5");
+            }
+        }
         self.comment(format!(
             "envelope: {}",
             self.input.machine.envelope_summary()
@@ -1601,6 +1701,7 @@ mod tests {
             overhang: true,
             bridge: false,
             scarf_seam: false,
+            object: None,
             point_overhang: vec![false, false, true, true, false, false],
             point_widths_mm: Vec::new(),
         };
@@ -1635,6 +1736,7 @@ mod tests {
             overhang: true,
             bridge: false,
             scarf_seam: false,
+            object: None,
             point_overhang: vec![true, false, true],
             point_widths_mm: Vec::new(),
         };

@@ -8,7 +8,9 @@ use slicebear_core::mesh::Mesh;
 use slicebear_core::paths;
 use slicebear_core::placement::{merge_parts, pack_parts};
 use slicebear_core::preset::Preset;
-use slicebear_core::{slice, slice_file, slice_packed, Overrides, SliceReport, SliceRequest};
+use slicebear_core::{
+    slice, slice_file, slice_packed, slice_plate, Overrides, SliceReport, SliceRequest,
+};
 
 /// A work directory that removes itself, so repeated runs leave no debris.
 struct TempDir(PathBuf);
@@ -519,6 +521,73 @@ fn a_packed_two_part_plate_slices_through_the_ui_pipeline() {
     assert!(report.layers > 50);
     assert!(report.stats.max_x_mm <= 235.0);
     assert!(report.audit.max_xy_feed_mm_s <= 300.0 + 1e-6);
+    assert_clean_gcode(&gcode);
+}
+
+#[test]
+fn a_two_part_plate_defines_klipper_objects_and_eddy_mesh_metadata() {
+    let dir = work_dir("klipper-objects");
+    let model = dir.join("cube20.stl");
+    write_ascii_cube(&model, 20.0);
+    let mesh = Mesh::load(&model).unwrap();
+    let machine =
+        Machine::new(load_machine(&paths::config_file("bearpole.toml")).unwrap()).unwrap();
+    let parts = pack_parts(
+        vec![
+            ("left".to_string(), mesh.clone()),
+            ("right".to_string(), mesh),
+        ],
+        &machine,
+        2.0,
+        true,
+    )
+    .unwrap();
+    let output = dir.join("plate.gcode");
+    let request = SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: output.clone(),
+        overrides: Overrides::default(),
+        dispatch: false,
+    };
+    let report = slice_plate(&request, &parts, "two parts").unwrap();
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    assert_eq!(report.model.triangles, 24);
+    assert!(gcode.contains("; objects: 2 (part_1, part_2)"));
+    assert!(gcode.contains("EXCLUDE_OBJECT_DEFINE NAME=part_1 CENTER="));
+    assert!(gcode.contains("EXCLUDE_OBJECT_DEFINE NAME=part_2 CENTER="));
+    assert!(gcode.contains("POLYGON=[["));
+    assert!(gcode.contains("EXCLUDE_OBJECT_START NAME=part_1"));
+    assert!(gcode.contains("EXCLUDE_OBJECT_START NAME=part_2"));
+    assert!(gcode.contains("EXCLUDE_OBJECT_END NAME=part_1"));
+    assert!(gcode.contains("EXCLUDE_OBJECT_END NAME=part_2"));
+    assert!(gcode.contains("; eddy adaptive mesh: x "));
+    assert!(gcode.contains("; eddy mesh command: BED_MESH_CALIBRATE ADAPTIVE=1"));
+
+    // The definitions come before the first start, and the first start inside layer 0.
+    let define = gcode.find("EXCLUDE_OBJECT_DEFINE NAME=part_1").unwrap();
+    let start = gcode.find("EXCLUDE_OBJECT_START NAME=part_1").unwrap();
+    let second_layer = gcode.find("; LAYER:1").unwrap();
+    assert!(
+        define < start && start < second_layer,
+        "define {define}, start {start}, layer 1 {second_layer}"
+    );
+
+    // Object blocks never nest and none is left open at the end.
+    let mut open: Option<&str> = None;
+    for line in gcode.lines() {
+        if let Some(name) = line.strip_prefix("EXCLUDE_OBJECT_START NAME=") {
+            assert!(open.is_none(), "nested object block: {line}");
+            open = Some(name);
+        } else if let Some(name) = line.strip_prefix("EXCLUDE_OBJECT_END NAME=") {
+            assert_eq!(open, Some(name), "unbalanced object block: {line}");
+            open = None;
+        }
+    }
+    assert!(open.is_none(), "an object block is left open");
     assert_clean_gcode(&gcode);
 }
 
