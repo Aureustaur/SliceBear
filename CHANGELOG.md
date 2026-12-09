@@ -4,9 +4,9 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
-## Unreleased
+## v1.4.0 — 2026-12-09
 
-Stage 5 perimeter quality controls and Stage 6 motion.
+Stage 5 perimeter quality controls.
 
 ### Added
 
