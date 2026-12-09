@@ -14,6 +14,19 @@ use slicebear_core::{
 };
 
 use crate::preview::{draw_bed, BedShape, ToolpathPreview};
+use crate::transform::{
+    bed_drag_delta, clamp_footprint_center, compose, face_normal, matrix_to_euler, ortho_ray,
+    ray_hits_box, ray_hits_triangle, rotation_from_to, rotation_matrix, transformed_part,
+    PartTransform,
+};
+
+/// What a left-drag on a part does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransformMode {
+    Move,
+    Rotate,
+    Scale,
+}
 
 const TOP_PITCH: f32 = 0.02;
 const FRONT_PITCH: f32 = 1.54;
@@ -343,6 +356,18 @@ pub struct SliceBearApp {
     models: Vec<LoadedModel>,
     selected: Option<usize>,
     packed: Vec<PackedPart>,
+    /// The packer's output before the user's transforms are baked in.
+    packed_base: Vec<PackedPart>,
+    transforms: Vec<PartTransform>,
+    transform_mode: TransformMode,
+    transform_undo: Vec<Vec<PartTransform>>,
+    transform_redo: Vec<Vec<PartTransform>>,
+    drag_part: Option<usize>,
+    /// Ring axis chosen at the start of a rotate drag.
+    rotate_axis: usize,
+    rotate_snap: bool,
+    /// The next click in the viewport places the picked face on the bed.
+    pending_face: bool,
     pack_error: Option<String>,
     preview: Option<ToolpathPreview>,
     report: Option<SliceReport>,
@@ -553,6 +578,15 @@ impl SliceBearApp {
             models: Vec::new(),
             selected: None,
             packed: Vec::new(),
+            packed_base: Vec::new(),
+            transforms: Vec::new(),
+            transform_mode: TransformMode::Move,
+            transform_undo: Vec::new(),
+            transform_redo: Vec::new(),
+            drag_part: None,
+            rotate_axis: 2,
+            rotate_snap: true,
+            pending_face: false,
             pack_error: None,
             preview: None,
             report: None,
@@ -802,6 +836,511 @@ impl SliceBearApp {
         }
     }
 
+    /// Bake every part transform into the meshes the viewport and the slicer use.
+    fn rebuild_packed(&mut self) {
+        let mut problem = None;
+        let mut packed = Vec::with_capacity(self.packed_base.len());
+        for (base, transform) in self.packed_base.iter().zip(self.transforms.iter()) {
+            match transformed_part(base, transform) {
+                Ok(part) => packed.push(part),
+                Err(error) => {
+                    problem.get_or_insert(error);
+                    packed.push(base.clone());
+                }
+            }
+        }
+        self.packed = packed;
+        if let Some(problem) = problem {
+            self.set_notice(Notice::Error(problem));
+        }
+        if self
+            .selected
+            .is_some_and(|index| index >= self.packed.len())
+        {
+            self.selected = self.packed.len().checked_sub(1);
+        }
+    }
+
+    /// Re-bake one part after a drag frame, so moving a part does not re-transform
+    /// every other part on the plate.
+    fn apply_transform(&mut self, index: usize) {
+        let (Some(base), Some(transform)) = (
+            self.packed_base.get(index).cloned(),
+            self.transforms.get(index).copied(),
+        ) else {
+            return;
+        };
+        match transformed_part(&base, &transform) {
+            Ok(part) => {
+                if let Some(slot) = self.packed.get_mut(index) {
+                    *slot = part;
+                }
+            }
+            Err(error) => self.set_notice(Notice::Error(error)),
+        }
+    }
+
+    /// Numeric X/Y/Z, rotation and scale fields for the selected part. Returns true
+    /// when a value changed and the meshes were re-baked.
+    fn transform_inputs(&mut self, ui: &mut egui::Ui, index: usize) -> bool {
+        if index >= self.transforms.len() || index >= self.packed_base.len() {
+            return false;
+        }
+        let base = self.packed_base[index].position_mm;
+        let current = self.transforms[index];
+        let mut next = current;
+        let mut changed = false;
+        ui.add_space(4.0);
+        ui.label(RichText::new("Transform").strong());
+        let mut position = [
+            base[0] + current.offset_mm[0],
+            base[1] + current.offset_mm[1],
+        ];
+        for (axis, label) in ["X (mm)", "Y (mm)"].into_iter().enumerate() {
+            let response = ui.horizontal(|ui| {
+                ui.label(label);
+                ui.add(
+                    egui::DragValue::new(&mut position[axis])
+                        .speed(0.5)
+                        .fixed_decimals(1),
+                )
+            });
+            if response.inner.changed() {
+                next.offset_mm[axis] = position[axis] - base[axis];
+                changed = true;
+            }
+        }
+        let lift = ui.horizontal(|ui| {
+            ui.label("Z (mm)");
+            ui.add(
+                egui::DragValue::new(&mut next.lift_mm)
+                    .speed(0.5)
+                    .fixed_decimals(1)
+                    .range(0.0..=300.0),
+            )
+        });
+        changed |= lift.inner.changed();
+        let labels = ["Rotate X (°)", "Rotate Y (°)", "Rotate Z (°)"];
+        for (value, label) in next.rotation_deg.iter_mut().zip(labels) {
+            let response = ui.horizontal(|ui| {
+                ui.label(label);
+                ui.add(egui::DragValue::new(value).speed(1.0).range(-360.0..=360.0))
+            });
+            changed |= response.inner.changed();
+        }
+        let mut percent = next.scale * 100.0;
+        let scale = ui.horizontal(|ui| {
+            ui.label("Scale (%)");
+            ui.add(
+                egui::DragValue::new(&mut percent)
+                    .speed(1.0)
+                    .range(10.0..=1000.0),
+            )
+        });
+        if scale.inner.changed() {
+            next.scale = percent / 100.0;
+            changed = true;
+        }
+        if changed {
+            self.snapshot_transforms();
+            self.transforms[index] = next;
+            self.apply_transform(index);
+        }
+        changed
+    }
+
+    fn snapshot_transforms(&mut self) {
+        self.transform_undo.push(self.transforms.clone());
+        if self.transform_undo.len() > 100 {
+            self.transform_undo.remove(0);
+        }
+        self.transform_redo.clear();
+    }
+
+    fn undo_transform(&mut self) -> bool {
+        let Some(previous) = self.transform_undo.pop() else {
+            return false;
+        };
+        self.transform_redo.push(self.transforms.clone());
+        self.transforms = previous;
+        self.rebuild_packed();
+        self.invalidate_preview();
+        true
+    }
+
+    fn redo_transform(&mut self) -> bool {
+        let Some(next) = self.transform_redo.pop() else {
+            return false;
+        };
+        self.transform_undo.push(self.transforms.clone());
+        self.transforms = next;
+        self.rebuild_packed();
+        self.invalidate_preview();
+        true
+    }
+
+    /// The old toolpath no longer matches the plate after a transform.
+    fn invalidate_preview(&mut self) {
+        if self.preview.is_some() {
+            self.preview = None;
+            self.show_layers = false;
+            self.settings_stale = true;
+        }
+    }
+
+    fn pick_ray(
+        &self,
+        pointer: egui::Pos2,
+        rect: egui::Rect,
+        bed: BedShape,
+    ) -> Option<([f64; 3], [f64; 3])> {
+        let (centre, extent) = Self::bed_center_extent(bed);
+        ortho_ray(
+            centre,
+            extent,
+            rect,
+            self.view_pan,
+            pointer,
+            self.view_yaw,
+            self.view_pitch,
+            self.view_zoom,
+        )
+    }
+
+    /// Nearest part along the view ray, if any.
+    fn pick_part_at(&self, pointer: egui::Pos2, rect: egui::Rect, bed: BedShape) -> Option<usize> {
+        let (origin, direction) = self.pick_ray(pointer, rect, bed)?;
+        let mut best: Option<(usize, f64)> = None;
+        for (index, part) in self.packed.iter().enumerate() {
+            let (min, max) = part.mesh.bounds();
+            if let Some(t) = ray_hits_box(origin, direction, min, max) {
+                if best.is_none_or(|(_, nearest)| t > nearest) {
+                    best = Some((index, t));
+                }
+            }
+        }
+        best.map(|(index, _)| index)
+    }
+
+    /// Normal of the nearest face under the pointer, used by Place on face.
+    fn pick_face_at(
+        &self,
+        index: usize,
+        pointer: egui::Pos2,
+        rect: egui::Rect,
+        bed: BedShape,
+    ) -> Option<[f64; 3]> {
+        let part = self.packed.get(index)?;
+        let (origin, direction) = self.pick_ray(pointer, rect, bed)?;
+        let mut best: Option<(f64, [f64; 3])> = None;
+        for triangle in &part.mesh.triangles {
+            let Some(t) = ray_hits_triangle(origin, direction, triangle) else {
+                continue;
+            };
+            if best.is_none_or(|(nearest, _)| t > nearest) {
+                if let Some(normal) = face_normal(triangle) {
+                    best = Some((t, normal));
+                }
+            }
+        }
+        best.map(|(_, normal)| normal)
+    }
+
+    /// Keep a drag inside the printable area.
+    fn clamp_offset(&self, bed: BedShape, index: usize, offset: [f64; 2]) -> [f64; 2] {
+        let Some(base) = self.packed_base.get(index) else {
+            return offset;
+        };
+        let footprint = self
+            .packed
+            .get(index)
+            .map_or([0.0, 0.0], |part| part.footprint_mm);
+        let half = [footprint[0] * 0.5, footprint[1] * 0.5];
+        let target = [
+            base.position_mm[0] + offset[0],
+            base.position_mm[1] + offset[1],
+        ];
+        let clamped = clamp_footprint_center(target, half, bed);
+        [
+            clamped[0] - base.position_mm[0],
+            clamped[1] - base.position_mm[1],
+        ]
+    }
+
+    /// Clear every transform and let the packer lay the plate out again.
+    fn auto_arrange(&mut self) {
+        self.snapshot_transforms();
+        for transform in &mut self.transforms {
+            *transform = PartTransform::default();
+        }
+        self.rebuild_packed();
+        self.queue_repack(true);
+        self.set_notice(Notice::Info("Auto-arranged the plate".to_string()));
+    }
+
+    fn place_selected_on_face(&mut self, pointer: egui::Pos2, rect: egui::Rect, bed: BedShape) {
+        let Some(selected) = self.selected else {
+            self.set_notice(Notice::Info("Select a part first".to_string()));
+            return;
+        };
+        let index = self
+            .pick_part_at(pointer, rect, bed)
+            .unwrap_or(selected)
+            .min(self.packed.len().saturating_sub(1));
+        self.selected = Some(index);
+        let Some(normal) = self.pick_face_at(index, pointer, rect, bed) else {
+            self.set_notice(Notice::Error(
+                "Click a face of a part to place it on the bed".to_string(),
+            ));
+            return;
+        };
+        let Some(transform) = self.transforms.get(index).copied() else {
+            return;
+        };
+        self.snapshot_transforms();
+        let current = rotation_matrix(transform.rotation_deg);
+        let align = rotation_from_to(normal, [0.0, 0.0, -1.0]);
+        let mut next = transform;
+        next.rotation_deg = matrix_to_euler(&compose(&current, &align));
+        next.lift_mm = 0.0;
+        if let Some(slot) = self.transforms.get_mut(index) {
+            *slot = next;
+        }
+        self.apply_transform(index);
+        self.invalidate_preview();
+    }
+
+    fn begin_part_drag(
+        &mut self,
+        index: usize,
+        pointer: Option<egui::Pos2>,
+        rect: egui::Rect,
+        bed: BedShape,
+    ) {
+        self.snapshot_transforms();
+        self.drag_part = Some(index);
+        if self.transform_mode == TransformMode::Rotate {
+            self.rotate_axis = self.nearest_ring_axis(index, pointer, rect, bed);
+            self.rotate_snap = pointer.is_some_and(|pointer| {
+                self.ring_distance(index, self.rotate_axis, pointer, rect, bed) < 30.0
+            });
+        }
+    }
+
+    /// Project a bed-space point with the current camera.
+    fn view_point(&self, bed: BedShape, rect: egui::Rect, point: [f32; 3]) -> egui::Pos2 {
+        let (centre, extent) = Self::bed_center_extent(bed);
+        let scale = (rect.width().min(rect.height()) * 0.68 / extent.max(1.0)) * self.view_zoom;
+        rect.center()
+            + camera_screen_offset(point, centre, self.view_yaw, self.view_pitch, scale)
+            + self.view_pan
+    }
+
+    fn ring_point(&self, index: usize, axis: usize, angle: f32) -> [f32; 3] {
+        let (radius, centre) = match self.packed.get(index) {
+            Some(part) => (
+                (part.footprint_mm[0].max(part.footprint_mm[1]) as f32 * 0.55).max(8.0),
+                [
+                    part.position_mm[0] as f32,
+                    part.position_mm[1] as f32,
+                    part.footprint_mm[0].min(part.footprint_mm[1]) as f32 * 0.25,
+                ],
+            ),
+            None => (10.0, [0.0, 0.0, 0.0]),
+        };
+        let (s, c) = angle.sin_cos();
+        match axis {
+            0 => [centre[0], centre[1] + radius * c, centre[2] + radius * s],
+            1 => [centre[0] + radius * c, centre[1], centre[2] + radius * s],
+            _ => [centre[0] + radius * c, centre[1] + radius * s, centre[2]],
+        }
+    }
+
+    /// Distance in pixels from the pointer to a projected rotation ring.
+    fn ring_distance(
+        &self,
+        index: usize,
+        axis: usize,
+        pointer: egui::Pos2,
+        rect: egui::Rect,
+        bed: BedShape,
+    ) -> f32 {
+        let mut nearest = f32::INFINITY;
+        let mut previous = self.view_point(bed, rect, self.ring_point(index, axis, 0.0));
+        for step in 1..=48 {
+            let angle = std::f32::consts::TAU * step as f32 / 48.0;
+            let point = self.view_point(bed, rect, self.ring_point(index, axis, angle));
+            nearest = nearest.min(distance_to_segment(pointer, previous, point));
+            previous = point;
+        }
+        nearest
+    }
+
+    fn nearest_ring_axis(
+        &self,
+        index: usize,
+        pointer: Option<egui::Pos2>,
+        rect: egui::Rect,
+        bed: BedShape,
+    ) -> usize {
+        let Some(pointer) = pointer else {
+            return 2;
+        };
+        let mut best = (f32::INFINITY, 2usize);
+        for axis in 0..3 {
+            let distance = self.ring_distance(index, axis, pointer, rect, bed);
+            if distance < best.0 {
+                best = (distance, axis);
+            }
+        }
+        best.1
+    }
+
+    fn drag_transform(&mut self, index: usize, delta: egui::Vec2, rect: egui::Rect, bed: BedShape) {
+        let Some(transform) = self.transforms.get(index).copied() else {
+            return;
+        };
+        let mut next = transform;
+        let (_, extent) = Self::bed_center_extent(bed);
+        let scale = (rect.width().min(rect.height()) * 0.68 / extent.max(1.0)) * self.view_zoom;
+        match self.transform_mode {
+            TransformMode::Move => {
+                if let Some(world) = bed_drag_delta(delta, self.view_yaw, self.view_pitch, scale) {
+                    let offset = [
+                        transform.offset_mm[0] + world[0],
+                        transform.offset_mm[1] + world[1],
+                    ];
+                    next.offset_mm = self.clamp_offset(bed, index, offset);
+                }
+            }
+            TransformMode::Rotate => {
+                let axis = self.rotate_axis.min(2);
+                let raw = transform.rotation_deg[axis] + delta.x as f64 * 0.6;
+                next.rotation_deg[axis] = if self.rotate_snap {
+                    (raw / 15.0).round() * 15.0
+                } else {
+                    raw
+                };
+            }
+            TransformMode::Scale => {
+                let factor = (1.0 + delta.y as f64 * 0.01).clamp(0.9, 1.1);
+                next.scale = (transform.scale * factor).clamp(0.1, 10.0);
+            }
+        }
+        if let Some(slot) = self.transforms.get_mut(index) {
+            *slot = next;
+        }
+        self.apply_transform(index);
+    }
+
+    /// Draw the move/rotate/scale handles of the selected part.
+    fn draw_transform_gizmo(&self, painter: &egui::Painter, rect: egui::Rect, bed: BedShape) {
+        let Some(index) = self.selected else {
+            return;
+        };
+        let Some(part) = self.packed.get(index) else {
+            return;
+        };
+        let centre = [
+            part.position_mm[0] as f32,
+            part.position_mm[1] as f32,
+            (part.footprint_mm[0].min(part.footprint_mm[1]) as f32 * 0.25).max(0.5),
+        ];
+        let radius = (part.footprint_mm[0].max(part.footprint_mm[1]) as f32 * 0.55).max(8.0);
+        let origin = self.view_point(bed, rect, centre);
+        painter.circle_filled(origin, 3.0, Color32::WHITE);
+        match self.transform_mode {
+            TransformMode::Move | TransformMode::Scale => {
+                let axes = [
+                    ([radius * 1.4, 0.0, 0.0], Color32::from_rgb(232, 96, 96)),
+                    ([0.0, radius * 1.4, 0.0], Color32::from_rgb(104, 200, 120)),
+                    ([0.0, 0.0, radius * 0.8], Color32::from_rgb(104, 152, 240)),
+                ];
+                for (offset, colour) in axes {
+                    let tip = self.view_point(
+                        bed,
+                        rect,
+                        [
+                            centre[0] + offset[0],
+                            centre[1] + offset[1],
+                            centre[2] + offset[2],
+                        ],
+                    );
+                    painter.line_segment([origin, tip], egui::Stroke::new(2.0_f32, colour));
+                    if self.transform_mode == TransformMode::Scale {
+                        painter.rect_filled(
+                            egui::Rect::from_center_size(tip, egui::vec2(7.0, 7.0)),
+                            0.0,
+                            colour,
+                        );
+                    } else {
+                        painter.circle_filled(tip, 3.0, colour);
+                    }
+                }
+            }
+            TransformMode::Rotate => {
+                for (axis, colour) in [
+                    (0usize, Color32::from_rgb(232, 96, 96)),
+                    (1, Color32::from_rgb(104, 200, 120)),
+                    (2, Color32::from_rgb(104, 152, 240)),
+                ] {
+                    let points: Vec<egui::Pos2> = (0..=64)
+                        .map(|step| {
+                            let angle = std::f32::consts::TAU * step as f32 / 64.0;
+                            self.view_point(bed, rect, self.ring_point(index, axis, angle))
+                        })
+                        .collect();
+                    let width: f32 = if axis == self.rotate_axis { 2.5 } else { 1.2 };
+                    painter.add(egui::Shape::closed_line(
+                        points,
+                        egui::Stroke::new(width, colour),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Keyboard editing: M move, R rotate, S scale, A auto-arrange, Shift+F place
+    /// on face, and Ctrl+Z / Ctrl+Y for the transform history.
+    fn apply_part_keys(&mut self, ui: &egui::Ui) {
+        let (mode, arrange, face, undo, redo) = ui.input(|input| {
+            let command = input.modifiers.command;
+            (
+                if input.key_pressed(egui::Key::M) {
+                    Some(TransformMode::Move)
+                } else if input.key_pressed(egui::Key::R) {
+                    Some(TransformMode::Rotate)
+                } else if input.key_pressed(egui::Key::S) {
+                    Some(TransformMode::Scale)
+                } else {
+                    None
+                },
+                input.key_pressed(egui::Key::A),
+                input.modifiers.shift && input.key_pressed(egui::Key::F),
+                command && input.key_pressed(egui::Key::Z),
+                command && input.key_pressed(egui::Key::Y),
+            )
+        });
+        if let Some(mode) = mode {
+            self.transform_mode = mode;
+        }
+        if arrange {
+            self.auto_arrange();
+        }
+        if face {
+            self.pending_face = true;
+            self.set_notice(Notice::Info(
+                "Click a face to place it on the bed".to_string(),
+            ));
+        }
+        if undo && !self.undo_transform() {
+            self.set_notice(Notice::Info("Nothing to undo".to_string()));
+        }
+        if redo && !self.redo_transform() {
+            self.set_notice(Notice::Info("Nothing to redo".to_string()));
+        }
+    }
+
     /// Scale the view around the cursor when one is available, so wheel zoom keeps the
     /// point under the pointer in place instead of drifting to the middle.
     fn zoom_view(&mut self, factor: f32, anchor: Option<(egui::Pos2, egui::Rect)>) {
@@ -862,6 +1401,8 @@ impl SliceBearApp {
         if self.models.is_empty() {
             self.packing = false;
             self.packed.clear();
+            self.packed_base.clear();
+            self.transforms.clear();
             return;
         }
         let Some(catalog) = &self.catalog else {
@@ -900,7 +1441,10 @@ impl SliceBearApp {
                     self.packing = false;
                     match result {
                         Ok(parts) => {
-                            self.packed = parts;
+                            self.packed_base = parts;
+                            self.transforms
+                                .resize(self.packed_base.len(), PartTransform::default());
+                            self.rebuild_packed();
                             self.pack_error = None;
                             let fit = self.pack_fit;
                             self.pack_fit = false;
@@ -1428,6 +1972,7 @@ impl SliceBearApp {
         let mut reload = false;
         let mut reset_view = false;
         let mut remove_part = None;
+        let mut transform_inputs = false;
         egui::SidePanel::left("controls")
             .resizable(true)
             .default_width(340.0)
@@ -1450,9 +1995,11 @@ impl SliceBearApp {
                 ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(8.0);
+                // Leave room below the list for the transform fields and the output row.
+                let reserved = if self.selected.is_some() { 330.0 } else { 154.0 };
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .max_height((ui.available_height() - 154.0).max(180.0))
+                    .max_height((ui.available_height() - reserved).max(180.0))
                     .show(ui, |ui| {
                 if let Some(catalog) = &self.catalog {
                     let mut machine_changed = false;
@@ -1818,6 +2365,9 @@ impl SliceBearApp {
                     });
                 }
                     });
+                if let Some(index) = self.selected {
+                    transform_inputs = self.transform_inputs(ui, index);
+                }
                 ui.add_space(4.0);
                 ui.separator();
                 ui.label(RichText::new("Output").strong());
@@ -1928,6 +2478,10 @@ impl SliceBearApp {
             }
             self.selected = None;
             self.packed.clear();
+            self.packed_base.clear();
+            self.transforms.clear();
+            self.transform_undo.clear();
+            self.transform_redo.clear();
             self.refresh_auto_output();
             self.report = None;
             self.slice_elapsed_secs = None;
@@ -1937,6 +2491,9 @@ impl SliceBearApp {
             self.pack_error = None;
             self.set_notice(Notice::Info("Plate cleared".to_string()));
         }
+        if transform_inputs {
+            self.invalidate_preview();
+        }
         if let Some(index) = remove_part {
             if self.slicing {
                 self.set_notice(Notice::Error(
@@ -1944,6 +2501,9 @@ impl SliceBearApp {
                 ));
             } else if index < self.models.len() {
                 let model = self.models.remove(index);
+                if index < self.transforms.len() {
+                    self.transforms.remove(index);
+                }
                 self.undo = Some(UndoAction::Remove { index, model });
                 self.selected = Some(index.min(self.models.len().saturating_sub(1)));
                 if self.models.is_empty() {
@@ -2151,11 +2711,67 @@ impl SliceBearApp {
                     "Drag orbit  ·  Shift/right-drag pan  ·  Wheel zoom  ·  Keys 0/1/3/4/5"
                 } else if layers_visible {
                     "Drag or right-drag to pan  ·  Wheel to zoom  ·  Arrow keys change layer"
-                } else {
+                } else if self.packed.is_empty() {
                     "Drag orbit  ·  Shift/right-drag pan  ·  Wheel zoom  ·  Keys 0/1/3/4/5"
+                } else {
+                    "Click a part to select  ·  Drag it to move  ·  M/R/S handles  ·  Alt/Shift-drag orbits"
                 };
                 ui.label(RichText::new(hint).small().color(Color32::from_gray(125)));
             });
+            if !self.packed.is_empty() && !self.show_layers {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Edit").strong());
+                    for (mode, label, hint) in [
+                        (TransformMode::Move, "Move", "Drag a part on the bed (M)"),
+                        (
+                            TransformMode::Rotate,
+                            "Rotate",
+                            "Drag a ring to rotate, 15° steps near the ring (R)",
+                        ),
+                        (TransformMode::Scale, "Scale", "Drag a part up or down to scale (S)"),
+                    ] {
+                        if ui
+                            .selectable_label(self.transform_mode == mode, label)
+                            .on_hover_text(hint)
+                            .clicked()
+                        {
+                            self.transform_mode = mode;
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .button("Place on face")
+                        .on_hover_text("Click a face to put it on the bed (Shift+F)")
+                        .clicked()
+                    {
+                        self.pending_face = true;
+                        self.set_notice(Notice::Info(
+                            "Click a face to place it on the bed".to_string(),
+                        ));
+                    }
+                    if ui
+                        .button("Auto-arrange")
+                        .on_hover_text("Clear transforms and pack again (A)")
+                        .clicked()
+                    {
+                        self.auto_arrange();
+                    }
+                    if ui
+                        .add_enabled(!self.transform_undo.is_empty(), egui::Button::new("Undo"))
+                        .on_hover_text("Undo the last transform (Ctrl+Z)")
+                        .clicked()
+                    {
+                        self.undo_transform();
+                    }
+                    if ui
+                        .add_enabled(!self.transform_redo.is_empty(), egui::Button::new("Redo"))
+                        .on_hover_text("Redo the last transform (Ctrl+Y)")
+                        .clicked()
+                    {
+                        self.redo_transform();
+                    }
+                });
+            }
             if show_model && self.show_layers {
                 self.show_layers = false;
                 self.fit_view(bed);
@@ -2224,10 +2840,48 @@ impl SliceBearApp {
                     let factor = (scroll * 0.0012).exp() * pinch;
                     self.zoom_view(factor, response.hover_pos().map(|pointer| (pointer, rect)));
                 }
+                let editable = !show_layers && self.packed.len() == self.transforms.len();
+                if editable && !ui.ctx().wants_keyboard_input() {
+                    self.apply_part_keys(ui);
+                }
+                if response.clicked() {
+                    if let Some(pointer) = response.interact_pointer_pos() {
+                        if self.pending_face {
+                            self.pending_face = false;
+                            self.place_selected_on_face(pointer, rect, bed);
+                        } else if editable {
+                            self.selected = self.pick_part_at(pointer, rect, bed);
+                        }
+                    }
+                }
+                if response.drag_started_by(egui::PointerButton::Primary) {
+                    let orbit = ui.input(|input| input.modifiers.shift || input.modifiers.alt);
+                    let hit = if editable && is_3d && !orbit {
+                        response
+                            .interact_pointer_pos()
+                            .and_then(|pointer| self.pick_part_at(pointer, rect, bed))
+                    } else {
+                        None
+                    };
+                    match hit {
+                        Some(index) => {
+                            self.selected = Some(index);
+                            self.begin_part_drag(
+                                index,
+                                response.interact_pointer_pos(),
+                                rect,
+                                bed,
+                            );
+                        }
+                        None => self.orbit_focus = self.orbit_point(bed, rect),
+                    }
+                }
                 if response.dragged_by(egui::PointerButton::Primary) {
                     let delta = ui.input(|input| input.pointer.delta());
-                    let shift = ui.input(|input| input.modifiers.shift);
-                    if is_3d && !shift {
+                    let shift = ui.input(|input| input.modifiers.shift || input.modifiers.alt);
+                    if let Some(index) = self.drag_part {
+                        self.drag_transform(index, delta, rect, bed);
+                    } else if is_3d && !shift {
                         if self.orbit_focus.is_none() {
                             self.orbit_focus = self.orbit_point(bed, rect);
                         }
@@ -2249,6 +2903,9 @@ impl SliceBearApp {
                     self.view_pan += ui.input(|input| input.pointer.delta());
                 }
                 if response.drag_stopped() {
+                    if self.drag_part.take().is_some() {
+                        self.invalidate_preview();
+                    }
                     self.orbit_focus = None;
                 }
                 if response.double_clicked() {
@@ -2295,6 +2952,7 @@ impl SliceBearApp {
                     self.view_zoom,
                     self.view_pan,
                 );
+                self.draw_transform_gizmo(&painter, rect, bed);
             } else {
                 draw_bed(&painter, rect, bed, self.view_zoom, self.view_pan);
             }
@@ -2841,6 +3499,17 @@ fn view_preset_for_key(key: egui::Key) -> Option<ViewPreset> {
         egui::Key::Z => Some(ViewPreset::FitSelected),
         _ => None,
     }
+}
+
+/// Shortest distance from `point` to the segment from `a` to `b`.
+fn distance_to_segment(point: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
+    let ab = b - a;
+    let length_sq = ab.length_sq();
+    if length_sq <= f32::EPSILON {
+        return (point - a).length();
+    }
+    let t = ((point - a).dot(ab) / length_sq).clamp(0.0, 1.0);
+    (point - (a + ab * t)).length()
 }
 
 fn camera_screen_offset(

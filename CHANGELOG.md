@@ -48,6 +48,14 @@ Stage 5 perimeter quality controls and Stage 6 motion.
 - Fixed the 3D projection so positive Z moves up and loaded parts sit on the bed.
 - Added a view toolbar, automatic fit on load, pointer-centred wheel zoom, drag-to-pan on
 the layer view, middle-drag panning, and double-click reset.
+- A 10 mm bed grid with 50 mm major lines and XYZ origin axes, clipped to the round
+  delta plate and drawn on the rectangular plate, plus PrusaSlicer camera controls: drag
+  to orbit, Shift/Alt or right-drag to pan, wheel to zoom, and Iso/Top/Front/Side/Fit
+  presets.
+- Interactive plate editing: click a part to select it, drag it across the bed, rotate on
+  three 15°-snapped rings, scale with handles, place a picked face on the bed, auto-arrange,
+  undo and redo, and edit X/Y/Z, rotation and scale as numbers. Transforms bake into the
+  mesh that is sliced, so the toolpath matches the plate.
 - Added **Fit selected** to zoom and centre the model selected in the Models list. It
 finds the packed part by the model's list position, so two models with the same filename
 fit the correct part.

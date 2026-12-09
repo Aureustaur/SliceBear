@@ -6,6 +6,7 @@
 mod app;
 mod branding;
 mod preview;
+mod transform;
 
 use std::path::PathBuf;
 
