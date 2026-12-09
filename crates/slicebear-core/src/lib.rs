@@ -19,6 +19,7 @@ pub mod planner;
 pub mod preset;
 pub mod slicer;
 pub mod support;
+pub mod thermal;
 
 pub use config::{FlowLimit, MachineProfile, Material, MaterialLibrary};
 pub use dispatch::DispatchReport;

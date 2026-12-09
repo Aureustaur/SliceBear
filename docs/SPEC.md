@@ -46,7 +46,7 @@ The two machines below are the reference profiles the engine and its guards were
   * Cooling: High-volume 70mm axial part-cooling fan assembly.  
 * Machine-Specific Intelligence:  
   * Leadscrew Motion Guard: Hard-capped Z-traverse velocities and conservative non-planar Z-hop transitions to prevent mechanical binding, skipped steps, and leadscrew whipping.  
-  * Volumetric Flow Throttling: Strict hotend melt-zone model limiting maximum extrusion rates based on the thermal replenishment capacity of the K1 ceramic block.  
+  * Volumetric Flow Throttling: Strict hotend melt-zone model limiting maximum extrusion rates based on the thermal replenishment capacity of the K1 ceramic block. The emitter slows any path whose bead would exceed `min(machine, material)` and reports the slowed path count.  
   * Precision Retraction: Direct-drive retraction curves pinned to a 0.6mm baseline with pressure-advance awareness.  
   * Perimeter Travel Avoidance: Deterministic internal travel routing to eliminate stringing without over-relying on aggressive retractions.
 

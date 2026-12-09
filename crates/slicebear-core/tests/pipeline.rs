@@ -1443,6 +1443,95 @@ fn write_two_towers(path: &PathBuf) {
 }
 
 #[test]
+fn tpu_lets_the_hotend_melt_ceiling_slow_the_paths() {
+    let dir = work_dir("flow");
+    let model = dir.join("cube.stl");
+    write_ascii_box(&model, 20.0, 20.0, 6.0);
+    let slice_with = |material: &str, name: &str| {
+        let output = dir.join(name);
+        let report = slice(&SliceRequest {
+            model: model.clone(),
+            config_dir: paths::config_dir(),
+            machine_id: "3dls".to_string(),
+            material_id: material.to_string(),
+            preset: Preset::Functional,
+            output: output.clone(),
+            overrides: Overrides::default(),
+            dispatch: false,
+        })
+        .unwrap();
+        (report, std::fs::read_to_string(output).unwrap())
+    };
+    // Filament area of the 1.75 mm stock every profile uses, mm².
+    const FILAMENT_AREA_MM2: f64 = std::f64::consts::PI * 0.875 * 0.875;
+    // Peak melt rate over all extrusion moves, measured from the file itself: E per mm
+    // of path times the feed. Segments shorter than 0.5 mm are skipped because the
+    // three-decimal output noise dominates their rate.
+    let peak_flow = |text: &str| {
+        let mut last = (0.0f64, 0.0f64, 0.0f64);
+        let mut peak = 0.0f64;
+        for line in text
+            .lines()
+            .filter(|line| line.starts_with("G0 ") || line.starts_with("G1 "))
+        {
+            let word = |letter: char| {
+                line.split_whitespace()
+                    .find_map(|part| part.strip_prefix(letter))
+                    .and_then(|value| value.parse::<f64>().ok())
+            };
+            let (x, y, e) = (
+                word('X').unwrap_or(last.0),
+                word('Y').unwrap_or(last.1),
+                word('E').unwrap_or(last.2),
+            );
+            let feed = word('F').map(|feed| feed / 60.0).unwrap_or(0.0);
+            let length = ((x - last.0).powi(2) + (y - last.1).powi(2)).sqrt();
+            let extruded = if line.starts_with("G1 ") {
+                e - last.2
+            } else {
+                0.0
+            };
+            if length >= 0.5 && extruded > 0.0 && feed > 0.0 {
+                peak = peak.max(extruded / length * FILAMENT_AREA_MM2 * feed);
+            }
+            last = (x, y, e);
+        }
+        peak
+    };
+    // TPU melts at 3.5 mm³/s, so a 0.45 x 0.2 mm bead cannot run at the profile speed.
+    let (tpu, tpu_gcode) = slice_with("tpu", "tpu.gcode");
+    assert!(
+        tpu.stats.flow_limited_paths > 0,
+        "the hotend ceiling did not slow any path"
+    );
+    assert!(
+        tpu.stats.flow_limited_min_mm_s > 0.5,
+        "the limited speed must stay above the emitter floor"
+    );
+    assert!(
+        tpu_gcode.contains("flow limit: 3.500 mm3/s"),
+        "the header must state the effective ceiling"
+    );
+    // PLA on the same machine has 15 mm³/s of headroom, so nothing is slowed.
+    let (pla, pla_gcode) = slice_with("pla", "pla.gcode");
+    assert_eq!(
+        pla.stats.flow_limited_paths, 0,
+        "PLA must not be throttled on 3DLS"
+    );
+    // The file itself never asks the hotend for more melt than it can supply.
+    assert!(
+        peak_flow(&tpu_gcode) <= 3.5 * 1.01,
+        "TPU still exceeds its melt ceiling: {:.3} mm3/s",
+        peak_flow(&tpu_gcode)
+    );
+    // The same model in PLA runs a wall above 3.5 mm³/s, so the ceiling is what caps TPU.
+    assert!(
+        peak_flow(&pla_gcode) > 3.5,
+        "the PLA control does not reach the TPU ceiling, so the check proves nothing"
+    );
+}
+
+#[test]
 fn overhang_cooling_raises_the_fan_before_the_overhang_run() {
     let dir = work_dir("overhang-lead");
     let model = dir.join("mushroom.stl");

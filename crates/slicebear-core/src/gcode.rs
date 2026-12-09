@@ -41,6 +41,10 @@ pub struct Stats {
     pub max_z_mm: f64,
     pub overhang_paths: u64,
     pub fan_boosts: u64,
+    /// Paths the hotend melt ceiling slowed down.
+    pub flow_limited_paths: u64,
+    /// Slowest speed the melt ceiling forced, mm/s. Zero until a path is limited.
+    pub flow_limited_min_mm_s: f64,
     pub arc_moves: u64,
     pub hop_moves: u64,
 }
@@ -264,7 +268,7 @@ fn distance2(a: Point, b: Point) -> f64 {
 /// used for both extrusion volume and the volumetric-flow speed cap, so variable-width
 /// paths keep one consistent material model.
 fn bead_cross_section_mm2(width: f64, height: f64) -> f64 {
-    (width * height - height * height * (1.0 - std::f64::consts::PI / 4.0)).max(0.0)
+    crate::thermal::volumetric::bead_area_mm2(width, height)
 }
 
 fn scarf_modulation(
@@ -427,6 +431,20 @@ impl<'a> Emitter<'a> {
                 let boosted = self.input.overhang_cooling && run.overhang && boost_pct > 0.0;
                 if boosted {
                     boosted_runs += 1;
+                }
+                let throttle = crate::thermal::volumetric::throttle(
+                    self.requested_feed_for(run.role),
+                    run.width_mm,
+                    layer.thickness_mm,
+                    self.input.flow.effective,
+                );
+                if throttle.limited() {
+                    self.stats.flow_limited_paths += 1;
+                    if self.stats.flow_limited_paths == 1
+                        || throttle.limited_mm_s < self.stats.flow_limited_min_mm_s
+                    {
+                        self.stats.flow_limited_min_mm_s = throttle.limited_mm_s;
+                    }
                 }
                 steps.push(FanStep {
                     fan: path_fan(base_fan, run.bridge, boosted, bridge_fan, boost_pct),
@@ -1030,7 +1048,8 @@ impl<'a> Emitter<'a> {
         length / feed
     }
 
-    fn feed_for(&self, role: Role, width: f64, height: f64) -> f64 {
+    /// Print speed for a role before the melt ceiling, mm/s.
+    fn requested_feed_for(&self, role: Role) -> f64 {
         let profile = &self.input.machine.profile;
         let base = match role {
             Role::OuterPerimeter => profile.speeds.external_perimeter_mm_s,
@@ -1044,17 +1063,24 @@ impl<'a> Emitter<'a> {
             // speed and then drops to the first-layer ceiling like every other path.
             Role::Brim => profile.speeds.external_perimeter_mm_s,
         };
-        let mut speed = base
+        let speed = base
             .min(profile.motion.max_print_speed_mm_s)
             .min(profile.motion.max_speed_xy_mm_s);
         if self.layer_index == 0 {
-            speed = speed.min(profile.speeds.first_layer_mm_s);
+            speed.min(profile.speeds.first_layer_mm_s)
+        } else {
+            speed
         }
-        let bead_area = bead_cross_section_mm2(width, height);
-        if bead_area > 1e-12 {
-            speed = speed.min(self.input.flow.effective / bead_area);
-        }
-        speed.max(0.5)
+    }
+
+    fn feed_for(&self, role: Role, width: f64, height: f64) -> f64 {
+        let throttle = crate::thermal::volumetric::throttle(
+            self.requested_feed_for(role),
+            width,
+            height,
+            self.input.flow.effective,
+        );
+        throttle.limited_mm_s.max(0.5)
     }
 
     fn emit_path(&mut self, path: &crate::planner::PlannedPath, height: f64) -> Result<()> {

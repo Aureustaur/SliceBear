@@ -20,6 +20,15 @@ Stage 7 thermal control.
 - The overhang boost is no longer limited to CPAP machines, so 3DLS can use it.
   The header prints the boost and the lead time.
 
+### Flow
+
+- Hotend volumetric flow throttling lives in `thermal/volumetric.rs`: a path whose
+  bead would need more melt than `min(machine, material)` allows is slowed to fit.
+  The rounded-bead area model is shared with the extrusion volume.
+- The summary reports how many paths the ceiling slowed and the slowest speed it
+  forced. A TPU cube on 3DLS slows 114 paths to 28.8 mm/s and never asks for more
+  than 3.5 mm³/s.
+
 ## v1.5.0 — 2026-12-09
 
 Stage 6 kinematics, motion and Z-axis protection.

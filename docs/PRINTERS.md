@@ -254,7 +254,11 @@ and the external perimeter speed must not exceed the perimeter speed.
 | `retract_on_crossing_only` | bool, the machine's default retraction policy |
 
 The effective flow ceiling is `min(machine, material)`; the material value comes
-from `materials.toml`.
+from `materials.toml`. The emitter turns the ceiling into a speed limit: a path
+whose bead cross-section `A` would need more than the ceiling at its profile speed
+is slowed to `ceiling / A` mm/s, so the hotend never runs past its melt rate. The
+summary prints how many paths were slowed and the slowest speed the ceiling forced,
+and the header prints the ceiling and the machine and material values behind it.
 
 ## `[cooling]`
 

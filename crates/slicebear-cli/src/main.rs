@@ -319,6 +319,12 @@ fn print_report(report: &SliceReport) {
             report.stats.overhang_paths, report.stats.fan_boosts
         );
     }
+    if report.stats.flow_limited_paths > 0 {
+        println!(
+            "flow       {} path(s) slowed by the hotend ceiling (slowest {:.1} mm/s)",
+            report.stats.flow_limited_paths, report.stats.flow_limited_min_mm_s
+        );
+    }
     println!(
         "path       {:.1} mm of extrusion, {:.1} mm of travel",
         report.stats.path_mm, report.stats.travel_mm
