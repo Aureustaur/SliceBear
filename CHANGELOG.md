@@ -29,6 +29,15 @@ Stage 7 thermal control.
   forced. A TPU cube on 3DLS slows 114 paths to 28.8 mm/s and never asks for more
   than 3.5 mm³/s.
 
+### Preview
+
+- The layer preview has a colour selector next to the layer slider: `Role` (the
+  previous arc, line, hop and travel colours), `Flow` and `Cooling`.
+- `Flow` colours every move by its melt rate against the ceiling printed in the
+  file header, from teal at low rate through amber to red at the ceiling. `Cooling`
+  colours it by the fan percentage in force, from grey-blue at 0% to bright cyan at
+  100%. The legend follows the selected mode and shows the ceiling.
+
 ## v1.5.0 — 2026-12-09
 
 Stage 6 kinematics, motion and Z-axis protection.

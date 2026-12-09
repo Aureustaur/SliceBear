@@ -144,6 +144,66 @@ pub const ARC_COLOR: Color32 = Color32::from_rgb(108, 210, 255);
 /// must never look like a normal travel that could drag the nozzle through the part.
 pub const HOP_COLOR: Color32 = Color32::from_rgb(238, 120, 212);
 
+/// Cross-section of the 1.75 mm stock every bundled profile uses, mm². The melt rate of
+/// a move is its extrusion per millimetre of path times this area times the feed.
+pub const FILAMENT_AREA_MM2: f64 = std::f64::consts::PI * 0.875 * 0.875;
+
+/// How the preview colours a move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PreviewColor {
+    /// One colour per move kind: arc, line, hop, travel.
+    #[default]
+    Role,
+    /// Melt rate of the move against the flow ceiling printed in the file header.
+    Flow,
+    /// Part-cooling fan percentage in force while the move prints.
+    Cooling,
+}
+
+impl PreviewColor {
+    pub fn label(&self) -> &'static str {
+        match self {
+            PreviewColor::Role => "Role",
+            PreviewColor::Flow => "Flow",
+            PreviewColor::Cooling => "Cooling",
+        }
+    }
+}
+
+/// Low melt rate to the ceiling: teal, amber, red.
+pub fn flow_colour(flow_mm3_s: f32, ceiling_mm3_s: f32) -> Color32 {
+    let ratio = if ceiling_mm3_s > 1e-6 {
+        (flow_mm3_s / ceiling_mm3_s).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let lerp = |a: [f32; 3], b: [f32; 3], t: f32| -> Color32 {
+        Color32::from_rgb(
+            (a[0] + (b[0] - a[0]) * t) as u8,
+            (a[1] + (b[1] - a[1]) * t) as u8,
+            (a[2] + (b[2] - a[2]) * t) as u8,
+        )
+    };
+    let cool = [66.0, 196.0, 214.0];
+    let mid = [250.0, 208.0, 72.0];
+    let hot = [232.0, 72.0, 64.0];
+    if ratio < 0.5 {
+        lerp(cool, mid, ratio * 2.0)
+    } else {
+        lerp(mid, hot, (ratio - 0.5) * 2.0)
+    }
+}
+
+/// Fan off to fan full: grey-blue to bright cyan.
+pub fn cooling_colour(fan_pct: f32) -> Color32 {
+    let t = (fan_pct / 100.0).clamp(0.0, 1.0);
+    Color32::from_rgb(
+        (74.0 + (126.0 - 74.0) * t) as u8,
+        (84.0 + (214.0 - 84.0) * t) as u8,
+        (96.0 + (255.0 - 96.0) * t) as u8,
+    )
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Segment {
     pub a: [f64; 2],
@@ -153,6 +213,28 @@ pub struct Segment {
     /// True when a non-extruding move runs above the layer plane: a sloped, spiral or
     /// vertical Z-hop. The lift itself is a pure Z move and has no XY segment.
     pub hop: bool,
+    /// Melt rate of the move, mm³/s. Zero on travels.
+    pub flow_mm3_s: f32,
+    /// Part-cooling fan in force while the move runs, percent.
+    pub fan_pct: f32,
+}
+
+impl Segment {
+    /// Colour and line width for one move under the chosen overlay.
+    pub fn colour(&self, mode: PreviewColor, ceiling_mm3_s: f32) -> (Color32, f32) {
+        if self.hop && !self.extruding {
+            return (HOP_COLOR, 0.9_f32);
+        }
+        if self.extruding {
+            return match mode {
+                PreviewColor::Role if self.arc => (ARC_COLOR, 1.3_f32),
+                PreviewColor::Role => (Color32::from_rgb(255, 174, 82), 1.2_f32),
+                PreviewColor::Flow => (flow_colour(self.flow_mm3_s, ceiling_mm3_s), 1.2_f32),
+                PreviewColor::Cooling => (cooling_colour(self.fan_pct), 1.2_f32),
+            };
+        }
+        (Color32::from_rgb(55, 82, 110), 0.7_f32)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -165,6 +247,9 @@ pub struct PreviewLayer {
 pub struct ToolpathPreview {
     pub layers: Vec<PreviewLayer>,
     pub bounds: Option<[f64; 4]>,
+    /// The effective hotend flow ceiling the file was made with, mm³/s. Read from the
+    /// header comment, so the flow overlay is scaled by the same number the emitter used.
+    pub flow_limit_mm3_s: f64,
 }
 
 impl ToolpathPreview {
@@ -178,6 +263,8 @@ impl ToolpathPreview {
         let mut absolute_e = true;
         let mut has_position = false;
         let mut seen_layer_comment = false;
+        let mut feed_mm_min = 0.0;
+        let mut fan_pct = 0.0f32;
 
         for raw_line in gcode.lines() {
             let line = raw_line.trim();
@@ -191,6 +278,12 @@ impl ToolpathPreview {
                 } else if let Some(z) = comment.strip_prefix("Z:") {
                     if let Ok(z) = z.trim().parse::<f64>() {
                         current.z = z;
+                    }
+                } else if let Some(limit) = comment.strip_prefix("flow limit:") {
+                    if let Some(value) = limit.split_whitespace().next() {
+                        if let Ok(value) = value.parse::<f64>() {
+                            preview.flow_limit_mm3_s = value;
+                        }
                     }
                 }
                 continue;
@@ -219,6 +312,15 @@ impl ToolpathPreview {
                 last_e = word_value(line, 'E').unwrap_or(last_e);
                 continue;
             }
+            if command == "M106" {
+                if let Some(value) = word_value(line, 'S') {
+                    fan_pct = (value / 2.55).clamp(0.0, 100.0) as f32;
+                }
+                continue;
+            }
+            if let Some(feed) = word_value(line, 'F') {
+                feed_mm_min = feed;
+            }
             let is_arc = command == "G2" || command == "G3";
             if !is_arc && command != "G0" && command != "G1" {
                 continue;
@@ -237,6 +339,23 @@ impl ToolpathPreview {
                     value > 1e-9
                 }
             });
+            let extruded_mm = e
+                .map(|value| {
+                    if absolute_e {
+                        (value - last_e).max(0.0)
+                    } else {
+                        value.max(0.0)
+                    }
+                })
+                .unwrap_or(0.0);
+            let feed_mm_s = feed_mm_min / 60.0;
+            let melt_rate = |length_mm: f64| -> f32 {
+                if extruding && length_mm > 1e-9 && feed_mm_s > 0.0 {
+                    (extruded_mm / length_mm * FILAMENT_AREA_MM2 * feed_mm_s) as f32
+                } else {
+                    0.0
+                }
+            };
             if is_arc && has_xy {
                 let nx = next_x.unwrap_or(x);
                 let ny = next_y.unwrap_or(y);
@@ -248,14 +367,26 @@ impl ToolpathPreview {
                         } else {
                             ArcDirection::CounterClockwise
                         };
+                        let samples = sample_arc([x, y], [nx, ny], center, direction, 0.25);
+                        let total: f64 = samples
+                            .windows(2)
+                            .map(|pair| {
+                                ((pair[1][0] - pair[0][0]).powi(2)
+                                    + (pair[1][1] - pair[0][1]).powi(2))
+                                .sqrt()
+                            })
+                            .sum();
+                        let flow = melt_rate(total);
                         let mut previous = [x, y];
-                        for sample in sample_arc([x, y], [nx, ny], center, direction, 0.25) {
+                        for sample in samples {
                             let segment = Segment {
                                 a: previous,
                                 b: sample,
                                 extruding,
                                 arc: true,
                                 hop: false,
+                                flow_mm3_s: flow,
+                                fan_pct,
                             };
                             current.segments.push(segment);
                             update_bounds(&mut preview.bounds, segment);
@@ -270,6 +401,7 @@ impl ToolpathPreview {
                 let nx = next_x.unwrap_or(x);
                 let ny = next_y.unwrap_or(y);
                 if has_position && (x - nx).abs().max((y - ny).abs()) > 1e-9 {
+                    let length = ((nx - x).powi(2) + (ny - y).powi(2)).sqrt();
                     let segment = Segment {
                         a: [x, y],
                         b: [nx, ny],
@@ -278,6 +410,8 @@ impl ToolpathPreview {
                         // The segment starts at `z` and may end at `next_z`. A lifted
                         // travel is anywhere above the plane of the layer it belongs to.
                         hop: !extruding && next_z.unwrap_or(z).max(z) > current.z + 1e-6,
+                        flow_mm3_s: melt_rate(length),
+                        fan_pct,
                     };
                     current.segments.push(segment);
                     update_bounds(&mut preview.bounds, segment);
@@ -309,6 +443,7 @@ impl ToolpathPreview {
         zoom: f32,
         pan: egui::Vec2,
         show_travel: bool,
+        color_mode: PreviewColor,
     ) {
         let painter = painter.with_clip_rect(rect);
         draw_bed(&painter, rect, bed, zoom, pan);
@@ -316,19 +451,12 @@ impl ToolpathPreview {
         let Some(layer) = self.layers.get(layer) else {
             return;
         };
+        let ceiling = self.flow_limit_mm3_s as f32;
         for segment in &layer.segments {
             if !show_travel && !segment.extruding {
                 continue;
             }
-            let (color, width) = if segment.extruding && segment.arc {
-                (ARC_COLOR, 1.3_f32)
-            } else if segment.extruding {
-                (Color32::from_rgb(255, 174, 82), 1.2_f32)
-            } else if segment.hop {
-                (HOP_COLOR, 0.9_f32)
-            } else {
-                (Color32::from_rgb(55, 82, 110), 0.7_f32)
-            };
+            let (color, width) = segment.colour(color_mode, ceiling);
             painter.line_segment(
                 [transform.point(segment.a), transform.point(segment.b)],
                 Stroke::new(width, color),
@@ -653,6 +781,7 @@ pub fn draw_toolpath_3d(
     zoom: f32,
     pan: egui::Vec2,
     show_travel: bool,
+    color_mode: PreviewColor,
 ) {
     let painter = painter.with_clip_rect(rect);
     painter.rect_filled(rect, 6.0, CANVAS_FILL);
@@ -707,19 +836,12 @@ pub fn draw_toolpath_3d(
     let Some(path_layer) = preview.layers.get(current) else {
         return;
     };
+    let ceiling = preview.flow_limit_mm3_s as f32;
     for segment in &path_layer.segments {
         if !show_travel && !segment.extruding {
             continue;
         }
-        let (color, width) = if segment.extruding && segment.arc {
-            (ARC_COLOR, 1.3_f32)
-        } else if segment.extruding {
-            (Color32::from_rgb(255, 174, 82), 1.15_f32)
-        } else if segment.hop {
-            (HOP_COLOR, 0.8_f32)
-        } else {
-            (Color32::from_rgb(62, 92, 120), 0.6_f32)
-        };
+        let (color, width) = segment.colour(color_mode, ceiling);
         painter.line_segment(
             [
                 project([segment.a[0], segment.a[1], path_layer.z]),
@@ -868,6 +990,69 @@ mod tests {
         assert!((bounds[1] - 5.0).abs() < 0.01);
         assert!((bounds[2] - 20.0).abs() < 1e-6);
         assert!((bounds[3] - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_the_melt_rate_and_fan_of_a_move() {
+        let gcode = "\
+; flow limit: 15.000 mm3/s (machine 22.000, material 15.000)
+; LAYER:0
+; Z:0.2
+G90
+M83
+M106 S127 ; CPAP 46.8 deg
+G1 X0 Y0 F1800
+G1 X10 Y0 E0.5 F1800
+";
+        let preview = ToolpathPreview::parse(gcode);
+        assert!((preview.flow_limit_mm3_s - 15.0).abs() < 1e-9);
+        let segment = preview.layers[0]
+            .segments
+            .iter()
+            .find(|segment| segment.extruding)
+            .expect("the extrusion move");
+        // 0.5 mm of 1.75 mm stock over 10 mm at 30 mm/s.
+        let expected = 0.5 / 10.0 * FILAMENT_AREA_MM2 * 30.0;
+        assert!(
+            (f64::from(segment.flow_mm3_s) - expected).abs() < 1e-4,
+            "{}",
+            segment.flow_mm3_s
+        );
+        assert!((segment.fan_pct - 49.8).abs() < 0.1, "{}", segment.fan_pct);
+    }
+
+    #[test]
+    fn flow_colours_cool_at_low_rate_and_hot_at_the_ceiling() {
+        let low = flow_colour(0.0, 15.0);
+        assert!(low.b() > low.r(), "a slow move is cool");
+        let ceiling = flow_colour(15.0, 15.0);
+        assert!(ceiling.r() > ceiling.b(), "a move at the ceiling is hot");
+        // Above the ceiling stays red instead of wrapping around.
+        assert_eq!(flow_colour(40.0, 15.0), ceiling);
+        let cold = cooling_colour(0.0);
+        let full = cooling_colour(100.0);
+        assert!(full.b() > cold.b() && full.g() > cold.g());
+    }
+
+    #[test]
+    fn travels_keep_their_own_colour_in_the_overlays() {
+        let travel = Segment {
+            a: [0.0, 0.0],
+            b: [10.0, 0.0],
+            extruding: false,
+            arc: false,
+            hop: false,
+            flow_mm3_s: 0.0,
+            fan_pct: 100.0,
+        };
+        assert_eq!(
+            travel.colour(PreviewColor::Flow, 15.0),
+            travel.colour(PreviewColor::Role, 15.0)
+        );
+        assert_eq!(
+            travel.colour(PreviewColor::Cooling, 15.0),
+            travel.colour(PreviewColor::Role, 15.0)
+        );
     }
 
     #[test]

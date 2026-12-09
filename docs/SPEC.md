@@ -167,6 +167,7 @@ The application is strictly divided into two discrete components:
 
 * Construct the native `eframe`/`egui` desktop application under Wayland.  
 * Implement viewport drag-and-drop file ingestion and real-time toolpath rendering.  
+* The layer preview colours moves by role, by melt rate against the file's flow ceiling, or by the cooling fan in force, with a legend that follows the selected mode.  
 * Deploy auto-orientation scoring and circular/rectangular multi-part plate packing.
 
 Status: `slicebear-ui` provides asynchronous STL/OBJ/3MF import, placement scoring over the 24 proper axis-aligned rotations, Cartesian/delta packing, and a layer-selectable preview of the audited G-code. The preview is generated after slicing (the emitter writes one audited program), not by a second geometry pipeline. Support-volume scoring and organic tree synthesis remain Phase 4.

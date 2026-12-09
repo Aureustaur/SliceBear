@@ -13,7 +13,7 @@ use slicebear_core::{
     SliceRequest,
 };
 
-use crate::preview::{draw_bed, BedShape, ToolpathPreview};
+use crate::preview::{draw_bed, BedShape, PreviewColor, ToolpathPreview};
 use crate::transform::{
     bed_drag_delta, clamp_footprint_center, compose, face_normal, matrix_to_euler, ortho_ray,
     ray_hits_box, ray_hits_triangle, rotation_from_to, rotation_matrix, transformed_part,
@@ -402,6 +402,8 @@ pub struct SliceBearApp {
     show_layers: bool,
     layers_3d: bool,
     show_travel: bool,
+    /// How the layer preview colours moves: role, melt rate or cooling.
+    preview_color: PreviewColor,
     undo: Option<UndoAction>,
     focus_add_path: bool,
     notice: Option<Notice>,
@@ -621,6 +623,7 @@ impl SliceBearApp {
             show_layers: false,
             layers_3d: true,
             show_travel: true,
+            preview_color: PreviewColor::Role,
             undo: None,
             focus_add_path: false,
             notice: None,
@@ -2926,6 +2929,7 @@ impl SliceBearApp {
                             self.view_zoom,
                             self.view_pan,
                             self.show_travel,
+                            self.preview_color,
                         );
                     } else {
                         preview.draw(
@@ -2936,6 +2940,7 @@ impl SliceBearApp {
                             self.view_zoom,
                             self.view_pan,
                             self.show_travel,
+                            self.preview_color,
                         );
                     }
                 }
@@ -3038,23 +3043,71 @@ impl SliceBearApp {
                             preview.layers[layer].z,
                             preview.layers[layer].segments.len()
                         ));
+                        ui.separator();
+                        ui.label(RichText::new("Colour").small());
+                        for mode in [
+                            PreviewColor::Role,
+                            PreviewColor::Flow,
+                            PreviewColor::Cooling,
+                        ] {
+                            if ui
+                                .selectable_label(self.preview_color == mode, mode.label())
+                                .clicked()
+                            {
+                                self.preview_color = mode;
+                            }
+                        }
                     });
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("● Arc")
-                                .small()
-                                .color(crate::preview::ARC_COLOR),
-                        );
-                        ui.label(
-                            RichText::new("● Line")
-                                .small()
-                                .color(Color32::from_rgb(255, 174, 82)),
-                        );
-                        ui.label(
-                            RichText::new("● Hop")
-                                .small()
-                                .color(crate::preview::HOP_COLOR),
-                        );
+                        match self.preview_color {
+                            PreviewColor::Role => {
+                                ui.label(
+                                    RichText::new("● Arc")
+                                        .small()
+                                        .color(crate::preview::ARC_COLOR),
+                                );
+                                ui.label(
+                                    RichText::new("● Line")
+                                        .small()
+                                        .color(Color32::from_rgb(255, 174, 82)),
+                                );
+                                ui.label(
+                                    RichText::new("● Hop")
+                                        .small()
+                                        .color(crate::preview::HOP_COLOR),
+                                );
+                            }
+                            PreviewColor::Flow => {
+                                let ceiling = preview.flow_limit_mm3_s as f32;
+                                ui.label(
+                                    RichText::new("● low")
+                                        .small()
+                                        .color(crate::preview::flow_colour(0.0, ceiling)),
+                                );
+                                ui.label(
+                                    RichText::new("● ceiling")
+                                        .small()
+                                        .color(crate::preview::flow_colour(ceiling, ceiling)),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{ceiling:.1} mm³/s"))
+                                        .small()
+                                        .color(Color32::from_gray(170)),
+                                );
+                            }
+                            PreviewColor::Cooling => {
+                                ui.label(
+                                    RichText::new("● 0%")
+                                        .small()
+                                        .color(crate::preview::cooling_colour(0.0)),
+                                );
+                                ui.label(
+                                    RichText::new("● 100%")
+                                        .small()
+                                        .color(crate::preview::cooling_colour(100.0)),
+                                );
+                            }
+                        }
                         ui.label(
                             RichText::new("● Travel")
                                 .small()
