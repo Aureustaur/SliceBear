@@ -4,7 +4,7 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
-## Unreleased
+## v1.5.0 — 2026-12-09
 
 Stage 6 kinematics, motion and Z-axis protection.
 
