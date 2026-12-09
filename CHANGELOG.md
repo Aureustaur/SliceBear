@@ -4,7 +4,9 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
-## Unreleased
+## v1.7.0 — 2026-12-09
+
+Stage 8 firmware metadata, live dispatch and a non-crossing cross-hatch.
 
 ### Infill
 
