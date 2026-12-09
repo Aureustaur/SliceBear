@@ -14,6 +14,8 @@ checksums.
   footprint scores worse than the same part lying down. Overhang area, bed
   contact, centre of mass and height still break ties. A mushroom shape now
   prints cap down.
+- The part info of the selected model shows this estimate under
+  **Auto-orientation**, with the overhang area, contact area and height below it.
 
 ## v1.7.0 — 2026-12-09
 

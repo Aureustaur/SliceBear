@@ -7,7 +7,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use eframe::egui::{self, Align2, Color32, FontId, Id, LayerId, Order, RichText, Sense};
 use slicebear_core::machine::Envelope;
 use slicebear_core::mesh::Mesh;
-use slicebear_core::placement::{merge_parts, pack_parts, PackedPart, DEFAULT_PART_GAP_MM};
+use slicebear_core::placement::{
+    merge_parts, pack_parts, Orientation, PackedPart, DEFAULT_PART_GAP_MM,
+};
 use slicebear_core::{
     config, dispatch, slice_plate, DispatchReport, Machine, Overrides, Preset, SliceReport,
     SliceRequest,
@@ -189,6 +191,18 @@ fn http_destination(label: &str, network: &config::Network) -> Option<String> {
         .filter(|host| host.starts_with("http://") || host.starts_with("https://"))?;
     let port = network.port.map(|port| format!(", port {port}"));
     Some(format!("{label} at {host}{}", port.unwrap_or_default()))
+}
+
+/// Two short lines for the part info: the support estimate that decides
+/// auto-orientation, then the numbers that break the tie.
+fn orientation_lines(orientation: &Orientation) -> (String, String) {
+    (
+        format!("Support estimate {:.0} mm³", orientation.support_mm3),
+        format!(
+            "Overhang {:.0} mm², contact {:.0} mm², height {:.1} mm",
+            orientation.overhang_mm2, orientation.contact_mm2, orientation.height_mm
+        ),
+    )
 }
 
 /// When the next printer status check is due.
@@ -918,6 +932,15 @@ impl SliceBearApp {
             return false;
         }
         let base = self.packed_base[index].position_mm;
+        // Why auto-orientation picked this pose. The numbers come from the base part, before
+        // any manual turn of the part.
+        let (support, detail) = orientation_lines(&self.packed_base[index].orientation);
+        ui.add_space(4.0);
+        ui.label(RichText::new("Auto-orientation").strong());
+        ui.label(support).on_hover_text(
+            "Overhang area times height above the bed. The lowest estimate wins; overhang area, bed contact, centre of mass and height break ties.",
+        );
+        ui.label(RichText::new(detail).small().color(Color32::from_gray(150)));
         let current = self.transforms[index];
         let mut next = current;
         let mut changed = false;
@@ -2113,7 +2136,7 @@ impl SliceBearApp {
                 }
                 if self.auto_prepare {
                     ui.label(
-                        RichText::new("Overhang minimization + bed-contact scoring")
+                        RichText::new("Support estimate + bed-contact scoring")
                             .small()
                             .color(Color32::from_gray(145)),
                     );
@@ -4011,12 +4034,28 @@ mod tests {
     use super::{
         camera_screen_offset, fit_transform, format_bytes, format_filament, format_slice_time,
         format_travel, network_destination, orbit_focus_from_pan, orbit_pan_for_focus,
-        prepare_saved_target, resolve_save_target, status_text, updated_stage5_profile,
-        view_preset_for_key, SavePrompt, Stage5Settings, ViewPreset, BOTTOM_PITCH, FRONT_PITCH,
-        PITCH_MAX, PITCH_MIN, SIDE_YAW, TOP_PITCH,
+        orientation_lines, prepare_saved_target, resolve_save_target, status_text,
+        updated_stage5_profile, view_preset_for_key, SavePrompt, Stage5Settings, ViewPreset,
+        BOTTOM_PITCH, FRONT_PITCH, PITCH_MAX, PITCH_MIN, SIDE_YAW, TOP_PITCH,
     };
     use eframe::egui;
     use slicebear_core::dispatch::PrinterStatus;
+    use slicebear_core::placement::Orientation;
+
+    #[test]
+    fn orientation_lines_name_the_support_estimate() {
+        let orientation = Orientation {
+            matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            overhang_mm2: 36.0,
+            support_mm3: 108.4,
+            contact_mm2: 400.0,
+            center_of_mass_height_mm: 6.0,
+            height_mm: 13.0,
+        };
+        let (support, detail) = orientation_lines(&orientation);
+        assert_eq!(support, "Support estimate 108 mm³");
+        assert_eq!(detail, "Overhang 36 mm², contact 400 mm², height 13.0 mm");
+    }
 
     #[test]
     fn status_text_names_the_job_and_progress() {
