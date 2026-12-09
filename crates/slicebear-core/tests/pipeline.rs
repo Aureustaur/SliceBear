@@ -1406,6 +1406,95 @@ fn a_round_part_wider_than_the_delta_bed_is_rejected() {
 }
 
 #[test]
+fn stage_five_header_records_ordering_scarf_and_overhang_reversal() {
+    let dir = work_dir("stage5-header");
+    let model = dir.join("cube.stl");
+    write_ascii_cube(&model, 20.0);
+    let output = dir.join("stage5.gcode");
+    slice(&SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Functional,
+        output: output.clone(),
+        overrides: Overrides {
+            perimeter_engine: Some("classic".to_string()),
+            wall_ordering: Some("inner_outer_inner".to_string()),
+            reverse_on_odd_overhangs: Some(true),
+            scarf_seams: Some(true),
+            scarf_length_mm: Some(12.0),
+            scarf_steps: Some(14),
+            seam_position: Some("rear".to_string()),
+            ..Overrides::default()
+        },
+        dispatch: false,
+    })
+    .unwrap();
+    let gcode = std::fs::read_to_string(output).unwrap();
+    assert!(gcode.contains("; perimeters: classic engine, inner-outer-inner ordering"));
+    assert!(gcode.contains("; overhangs: outer wall reverses direction on odd layers"));
+    assert!(gcode.contains("; scarf seams: 12.0 mm ramp, 14 steps, rear position"));
+}
+
+#[test]
+fn scarf_seams_ramp_z_within_every_layer() {
+    let dir = work_dir("scarf-z-ramp");
+    let model = dir.join("cube.stl");
+    write_ascii_cube(&model, 20.0);
+    let output = dir.join("scarf-z.gcode");
+    slice(&SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Functional,
+        output: output.clone(),
+        overrides: Overrides {
+            scarf_seams: Some(true),
+            scarf_length_mm: Some(12.0),
+            scarf_steps: Some(14),
+            ..Overrides::default()
+        },
+        dispatch: false,
+    })
+    .unwrap();
+    let gcode = std::fs::read_to_string(output).unwrap();
+    // Each layer prints its outer loop as `; Z:<plane>` followed by extrude moves that
+    // dip below the plane at the seam start and rise above it at the seam end.
+    let mut ramp_layers = 0;
+    let mut layer_z: Option<f64> = None;
+    let mut printed: Vec<f64> = Vec::new();
+    for line in gcode.lines() {
+        if let Some(rest) = line.strip_prefix("; Z:") {
+            if let Some(plane) = layer_z {
+                let low = printed.iter().copied().fold(f64::INFINITY, f64::min);
+                let high = printed.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                if low < plane - 1e-6 && high > plane + 1e-6 {
+                    ramp_layers += 1;
+                }
+            }
+            layer_z = rest.trim().parse::<f64>().ok();
+            printed.clear();
+            continue;
+        }
+        if line.starts_with("G1 ") && line.contains(" E") {
+            if let Some(z) = line
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix('Z'))
+                .and_then(|value| value.parse::<f64>().ok())
+            {
+                printed.push(z);
+            }
+        }
+    }
+    assert!(
+        ramp_layers > 3,
+        "only {ramp_layers} layers ramped Z; expected a scarf on every layer"
+    );
+}
+
+#[test]
 fn machine_builder_rejects_a_mismatched_kinematics_pair() {
     let mut profile = load_machine(&paths::config_file("3dls.toml")).unwrap();
     profile.machine.kinematics = slicebear_core::config::Kinematics::Delta;

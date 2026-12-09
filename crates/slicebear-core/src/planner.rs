@@ -78,11 +78,31 @@ pub enum WallOrdering {
     InnerOuterInner,
 }
 
+impl WallOrdering {
+    pub fn label(&self) -> &'static str {
+        match self {
+            WallOrdering::InnerOuter => "inner-outer",
+            WallOrdering::OuterInner => "outer-inner",
+            WallOrdering::InnerOuterInner => "inner-outer-inner",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeamPosition {
     Nearest,
     Aligned,
     Rear,
+}
+
+impl SeamPosition {
+    pub fn label(&self) -> &'static str {
+        match self {
+            SeamPosition::Nearest => "nearest",
+            SeamPosition::Aligned => "aligned",
+            SeamPosition::Rear => "rear",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1756,6 +1776,38 @@ mod tests {
             .filter(|p| p.role == Role::SolidInfill)
             .count();
         assert!(solid > 0, "bottom skin must be solid");
+    }
+
+    #[test]
+    fn inner_outer_inner_prints_the_outer_wall_between_the_inner_walls() {
+        let mut ordering = settings();
+        ordering.wall_ordering = WallOrdering::InnerOuterInner;
+        ordering.perimeters = 3;
+        let planned = plan(&[square_layer(0.2)], &ordering, None);
+        let walls: Vec<(Role, f64)> = planned[0]
+            .paths
+            .iter()
+            .filter(|path| {
+                matches!(path.role, Role::OuterPerimeter | Role::InnerPerimeter) && path.closed
+            })
+            .map(|path| {
+                let reach = path
+                    .points
+                    .iter()
+                    .map(|point| point[0].abs().max(point[1].abs()))
+                    .fold(0.0, f64::max);
+                (path.role, reach)
+            })
+            .collect();
+        assert_eq!(walls.len(), 3, "three walls: {walls:?}");
+        assert_eq!(walls[0].0, Role::InnerPerimeter);
+        assert_eq!(walls[1].0, Role::OuterPerimeter);
+        assert_eq!(walls[2].0, Role::InnerPerimeter);
+        assert!(
+            walls[0].1 < walls[2].1 && walls[2].1 < walls[1].1,
+            "innermost, then outer, then the remaining inner wall: {walls:?}"
+        );
+        assert_eq!(WallOrdering::InnerOuterInner.label(), "inner-outer-inner");
     }
 
     #[test]

@@ -29,6 +29,17 @@ Stage 5 perimeter quality controls and Stage 6 motion.
 - CLI overrides: `--wall-ordering`, `--perimeter-engine`, `--reverse-on-odd-overhangs`,
   `--scarf-seams` / `--scarf`, `--scarf-length`, `--scarf-steps`, and `--seam-position`.
 
+### Perimeters and skin
+
+- `inner_outer_inner` prints the outer wall between two inner groups, and
+  `reverse_on_odd_overhangs` flips the outer wall direction on odd layers where it
+  bridges the previous layer, so overhangs pull instead of pushing.
+- Scarf seams ramp Z and extrusion together at both ends of every outer loop. The G-code
+  header records the perimeter engine, the wall ordering, the scarf ramp and the
+  overhang reversal policy.
+- Solid skin keeps the layer-monotonic serpentine raster, so the nozzle never backtracks
+  across a finished top or bottom surface.
+
 ### Supports
 
 - Material-tuned support interfaces: `support_interface_layers` and

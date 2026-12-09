@@ -449,6 +449,26 @@ impl<'a> Emitter<'a> {
             settings.top_solid_layers,
             settings.bottom_solid_layers
         ));
+        self.comment(format!(
+            "perimeters: {} engine, {} ordering",
+            if settings.arachne {
+                "arachne"
+            } else {
+                "classic"
+            },
+            settings.wall_ordering.label()
+        ));
+        if settings.scarf_seams {
+            self.comment(format!(
+                "scarf seams: {:.1} mm ramp, {} steps, {} position",
+                settings.scarf_length_mm,
+                settings.scarf_steps,
+                settings.seam_position.label()
+            ));
+        }
+        if settings.reverse_on_odd_overhangs {
+            self.comment("overhangs: outer wall reverses direction on odd layers");
+        }
         if self.input.adaptive {
             self.comment("adaptive layer height: on (surface-slope)");
         }
