@@ -675,8 +675,10 @@ fn a_two_part_plate_tags_marlin_objects_and_sets_linear_advance() {
     };
     slice_plate(&request, &parts, "two parts").unwrap();
     let gcode = std::fs::read_to_string(&output).unwrap();
-    assert!(gcode.contains("; linear advance: K 0.050"));
-    assert!(gcode.contains("M900 K0.050 ; linear advance"));
+    assert!(
+        !gcode.contains("M900") && !gcode.contains("; linear advance:"),
+        "no linear advance value is set, so the firmware value must stay"
+    );
     assert!(gcode.contains("M486 A\"part_1\""));
     assert!(gcode.contains("M486 A\"part_2\""));
     assert!(gcode.contains("M486 S0"));
@@ -687,12 +689,11 @@ fn a_two_part_plate_tags_marlin_objects_and_sets_linear_advance() {
         "Marlin must not get Klipper commands"
     );
 
-    // The object list and K come after the start macro and before the first layer.
+    // The object list comes after the start macro and before the first layer.
     let start = gcode.find("M117 Building...").unwrap();
-    let k = gcode.find("M900 K0.050").unwrap();
     let list = gcode.find("M486 A\"part_1\"").unwrap();
     let layer = gcode.find("; LAYER:0").unwrap();
-    assert!(start < k && k < list && list < layer);
+    assert!(start < list && list < layer);
 
     // Part 1 prints before part 2, both inside the first layer.
     let s0 = gcode.find("M486 S0").unwrap();
@@ -704,6 +705,39 @@ fn a_two_part_plate_tags_marlin_objects_and_sets_linear_advance() {
     let end = gcode.rfind("M84").unwrap();
     assert!(clear < end);
     assert_clean_gcode(&gcode);
+}
+
+#[test]
+fn linear_advance_is_emitted_only_when_the_material_sets_it() {
+    let dir = work_dir("linear-advance");
+    let configs = dir.join("configs");
+    std::fs::create_dir_all(&configs).unwrap();
+    std::fs::copy(paths::config_file("3dls.toml"), configs.join("3dls.toml")).unwrap();
+    // The shipped library leaves the key unset; this copy sets it as a calibration would.
+    let materials = std::fs::read_to_string(paths::config_file("materials.toml")).unwrap();
+    let materials = materials.replace(
+        "[materials.pla.overrides.3dls]\n",
+        "[materials.pla.overrides.3dls]\nlinear_advance_k = 0.05\n",
+    );
+    std::fs::write(configs.join("materials.toml"), materials).unwrap();
+
+    let model = dir.join("cube20.stl");
+    write_ascii_cube(&model, 20.0);
+    let output = dir.join("k.gcode");
+    let request = SliceRequest {
+        model,
+        config_dir: configs,
+        machine_id: "3dls".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: output.clone(),
+        overrides: Overrides::default(),
+        dispatch: false,
+    };
+    slice(&request).unwrap();
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    assert!(gcode.contains("; linear advance: K 0.050"));
+    assert!(gcode.contains("M900 K0.050 ; linear advance"));
 }
 
 #[test]

@@ -25,8 +25,8 @@ checksums.
   macro, so the printer can skip an object.
 - New optional `linear_advance_k` material key. On Marlin it emits `M900 K<k>`
   after the start macro and records it in the header; Klipper machines ignore it
-  because their start macro sets pressure advance. 3DLS PLA carries a starting
-  value to calibrate.
+  because their start macro sets pressure advance. The key is documented in
+  `materials.toml` and stays unset until a calibration print sets it.
 - Every plate is tagged, including a single part, so the adaptive mesh covers
   it. A merged plate passed to `slice_packed` has no parts and stays untagged.
 
