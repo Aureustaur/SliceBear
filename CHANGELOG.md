@@ -15,6 +15,10 @@ Stage 6 kinematics, motion and Z-axis protection.
   moves on Bearpole.
 - Polyline decimation drops points that stay inside the chord tolerance, so a Marlin
   machine keeps linear `G1` segments but emits fewer of them.
+- Sloped and helical Z-hop are checked on real output: two towers 70 mm apart give
+  9541 helix moves on Bearpole, and no hop rises above the configured 0.3 mm lift.
+- Every Z value on the 3DLS leadscrew lands on its 0.04 mm step grid, including the
+  hop height and each layer plane.
 
 ## v1.4.0 — 2026-12-09
 

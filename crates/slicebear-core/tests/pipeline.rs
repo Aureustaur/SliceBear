@@ -1405,6 +1405,140 @@ fn a_round_part_wider_than_the_delta_bed_is_rejected() {
     assert!(!output.exists());
 }
 
+/// Two 20 mm towers, 70 mm apart, so every layer needs a long travel between them.
+fn write_two_towers(path: &PathBuf) {
+    let mut text = String::from("solid towers\n");
+    for x0 in [20.0_f64, 90.0] {
+        let corners = [
+            [x0, 20.0, 0.0],
+            [x0 + 20.0, 20.0, 0.0],
+            [x0 + 20.0, 40.0, 0.0],
+            [x0, 40.0, 0.0],
+            [x0, 20.0, 10.0],
+            [x0 + 20.0, 20.0, 10.0],
+            [x0 + 20.0, 40.0, 10.0],
+            [x0, 40.0, 10.0],
+        ];
+        let quads = [
+            [0usize, 3, 2, 1],
+            [4, 5, 6, 7],
+            [0, 1, 5, 4],
+            [1, 2, 6, 5],
+            [2, 3, 7, 6],
+            [3, 0, 4, 7],
+        ];
+        for quad in quads {
+            for tri in [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]] {
+                text.push_str("facet normal 0 0 0\n  outer loop\n");
+                for index in tri {
+                    let v = corners[index];
+                    text.push_str(&format!("    vertex {} {} {}\n", v[0], v[1], v[2]));
+                }
+                text.push_str("  endloop\nendfacet\n");
+            }
+        }
+    }
+    text.push_str("endsolid towers\n");
+    std::fs::write(path, text).unwrap();
+}
+
+#[test]
+fn bearpole_spiral_hop_lifts_the_nozzle_in_a_helix() {
+    let dir = work_dir("spiral-hop");
+    let model = dir.join("two-towers.stl");
+    write_two_towers(&model);
+    let output = dir.join("spiral.gcode");
+    slice(&SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: output.clone(),
+        overrides: Overrides::default(),
+        dispatch: false,
+    })
+    .unwrap();
+    let gcode = std::fs::read_to_string(output).unwrap();
+    let mut plane = 0.0;
+    let mut helices = 0;
+    for line in gcode.lines() {
+        if let Some(rest) = line.strip_prefix("; Z:") {
+            plane = rest.trim().parse::<f64>().unwrap_or(plane);
+            continue;
+        }
+        if !line.starts_with("G0 ")
+            || !line.contains(" Z")
+            || (!line.contains(" X") && !line.contains(" Y"))
+        {
+            continue;
+        }
+        let z = line
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix('Z'))
+            .and_then(|value| value.parse::<f64>().ok());
+        if let Some(z) = z {
+            assert!(
+                z <= plane + 0.3 + 1e-6,
+                "hop {z} rises above the 0.3 mm lift over plane {plane}"
+            );
+            if z > plane + 1e-6 {
+                helices += 1;
+            }
+        }
+    }
+    assert!(
+        helices > 20,
+        "only {helices} helical hop moves; the spiral hop did not run"
+    );
+}
+
+#[test]
+fn leadscrew_machine_keeps_every_z_on_its_step_grid() {
+    let dir = work_dir("leadscrew-grid");
+    let model = dir.join("two-towers.stl");
+    write_two_towers(&model);
+    let output = dir.join("grid.gcode");
+    slice(&SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "3dls".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: output.clone(),
+        overrides: Overrides::default(),
+        dispatch: false,
+    })
+    .unwrap();
+    let gcode = std::fs::read_to_string(output).unwrap();
+    let step = 0.04;
+    let mut checked = 0;
+    for line in gcode.lines() {
+        let z = if let Some(rest) = line.strip_prefix("; Z:") {
+            rest.trim().parse::<f64>().ok()
+        } else if line.starts_with("G0 ") || line.starts_with("G1 ") {
+            line.split_whitespace()
+                .find_map(|word| word.strip_prefix('Z'))
+                .and_then(|value| value.parse::<f64>().ok())
+        } else {
+            None
+        };
+        let Some(z) = z else { continue };
+        // The end macros lift above the part by design; every Z that touches the part
+        // must land on the leadscrew grid.
+        if z > 11.0 {
+            continue;
+        }
+        let steps = z / step;
+        assert!(
+            (steps - steps.round()).abs() < 1e-6,
+            "Z {z} is not a multiple of the {step} mm leadscrew step"
+        );
+        checked += 1;
+    }
+    assert!(checked > 100, "only {checked} Z values were checked");
+}
+
 #[test]
 fn arc_fitting_emits_g2_on_bearpole_and_keeps_lines_on_3dls() {
     let dir = work_dir("arc-fitting");
