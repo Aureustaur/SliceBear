@@ -12,7 +12,7 @@
   [![Stack: Rust | i_overlay](https://img.shields.io/badge/Stack-Rust_%7C_i__overlay-red.svg)](#architecture)
   [![Local: No AI | No Telemetry](https://img.shields.io/badge/Local-No_AI_%7C_No_Telemetry-success.svg)](#why-slicebear)
 
-  [**Releases**](https://github.com/Aureustaur/SliceBear/releases) · [**Report Bug**](https://github.com/Aureustaur/SliceBear/issues) · [**Request Feature**](https://github.com/Aureustaur/SliceBear/issues) · [**Security Advisories**](https://github.com/Aureustaur/SliceBear/security/advisories)
+  [**Releases**](https://github.com/Aureustaur/SliceBear/releases) · [**Report Bug**](https://github.com/Aureustaur/SliceBear/issues) · [**Request Feature**](https://github.com/Aureustaur/SliceBear/issues) · [**Security**](SECURITY.md)
 
   ---
 
@@ -37,6 +37,7 @@ SliceBear sits alongside the Bear Built suite of local-first creative and hardwa
 | **[CutBear](https://github.com/Aureustaur/CutBear)** | Sign-vinyl cutting, nesting, preflight, and HP-GL / GP-GL / DMPL plotter output | `Aureustaur/CutBear` |
 | **[BenchBear](https://github.com/Aureustaur/BenchBear)** | Hardware project wiki, parts inventory, BOMs, and driverless thermal barcode labels | `Aureustaur/BenchBear` |
 | **[Kodiak](https://github.com/Aureustaur/Kodiak)** | Local-first desktop coding orchestrator with grant matrix and hard deny-list | `Aureustaur/Kodiak` |
+| **[SyncBear](https://github.com/Aureustaur/SyncBear)** | Strictly RAM-capped multi-provider and local/NAS file sync engine | `Aureustaur/SyncBear` |
 
 ---
 
