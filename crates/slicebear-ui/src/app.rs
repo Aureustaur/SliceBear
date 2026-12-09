@@ -156,30 +156,39 @@ fn network_destination(network: &config::Network) -> Option<String> {
             .map(str::trim)
             .filter(|folder| !folder.is_empty())
             .map(|folder| format!("Local folder: {folder}")),
-        "moonraker" => network
-            .host
-            .as_deref()
-            .map(str::trim)
-            .filter(|host| !host.is_empty())
-            .map(|host| match network.port {
-                Some(port) => format!("Moonraker at {host}, port {port}"),
-                None => format!("Moonraker at {host}"),
-            }),
-        "octoprint" => network
-            .host
-            .as_deref()
-            .map(str::trim)
-            .filter(|host| !host.is_empty())
-            .map(|host| match network.port {
-                Some(port) => format!("OctoPrint at {host}, port {port}"),
-                None => format!("OctoPrint at {host}"),
-            }),
+        "moonraker" => http_destination("Moonraker", network),
+        "octoprint" => http_destination("OctoPrint", network),
         _ => None,
     }
 }
 
-fn send_destination(profile: &slicebear_core::MachineProfile) -> Option<String> {
-    profile.network.as_ref().and_then(network_destination)
+fn http_destination(label: &str, network: &config::Network) -> Option<String> {
+    let host = network
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|host| host.starts_with("http://") || host.starts_with("https://"))?;
+    let port = network.port.map(|port| format!(", port {port}"));
+    Some(format!("{label} at {host}{}", port.unwrap_or_default()))
+}
+
+/// Copy the saved slice to a new path and remove the old path. The old file stays in
+/// place when the copy fails, so a failed rename cannot lose the slice.
+fn prepare_saved_target(saved: &Path, target: &Path) -> Result<(), String> {
+    if saved == target {
+        return Ok(());
+    }
+    if let Some(folder) = target
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(folder)
+            .map_err(|error| format!("Cannot create {}: {error}", folder.display()))?;
+    }
+    std::fs::copy(saved, target)
+        .map_err(|error| format!("Cannot save {}: {error}", target.display()))?;
+    let _ = std::fs::remove_file(saved);
+    Ok(())
 }
 
 struct Stage5Settings<'a> {
@@ -351,6 +360,7 @@ pub struct SliceBearApp {
     slice_seq: u64,
     save_prompt: Option<SavePrompt>,
     dispatch_rx: Option<Receiver<DispatchMessage>>,
+    dispatch_saved: Option<PathBuf>,
     browse_open: bool,
     browse_dir: PathBuf,
     browse_name: String,
@@ -558,6 +568,7 @@ impl SliceBearApp {
             slice_seq: 0,
             save_prompt: None,
             dispatch_rx: None,
+            dispatch_saved: None,
             browse_open: false,
             browse_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             browse_name: "slicebear-output.gcode".to_string(),
@@ -1193,9 +1204,21 @@ impl SliceBearApp {
         let Some(result) = result else {
             return;
         };
+        if matches!(result, Err(mpsc::TryRecvError::Empty)) {
+            return;
+        }
+        let saved = self.dispatch_saved.take();
+        let prompt_open = saved.as_ref().is_some_and(|saved| {
+            self.save_prompt
+                .as_ref()
+                .is_some_and(|prompt| prompt.saved == *saved)
+        });
         match result {
             Ok(Ok(report)) => {
                 self.dispatch_rx = None;
+                if prompt_open {
+                    self.save_prompt = None;
+                }
                 let mut message = format!("Sent {} to {}", report.filename, report.target);
                 if report.woke {
                     message.push_str("; printer woken");
@@ -1203,18 +1226,29 @@ impl SliceBearApp {
                 if report.started {
                     message.push_str("; print started");
                 }
-                self.set_notice(Notice::Info(message));
+                // Replace an earlier send error so a successful retry is visible.
+                self.notice = Some(Notice::Info(message));
             }
             Ok(Err(error)) => {
                 self.dispatch_rx = None;
-                self.set_notice(Notice::Error(format!("Cannot send: {error}")));
+                let message = format!("Cannot send: {error}");
+                if prompt_open {
+                    if let Some(prompt) = self.save_prompt.as_mut() {
+                        prompt.error = Some(message.clone());
+                    }
+                }
+                self.set_notice(Notice::Error(message));
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.dispatch_rx = None;
-                self.set_notice(Notice::Error(
-                    "The send stopped without a result".to_string(),
-                ));
+                let message = "The send stopped without a result".to_string();
+                if prompt_open {
+                    if let Some(prompt) = self.save_prompt.as_mut() {
+                        prompt.error = Some(message.clone());
+                    }
+                }
+                self.set_notice(Notice::Error(message));
             }
         }
     }
@@ -2468,50 +2502,34 @@ impl SliceBearApp {
         }
     }
 
-    fn save_as(&mut self, mut prompt: SavePrompt, ctx: &egui::Context) {
+    fn fail_save(&mut self, mut prompt: SavePrompt, error: impl Into<String>) {
+        prompt.error = Some(error.into());
+        self.save_prompt = Some(prompt);
+    }
+
+    fn remember_saved_target(&mut self, target: &Path) {
+        if let Some(report) = &mut self.report {
+            report.output = target.to_path_buf();
+        }
+        self.output = target.display().to_string();
+        self.output_auto = false;
+        if let Some(name) = target.file_name() {
+            self.browse_name = name.to_string_lossy().to_string();
+        }
+    }
+
+    fn save_as(&mut self, prompt: SavePrompt, ctx: &egui::Context) {
         let target = match resolve_save_target(&prompt) {
             Ok(target) => target,
-            Err(error) => {
-                prompt.error = Some(error);
-                self.save_prompt = Some(prompt);
-                return;
-            }
+            Err(error) => return self.fail_save(prompt, error),
         };
-        if target == prompt.saved {
-            self.save_prompt = None;
-            self.set_notice(Notice::Info(format!("Saved {}", target.display())));
-            return;
+        if let Err(error) = prepare_saved_target(&prompt.saved, &target) {
+            return self.fail_save(prompt, error);
         }
-        if let Some(folder) = target
-            .parent()
-            .filter(|folder| !folder.as_os_str().is_empty())
-        {
-            if let Err(error) = std::fs::create_dir_all(folder) {
-                prompt.error = Some(format!("Cannot create {}: {error}", folder.display()));
-                self.save_prompt = Some(prompt);
-                return;
-            }
-        }
-        match std::fs::copy(&prompt.saved, &target) {
-            Ok(_) => {
-                let _ = std::fs::remove_file(&prompt.saved);
-                if let Some(report) = &mut self.report {
-                    report.output = target.clone();
-                }
-                self.output = target.display().to_string();
-                self.output_auto = false;
-                if let Some(name) = target.file_name() {
-                    self.browse_name = name.to_string_lossy().to_string();
-                }
-                self.save_prompt = None;
-                self.set_notice(Notice::Info(format!("Saved {}", target.display())));
-                ctx.request_repaint();
-            }
-            Err(error) => {
-                prompt.error = Some(format!("Cannot save {}: {error}", target.display()));
-                self.save_prompt = Some(prompt);
-            }
-        }
+        self.remember_saved_target(&target);
+        self.save_prompt = None;
+        self.set_notice(Notice::Info(format!("Saved {}", target.display())));
+        ctx.request_repaint();
     }
 
     fn send_as(&mut self, mut prompt: SavePrompt, ctx: &egui::Context) {
@@ -2521,72 +2539,36 @@ impl SliceBearApp {
             .and_then(|catalog| catalog.machine(&self.machine_id))
             .map(|machine| machine.profile.clone())
         else {
-            prompt.error = Some("The selected machine profile is not loaded".to_string());
-            self.save_prompt = Some(prompt);
-            return;
-        };
-        let Some(destination) = send_destination(&profile) else {
-            prompt.error = Some("This machine profile has no send destination".to_string());
-            self.save_prompt = Some(prompt);
-            return;
+            return self.fail_save(prompt, "The selected machine profile is not loaded");
         };
         if self.dispatch_rx.is_some() {
-            prompt.error = Some("Wait for the current send to finish".to_string());
-            self.save_prompt = Some(prompt);
-            return;
+            return self.fail_save(prompt, "Wait for the current send to finish");
         }
         let target = match resolve_save_target(&prompt) {
             Ok(target) => target,
-            Err(error) => {
-                prompt.error = Some(error);
-                self.save_prompt = Some(prompt);
-                return;
-            }
+            Err(error) => return self.fail_save(prompt, error),
         };
-        if target != prompt.saved {
-            if let Some(folder) = target
-                .parent()
-                .filter(|folder| !folder.as_os_str().is_empty())
-            {
-                if let Err(error) = std::fs::create_dir_all(folder) {
-                    prompt.error = Some(format!("Cannot create {}: {error}", folder.display()));
-                    self.save_prompt = Some(prompt);
-                    return;
-                }
-            }
-            if let Err(error) = std::fs::copy(&prompt.saved, &target) {
-                prompt.error = Some(format!("Cannot save {}: {error}", target.display()));
-                self.save_prompt = Some(prompt);
-                return;
-            }
-            let _ = std::fs::remove_file(&prompt.saved);
-            if let Some(report) = &mut self.report {
-                report.output = target.clone();
-            }
-            self.output = target.display().to_string();
-            self.output_auto = false;
-            if let Some(name) = target.file_name() {
-                self.browse_name = name.to_string_lossy().to_string();
-            }
+        if let Err(error) = prepare_saved_target(&prompt.saved, &target) {
+            return self.fail_save(prompt, error);
         }
+        self.remember_saved_target(&target);
+        prompt.saved = target.clone();
         let gcode = match std::fs::read_to_string(&target) {
             Ok(gcode) => gcode,
             Err(error) => {
-                prompt.error = Some(format!("Cannot read {}: {error}", target.display()));
-                self.save_prompt = Some(prompt);
-                return;
+                return self.fail_save(prompt, format!("Cannot read {}: {error}", target.display()))
             }
         };
         let file_name = target
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| "slice.gcode".to_string());
+            .unwrap_or_else(|| target.display().to_string());
         let (tx, rx) = mpsc::channel();
+        prompt.error = None;
         self.dispatch_rx = Some(rx);
-        self.save_prompt = None;
-        self.set_notice(Notice::Info(format!(
-            "Sending {file_name} to {destination}..."
-        )));
+        self.dispatch_saved = Some(target.clone());
+        self.save_prompt = Some(prompt);
+        self.notice = Some(Notice::Info(format!("Sending {file_name}...")));
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result =
@@ -2604,7 +2586,9 @@ impl SliceBearApp {
             .catalog
             .as_ref()
             .and_then(|catalog| catalog.machine(&self.machine_id))
-            .and_then(|machine| send_destination(&machine.profile));
+            .and_then(|machine| machine.profile.network.as_ref())
+            .and_then(network_destination);
+        let sending = self.dispatch_rx.is_some();
         let mut save = false;
         let mut send = false;
         let mut close = false;
@@ -2623,15 +2607,19 @@ impl SliceBearApp {
             .order(Order::Foreground)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
+                let intro = if destination.is_some() {
+                    "The slice is saved. Change the name or folder and click Save as. Click Send as to save and send it. Click Keep this name to keep the current file."
+                } else {
+                    "The slice is saved. Change the name or folder and click Save as. Click Keep this name to keep the current file."
+                };
+                ui.label(intro);
                 if let Some(destination) = &destination {
-                    ui.label("The slice is saved. Change the name or folder and click Save as. Click Send as to save and send it. Click Keep this name to keep the current file.");
                     ui.label(
                         RichText::new(format!("Send destination: {destination}"))
                             .small()
                             .color(Color32::from_gray(185)),
                     );
                 } else {
-                    ui.label("The slice is saved. Change the name or folder and click Save as. Click Keep this name to keep the current file.");
                     ui.label(
                         RichText::new(
                             "Save only: this machine profile has no send destination.",
@@ -2655,14 +2643,20 @@ impl SliceBearApp {
                 if let Some(error) = &prompt.error {
                     ui.colored_label(Color32::from_rgb(255, 125, 125), error);
                 }
+                if sending {
+                    ui.label(RichText::new("Sending...").small());
+                }
                 ui.add_space(5.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Save as").clicked() {
+                    if ui
+                        .add_enabled(!sending, egui::Button::new("Save as"))
+                        .clicked()
+                    {
                         save = true;
                     }
                     if let Some(destination) = &destination {
                         if ui
-                            .button("Send as")
+                            .add_enabled(!sending, egui::Button::new("Send as"))
                             .on_hover_text(format!("Save and send to {destination}"))
                             .clicked()
                         {
@@ -2964,8 +2958,8 @@ mod tests {
     use super::{
         camera_screen_offset, fit_transform, format_bytes, format_filament, format_slice_time,
         format_travel, network_destination, orbit_focus_from_pan, orbit_pan_for_focus,
-        resolve_save_target, updated_stage5_profile, SavePrompt, Stage5Settings, FRONT_PITCH,
-        TOP_PITCH,
+        prepare_saved_target, resolve_save_target, updated_stage5_profile, SavePrompt,
+        Stage5Settings, FRONT_PITCH, TOP_PITCH,
     };
     use eframe::egui;
 
@@ -3081,6 +3075,50 @@ mod tests {
             network_destination(&test_network("local_export", None, None, Some("  "))),
             None
         );
+        assert_eq!(
+            network_destination(&test_network(
+                "moonraker",
+                Some("bearpole.local"),
+                Some(7125),
+                None
+            )),
+            None,
+            "an HTTP destination needs an http:// or https:// host"
+        );
+    }
+
+    #[test]
+    fn saving_to_a_new_name_copies_then_removes_the_old_file() {
+        let dir =
+            std::env::temp_dir().join(format!("slicebear-save-target-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.gcode");
+        let target = dir.join("nested/new.gcode");
+        std::fs::write(&old, "G28\n").unwrap();
+
+        prepare_saved_target(&old, &old).unwrap();
+        assert!(old.exists(), "keeping the same path must not move the file");
+        prepare_saved_target(&old, &target).unwrap();
+        assert!(!old.exists(), "the old file must be removed after the copy");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "G28\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_save_keeps_the_old_file() {
+        let dir = std::env::temp_dir().join(format!("slicebear-save-error-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.gcode");
+        let blocker = dir.join("not-a-folder");
+        std::fs::write(&old, "G28\n").unwrap();
+        std::fs::write(&blocker, "blocker").unwrap();
+
+        let error = prepare_saved_target(&old, &blocker.join("new.gcode")).unwrap_err();
+        assert!(!error.is_empty());
+        assert!(old.exists(), "a failed save must keep the source file");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
