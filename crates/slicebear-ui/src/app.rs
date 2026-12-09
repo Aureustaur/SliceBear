@@ -329,6 +329,7 @@ pub struct SliceBearApp {
     /// World point kept under the canvas centre while an orbit drag is active.
     orbit_focus: Option<[f32; 3]>,
     view_rect: egui::Rect,
+    logo: Option<egui::TextureHandle>,
     gap_mm: f64,
     output: String,
     output_auto: bool,
@@ -419,6 +420,7 @@ impl SliceBearApp {
         visuals.panel_fill = Color32::from_rgb(23, 27, 34);
         visuals.window_fill = Color32::from_rgb(23, 27, 34);
         cc.egui_ctx.set_visuals(visuals);
+        let logo = Some(crate::branding::load_logo(&cc.egui_ctx));
 
         let config_dir = std::env::var_os("SLICEBEAR_CONFIG_DIR")
             .map(PathBuf::from)
@@ -537,6 +539,7 @@ impl SliceBearApp {
             view_pan: egui::Vec2::ZERO,
             orbit_focus: None,
             view_rect: egui::Rect::NOTHING,
+            logo,
             gap_mm: DEFAULT_PART_GAP_MM,
             output,
             output_auto: true,
@@ -1385,12 +1388,19 @@ impl SliceBearApp {
             .default_width(340.0)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
-                ui.add_space(8.0);
-                ui.heading(RichText::new("SliceBear").size(28.0).strong());
+                ui.add_space(6.0);
+                if let Some(logo) = &self.logo {
+                    let width = ui.available_width().min(300.0);
+                    let size = egui::vec2(width, width / crate::branding::LOGO_ASPECT);
+                    ui.add(
+                        egui::Image::new(egui::load::SizedTexture::new(logo.id(), size))
+                            .fit_to_exact_size(size),
+                    );
+                } else {
+                    ui.heading(RichText::new("SliceBear").size(28.0).strong());
+                }
                 ui.label(
-                    RichText::new("Native desktop slicer  |  deterministic G-code")
-                        .small()
-                        .color(Color32::from_gray(150)),
+                    RichText::new("Native desktop slicer  |  deterministic G-code").small().color(Color32::from_gray(150)),
                 );
                 ui.add_space(10.0);
                 ui.separator();
@@ -3157,20 +3167,19 @@ mod tests {
         let (zoom, pan) = fit_transform(bounds, bed, false, rect, 0.65, 0.75);
         let base = rect.width().min(rect.height()) * 0.68 / 260.0;
         let scale = base * zoom;
-        let (sy, cy) = 0.65_f32.sin_cos();
-        let (sp, cp) = 0.75_f32.sin_cos();
         for x in [bounds.0[0], bounds.1[0]] {
             for y in [bounds.0[1], bounds.1[1]] {
                 for z in [bounds.0[2], bounds.1[2]] {
-                    let wx = x as f32;
-                    let wy = y as f32;
-                    let rx = wx * cy - wy * sy;
-                    let ry = wx * sy + wy * cy;
-                    let py = ry * cp + z as f32 * sp;
-                    let screen = egui::pos2(
-                        rect.center().x + rx * scale + pan.x,
-                        rect.center().y - py * scale + pan.y,
-                    );
+                    // Use the live camera so the fit and the paint can never disagree.
+                    let screen = rect.center()
+                        + camera_screen_offset(
+                            [x as f32, y as f32, z as f32],
+                            [0.0, 0.0],
+                            0.65,
+                            0.75,
+                            scale,
+                        )
+                        + pan;
                     assert!(
                         rect.shrink(1.0).contains(screen),
                         "corner {screen:?} leaves the canvas {rect:?}"

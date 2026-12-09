@@ -4,6 +4,7 @@
 //! application state machine owns imports, packing and background jobs.
 
 mod app;
+mod branding;
 mod preview;
 
 use std::path::PathBuf;
@@ -21,6 +22,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("SliceBear")
             .with_app_id("slicebear")
+            .with_icon(branding::window_icon())
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([900.0, 600.0])
             .with_drag_and_drop(true),

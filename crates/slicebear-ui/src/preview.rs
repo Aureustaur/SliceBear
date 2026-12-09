@@ -7,6 +7,109 @@ use eframe::egui::{self, Color32, Pos2, Rect, Stroke, StrokeKind};
 use slicebear_core::arc_fitting::{sample_arc, ArcDirection};
 use slicebear_core::placement::PackedPart;
 
+// The dark canvas stays dark so the light build plate stands out from it.
+const CANVAS_FILL: Color32 = Color32::from_rgb(15, 19, 25);
+const BED_FILL: Color32 = Color32::from_rgb(46, 56, 68);
+const BED_GRID: Color32 = Color32::from_rgb(82, 98, 115);
+const BED_GRID_MAJOR: Color32 = Color32::from_rgb(126, 146, 166);
+const BED_OUTLINE: Color32 = Color32::from_rgb(168, 194, 214);
+
+/// One-centimetre grid lines, with a brighter line every five centimetres.
+fn bed_grid_stroke(mm: usize) -> Stroke {
+    if mm.is_multiple_of(50) {
+        Stroke::new(0.8_f32, BED_GRID_MAJOR)
+    } else {
+        Stroke::new(0.5_f32, BED_GRID)
+    }
+}
+
+/// Paint the light bed plate and its grid in the tilted 3D views.
+fn draw_bed_plate_3d(
+    painter: &egui::Painter,
+    project: &dyn Fn([f64; 3]) -> Pos2,
+    bed: BedShape,
+    bed_min: [f64; 2],
+    bed_dims: [f64; 2],
+) {
+    let outline = Stroke::new(1.5_f32, BED_OUTLINE);
+    match bed {
+        BedShape::Box { .. } => {
+            let corners = [
+                project([bed_min[0], bed_min[1], 0.0]),
+                project([bed_min[0] + bed_dims[0], bed_min[1], 0.0]),
+                project([bed_min[0] + bed_dims[0], bed_min[1] + bed_dims[1], 0.0]),
+                project([bed_min[0], bed_min[1] + bed_dims[1], 0.0]),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                corners.to_vec(),
+                BED_FILL,
+                Stroke::NONE,
+            ));
+            for mm in (0..=bed_dims[0] as usize).step_by(10) {
+                let x = bed_min[0] + mm as f64;
+                painter.line_segment(
+                    [
+                        project([x, bed_min[1], 0.0]),
+                        project([x, bed_min[1] + bed_dims[1], 0.0]),
+                    ],
+                    bed_grid_stroke(mm),
+                );
+            }
+            for mm in (0..=bed_dims[1] as usize).step_by(10) {
+                let y = bed_min[1] + mm as f64;
+                painter.line_segment(
+                    [
+                        project([bed_min[0], y, 0.0]),
+                        project([bed_min[0] + bed_dims[0], y, 0.0]),
+                    ],
+                    bed_grid_stroke(mm),
+                );
+            }
+            painter.add(egui::Shape::closed_line(corners.to_vec(), outline));
+        }
+        BedShape::Delta { radius_mm } => {
+            let ring = |fraction: f64| -> Vec<Pos2> {
+                (0..=96)
+                    .map(|index| {
+                        let angle = std::f64::consts::TAU * index as f64 / 96.0;
+                        project([
+                            radius_mm * fraction * angle.cos(),
+                            radius_mm * fraction * angle.sin(),
+                            0.0,
+                        ])
+                    })
+                    .collect()
+            };
+            painter.add(egui::Shape::convex_polygon(
+                ring(1.0),
+                BED_FILL,
+                Stroke::NONE,
+            ));
+            for fraction in [0.25, 0.5, 0.75] {
+                painter.add(egui::Shape::closed_line(
+                    ring(fraction),
+                    Stroke::new(0.5_f32, BED_GRID),
+                ));
+            }
+            for angle in [0.0, 0.25, 0.5, 0.75] {
+                let direction = std::f64::consts::TAU * angle;
+                painter.line_segment(
+                    [
+                        project([0.0, 0.0, 0.0]),
+                        project([
+                            radius_mm * direction.cos(),
+                            radius_mm * direction.sin(),
+                            0.0,
+                        ]),
+                    ],
+                    Stroke::new(0.5_f32, BED_GRID),
+                );
+            }
+            painter.add(egui::Shape::closed_line(ring(1.0), outline));
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum BedShape {
     Box { width_mm: f64, height_mm: f64 },
@@ -256,7 +359,7 @@ impl BedTransform {
 }
 
 pub fn draw_bed(painter: &egui::Painter, rect: Rect, bed: BedShape, zoom: f32, pan: egui::Vec2) {
-    painter.rect_filled(rect, 6.0, Color32::from_rgb(15, 19, 25));
+    painter.rect_filled(rect, 6.0, CANVAS_FILL);
     painter.rect_stroke(
         rect,
         6.0,
@@ -264,51 +367,48 @@ pub fn draw_bed(painter: &egui::Painter, rect: Rect, bed: BedShape, zoom: f32, p
         StrokeKind::Inside,
     );
     let transform = BedTransform::with_view(rect, bed, zoom, pan);
-    let outline = Stroke::new(1.5_f32, Color32::from_rgb(109, 139, 163));
+    let outline = Stroke::new(1.5_f32, BED_OUTLINE);
     match bed {
         BedShape::Box {
             width_mm,
             height_mm,
         } => {
-            painter.rect_stroke(
-                Rect::from_min_max(
-                    transform.point([0.0, height_mm]),
-                    transform.point([width_mm, 0.0]),
-                ),
-                1.0,
-                outline,
-                StrokeKind::Inside,
+            let plate = Rect::from_two_pos(
+                transform.point([0.0, height_mm]),
+                transform.point([width_mm, 0.0]),
             );
+            painter.rect_filled(plate, 2.0, BED_FILL);
             let mut x = 10.0;
             while x < width_mm {
-                transform.line(
-                    painter,
-                    [x, 0.0],
-                    [x, height_mm],
-                    Stroke::new(0.5_f32, Color32::from_rgb(29, 38, 48)),
-                );
+                let mm = x.round() as usize;
+                transform.line(painter, [x, 0.0], [x, height_mm], bed_grid_stroke(mm));
                 x += 10.0;
             }
             let mut y = 10.0;
             while y < height_mm {
-                transform.line(
-                    painter,
-                    [0.0, y],
-                    [width_mm, y],
-                    Stroke::new(0.5_f32, Color32::from_rgb(29, 38, 48)),
-                );
+                let mm = y.round() as usize;
+                transform.line(painter, [0.0, y], [width_mm, y], bed_grid_stroke(mm));
                 y += 10.0;
             }
+            painter.rect_stroke(plate, 1.0, outline, StrokeKind::Inside);
         }
         BedShape::Delta { radius_mm } => {
             let center = transform.point([0.0, 0.0]);
             let radius = radius_mm as f32 * transform.scale;
+            painter.circle_filled(center, radius, BED_FILL);
+            for fraction in [0.25, 0.5, 0.75] {
+                painter.circle_stroke(center, radius * fraction, Stroke::new(0.5_f32, BED_GRID));
+            }
+            for angle in [0.0, 0.25, 0.5, 0.75] {
+                let direction = std::f64::consts::TAU * angle;
+                transform.line(
+                    painter,
+                    [0.0, 0.0],
+                    [radius_mm * direction.cos(), radius_mm * direction.sin()],
+                    Stroke::new(0.5_f32, BED_GRID),
+                );
+            }
             painter.circle_stroke(center, radius, outline);
-            painter.circle_stroke(
-                center,
-                radius * 0.5,
-                Stroke::new(0.5_f32, Color32::from_rgb(29, 38, 48)),
-            );
         }
     }
 }
@@ -329,7 +429,7 @@ pub fn draw_meshes_3d(
     pan: egui::Vec2,
 ) {
     let painter = painter.with_clip_rect(rect);
-    painter.rect_filled(rect, 6.0, Color32::from_rgb(15, 19, 25));
+    painter.rect_filled(rect, 6.0, CANVAS_FILL);
     let (bed_min, bed_dims) = match bed {
         BedShape::Box {
             width_mm,
@@ -348,72 +448,7 @@ pub fn draw_meshes_3d(
     let project = |v: [f64; 3]| -> (Pos2, f32) {
         project_mesh_point(v, center, yaw, pitch, scale, rect.center(), pan)
     };
-    let outline = Stroke::new(1.5_f32, Color32::from_rgb(109, 139, 163));
-    let bed_fill = Color32::from_rgb(20, 27, 35);
-    let grid = Stroke::new(0.5_f32, Color32::from_rgb(42, 55, 68));
-    match bed {
-        BedShape::Box { .. } => {
-            let corners = [
-                project([bed_min[0], bed_min[1], 0.0]).0,
-                project([bed_min[0] + bed_dims[0], bed_min[1], 0.0]).0,
-                project([bed_min[0] + bed_dims[0], bed_min[1] + bed_dims[1], 0.0]).0,
-                project([bed_min[0], bed_min[1] + bed_dims[1], 0.0]).0,
-            ];
-            painter.add(egui::Shape::convex_polygon(
-                corners.to_vec(),
-                bed_fill,
-                Stroke::NONE,
-            ));
-            // One-centimetre square bed grid.
-            for mm in (0..=bed_dims[0] as usize).step_by(10) {
-                let x = bed_min[0] + mm as f64;
-                let (a, _) = project([x, bed_min[1], 0.0]);
-                let (b, _) = project([x, bed_min[1] + bed_dims[1], 0.0]);
-                painter.line_segment([a, b], grid);
-            }
-            for mm in (0..=bed_dims[1] as usize).step_by(10) {
-                let y = bed_min[1] + mm as f64;
-                let (a, _) = project([bed_min[0], y, 0.0]);
-                let (b, _) = project([bed_min[0] + bed_dims[0], y, 0.0]);
-                painter.line_segment([a, b], grid);
-            }
-            painter.add(egui::Shape::closed_line(corners.to_vec(), outline));
-        }
-        BedShape::Delta { radius_mm } => {
-            let ring = |scale: f64| -> Vec<Pos2> {
-                (0..=96)
-                    .map(|index| {
-                        let angle = std::f64::consts::TAU * index as f64 / 96.0;
-                        project([
-                            radius_mm * scale * angle.cos(),
-                            radius_mm * scale * angle.sin(),
-                            0.0,
-                        ])
-                        .0
-                    })
-                    .collect()
-            };
-            painter.add(egui::Shape::convex_polygon(
-                ring(1.0),
-                bed_fill,
-                Stroke::NONE,
-            ));
-            for scale in [0.25, 0.5, 0.75] {
-                painter.add(egui::Shape::closed_line(ring(scale), grid));
-            }
-            for angle in [0.0, 0.25, 0.5, 0.75] {
-                let direction = std::f64::consts::TAU * angle;
-                let (a, _) = project([0.0, 0.0, 0.0]);
-                let (b, _) = project([
-                    radius_mm * direction.cos(),
-                    radius_mm * direction.sin(),
-                    0.0,
-                ]);
-                painter.line_segment([a, b], grid);
-            }
-            painter.add(egui::Shape::closed_line(ring(1.0), outline));
-        }
-    }
+    draw_bed_plate_3d(&painter, &|v| project(v).0, bed, bed_min, bed_dims);
     // A light neutral body reads better against the dark bed than a saturated green.
     // Selection uses a warm outline so the body shading stays neutral.
     let base = Color32::from_rgb(158, 180, 196);
@@ -432,8 +467,8 @@ pub fn draw_meshes_3d(
     let (view_sy, view_cy) = yaw.sin_cos();
     let (view_sp, view_cp) = pitch.sin_cos();
     let screen_right = [view_cy, -view_sy, 0.0];
-    let screen_up = [-view_sy * view_sp, -view_cy * view_sp, view_cp];
-    let to_viewer = [view_sy * view_sp, view_cy * view_sp, view_cp];
+    let screen_up = [view_sy * view_cp, view_cy * view_cp, view_sp];
+    let to_viewer = [-view_sy * view_sp, -view_cy * view_sp, view_cp];
     let left_light = [-screen_right[0], -screen_right[1], -screen_right[2]];
     let key_light = {
         let light = [
@@ -590,7 +625,7 @@ pub fn draw_toolpath_3d(
     show_travel: bool,
 ) {
     let painter = painter.with_clip_rect(rect);
-    painter.rect_filled(rect, 6.0, Color32::from_rgb(15, 19, 25));
+    painter.rect_filled(rect, 6.0, CANVAS_FILL);
     let (bed_min, bed_dims) = match bed {
         BedShape::Box {
             width_mm,
@@ -612,82 +647,7 @@ pub fn draw_toolpath_3d(
 
     // Bed plane. The toolpath is drawn over it without depth sorting, because lines
     // need no per-pixel buffer and the current layer is always drawn last.
-    let bed_fill = Color32::from_rgb(20, 27, 35);
-    let grid = Stroke::new(0.5_f32, Color32::from_rgb(42, 55, 68));
-    let outline = Stroke::new(1.5_f32, Color32::from_rgb(109, 139, 163));
-    match bed {
-        BedShape::Box { .. } => {
-            let corners = [
-                project([bed_min[0], bed_min[1], 0.0]),
-                project([bed_min[0] + bed_dims[0], bed_min[1], 0.0]),
-                project([bed_min[0] + bed_dims[0], bed_min[1] + bed_dims[1], 0.0]),
-                project([bed_min[0], bed_min[1] + bed_dims[1], 0.0]),
-            ];
-            painter.add(egui::Shape::convex_polygon(
-                corners.to_vec(),
-                bed_fill,
-                Stroke::NONE,
-            ));
-            for mm in (0..=bed_dims[0] as usize).step_by(10) {
-                let x = bed_min[0] + mm as f64;
-                painter.line_segment(
-                    [
-                        project([x, bed_min[1], 0.0]),
-                        project([x, bed_min[1] + bed_dims[1], 0.0]),
-                    ],
-                    grid,
-                );
-            }
-            for mm in (0..=bed_dims[1] as usize).step_by(10) {
-                let y = bed_min[1] + mm as f64;
-                painter.line_segment(
-                    [
-                        project([bed_min[0], y, 0.0]),
-                        project([bed_min[0] + bed_dims[0], y, 0.0]),
-                    ],
-                    grid,
-                );
-            }
-            painter.add(egui::Shape::closed_line(corners.to_vec(), outline));
-        }
-        BedShape::Delta { radius_mm } => {
-            let ring = |fraction: f64| -> Vec<Pos2> {
-                (0..=96)
-                    .map(|index| {
-                        let angle = std::f64::consts::TAU * index as f64 / 96.0;
-                        project([
-                            radius_mm * fraction * angle.cos(),
-                            radius_mm * fraction * angle.sin(),
-                            0.0,
-                        ])
-                    })
-                    .collect()
-            };
-            painter.add(egui::Shape::convex_polygon(
-                ring(1.0),
-                bed_fill,
-                Stroke::NONE,
-            ));
-            for fraction in [0.25, 0.5, 0.75] {
-                painter.add(egui::Shape::closed_line(ring(fraction), grid));
-            }
-            for angle in [0.0, 0.25, 0.5, 0.75] {
-                let direction = std::f64::consts::TAU * angle;
-                painter.line_segment(
-                    [
-                        project([0.0, 0.0, 0.0]),
-                        project([
-                            radius_mm * direction.cos(),
-                            radius_mm * direction.sin(),
-                            0.0,
-                        ]),
-                    ],
-                    grid,
-                );
-            }
-            painter.add(egui::Shape::closed_line(ring(1.0), outline));
-        }
-    }
+    draw_bed_plate_3d(&painter, &project, bed, bed_min, bed_dims);
 
     if preview.layers.is_empty() {
         return;
@@ -756,10 +716,10 @@ fn project_mesh_point(
     let (sp, cp) = pitch.sin_cos();
     let rx = x * cy - y * sy;
     let ry = x * sy + y * cy;
-    // Positive Z must move up the screen. A minus sign here puts every part below
-    // the bed grid.
+    // Positive Z must move up the screen. Depth grows toward the viewer, so the
+    // rasterizer keeps the nearest face instead of the far side of the part.
     let py = ry * cp + z * sp;
-    let depth = ry * sp + z * cp;
+    let depth = z * cp - ry * sp;
     (
         Pos2::new(origin.x + rx * scale + pan.x, origin.y - py * scale + pan.y),
         depth,
@@ -911,6 +871,30 @@ mod tests {
         assert!(
             (zoomed_edge.x - normal.x) > (edge.x - normal.x) * 1.9,
             "zoom must increase the distance from the view centre"
+        );
+    }
+
+    #[test]
+    fn depth_grows_toward_the_camera() {
+        let depth = |point| {
+            project_mesh_point(
+                point,
+                [0.0, 0.0],
+                0.0,
+                0.75,
+                1.0,
+                Pos2::ZERO,
+                egui::Vec2::ZERO,
+            )
+            .1
+        };
+        assert!(
+            depth([0.0, 0.0, 10.0]) > depth([0.0, 0.0, 0.0]),
+            "a point above the bed is nearer the camera"
+        );
+        assert!(
+            depth([0.0, 0.0, 0.0]) > depth([0.0, 50.0, 0.0]),
+            "the far side of the bed is behind the camera-facing side"
         );
     }
 
