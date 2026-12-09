@@ -137,13 +137,22 @@ pub enum BedShape {
     Delta { radius_mm: f64 },
 }
 
+/// Colour of an extruded arc move. Arcs are G2/G3 and need their own colour so a
+/// rounded wall is easy to tell from a line of short chords.
+pub const ARC_COLOR: Color32 = Color32::from_rgb(108, 210, 255);
+/// Colour of a Z-hop travel. The move is retracted and above the layer plane, so it
+/// must never look like a normal travel that could drag the nozzle through the part.
+pub const HOP_COLOR: Color32 = Color32::from_rgb(238, 120, 212);
+
 #[derive(Debug, Clone, Copy)]
 pub struct Segment {
     pub a: [f64; 2],
     pub b: [f64; 2],
     pub extruding: bool,
     pub arc: bool,
-    pub sloped: bool,
+    /// True when a non-extruding move runs above the layer plane: a sloped, spiral or
+    /// vertical Z-hop. The lift itself is a pure Z move and has no XY segment.
+    pub hop: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -246,7 +255,7 @@ impl ToolpathPreview {
                                 b: sample,
                                 extruding,
                                 arc: true,
-                                sloped: false,
+                                hop: false,
                             };
                             current.segments.push(segment);
                             update_bounds(&mut preview.bounds, segment);
@@ -266,7 +275,9 @@ impl ToolpathPreview {
                         b: [nx, ny],
                         extruding,
                         arc: false,
-                        sloped: !extruding && next_z.is_some_and(|value| (value - z).abs() > 1e-9),
+                        // The segment starts at `z` and may end at `next_z`. A lifted
+                        // travel is anywhere above the plane of the layer it belongs to.
+                        hop: !extruding && next_z.unwrap_or(z).max(z) > current.z + 1e-6,
                     };
                     current.segments.push(segment);
                     update_bounds(&mut preview.bounds, segment);
@@ -310,11 +321,11 @@ impl ToolpathPreview {
                 continue;
             }
             let (color, width) = if segment.extruding && segment.arc {
-                (Color32::from_rgb(108, 210, 255), 1.3_f32)
+                (ARC_COLOR, 1.3_f32)
             } else if segment.extruding {
                 (Color32::from_rgb(255, 174, 82), 1.2_f32)
-            } else if segment.sloped {
-                (Color32::from_rgb(176, 132, 220), 0.9_f32)
+            } else if segment.hop {
+                (HOP_COLOR, 0.9_f32)
             } else {
                 (Color32::from_rgb(55, 82, 110), 0.7_f32)
             };
@@ -701,11 +712,11 @@ pub fn draw_toolpath_3d(
             continue;
         }
         let (color, width) = if segment.extruding && segment.arc {
-            (Color32::from_rgb(108, 210, 255), 1.3_f32)
+            (ARC_COLOR, 1.3_f32)
         } else if segment.extruding {
             (Color32::from_rgb(255, 174, 82), 1.15_f32)
-        } else if segment.sloped {
-            (Color32::from_rgb(176, 132, 220), 0.8_f32)
+        } else if segment.hop {
+            (HOP_COLOR, 0.8_f32)
         } else {
             (Color32::from_rgb(62, 92, 120), 0.6_f32)
         };
@@ -860,11 +871,11 @@ mod tests {
     }
 
     #[test]
-    fn marks_z_changing_travel_as_sloped() {
+    fn marks_z_changing_travel_as_a_hop() {
         let preview = ToolpathPreview::parse("G0 X10 Y10 Z0.2\nG0 X20 Y10 Z0.5 F6000\n");
         let segments = &preview.layers[0].segments;
         assert_eq!(segments.len(), 1);
-        assert!(segments[0].sloped);
+        assert!(segments[0].hop);
         assert!(!segments[0].arc);
         assert!(!segments[0].extruding);
     }
@@ -938,6 +949,43 @@ mod tests {
         assert!(
             depth([0.0, 0.0, 0.0]) > depth([0.0, 50.0, 0.0]),
             "the far side of the bed is behind the camera-facing side"
+        );
+    }
+
+    #[test]
+    fn preview_marks_arcs_and_lifted_travels() {
+        let gcode = "\
+; LAYER:0
+; Z:0.2
+G90
+G1 X0 Y0 E1 F1800
+G1 X10 Y0 E2
+G3 X10 Y10 I0 J5 E3
+G1 E1.2 F2100
+G1 Z0.5
+G0 X40 Y40
+G1 Z0.2
+G1 X50 Y40 E4
+";
+        let preview = ToolpathPreview::parse(gcode);
+        let segments = &preview.layers[0].segments;
+        let arcs = segments.iter().filter(|segment| segment.arc).count();
+        assert!(arcs > 1, "the G3 move must be drawn as arc samples");
+        assert!(
+            segments.iter().filter(|s| s.arc).all(|s| s.extruding),
+            "an arc move here extrudes"
+        );
+        let hop = segments
+            .iter()
+            .find(|segment| segment.hop)
+            .expect("the travel above the plane must be a hop");
+        assert!(!hop.extruding);
+        assert!((hop.a[0] - 10.0).abs() < 1e-9 && (hop.b[0] - 40.0).abs() < 1e-9);
+        assert!(
+            !segments
+                .iter()
+                .any(|segment| segment.extruding && segment.hop),
+            "an extrusion is never a hop"
         );
     }
 

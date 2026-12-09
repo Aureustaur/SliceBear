@@ -19,6 +19,8 @@ Stage 6 kinematics, motion and Z-axis protection.
   9541 helix moves on Bearpole, and no hop rises above the configured 0.3 mm lift.
 - Every Z value on the 3DLS leadscrew lands on its 0.04 mm step grid, including the
   hop height and each layer plane.
+- The layer preview marks `G2`/`G3` arcs in blue and every Z-hop travel in pink, in the
+  flat and the 3D view, with a colour key next to the layer slider.
 
 ## v1.4.0 — 2026-12-09
 

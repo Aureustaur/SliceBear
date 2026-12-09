@@ -3043,7 +3043,7 @@ impl SliceBearApp {
                         ui.label(
                             RichText::new("● Arc")
                                 .small()
-                                .color(Color32::from_rgb(108, 210, 255)),
+                                .color(crate::preview::ARC_COLOR),
                         );
                         ui.label(
                             RichText::new("● Line")
@@ -3053,7 +3053,7 @@ impl SliceBearApp {
                         ui.label(
                             RichText::new("● Hop")
                                 .small()
-                                .color(Color32::from_rgb(176, 132, 220)),
+                                .color(crate::preview::HOP_COLOR),
                         );
                         ui.label(
                             RichText::new("● Travel")
