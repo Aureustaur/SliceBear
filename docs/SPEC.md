@@ -161,7 +161,7 @@ The application is strictly divided into two discrete components:
 * Surface-slope variable layer height: fine layers on shallow/horizontal faces, coarse layers on vertical shells, bounded transitions, and a fixed top plane. Opt in with `--adaptive` or `[print].adaptive_layer_height`.
 * Dynamic auto-infill: `auto` resolves Gyroid, Adaptive Cubic, Lightning, grid or rectilinear from the material preference and preset; an explicit pattern still wins.
 * CPAP overhang cooling: paths over the previous layer's absent material receive the configured `overhang_boost_pct`; the existing floor/cap ESC mapping remains. The boost is per segment, and `[cooling].fan_lead_time_ms` starts the blower on the path before the overhang when that path is long enough.
-* Opt-in dispatch: audited G-code can be copied to a local folder, uploaded to Moonraker, or uploaded to OctoPrint, with optional wake and start. API keys come only from the environment. Plain slices remain offline and fixed-layer by default.
+* Opt-in dispatch: audited G-code can be copied to a local folder, uploaded to Moonraker, or uploaded to OctoPrint, with optional wake and start. API keys come only from the environment. Plain slices remain offline and fixed-layer by default. The desktop app adds a **Printer** block: it names the destination, polls the printer state every ten seconds through `dispatch::status`, and sends the last slice with one press.
 
 ### **Phase 3: GUI & Smart Placement (Implemented in v1.2.0)**
 

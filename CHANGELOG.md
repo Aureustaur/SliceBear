@@ -13,6 +13,17 @@ checksums.
   first. No bead is laid twice and the crossing does not swell, which the grid
   pattern cannot avoid. The cut pieces print as their own short paths.
 
+### Dispatch
+
+- The desktop app now has a **Printer** block under the preset row. It names the
+  destination, shows what the printer is doing (for example
+  `printing: cube.gcode 42%`) and sends the last slice with one press, without
+  opening the save window. The state is polled every ten seconds and the block
+  is hidden for a machine that has no destination.
+- New `dispatch::status` reads the live state from Moonraker
+  (`print_stats` and `virtual_sdcard`) and from OctoPrint (`/api/job`). A local
+  folder export has no live state and reports none.
+
 ### Object tagging
 
 - A plate with more than one part now keeps the identity of each part. The

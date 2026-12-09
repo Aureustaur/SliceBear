@@ -191,6 +191,25 @@ fn http_destination(label: &str, network: &config::Network) -> Option<String> {
     Some(format!("{label} at {host}{}", port.unwrap_or_default()))
 }
 
+/// When the next printer status check is due.
+fn now_plus_ten_seconds() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(10)
+}
+
+/// One line for the live printer state. The label never contains an API key.
+fn status_text(status: &dispatch::PrinterStatus) -> String {
+    let job = status.job.as_deref().unwrap_or("no file");
+    match status.progress {
+        Some(progress) => format!(
+            "{}: {} {:.0}%",
+            status.state,
+            job,
+            progress.clamp(0.0, 1.0) * 100.0
+        ),
+        None => format!("{}: {}", status.state, job),
+    }
+}
+
 /// Copy the saved slice to a new path and remove the old path. The old file stays in
 /// place when the copy fails, so a failed rename cannot lose the slice.
 fn prepare_saved_target(saved: &Path, target: &Path) -> Result<(), String> {
@@ -393,6 +412,11 @@ pub struct SliceBearApp {
     save_prompt: Option<SavePrompt>,
     dispatch_rx: Option<Receiver<DispatchMessage>>,
     dispatch_saved: Option<PathBuf>,
+    /// What the printer last said it was doing, and when to ask again.
+    printer_status: Option<dispatch::PrinterStatus>,
+    printer_error: Option<String>,
+    status_rx: Option<Receiver<Result<Option<dispatch::PrinterStatus>, String>>>,
+    status_poll_at: Option<std::time::Instant>,
     browse_open: bool,
     browse_dir: PathBuf,
     browse_name: String,
@@ -614,6 +638,10 @@ impl SliceBearApp {
             save_prompt: None,
             dispatch_rx: None,
             dispatch_saved: None,
+            printer_status: None,
+            printer_error: None,
+            status_rx: None,
+            status_poll_at: None,
             browse_open: false,
             browse_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             browse_name: "slicebear-output.gcode".to_string(),
@@ -1819,6 +1847,10 @@ impl SliceBearApp {
                 if report.started {
                     message.push_str("; print started");
                 }
+                // Ask for the printer state at once so the panel shows the new job.
+                self.printer_status = None;
+                self.printer_error = None;
+                self.status_poll_at = Some(std::time::Instant::now());
                 // Replace an earlier send error so a successful retry is visible.
                 self.notice = Some(Notice::Info(message));
             }
@@ -1974,6 +2006,8 @@ impl SliceBearApp {
         let mut reset_view = false;
         let mut remove_part = None;
         let mut transform_inputs = false;
+        let mut send_slice = false;
+        let mut refresh_status = false;
         egui::SidePanel::left("controls")
             .resizable(true)
             .default_width(340.0)
@@ -2065,6 +2099,9 @@ impl SliceBearApp {
                 if self.preset != previous_preset {
                     self.mark_settings_stale();
                 }
+                let (send, refresh) = self.printer_panel(ui);
+                send_slice |= send;
+                refresh_status |= refresh;
                 ui.add_space(8.0);
                 if ui
                     .checkbox(&mut self.auto_prepare, "Smart Auto-Prepare")
@@ -2518,6 +2555,12 @@ impl SliceBearApp {
         }
         if reset_view {
             self.reset_view(self.bed());
+        }
+        if send_slice {
+            self.send_current_slice(ctx);
+        }
+        if refresh_status {
+            self.request_status(ctx);
         }
         (repack, slice, clear, reload)
     }
@@ -3273,6 +3316,207 @@ impl SliceBearApp {
         }
     }
 
+    /// The printer block: where the file goes, what the printer is doing, and the send
+    /// button. Returns (send clicked, refresh clicked). Empty when the machine has no
+    /// destination, so an offline profile shows nothing.
+    fn printer_panel(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
+        let mut send = false;
+        let mut refresh = false;
+        let Some(destination) = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.machine(&self.machine_id))
+            .and_then(|machine| machine.profile.network.as_ref())
+            .and_then(network_destination)
+        else {
+            return (false, false);
+        };
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(RichText::new("Printer").strong());
+        ui.label(
+            RichText::new(destination)
+                .small()
+                .color(Color32::from_gray(150)),
+        );
+        match (&self.printer_status, &self.printer_error) {
+            (Some(status), _) => {
+                ui.label(status_text(status));
+            }
+            (None, Some(error)) => {
+                ui.colored_label(
+                    Color32::from_rgb(255, 125, 125),
+                    format!("No reply: {error}"),
+                );
+            }
+            (None, None) => {
+                ui.label(RichText::new("Checking...").color(Color32::from_gray(140)));
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            let can_send =
+                self.slice_output.is_some() && self.dispatch_rx.is_none() && !self.slicing;
+            if ui
+                .add_enabled(can_send, egui::Button::new("Send slice"))
+                .on_hover_text("Send the last slice to this printer")
+                .clicked()
+            {
+                send = true;
+            }
+            if ui
+                .add_enabled(self.status_rx.is_none(), egui::Button::new("Refresh"))
+                .on_hover_text("Ask the printer for its state now")
+                .clicked()
+            {
+                refresh = true;
+            }
+            if self.dispatch_rx.is_some() {
+                ui.spinner();
+            }
+        });
+        if self.slice_output.is_none() {
+            ui.label(
+                RichText::new("Slice a plate to enable Send.")
+                    .small()
+                    .color(Color32::from_gray(130)),
+            );
+        }
+        (send, refresh)
+    }
+
+    /// Send the last slice without opening the save window. The upload carries the name in
+    /// the output field, so the printer lists it under a name the user chose.
+    fn send_current_slice(&mut self, ctx: &egui::Context) {
+        if self.dispatch_rx.is_some() {
+            self.set_notice(Notice::Info(
+                "Wait for the current send to finish".to_string(),
+            ));
+            return;
+        }
+        let Some(temp) = self.slice_output.clone() else {
+            self.set_notice(Notice::Error("Slice a plate before sending".to_string()));
+            return;
+        };
+        let Some(target) = self.slice_target() else {
+            self.set_notice(Notice::Error(
+                "Choose an output file name first".to_string(),
+            ));
+            return;
+        };
+        let Some(profile) = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.machine(&self.machine_id))
+            .map(|machine| machine.profile.clone())
+        else {
+            self.set_notice(Notice::Error(
+                "The selected machine profile is not loaded".to_string(),
+            ));
+            return;
+        };
+        if profile.network.is_none() {
+            self.set_notice(Notice::Error(
+                "This machine has no [network] block to send to".to_string(),
+            ));
+            return;
+        }
+        let gcode = match std::fs::read_to_string(&temp) {
+            Ok(gcode) => gcode,
+            Err(error) => {
+                return self.set_notice(Notice::Error(format!(
+                    "Cannot read {}: {error}",
+                    temp.display()
+                )))
+            }
+        };
+        let file_name = target
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| target.display().to_string());
+        let (tx, rx) = mpsc::channel();
+        self.dispatch_rx = Some(rx);
+        self.dispatch_saved = Some(target.clone());
+        self.notice = Some(Notice::Info(format!("Sending {file_name}...")));
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result =
+                dispatch::send(&profile, &gcode, &target).map_err(|error| error.to_string());
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Ask the selected printer what it is doing, at most once every ten seconds. A local
+    /// folder export has no live state, so nothing is asked.
+    fn poll_status(&mut self, ctx: &egui::Context) {
+        let has_network = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.machine(&self.machine_id))
+            .and_then(|machine| machine.profile.network.as_ref())
+            .is_some();
+        if !has_network {
+            self.printer_status = None;
+            self.printer_error = None;
+            self.status_poll_at = None;
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.status_rx.is_none() && now >= self.status_poll_at.unwrap_or(now) {
+            self.request_status(ctx);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(10));
+    }
+
+    fn request_status(&mut self, ctx: &egui::Context) {
+        if self.status_rx.is_some() {
+            return;
+        }
+        let Some(profile) = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.machine(&self.machine_id))
+            .map(|machine| machine.profile.clone())
+        else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.status_rx = Some(rx);
+        self.status_poll_at = Some(now_plus_ten_seconds());
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = dispatch::status(&profile).map_err(|error| error.to_string());
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn drain_status(&mut self) {
+        let result = self.status_rx.as_ref().map(Receiver::try_recv);
+        let Some(result) = result else {
+            return;
+        };
+        match result {
+            Ok(Ok(status)) => {
+                self.status_rx = None;
+                self.printer_error = None;
+                self.printer_status = status;
+            }
+            Ok(Err(error)) => {
+                self.status_rx = None;
+                self.printer_status = None;
+                self.printer_error = Some(error);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.status_rx = None;
+                self.printer_status = None;
+                self.printer_error = Some("The printer status check stopped".to_string());
+            }
+        }
+    }
+
     fn fail_save(&mut self, mut prompt: SavePrompt, error: impl Into<String>) {
         prompt.error = Some(error.into());
         self.save_prompt = Some(prompt);
@@ -3504,6 +3748,8 @@ impl eframe::App for SliceBearApp {
         self.drain_packs();
         self.drain_slice();
         self.drain_dispatch();
+        self.drain_status();
+        self.poll_status(ctx);
         self.handle_drop(ctx);
         self.process_shortcuts(ctx);
         let (repack, slice, _, _) = self.side_panel(ctx);
@@ -3765,11 +4011,28 @@ mod tests {
     use super::{
         camera_screen_offset, fit_transform, format_bytes, format_filament, format_slice_time,
         format_travel, network_destination, orbit_focus_from_pan, orbit_pan_for_focus,
-        prepare_saved_target, resolve_save_target, updated_stage5_profile, view_preset_for_key,
-        SavePrompt, Stage5Settings, ViewPreset, BOTTOM_PITCH, FRONT_PITCH, PITCH_MAX, PITCH_MIN,
-        SIDE_YAW, TOP_PITCH,
+        prepare_saved_target, resolve_save_target, status_text, updated_stage5_profile,
+        view_preset_for_key, SavePrompt, Stage5Settings, ViewPreset, BOTTOM_PITCH, FRONT_PITCH,
+        PITCH_MAX, PITCH_MIN, SIDE_YAW, TOP_PITCH,
     };
     use eframe::egui;
+    use slicebear_core::dispatch::PrinterStatus;
+
+    #[test]
+    fn status_text_names_the_job_and_progress() {
+        let printing = PrinterStatus {
+            state: "printing".to_string(),
+            job: Some("cube.gcode".to_string()),
+            progress: Some(0.42),
+        };
+        assert_eq!(status_text(&printing), "printing: cube.gcode 42%");
+        let ready = PrinterStatus {
+            state: "ready".to_string(),
+            job: None,
+            progress: None,
+        };
+        assert_eq!(status_text(&ready), "ready: no file");
+    }
 
     #[test]
     fn fitting_a_small_selected_part_is_tighter_than_fitting_the_plate() {

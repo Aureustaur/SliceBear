@@ -11,6 +11,68 @@ use std::time::Duration;
 use crate::config::{MachineProfile, Network};
 use crate::error::{Error, Result};
 
+/// What the printer says it is doing. `state` is the firmware's own word and
+/// `progress` runs 0 to 1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrinterStatus {
+    pub state: String,
+    pub job: Option<String>,
+    pub progress: Option<f64>,
+}
+
+/// Ask the printer what it is doing. `Ok(None)` when the transport has no live
+/// state, such as a local folder export.
+pub fn status(profile: &MachineProfile) -> Result<Option<PrinterStatus>> {
+    let Some(network) = profile.network.as_ref() else {
+        return Ok(None);
+    };
+    let agent = agent();
+    let key = api_key(profile, network);
+    match network.protocol.as_str() {
+        "local_export" => Ok(None),
+        "moonraker" => {
+            let base = base_url(network)?;
+            let url = format!("{base}/printer/objects/query?print_stats&virtual_sdcard");
+            let body = get_text(&agent, &url, key.as_deref())
+                .map_err(|error| dispatch_error("Moonraker status", *error))?;
+            let json: serde_json::Value = serde_json::from_str(&body).map_err(|error| {
+                Error::dispatch(format!("Moonraker status was not JSON: {error}"))
+            })?;
+            let stats = &json["result"]["status"]["print_stats"];
+            Ok(Some(PrinterStatus {
+                state: stats["state"].as_str().unwrap_or("unknown").to_string(),
+                job: stats["filename"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string),
+                progress: json["result"]["status"]["virtual_sdcard"]["progress"].as_f64(),
+            }))
+        }
+        "octoprint" => {
+            let base = base_url(network)?;
+            let url = format!("{base}/api/job");
+            let body = get_text(&agent, &url, key.as_deref())
+                .map_err(|error| dispatch_error("OctoPrint status", *error))?;
+            let json: serde_json::Value = serde_json::from_str(&body).map_err(|error| {
+                Error::dispatch(format!("OctoPrint status was not JSON: {error}"))
+            })?;
+            Ok(Some(PrinterStatus {
+                state: json["state"]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .to_ascii_lowercase(),
+                job: json["job"]["file"]["name"].as_str().map(str::to_string),
+                progress: json["progress"]["completion"]
+                    .as_f64()
+                    .map(|pct| pct / 100.0),
+            }))
+        }
+        other => Err(Error::dispatch(format!(
+            "unsupported network protocol '{other}'"
+        ))),
+    }
+}
+
 /// What a successful dispatch did. The target is safe to print: it never contains an API
 /// key or request body.
 #[derive(Debug, Clone)]
@@ -174,6 +236,23 @@ fn send_octoprint(
         started: network.auto_start_print,
         woke,
     })
+}
+
+fn get_text(
+    agent: &ureq::Agent,
+    url: &str,
+    api_key: Option<&str>,
+) -> std::result::Result<String, Box<ureq::Error>> {
+    let mut request = agent.get(url);
+    if let Some(key) = api_key {
+        request = request.set("X-Api-Key", key);
+    }
+    let response = request.call().map_err(Box::new)?;
+    let status = response.status();
+    if !(200..300).contains(&status) {
+        return Err(Box::new(ureq::Error::Status(status, response)));
+    }
+    Ok(response.into_string().unwrap_or_default())
 }
 
 fn agent() -> ureq::Agent {
@@ -412,6 +491,13 @@ mod tests {
     }
 
     fn serve_once(response: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        serve_once_with(response, "{}")
+    }
+
+    fn serve_once_with(
+        response: &'static str,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
@@ -420,7 +506,8 @@ mod tests {
             stream
                 .write_all(
                     format!(
-                        "HTTP/1.1 {response}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                        "HTTP/1.1 {response}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
                     )
                     .as_bytes(),
                 )
@@ -531,6 +618,59 @@ mod tests {
         assert!(request.contains("name=\"print\""));
         assert!(request.contains("true"));
         assert!(report.started);
+    }
+
+    #[test]
+    fn moonraker_status_is_read_from_print_stats() {
+        let (base, handle) = serve_once_with(
+            "200 OK",
+            r#"{"result":{"status":{"print_stats":{"state":"printing","filename":"cube.gcode"},"virtual_sdcard":{"progress":0.42}}}}"#,
+        );
+        let profile = profile("bearpole", network("moonraker", &base, None));
+        let status = status(&profile).unwrap().unwrap();
+        let request = handle.join().unwrap();
+        assert!(
+            request.starts_with("GET /printer/objects/query?print_stats&virtual_sdcard HTTP/1.1")
+        );
+        assert_eq!(status.state, "printing");
+        assert_eq!(status.job.as_deref(), Some("cube.gcode"));
+        assert!((status.progress.unwrap() - 0.42).abs() < 1e-9);
+    }
+
+    #[test]
+    fn octoprint_status_is_read_from_the_job() {
+        let (base, handle) = serve_once_with(
+            "200 OK",
+            r#"{"state":"Printing","job":{"file":{"name":"cube.gcode"}},"progress":{"completion":37.5}}"#,
+        );
+        let profile = profile("3dls", network("octoprint", &base, None));
+        let status = status(&profile).unwrap().unwrap();
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("GET /api/job HTTP/1.1"));
+        assert_eq!(status.state, "printing");
+        assert_eq!(status.job.as_deref(), Some("cube.gcode"));
+        assert!((status.progress.unwrap() - 0.375).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_local_folder_has_no_live_state() {
+        let profile = profile(
+            "test",
+            Network {
+                output_dir: Some("/tmp".to_string()),
+                ..network("local_export", "", None)
+            },
+        );
+        assert!(status(&profile).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_rejected_status_reports_the_http_status() {
+        let (base, handle) = serve_once("401 Unauthorized");
+        let profile = profile("3dls", network("octoprint", &base, None));
+        let error = status(&profile).unwrap_err().to_string();
+        let _ = handle.join().unwrap();
+        assert!(error.contains("HTTP 401"), "{error}");
     }
 
     #[test]
