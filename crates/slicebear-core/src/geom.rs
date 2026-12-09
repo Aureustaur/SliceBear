@@ -136,6 +136,62 @@ pub fn normalize(loops: &[Contour]) -> Shapes {
         .collect()
 }
 
+/// Intersection of two shape sets.
+pub fn intersection(subject: &[Shape], clip: &[Shape]) -> Shapes {
+    overlay(subject, clip, OverlayRule::Intersect)
+}
+
+/// Dilate by `distance` with the same Minkowski band that [`inset`] subtracts. The
+/// result is the set of points within `distance` of the filled shapes, which is the
+/// curve a brim loop is printed on.
+pub fn outset(shapes: &[Shape], distance_mm: f64) -> Shapes {
+    if distance_mm <= 0.0 || shapes.is_empty() {
+        return shapes.to_vec();
+    }
+    let band = boundary_band(shapes, distance_mm);
+    if band.is_empty() {
+        return shapes.to_vec();
+    }
+    union(shapes, &[band])
+}
+
+/// Printable XY area of the plate. A brim is clipped to this outline so it never
+/// reaches past the edge of the bed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PlateBoundary {
+    Rect { min: Point, max: Point },
+    Circle { center: Point, radius: f64 },
+}
+
+impl PlateBoundary {
+    /// The plate outline as a single closed contour, counter-clockwise.
+    pub fn shape(&self) -> Shape {
+        match *self {
+            PlateBoundary::Rect { min, max } => vec![vec![
+                [min[0], min[1]],
+                [max[0], min[1]],
+                [max[0], max[1]],
+                [min[0], max[1]],
+            ]],
+            PlateBoundary::Circle { center, radius } => vec![circle(center, radius)],
+        }
+    }
+
+    pub fn contains(&self, point: Point) -> bool {
+        match *self {
+            PlateBoundary::Rect { min, max } => {
+                point[0] >= min[0] - SNAP
+                    && point[1] >= min[1] - SNAP
+                    && point[0] <= max[0] + SNAP
+                    && point[1] <= max[1] + SNAP
+            }
+            PlateBoundary::Circle { center, radius } => {
+                (point[0] - center[0]).hypot(point[1] - center[1]) <= radius + SNAP
+            }
+        }
+    }
+}
+
 /// Erode by `distance` using a boundary band subtraction.
 ///
 /// The band is the Minkowski sum of every boundary edge with a disc of radius

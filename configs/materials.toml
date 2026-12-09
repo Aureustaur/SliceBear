@@ -38,10 +38,11 @@
 #   6. an explicit request override (--layer-height, --perimeters, --infill, --infill-pattern)
 # A machine may tune any subset of the four presets; the rest fall back to step 2.
 #
-# Phase 2 status: preferred_infill feeds `--infill-pattern auto`; avoid_crossing_perimeters,
-# bridge_fan_pct, auto_brim_mm and first_layer_z_offset_mm are still parsed and
-# range-checked but not applied. Phase 4 applies support_z_gap_mm and the
-# support_interface_* fields when tree supports are enabled. The planner takes its
+# Status: preferred_infill feeds `--infill-pattern auto`; auto_brim_mm prints first-layer
+# brim loops clipped to the plate, first_layer_z_offset_mm shifts the first layer's Z,
+# avoid_crossing_perimeters routes travels around the part, and bridge_fan_pct sets the
+# fan while a bridge prints. support_z_gap_mm and the support_interface_* fields apply
+# when tree supports are enabled. The planner takes its
 # retraction policy from the machine profile's retract_on_crossing_only.
 
 [materials.pla]

@@ -339,6 +339,21 @@ impl Machine {
         }
     }
 
+    /// Printable XY area of the plate. The planner clips a brim to this outline so a
+    /// brim can never reach past the edge of the bed and fail the envelope audit.
+    pub fn plate(&self) -> crate::geom::PlateBoundary {
+        match &self.envelope {
+            Envelope::Delta(delta) => crate::geom::PlateBoundary::Circle {
+                center: [0.0, 0.0],
+                radius: delta.bed_radius_mm,
+            },
+            Envelope::Box(boxed) => crate::geom::PlateBoundary::Rect {
+                min: [0.0, 0.0],
+                max: [boxed.bed_x_mm, boxed.bed_y_mm],
+            },
+        }
+    }
+
     /// Check a whole model against the envelope. Every triangle vertex and a Z-stepped
     /// sample of every edge must fit: exact for a box, and fine enough for the delta cone
     /// that neither a round part nor a coarse triangle can hide a chord outside it.

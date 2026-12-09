@@ -300,6 +300,10 @@ fn slice_impl(
             .unwrap_or(machine.profile.seam.scarf_steps),
         scarf_z_ramp_start_ratio: machine.profile.seam.z_ramp_start_ratio,
         support_interface_spacing_mm: material.support_interface_spacing_mm.clamp(0.1, 5.0),
+        auto_brim_mm: material.auto_brim_mm.clamp(0.0, 20.0),
+        first_layer_z_offset_mm: material.first_layer_z_offset_mm.clamp(-0.2, 0.2),
+        avoid_crossing_perimeters: material.avoid_crossing_perimeters,
+        plate: Some(machine.plate()),
     };
     let mut support_settings =
         support::SupportSettings::from_config(&machine.profile, &material, params.layer_height_mm);

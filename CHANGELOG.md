@@ -32,6 +32,17 @@ Stage 5 perimeter quality controls and Stage 6 motion.
   `support_z_gap_mm`. Interface paths use the `support-interface` role and print at solid
   infill speed. The reference PLA, PETG, ASA and TPU profiles carry their own values.
 
+### Plate and travel
+
+- `auto_brim_mm` adds concentric first-layer brim loops at the first-layer width,
+  clipped to the printable area of a box or round plate.
+- `first_layer_z_offset_mm` moves the first layer's nozzle plane, so a negative value
+  squishes the first layer and the second layer covers the larger gap.
+- `avoid_crossing_perimeters` walks travels around the outside of the part instead of
+  crossing printed walls.
+- `bridge_fan_pct` sets the part-cooling fan while a bottom-skin path spans open air
+  between two supported ends.
+
 ### Stage 6 motion
 
 - G2/G3 circular arc fitting with chordal and radius limits, per-profile opt-in, and

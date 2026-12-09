@@ -82,6 +82,118 @@ fn fmt_feed(value: f64) -> String {
     format!("{:.0}", value.round())
 }
 
+/// Part-cooling fan for one path. A bridge uses its own material speed; otherwise an
+/// overhang can push the layer fan toward 100% on CPAP machines.
+fn path_fan(
+    base: f64,
+    bridge: bool,
+    boosted: bool,
+    bridge_fan_pct: f64,
+    overhang_boost_pct: f64,
+) -> f64 {
+    if bridge {
+        return bridge_fan_pct.clamp(0.0, 100.0);
+    }
+    if !boosted {
+        return base;
+    }
+    let boost = overhang_boost_pct.clamp(0.0, 100.0);
+    (base + (100.0 - base) * boost / 100.0).clamp(0.0, 100.0)
+}
+
+/// Route from `start` to `end` along the outside of `boundary`. An empty result means
+/// the straight travel is already clear of the part's walls.
+fn boundary_route(start: Point, end: Point, boundary: &[Point], margin: f64) -> Vec<Point> {
+    if boundary.len() < 3 || boundary.len() > 4096 {
+        return Vec::new();
+    }
+    if !segment_crosses_polygon(start, end, boundary) {
+        return Vec::new();
+    }
+    let centroid = polygon_centroid(boundary);
+    let outside = |point: Point| {
+        let dx = point[0] - centroid[0];
+        let dy = point[1] - centroid[1];
+        let length = (dx * dx + dy * dy).sqrt();
+        if length < 1e-9 {
+            point
+        } else {
+            [
+                point[0] + dx / length * margin,
+                point[1] + dy / length * margin,
+            ]
+        }
+    };
+    let nearest = |point: Point| {
+        boundary
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                crate::geom::distance(**a, point).total_cmp(&crate::geom::distance(**b, point))
+            })
+            .map(|(index, _)| index)
+            .unwrap_or(0)
+    };
+    let first = nearest(start);
+    let last = nearest(end);
+    let count = boundary.len();
+    let forward: Vec<usize> = (1..count)
+        .map(|step| (first + step) % count)
+        .take_while(|index| *index != last)
+        .collect();
+    let backward: Vec<usize> = (1..count)
+        .map(|step| (first + count - step) % count)
+        .take_while(|index| *index != last)
+        .collect();
+    let arc = |route: &[usize]| {
+        let mut total = 0.0;
+        let mut previous = boundary[first];
+        for index in route {
+            total += crate::geom::distance(previous, boundary[*index]);
+            previous = boundary[*index];
+        }
+        total + crate::geom::distance(previous, boundary[last])
+    };
+    let route = if arc(&forward) <= arc(&backward) {
+        forward
+    } else {
+        backward
+    };
+    // The last vertex is always part of the route: without it the caller would fall
+    // back to the straight line that this function exists to avoid.
+    route
+        .into_iter()
+        .chain(std::iter::once(last))
+        .map(|index| outside(boundary[index]))
+        .collect()
+}
+
+fn polygon_centroid(points: &[Point]) -> Point {
+    let count = points.len().max(1) as f64;
+    let sum = points.iter().fold([0.0, 0.0], |acc, point| {
+        [acc[0] + point[0], acc[1] + point[1]]
+    });
+    [sum[0] / count, sum[1] / count]
+}
+
+fn segment_crosses_polygon(a: Point, b: Point, polygon: &[Point]) -> bool {
+    (0..polygon.len())
+        .any(|i| segments_intersect(a, b, polygon[i], polygon[(i + 1) % polygon.len()]))
+}
+
+/// Proper crossing only: touching a vertex or running along an edge is not a crossing.
+fn segments_intersect(a: Point, b: Point, c: Point, d: Point) -> bool {
+    let cross = |o: Point, p: Point, q: Point| {
+        (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0])
+    };
+    let d1 = cross(c, d, a);
+    let d2 = cross(c, d, b);
+    let d3 = cross(a, b, c);
+    let d4 = cross(a, b, d);
+    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+}
+
 fn distance2(a: Point, b: Point) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
@@ -179,6 +291,8 @@ struct Emitter<'a> {
     hopped: bool,
     had_extrusion: bool,
     fan: i32,
+    /// Every wall of the current layer, for travel avoidance.
+    layer_walls: Vec<Vec<Point>>,
     filament_area: f64,
     retract_mm: f64,
     layer_index: usize,
@@ -201,6 +315,7 @@ impl<'a> Emitter<'a> {
             hopped: false,
             had_extrusion: false,
             fan: i32::MIN,
+            layer_walls: Vec::new(),
             filament_area,
             retract_mm,
             layer_index: 0,
@@ -232,26 +347,34 @@ impl<'a> Emitter<'a> {
             self.comment(format!("LAYER:{index}"));
             let layer_z = self.quantize_z(layer.z);
             self.comment(format!("Z:{layer_z:.3}"));
+            self.layer_walls = layer.walls.clone();
             self.set_layer(layer_z)?;
             let base_fan = self.fan_pct(index);
             self.set_fan(base_fan)?;
+            let bridge_fan = self.input.material.bridge_fan_pct.clamp(0.0, 100.0);
             for path in &layer.paths {
                 let boosted = self.input.overhang_cooling
                     && path.overhang
                     && self.input.machine.is_cpap()
                     && self.input.machine.profile.cooling.overhang_boost_pct > 0.0;
-                let overhang_fan = if boosted {
-                    self.overhang_fan_pct(base_fan)
-                } else {
-                    base_fan
-                };
+                // A bridge gets its own fan speed, which wins over the overhang boost.
+                let path_fan = path_fan(
+                    base_fan,
+                    path.bridge,
+                    boosted,
+                    bridge_fan,
+                    self.input.machine.profile.cooling.overhang_boost_pct,
+                );
+                let changed_fan = (path_fan - base_fan).abs() > 1e-9;
+                if changed_fan {
+                    self.set_fan(path_fan)?;
+                }
                 if boosted {
-                    self.set_fan(overhang_fan)?;
                     self.stats.overhang_paths += 1;
                     self.stats.fan_boosts += 1;
                 }
                 self.emit_path(path, layer.thickness_mm)?;
-                if boosted {
+                if changed_fan {
                     self.set_fan(base_fan)?;
                 }
             }
@@ -328,6 +451,24 @@ impl<'a> Emitter<'a> {
         ));
         if self.input.adaptive {
             self.comment("adaptive layer height: on (surface-slope)");
+        }
+        if settings.auto_brim_mm > 0.0 {
+            self.comment(format!("brim: {:.2} mm", settings.auto_brim_mm));
+        }
+        if settings.first_layer_z_offset_mm.abs() > 1e-9 {
+            self.comment(format!(
+                "first layer z offset: {:.3} mm",
+                settings.first_layer_z_offset_mm
+            ));
+        }
+        if settings.avoid_crossing_perimeters {
+            self.comment("travel: avoids crossing perimeters");
+        }
+        if (material.bridge_fan_pct - material.fan_max_pct).abs() > 1e-9 {
+            self.comment(format!(
+                "bridge fan: {:.0}%",
+                material.bridge_fan_pct.clamp(0.0, 100.0)
+            ));
         }
         self.comment(format!(
             "extrusion: width {:.3} mm, first layer width {:.3} mm, filament {:.3} mm",
@@ -418,17 +559,6 @@ impl<'a> Emitter<'a> {
         material.fan_min_pct + (material.fan_max_pct - material.fan_min_pct) * t
     }
 
-    fn overhang_fan_pct(&self, base: f64) -> f64 {
-        let boost = self
-            .input
-            .machine
-            .profile
-            .cooling
-            .overhang_boost_pct
-            .clamp(0.0, 100.0);
-        (base + (100.0 - base) * boost / 100.0).clamp(0.0, 100.0)
-    }
-
     fn set_fan(&mut self, percent: f64) -> Result<()> {
         let percent = percent.clamp(0.0, 100.0);
         let value = (percent * 2.55).round() as i32;
@@ -508,6 +638,36 @@ impl<'a> Emitter<'a> {
         let wants_retract = !extruder.retract_on_crossing_only || crosses_boundary;
         let motion = &self.input.machine.profile.motion;
         let hop_height = motion.hop_height_mm();
+        // Choose the route before the hop: a sloped or spiral hop writes its own moves and
+        // would otherwise leave the detour unused.
+        if self.input.settings.avoid_crossing_perimeters {
+            let target = Point3::new(to[0], to[1], self.layer_z);
+            let waypoints = self.boundary_detour(from, target);
+            if !waypoints.is_empty() {
+                if self.had_extrusion && distance > retract_min && wants_retract {
+                    self.retract()?;
+                    if let Some(high) = self.hop_target(hop_height) {
+                        self.move_z(high)?;
+                        self.stats.hop_moves += 1;
+                        self.hopped = true;
+                    }
+                }
+                let z = self.pos.map(|point| point.z).unwrap_or(from.z);
+                for waypoint in waypoints {
+                    self.travel_to(
+                        Point3::new(waypoint.x, waypoint.y, z),
+                        self.travel_feed_mm_min(),
+                        false,
+                    )?;
+                }
+                self.travel_to(
+                    Point3::new(to[0], to[1], z),
+                    self.travel_feed_mm_min(),
+                    false,
+                )?;
+                return Ok(());
+            }
+        }
         if self.had_extrusion && distance > retract_min && wants_retract {
             self.retract()?;
             if hop_height > 0.0 {
@@ -536,6 +696,28 @@ impl<'a> Emitter<'a> {
         let target = Point3::new(to[0], to[1], from.z);
         self.travel_to(target, self.travel_feed_mm_min(), false)?;
         Ok(())
+    }
+
+    /// Waypoints that walk around the outside of the part when a straight travel would
+    /// cross a printed wall. Iterating the emitted file alone cannot repair a path that
+    /// dives through a perimeter, so the detour is chosen before the move is written.
+    fn boundary_detour(&self, from: Point3, target: Point3) -> Vec<Point3> {
+        let start = [from.x, from.y];
+        let end = [target.x, target.y];
+        let margin = self.input.settings.width_mm.max(0.2);
+        // The first wall the straight travel crosses is the one to walk around, so a
+        // hole is skirted along the hole and an outline along the outside of the part.
+        for wall in &self.layer_walls {
+            let route = boundary_route(start, end, wall, margin);
+            if route.is_empty() {
+                continue;
+            }
+            return route
+                .into_iter()
+                .map(|point| Point3::new(round_coord(point[0]), round_coord(point[1]), from.z))
+                .collect();
+        }
+        Vec::new()
     }
 
     /// Move without extrusion. The Z component is capped so a sloped move cannot
@@ -751,6 +933,9 @@ impl<'a> Emitter<'a> {
             // Support structures print slowly, like solid infill, so the thin tree
             // branches do not get ripped off the plate by inertial cornering.
             Role::Support | Role::SupportInterface => profile.speeds.solid_infill_mm_s,
+            // The brim is a first-layer wall, so it prints at the external perimeter
+            // speed and then drops to the first-layer ceiling like every other path.
+            Role::Brim => profile.speeds.external_perimeter_mm_s,
         };
         let mut speed = base
             .min(profile.motion.max_print_speed_mm_s)
@@ -1216,6 +1401,55 @@ mod tests {
         assert!((start_z + 0.1).abs() < 1e-9);
         assert_eq!(body_z, 0.0);
         assert!((end_z - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_bridge_uses_its_own_fan_speed() {
+        assert_eq!(path_fan(40.0, true, true, 100.0, 50.0), 100.0);
+        assert_eq!(path_fan(40.0, true, false, 25.0, 50.0), 25.0);
+        assert_eq!(path_fan(40.0, false, false, 100.0, 50.0), 40.0);
+        assert_eq!(path_fan(40.0, false, true, 100.0, 50.0), 70.0);
+        assert_eq!(path_fan(90.0, false, true, 100.0, 50.0), 95.0);
+    }
+
+    #[test]
+    fn a_clear_travel_needs_no_detour() {
+        let square = [[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]];
+        assert!(boundary_route([-5.0, 0.0], [5.0, 0.0], &square, 0.5).is_empty());
+    }
+
+    #[test]
+    fn a_travel_that_crosses_a_wall_walks_around_the_outline() {
+        let square = [[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]];
+        let route = boundary_route([0.0, 0.0], [20.0, 0.0], &square, 0.5);
+        assert!(!route.is_empty(), "the travel must leave the part");
+        for point in &route {
+            assert!(
+                point[0].abs() > 9.9 || point[1].abs() > 9.9,
+                "waypoint {point:?} sits inside the part"
+            );
+        }
+        let last = *route.last().unwrap();
+        assert!(
+            last[0] >= 10.0,
+            "the route ends on the target side, got {last:?}"
+        );
+    }
+
+    #[test]
+    fn crossing_segments_are_detected() {
+        assert!(segments_intersect(
+            [0.0, 0.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+            [10.0, 0.0]
+        ));
+        assert!(!segments_intersect(
+            [0.0, 0.0],
+            [5.0, 0.0],
+            [0.0, 10.0],
+            [10.0, 10.0]
+        ));
     }
 
     #[test]

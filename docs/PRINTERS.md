@@ -381,9 +381,13 @@ Each material needs `name`, `nozzle_temp_c` and `first_layer_nozzle_temp_c`
 `support_z_gap_mm` (`0 .. 1`), `support_interface_layers` (`1 .. 20`),
 `support_interface_spacing_mm` (`0.1 .. 5.0`), `auto_brim_mm` (`0 .. 20`) and
 `first_layer_z_offset_mm` (`-0.2 .. 0.2`). The support values apply when tree
-supports are enabled. `auto_brim_mm` and `first_layer_z_offset_mm` are reserved
-for later phases. The three support values can also appear in a per-machine
-override.
+supports are enabled. `auto_brim_mm` adds concentric brim loops on the first
+layer, clipped to the plate; `first_layer_z_offset_mm` shifts the first layer's
+Z, so a negative value squishes it into the bed and the next layer covers the
+gap; `avoid_crossing_perimeters` routes travels around the part when the
+straight line would cross a printed wall; and `bridge_fan_pct` sets the
+part-cooling fan while a bridge prints. The three support values can also
+appear in a per-machine override.
 
 ## `[network]` (optional)
 

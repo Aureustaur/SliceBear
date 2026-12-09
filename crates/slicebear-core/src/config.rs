@@ -599,8 +599,10 @@ pub struct MaterialLibrary {
 }
 
 /// A material profile. `preferred_infill` feeds `--infill-pattern auto`; the support
-/// interface values are used when tree supports are enabled. `auto_brim_mm` and
-/// `first_layer_z_offset_mm` remain reserved for later phases.
+/// interface values are used when tree supports are enabled. `auto_brim_mm` adds
+/// first-layer brim loops, `first_layer_z_offset_mm` shifts the first layer's Z,
+/// `avoid_crossing_perimeters` routes travels around the part, and `bridge_fan_pct`
+/// sets the part-cooling fan while a bridge prints.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Material {

@@ -1,6 +1,8 @@
 //! Toolpath planning: perimeters, solid skin and infill for every layer.
 
-use crate::geom::{self, area, difference, inset, Point};
+use crate::geom::{
+    self, area, difference, inset, intersection, outset, PlateBoundary, Point, Shapes,
+};
 use crate::infill;
 use crate::slicer::RawLayer;
 use crate::support::SupportRegions;
@@ -13,6 +15,8 @@ pub enum Role {
     SparseInfill,
     Support,
     SupportInterface,
+    /// First-layer brim loops that hold the part down and widen the contact patch.
+    Brim,
 }
 
 impl Role {
@@ -24,6 +28,7 @@ impl Role {
             Role::SparseInfill => "sparse-infill",
             Role::Support => "support",
             Role::SupportInterface => "support-interface",
+            Role::Brim => "brim",
         }
     }
 }
@@ -55,6 +60,15 @@ pub struct PlanSettings {
     pub scarf_steps: u32,
     pub scarf_z_ramp_start_ratio: f64,
     pub support_interface_spacing_mm: f64,
+    /// Brim width in millimetres. Zero disables the brim.
+    pub auto_brim_mm: f64,
+    /// Added to the first layer's Z. Negative values squish the first layer into the
+    /// bed; positive values open the gap.
+    pub first_layer_z_offset_mm: f64,
+    /// Route travels around the part instead of straight across printed walls.
+    pub avoid_crossing_perimeters: bool,
+    /// Printable area, used to clip the brim.
+    pub plate: Option<PlateBoundary>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +96,8 @@ pub struct PlannedPath {
     /// True when the path lies over material that is absent on the layer below. CPAP
     /// profiles use this to raise the part-cooling fan while the overhang is printed.
     pub overhang: bool,
+    /// True when the path spans open air between two supported ends.
+    pub bridge: bool,
     pub scarf_seam: bool,
     /// Per-vertex line widths; empty for fixed-width paths.
     pub point_widths_mm: Vec<f64>,
@@ -95,6 +111,9 @@ pub struct PlannedLayer {
     /// than `layer_height_mm` for the model's final plane, so the E volume stays exact.
     pub thickness_mm: f64,
     pub paths: Vec<PlannedPath>,
+    /// Every wall of the layer (outer contours first, then holes), used to route
+    /// travels around printed material.
+    pub walls: Vec<Vec<Point>>,
 }
 
 /// Build the ordered toolpaths for every sliced layer.
@@ -138,6 +157,39 @@ pub fn plan(
         };
         let mut paths: Vec<PlannedPath> = Vec::new();
         let mut thin_wall_paths = Vec::new();
+        // The brim is printed before anything else on the first layer so the nozzle
+        // starts on a wide contact patch and every first-layer wall sits on it.
+        if first_emitted && settings.auto_brim_mm > 0.0 {
+            let mut distance = width * 0.5;
+            let mut loops = 0;
+            while distance <= settings.auto_brim_mm + 1e-9 && loops < 24 {
+                let mut expanded = outset(&layer.shapes, distance);
+                if let Some(plate) = settings.plate {
+                    expanded = intersection(&expanded, &[plate.shape()]);
+                }
+                for shape in expanded {
+                    for contour in shape {
+                        let points = geom::clean_contour(&contour);
+                        if points.len() < 3 || geom::signed_area(&points).abs() < 1e-4 {
+                            continue;
+                        }
+                        paths.push(PlannedPath {
+                            role: Role::Brim,
+                            points,
+                            closed: true,
+                            width_mm: width,
+                            crosses_boundary: false,
+                            overhang: false,
+                            bridge: false,
+                            scarf_seam: false,
+                            point_widths_mm: Vec::new(),
+                        });
+                    }
+                }
+                distance += width;
+                loops += 1;
+            }
+        }
         let perimeter_shapes = if settings.arachne {
             let mut eligible = Vec::new();
             for shape in &layer.shapes {
@@ -198,6 +250,7 @@ pub fn plan(
                         width_mm: width,
                         crosses_boundary: false,
                         overhang: false,
+                        bridge: false,
                         scarf_seam: settings.scarf_seams && ring == 0,
                         point_widths_mm: Vec::new(),
                     });
@@ -377,6 +430,7 @@ pub fn plan(
                 difference(&layer.shapes, &layers[index - 1].shapes)
             };
             mark_overhang(&mut paths, &overhang);
+            mark_bridges(&mut paths, &overhang);
             if settings.reverse_on_odd_overhangs && index % 2 == 1 {
                 for path in &mut paths {
                     if path.overhang && path.closed && path.role == Role::OuterPerimeter {
@@ -384,15 +438,36 @@ pub fn plan(
                     }
                 }
             }
-            let thickness_mm = match planned.last() {
-                None => layer.z,
-                Some(previous) => (layer.z - previous.z).max(1e-6),
+            // The first layer can be printed below the model plane (bed squish). The
+            // second layer then covers the larger gap, so the volume stays exact.
+            let layer_z = if first_emitted {
+                (layer.z + settings.first_layer_z_offset_mm).clamp(0.02, layer.z * 2.0)
+            } else {
+                layer.z
             };
+            let thickness_mm = match planned.last() {
+                None => layer_z,
+                Some(previous) => (layer_z - previous.z).max(1e-6),
+            };
+            let mut walls: Vec<Vec<Point>> = layer
+                .shapes
+                .iter()
+                .flat_map(|shape| shape.iter())
+                .filter(|contour| geom::signed_area(contour).abs() > 1e-4)
+                .cloned()
+                .collect();
+            // Largest first, so the outer outline wins when two walls are crossed.
+            walls.sort_by(|a, b| {
+                geom::signed_area(b)
+                    .abs()
+                    .total_cmp(&geom::signed_area(a).abs())
+            });
             planned.push(PlannedLayer {
                 index,
-                z: layer.z,
+                z: layer_z,
                 thickness_mm,
                 paths,
+                walls,
             });
             first_emitted = false;
         }
@@ -642,6 +717,7 @@ fn narrow_wall_centerlines(
                 width_mm: nominal_width,
                 crosses_boundary: false,
                 overhang: false,
+                bridge: false,
                 scarf_seam: false,
                 point_widths_mm,
             })
@@ -721,6 +797,7 @@ fn narrow_ring_centerline(
         width_mm: nominal_width,
         crosses_boundary: false,
         overhang: false,
+        bridge: false,
         scarf_seam: false,
         point_widths_mm: widths,
     })
@@ -825,6 +902,7 @@ fn infill_path(points: Vec<Point>, role: Role, width: f64) -> PlannedPath {
         width_mm: width,
         crosses_boundary: false,
         overhang: false,
+        bridge: false,
         scarf_seam: false,
         point_widths_mm: Vec::new(),
     }
@@ -832,6 +910,30 @@ fn infill_path(points: Vec<Point>, role: Role, width: f64) -> PlannedPath {
 
 /// Mark paths that are printed over air. A path is overhanging when any of its
 /// points falls in the part of this layer that the previous layer did not cover.
+/// A bridge is a solid path that partly rests on the layer below and partly spans open
+/// air. The supported vertices anchor the run, and the open vertices are what the fan
+/// has to cool. Profiles that set `bridge_fan_pct` cool these runs harder.
+fn mark_bridges(paths: &mut [PlannedPath], open: &Shapes) {
+    if open.is_empty() {
+        return;
+    }
+    for path in paths {
+        if path.role != Role::SolidInfill || path.points.len() < 3 {
+            continue;
+        }
+        let mut supported = 0;
+        let mut spanning = 0;
+        for point in &path.points {
+            if geom::point_in_shapes(*point, open) {
+                spanning += 1;
+            } else {
+                supported += 1;
+            }
+        }
+        path.bridge = supported > 0 && spanning > 0;
+    }
+}
+
 fn mark_overhang(paths: &mut [PlannedPath], overhang: &[crate::geom::Shape]) {
     if overhang.is_empty() {
         return;
@@ -967,7 +1069,103 @@ mod tests {
             scarf_steps: 14,
             scarf_z_ramp_start_ratio: 0.5,
             support_interface_spacing_mm: 0.45,
+            auto_brim_mm: 0.0,
+            first_layer_z_offset_mm: 0.0,
+            avoid_crossing_perimeters: false,
+            plate: None,
         }
+    }
+
+    #[test]
+    fn a_brim_prints_wide_loops_before_the_first_layer_walls() {
+        let layer = square_layer(0.2);
+        let mut settings = settings();
+        settings.auto_brim_mm = 2.0;
+        let planned = plan(&[layer], &settings, None);
+        let brim: Vec<_> = planned[0]
+            .paths
+            .iter()
+            .filter(|path| path.role == Role::Brim)
+            .collect();
+        assert!(!brim.is_empty(), "a 2 mm brim must add loops");
+        assert_eq!(
+            planned[0].paths[0].role,
+            Role::Brim,
+            "the brim prints first"
+        );
+        let outline = 10.0;
+        let widest = brim
+            .iter()
+            .flat_map(|path| path.points.iter())
+            .map(|point| point[0].abs().max(point[1].abs()))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            widest > outline,
+            "brim loops sit outside the {outline} mm outline, got {widest}"
+        );
+        assert!(
+            widest <= outline + 2.0 + 1e-6,
+            "the brim must not grow past its width"
+        );
+        assert_eq!(brim[0].width_mm, settings.first_layer_width_mm);
+        assert!(planned[0].paths[0].closed);
+    }
+
+    #[test]
+    fn a_brim_is_clipped_to_the_plate() {
+        let layer = square_layer(0.2);
+        let mut settings = settings();
+        settings.auto_brim_mm = 2.0;
+        settings.plate = Some(PlateBoundary::Rect {
+            min: [-10.0, -10.0],
+            max: [10.0, 10.0],
+        });
+        let planned = plan(&[layer], &settings, None);
+        let widest = planned[0]
+            .paths
+            .iter()
+            .filter(|path| path.role == Role::Brim)
+            .flat_map(|path| path.points.iter())
+            .map(|point| point[0].abs().max(point[1].abs()))
+            .fold(0.0_f64, f64::max);
+        assert!(widest <= 10.0 + 1e-6, "the plate edge clips the brim");
+    }
+
+    #[test]
+    fn the_first_layer_can_sit_below_the_model_plane() {
+        let layers: Vec<RawLayer> = (1..=3).map(|i| square_layer(0.2 * i as f64)).collect();
+        let mut settings = settings();
+        settings.first_layer_z_offset_mm = -0.05;
+        let planned = plan(&layers, &settings, None);
+        assert!((planned[0].z - 0.15).abs() < 1e-9, "first layer squish");
+        assert!((planned[0].thickness_mm - 0.15).abs() < 1e-9);
+        assert!(
+            (planned[1].z - 0.4).abs() < 1e-9,
+            "later layers keep the plane"
+        );
+        assert!((planned[1].thickness_mm - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_solid_path_that_spans_open_air_is_a_bridge() {
+        let mut paths = vec![infill_path(
+            vec![[-5.0, 0.0], [0.0, 0.5], [5.0, 0.0]],
+            Role::SolidInfill,
+            0.45,
+        )];
+        let open = geom::normalize(&[vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]]);
+        mark_bridges(&mut paths, &open);
+        assert!(paths[0].bridge, "a span with supported ends is a bridge");
+        let mut inside = vec![infill_path(
+            vec![[-0.5, 0.0], [0.5, 0.0]],
+            Role::SolidInfill,
+            0.45,
+        )];
+        mark_bridges(&mut inside, &open);
+        assert!(
+            !inside[0].bridge,
+            "both ends inside the void is not a bridge"
+        );
     }
 
     #[test]
@@ -1004,6 +1202,7 @@ mod tests {
             width_mm: 0.45,
             crosses_boundary: false,
             overhang: false,
+            bridge: false,
             scarf_seam: true,
             point_widths_mm: Vec::new(),
         };
