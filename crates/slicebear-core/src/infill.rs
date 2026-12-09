@@ -116,6 +116,105 @@ pub fn cubic_scanlines(
     segments
 }
 
+/// The two directions of a non-crossing cross-hatch.
+#[derive(Debug, Default)]
+pub struct CrossHatch {
+    /// Full scanlines of the first direction; the planner chains these as usual.
+    pub first: Vec<(Point, Point)>,
+    /// Pieces of the second direction, each cut clear of every crossing.
+    pub second: Vec<(Point, Point)>,
+}
+
+/// Two perpendicular scanline sets on one layer that never overlap. The first direction
+/// keeps its full lines. Every line of the second direction is cut where it crosses one
+/// of them, leaving one bead width clear, so no point of the layer is extruded twice and
+/// the crossing does not swell.
+///
+/// This is denser than a grid at the crossings and weaker there, because the two beads
+/// only touch. Use `Grid` when a continuous beam matters more than an even bead.
+pub fn crosshatch(
+    shapes: &[Shape],
+    angle_rad: f64,
+    spacing_mm: f64,
+    width_mm: f64,
+    min_length_mm: f64,
+) -> CrossHatch {
+    let first = scanlines(shapes, angle_rad, spacing_mm, min_length_mm);
+    let across = scanlines(
+        shapes,
+        angle_rad + std::f64::consts::FRAC_PI_2,
+        spacing_mm,
+        min_length_mm,
+    );
+    let second = across
+        .into_iter()
+        .flat_map(|(a, b)| cut_around_crossings(a, b, &first, width_mm * 0.5, min_length_mm))
+        .collect();
+    CrossHatch { first, second }
+}
+
+/// The pieces of `a`-`b` that stay clear of `others`: a band of `clearance_mm` on each
+/// side of every crossing is removed, and pieces shorter than `min_length_mm` are dropped.
+fn cut_around_crossings(
+    a: Point,
+    b: Point,
+    others: &[(Point, Point)],
+    clearance_mm: f64,
+    min_length_mm: f64,
+) -> Vec<(Point, Point)> {
+    let length = geom::distance(a, b);
+    if length <= 0.0 {
+        return Vec::new();
+    }
+    let direction = [(b[0] - a[0]) / length, (b[1] - a[1]) / length];
+    let mut cuts: Vec<(f64, f64)> = others
+        .iter()
+        .filter_map(|(c, d)| segment_intersection_t(a, b, *c, *d))
+        .map(|t| {
+            let at = t * length;
+            (
+                (at - clearance_mm).max(0.0),
+                (at + clearance_mm).min(length),
+            )
+        })
+        .collect();
+    cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
+
+    let mut pieces = Vec::new();
+    let mut start = 0.0; // where the current clear piece begins
+    let at = |distance: f64| {
+        [
+            a[0] + direction[0] * distance,
+            a[1] + direction[1] * distance,
+        ]
+    };
+    for (cut_start, cut_end) in cuts {
+        if cut_start > start + min_length_mm {
+            pieces.push((at(start), at(cut_start)));
+        }
+        start = start.max(cut_end);
+    }
+    if length > start + min_length_mm {
+        pieces.push((at(start), at(length)));
+    }
+    pieces
+}
+
+/// Parameter along `a`-`b` (0..1) where it crosses `c`-`d`, or `None` when the two
+/// segments are parallel or do not meet.
+fn segment_intersection_t(a: Point, b: Point, c: Point, d: Point) -> Option<f64> {
+    let r = [b[0] - a[0], b[1] - a[1]];
+    let s = [d[0] - c[0], d[1] - c[1]];
+    let denominator = r[0] * s[1] - r[1] * s[0];
+    if denominator.abs() < 1e-12 {
+        return None;
+    }
+    let q = [c[0] - a[0], c[1] - a[1]];
+    let t = (q[0] * s[1] - q[1] * s[0]) / denominator;
+    let u = (q[0] * r[1] - q[1] * r[0]) / denominator;
+    ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then_some(t)
+}
+
 /// A true gyroid isocontour at one Z plane. The implicit surface
 ///
 /// ```text
@@ -316,12 +415,65 @@ mod tests {
     }
 
     #[test]
+    fn cross_hatch_keeps_the_two_directions_apart() {
+        let shapes = square(20.0);
+        let width = 0.45;
+        let spacing = 5.0;
+        let hatch = crosshatch(&shapes, 0.0, spacing, width, 0.1);
+        assert!(!hatch.first.is_empty());
+        assert!(!hatch.second.is_empty());
+
+        // The first direction is untouched: same number of full lines as a plain scan.
+        assert_eq!(
+            hatch.first.len(),
+            scanlines(&shapes, 0.0, spacing, 0.1).len()
+        );
+
+        // No cut piece may reach a crossing line: the gap is one bead width.
+        for (a, b) in &hatch.second {
+            assert!((a[0] - b[0]).abs() < 1e-9, "second direction is vertical");
+            let (low, high) = (a[1].min(b[1]), a[1].max(b[1]));
+            for (c, _) in &hatch.first {
+                let crossing = c[1];
+                assert!(
+                    !(crossing > low + width * 0.5 - 1e-6 && crossing < high - width * 0.5 + 1e-6),
+                    "piece {low:.3}..{high:.3} reaches the crossing at {crossing:.3}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cross_hatch_cuts_material_only_at_the_crossings() {
+        let shapes = square(20.0);
+        let width = 0.45;
+        let spacing = 5.0;
+        let hatch = crosshatch(&shapes, 0.0, spacing, width, 0.1);
+        let full: f64 = scanlines(&shapes, std::f64::consts::FRAC_PI_2, spacing, 0.1)
+            .iter()
+            .map(|(a, b)| geom::distance(*a, *b))
+            .sum();
+        let cut: f64 = hatch
+            .second
+            .iter()
+            .map(|(a, b)| geom::distance(*a, *b))
+            .sum();
+        // The gaps take real material, but most of every line survives.
+        assert!(cut < full * 0.98, "{cut} of {full}");
+        assert!(cut > full * 0.6, "{cut} of {full}");
+        // Four lines, each cut at four crossings, so more pieces than lines.
+        assert!(hatch.second.len() > 8, "{} pieces", hatch.second.len());
+    }
+
+    #[test]
     fn empty_region_produces_nothing() {
         let empty: Vec<Shape> = Vec::new();
         assert!(scanlines(&empty, 0.0, 1.0, 0.1).is_empty());
         assert!(area(&empty) == 0.0);
         assert!(gyroid_paths(&empty, 1.0, 4.0, 0.1).is_empty());
         assert!(cubic_scanlines(&empty, 1.0, 1.0, 0.1).is_empty());
+        let hatch = crosshatch(&empty, 0.0, 1.0, 0.45, 0.1);
+        assert!(hatch.first.is_empty() && hatch.second.is_empty());
     }
 
     #[test]

@@ -65,8 +65,8 @@ struct SliceArgs {
     #[arg(long)]
     infill: Option<f64>,
 
-    /// Override the preset infill pattern: rectilinear, grid, gyroid, adaptive-cubic,
-    /// lightning or auto.
+    /// Override the preset infill pattern: rectilinear, grid, cross-hatch, gyroid,
+    /// adaptive-cubic, lightning or auto.
     #[arg(long)]
     infill_pattern: Option<String>,
 

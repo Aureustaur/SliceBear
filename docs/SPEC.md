@@ -111,7 +111,7 @@ The engine discards the concept of a single static infill pattern across a model
 
 * Gyroid: Automatically assigned to structural parts and TPU profiles to guarantee uniform isotropic strength and flexible recovery without internal wall collisions.  
 * Adaptive Cubic & Lightning: Assigned to large cosmetic models or Fast Draft presets. Lightning pairs a sparse support skeleton with a denser top band, reducing material and print time without leaving the skin floating. This is a Phase 2 skeleton approximation, not a full PrusaSlicer Lightning port.
-* Rectilinear & Grid: Applied to functional, planar prismatic geometries requiring maximum directional rigidity.
+* Rectilinear & Grid: Applied to functional, planar prismatic geometries requiring maximum directional rigidity. Cross-Hatch is the same two directions on one layer, but every line of the second direction is cut one bead width clear of each crossing, so no bead is laid twice; it is weaker at the crossings and is chosen explicitly with `cross-hatch`.
 
 ## **Variable Layer Height (Adaptive Slicing)**
 

@@ -6,6 +6,13 @@ checksums.
 
 ## Unreleased
 
+### Infill
+
+- New `cross-hatch` infill pattern: two directions on one layer, but each line of
+  the second direction is cut one bead width clear of every crossing with the
+  first. No bead is laid twice and the crossing does not swell, which the grid
+  pattern cannot avoid. The cut pieces print as their own short paths.
+
 ### Object tagging
 
 - A plate with more than one part now keeps the identity of each part. The

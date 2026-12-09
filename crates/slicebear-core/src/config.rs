@@ -421,6 +421,7 @@ pub fn validate_material_profiles(
 pub enum InfillPattern {
     Rectilinear,
     Grid,
+    CrossHatch,
     Gyroid,
     AdaptiveCubic,
     Lightning,
@@ -432,12 +433,13 @@ impl InfillPattern {
         match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
             "rectilinear" | "lines" | "grid-lines" => Ok(InfillPattern::Rectilinear),
             "grid" => Ok(InfillPattern::Grid),
+            "cross-hatch" | "crosshatch" | "hatch" => Ok(InfillPattern::CrossHatch),
             "gyroid" => Ok(InfillPattern::Gyroid),
             "adaptive-cubic" | "adaptivecubic" | "cubic" => Ok(InfillPattern::AdaptiveCubic),
             "lightning" => Ok(InfillPattern::Lightning),
             "auto" | "automatic" => Ok(InfillPattern::Auto),
             other => Err(Error::config(format!(
-                "unknown infill pattern '{other}': use rectilinear, grid, gyroid, adaptive-cubic, lightning or auto"
+                "unknown infill pattern '{other}': use rectilinear, grid, cross-hatch, gyroid, adaptive-cubic, lightning or auto"
             ))),
         }
     }
@@ -446,6 +448,7 @@ impl InfillPattern {
         match self {
             InfillPattern::Rectilinear => "rectilinear",
             InfillPattern::Grid => "grid",
+            InfillPattern::CrossHatch => "cross-hatch",
             InfillPattern::Gyroid => "gyroid",
             InfillPattern::AdaptiveCubic => "adaptive-cubic",
             InfillPattern::Lightning => "lightning",

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use slicebear_core::config::load_machine;
+use slicebear_core::config::{load_machine, InfillPattern};
 use slicebear_core::machine::Machine;
 use slicebear_core::mesh::Mesh;
 use slicebear_core::paths;
@@ -738,6 +738,35 @@ fn linear_advance_is_emitted_only_when_the_material_sets_it() {
     let gcode = std::fs::read_to_string(&output).unwrap();
     assert!(gcode.contains("; linear advance: K 0.050"));
     assert!(gcode.contains("M900 K0.050 ; linear advance"));
+}
+
+#[test]
+fn cross_hatch_infill_is_sliced_and_recorded() {
+    let dir = work_dir("cross-hatch");
+    let model = dir.join("cube20.stl");
+    write_ascii_cube(&model, 20.0);
+    let output = dir.join("hatch.gcode");
+    let request = SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Functional,
+        output: output.clone(),
+        overrides: Overrides {
+            infill_pattern: Some(InfillPattern::CrossHatch),
+            ..Overrides::default()
+        },
+        dispatch: false,
+    };
+    let report = slice(&request).unwrap();
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    assert!(
+        gcode.contains("20% cross-hatch"),
+        "the header names the pattern"
+    );
+    assert!(report.stats.extrude_moves > 0);
+    assert_clean_gcode(&gcode);
 }
 
 #[test]

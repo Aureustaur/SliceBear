@@ -374,6 +374,26 @@ pub fn plan(
                             .map(|points| infill_path(points, Role::SparseInfill, width))
                             .collect()
                     }
+                    InfillPattern::CrossHatch => {
+                        // Two directions on one layer, but the second one is cut at every
+                        // crossing, so no bead is laid twice. A cut piece cannot be
+                        // chained through the gap, so each piece is its own path.
+                        let spacing = (width * 2.0 / density).max(width * 0.5);
+                        let hatch =
+                            infill::crosshatch(&region, base_angle, spacing, width, width * 0.2);
+                        let mut group: Vec<PlannedPath> =
+                            chain_segments(hatch.first, &region, width, spacing)
+                                .into_iter()
+                                .map(|points| infill_path(points, Role::SparseInfill, width))
+                                .collect();
+                        group.extend(
+                            hatch
+                                .second
+                                .into_iter()
+                                .map(|(a, b)| infill_path(vec![a, b], Role::SparseInfill, width)),
+                        );
+                        group
+                    }
                     InfillPattern::Gyroid => {
                         // A gyroid cell spans several beads. A true isocontour is much
                         // denser than a scanline at the same nominal fill, so the larger
