@@ -101,6 +101,18 @@ impl LoadedModel {
 
 type LoadMessage = Result<LoadedModel, String>;
 type SliceMessage = Result<(SliceReport, ToolpathPreview), String>;
+type PackMessage = (u64, Result<Vec<PackedPart>, String>);
+
+enum UndoAction {
+    Remove {
+        index: usize,
+        model: LoadedModel,
+    },
+    Clear {
+        models: Vec<LoadedModel>,
+        selected: Option<usize>,
+    },
+}
 
 struct Stage5Settings<'a> {
     wall_ordering: &'a str,
@@ -251,8 +263,31 @@ pub struct SliceBearApp {
     load_tx: Sender<LoadMessage>,
     load_rx: Receiver<LoadMessage>,
     pending_loads: usize,
+    pack_tx: Sender<PackMessage>,
+    pack_rx: Receiver<PackMessage>,
+    pack_generation: u64,
+    pack_due: Option<std::time::Instant>,
+    packing: bool,
+    pack_fit: bool,
+    repaint: egui::Context,
     slice_rx: Option<Receiver<SliceMessage>>,
     slicing: bool,
+    slice_started: Option<std::time::Instant>,
+    slice_canceled: bool,
+    slice_temp: Option<PathBuf>,
+    slice_output: Option<PathBuf>,
+    slice_seq: u64,
+    confirm_overwrite: Option<PathBuf>,
+    browse_open: bool,
+    browse_dir: PathBuf,
+    browse_name: String,
+    settings_stale: bool,
+    settings_version: u64,
+    slice_settings_version: u64,
+    show_layers: bool,
+    show_travel: bool,
+    undo: Option<UndoAction>,
+    focus_add_path: bool,
     notice: Option<Notice>,
 }
 
@@ -394,6 +429,7 @@ impl SliceBearApp {
             .display()
             .to_string();
         let (load_tx, load_rx) = mpsc::channel();
+        let (pack_tx, pack_rx) = mpsc::channel();
         let mut app = Self {
             config_dir,
             catalog,
@@ -429,8 +465,31 @@ impl SliceBearApp {
             load_tx,
             load_rx,
             pending_loads: 0,
+            pack_tx,
+            pack_rx,
+            pack_generation: 0,
+            pack_due: None,
+            packing: false,
+            pack_fit: false,
+            repaint: cc.egui_ctx.clone(),
             slice_rx: None,
             slicing: false,
+            slice_started: None,
+            slice_canceled: false,
+            slice_temp: None,
+            slice_output: None,
+            slice_seq: 0,
+            confirm_overwrite: None,
+            browse_open: false,
+            browse_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            browse_name: "slicebear-output.gcode".to_string(),
+            settings_stale: false,
+            settings_version: 0,
+            slice_settings_version: 0,
+            show_layers: false,
+            show_travel: true,
+            undo: None,
+            focus_add_path: false,
             notice: None,
         };
         if !open_paths.is_empty() {
@@ -455,24 +514,17 @@ impl SliceBearApp {
         }
     }
 
-    /// The packed copy of the model that is selected in the Models list. Packing can
-    /// reorder parts, so match by name and then by occurrence for duplicate names.
+    /// The packed copy of the model that is selected in the Models list. Packing keeps
+    /// the input order, so the list position identifies the part even when two models
+    /// have the same filename.
     fn selected_packed_part(&self) -> Option<&PackedPart> {
-        let index = self.selected?;
-        let name = self.models.get(index)?.name();
-        let occurrence = self.models[..index]
-            .iter()
-            .filter(|model| model.name() == name)
-            .count();
-        self.packed
-            .iter()
-            .filter(|part| part.name == name)
-            .nth(occurrence)
+        self.packed.get(self.selected?)
     }
 
     /// Zoom so the loaded part, or the sliced toolpath, fills most of the canvas.
     fn fit_view(&mut self, bed: BedShape) {
-        let bounds = if let Some(preview) = &self.preview {
+        let layers_visible = self.show_layers && self.preview.is_some();
+        let bounds = if let Some(preview) = self.preview.as_ref().filter(|_| layers_visible) {
             preview
                 .bounds
                 .map(|b| ([b[0], b[1], 0.0], [b[2], b[3], 0.0]))
@@ -500,7 +552,7 @@ impl SliceBearApp {
         let (zoom, pan) = fit_transform(
             bounds,
             bed,
-            self.preview.is_some(),
+            layers_visible,
             self.view_rect,
             self.view_yaw,
             self.view_pitch,
@@ -517,7 +569,7 @@ impl SliceBearApp {
         let (zoom, pan) = fit_transform(
             (min, max),
             bed,
-            self.preview.is_some(),
+            false,
             self.view_rect,
             self.view_yaw,
             self.view_pitch,
@@ -552,32 +604,124 @@ impl SliceBearApp {
         self.view_zoom = next;
     }
 
-    fn repack(&mut self) {
-        self.packed.clear();
+    fn mark_settings_stale(&mut self) {
+        self.settings_version = self.settings_version.wrapping_add(1);
+        self.settings_stale = true;
+    }
+
+    fn set_notice(&mut self, notice: Notice) {
+        // Keep an error on screen until the user dismisses it. A later info message must
+        // not hide the reason an import or slice failed.
+        if matches!(self.notice, Some(Notice::Error(_))) && matches!(notice, Notice::Info(_)) {
+            return;
+        }
+        self.notice = Some(notice);
+    }
+
+    /// Queue a pack after a short pause. Packing clones every mesh, so a slider drag must
+    /// not start one job per frame. A new request replaces any older job.
+    fn queue_repack(&mut self, fit: bool) {
+        self.pack_generation = self.pack_generation.wrapping_add(1);
+        self.pack_due = Some(std::time::Instant::now() + std::time::Duration::from_millis(120));
+        self.packing = true;
+        self.pack_fit |= fit;
         self.pack_error = None;
         self.report = None;
         self.preview = None;
+        self.show_layers = false;
+        self.settings_stale = false;
         self.layer = 0;
+    }
+
+    fn start_due_pack(&mut self) {
+        let Some(due) = self.pack_due else {
+            return;
+        };
+        if std::time::Instant::now() < due {
+            return;
+        }
+        self.pack_due = None;
         if self.models.is_empty() {
+            self.packing = false;
+            self.packed.clear();
             return;
         }
         let Some(catalog) = &self.catalog else {
+            self.packing = false;
             self.pack_error = self.catalog_error.clone();
             return;
         };
         let Some(machine) = catalog.machine(&self.machine_id) else {
+            self.packing = false;
             self.pack_error = Some(format!("unknown machine '{}'", self.machine_id));
             return;
         };
+        let machine = machine.clone();
         let models = self
             .models
             .iter()
             .map(|model| (model.name(), model.mesh.clone()))
             .collect();
-        match pack_parts(models, machine, self.gap_mm, self.auto_prepare) {
-            Ok(parts) => self.packed = parts,
-            Err(error) => self.pack_error = Some(error.to_string()),
+        let generation = self.pack_generation;
+        let gap = self.gap_mm;
+        let auto_prepare = self.auto_prepare;
+        let tx = self.pack_tx.clone();
+        let ctx = self.repaint.clone();
+        std::thread::spawn(move || {
+            let result =
+                pack_parts(models, &machine, gap, auto_prepare).map_err(|error| error.to_string());
+            let _ = tx.send((generation, result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn drain_packs(&mut self) {
+        loop {
+            match self.pack_rx.try_recv() {
+                Ok((generation, result)) if generation == self.pack_generation => {
+                    self.packing = false;
+                    match result {
+                        Ok(parts) => {
+                            self.packed = parts;
+                            self.pack_error = None;
+                            let fit = self.pack_fit;
+                            self.pack_fit = false;
+                            if fit {
+                                self.fit_view(self.bed());
+                            }
+                        }
+                        Err(error) => {
+                            self.packed.clear();
+                            self.pack_error = Some(error);
+                            self.pack_fit = false;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
         }
+    }
+
+    fn apply_undo(&mut self) {
+        let Some(action) = self.undo.take() else {
+            return;
+        };
+        match action {
+            UndoAction::Remove { index, model } => {
+                let index = index.min(self.models.len());
+                self.selected = Some(index);
+                self.models.insert(index, model);
+                self.set_notice(Notice::Info("Restored the removed part".to_string()));
+            }
+            UndoAction::Clear { models, selected } => {
+                self.models = models;
+                self.selected = selected.filter(|index| *index < self.models.len());
+                self.set_notice(Notice::Info("Restored the cleared plate".to_string()));
+            }
+        }
+        self.queue_repack(true);
     }
 
     fn reload_catalog(&mut self) {
@@ -607,16 +751,16 @@ impl SliceBearApp {
                 }
                 self.catalog = Some(catalog);
                 self.catalog_error = None;
-                self.notice = Some(Notice::Info(format!(
+                self.set_notice(Notice::Info(format!(
                     "Reloaded profiles from {}",
                     self.config_dir.display()
                 )));
-                self.repack();
+                self.queue_repack(false);
             }
             Err(error) => {
                 self.catalog = None;
                 self.catalog_error = Some(error.clone());
-                self.notice = Some(Notice::Error(error));
+                self.set_notice(Notice::Error(error));
             }
         }
     }
@@ -647,13 +791,13 @@ impl SliceBearApp {
             });
         }
         if accepted > 0 {
-            self.notice = Some(Notice::Info(format!(
+            self.set_notice(Notice::Info(format!(
                 "Loading {accepted} mesh{}...",
                 if accepted == 1 { "" } else { "es" }
             )));
         }
         if !rejected.is_empty() {
-            self.notice = Some(Notice::Error(format!(
+            self.set_notice(Notice::Error(format!(
                 "Unsupported file{}: {}",
                 if rejected.len() == 1 { "" } else { "s" },
                 rejected.join(", ")
@@ -667,40 +811,67 @@ impl SliceBearApp {
             match self.load_rx.try_recv() {
                 Ok(Ok(model)) => {
                     self.pending_loads = self.pending_loads.saturating_sub(1);
-                    self.notice = Some(Notice::Info(format!("Loaded {}", model.name())));
+                    self.set_notice(Notice::Info(format!("Loaded {}", model.name())));
                     self.models.push(model);
                     self.selected = Some(self.models.len() - 1);
                     changed = true;
                 }
                 Ok(Err(error)) => {
                     self.pending_loads = self.pending_loads.saturating_sub(1);
-                    self.notice = Some(Notice::Error(error));
+                    self.set_notice(Notice::Error(error));
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => break,
             }
         }
         if changed {
-            self.repack();
-            self.fit_view(self.bed());
+            self.undo = None;
+            self.queue_repack(true);
         }
     }
 
-    fn start_slice(&mut self, ctx: &egui::Context) {
+    fn slice_target(&self) -> Option<PathBuf> {
+        let text = self.output.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(text);
+        path.file_name().is_some().then_some(path)
+    }
+
+    fn request_slice(&mut self, ctx: &egui::Context) {
         if self.slicing {
             return;
         }
-        if self.models.is_empty() {
-            self.notice = Some(Notice::Error("Add a model before slicing".to_string()));
+        let Some(output) = self.slice_target() else {
+            self.set_notice(Notice::Error(
+                "Choose an output file before slicing".to_string(),
+            ));
+            return;
+        };
+        if output.exists() {
+            self.confirm_overwrite = Some(output);
             return;
         }
-        if !self.packed.is_empty() && self.pack_error.is_none() {
-            // The pack is current.
-        } else if self.packed.is_empty() {
-            self.repack();
+        self.start_slice(ctx, output);
+    }
+
+    fn start_slice(&mut self, ctx: &egui::Context, output: PathBuf) {
+        if self.slicing {
+            return;
+        }
+        if self.packing {
+            self.set_notice(Notice::Info(
+                "Wait for the plate packing to finish".to_string(),
+            ));
+            return;
+        }
+        if self.models.is_empty() {
+            self.set_notice(Notice::Error("Add a model before slicing".to_string()));
+            return;
         }
         if self.packed.is_empty() {
-            self.notice = Some(Notice::Error(
+            self.set_notice(Notice::Error(
                 self.pack_error
                     .clone()
                     .unwrap_or_else(|| "The build plate is empty".to_string()),
@@ -710,30 +881,39 @@ impl SliceBearApp {
         let mesh = match merge_parts(&self.packed) {
             Ok(mesh) => mesh,
             Err(error) => {
-                self.notice = Some(Notice::Error(error.to_string()));
+                self.set_notice(Notice::Error(error.to_string()));
                 return;
             }
         };
-        let output = PathBuf::from(&self.output);
         if let Some(parent) = output
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
             if let Err(error) = std::fs::create_dir_all(parent) {
-                self.notice = Some(Notice::Error(format!(
+                self.set_notice(Notice::Error(format!(
                     "Cannot create {}: {error}",
                     parent.display()
                 )));
                 return;
             }
         }
+        self.slice_seq = self.slice_seq.wrapping_add(1);
+        let file_name = output
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "slicebear.gcode".to_string());
+        let temporary = output.with_file_name(format!(
+            ".{file_name}.{}.{}.tmp",
+            std::process::id(),
+            self.slice_seq
+        ));
         let request = SliceRequest {
             model: self.models[0].path.clone(),
             config_dir: self.config_dir.clone(),
             machine_id: self.machine_id.clone(),
             material_id: self.material_id.clone(),
             preset: self.preset,
-            output: output.clone(),
+            output: temporary.clone(),
             overrides: Overrides {
                 adaptive: self.adaptive,
                 supports: self.supports,
@@ -756,9 +936,12 @@ impl SliceBearApp {
         let (tx, rx) = mpsc::channel();
         self.slice_rx = Some(rx);
         self.slicing = true;
-        self.report = None;
-        self.preview = None;
-        self.notice = Some(Notice::Info(format!(
+        self.slice_started = Some(std::time::Instant::now());
+        self.slice_canceled = false;
+        self.slice_settings_version = self.settings_version;
+        self.slice_temp = Some(temporary);
+        self.slice_output = Some(output.clone());
+        self.set_notice(Notice::Info(format!(
             "Slicing {} for {}...",
             name,
             self.catalog
@@ -780,36 +963,115 @@ impl SliceBearApp {
         });
     }
 
+    fn cancel_slice(&mut self) {
+        if !self.slicing {
+            return;
+        }
+        // The core pipeline has no stop flag. Stop waiting for it, discard its temporary
+        // result when it ends, and let the user keep working. The old output is untouched.
+        if let Some(receiver) = self.slice_rx.take() {
+            let temporary = self.slice_temp.take();
+            std::thread::spawn(move || {
+                let _ = receiver.recv();
+                if let Some(path) = temporary {
+                    let _ = std::fs::remove_file(path);
+                }
+            });
+        }
+        self.slice_output = None;
+        self.slice_started = None;
+        self.slice_canceled = false;
+        self.slicing = false;
+        self.set_notice(Notice::Info(
+            "Slice canceled. The output file was not changed.".to_string(),
+        ));
+    }
+
+    fn finish_slice(&mut self) {
+        self.slice_rx = None;
+        self.slicing = false;
+        self.slice_started = None;
+        self.slice_canceled = false;
+        self.slice_output = None;
+    }
+
     fn drain_slice(&mut self) {
         let Some(receiver) = &self.slice_rx else {
             return;
         };
         match receiver.try_recv() {
-            Ok(Ok((report, preview))) => {
-                self.layer = preview.layers.len().saturating_sub(1);
-                self.notice = Some(Notice::Info(format!(
-                    "Wrote {} ({} layers)",
-                    report.output.display(),
-                    report.layers
-                )));
-                self.report = Some(report);
-                self.preview = Some(preview);
-                // Start the layer view on the whole toolpath instead of inheriting a
-                // close 3D camera that could clip most of the layer.
-                self.fit_view(self.bed());
-                self.slice_rx = None;
-                self.slicing = false;
+            Ok(Ok((mut report, preview))) => {
+                let temporary = self.slice_temp.take();
+                if self.slice_canceled {
+                    if let Some(path) = temporary {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    self.set_notice(Notice::Info(
+                        "Slice canceled. The output file was not changed.".to_string(),
+                    ));
+                    self.finish_slice();
+                    return;
+                }
+                let Some(target) = self.slice_output.clone() else {
+                    if let Some(path) = temporary {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    self.set_notice(Notice::Error(
+                        "The slice finished without an output path".to_string(),
+                    ));
+                    self.finish_slice();
+                    return;
+                };
+                let copied = temporary
+                    .as_ref()
+                    .ok_or_else(|| "The slice left no temporary file".to_string())
+                    .and_then(|temporary| {
+                        std::fs::copy(temporary, &target)
+                            .map(|_| ())
+                            .map_err(|error| format!("Cannot write {}: {error}", target.display()))
+                    });
+                if let Some(path) = temporary {
+                    let _ = std::fs::remove_file(path);
+                }
+                match copied {
+                    Ok(()) => {
+                        report.output = target.clone();
+                        self.layer = preview.layers.len().saturating_sub(1);
+                        self.set_notice(Notice::Info(format!(
+                            "Wrote {} ({} layers)",
+                            target.display(),
+                            report.layers
+                        )));
+                        self.report = Some(report);
+                        self.preview = Some(preview);
+                        self.show_layers = true;
+                        self.settings_stale = self.settings_version != self.slice_settings_version;
+                        self.fit_view(self.bed());
+                    }
+                    Err(error) => self.set_notice(Notice::Error(error)),
+                }
+                self.finish_slice();
             }
             Ok(Err(error)) => {
-                self.notice = Some(Notice::Error(error));
-                self.slice_rx = None;
-                self.slicing = false;
+                if let Some(path) = self.slice_temp.take() {
+                    let _ = std::fs::remove_file(path);
+                }
+                if self.slice_canceled {
+                    self.set_notice(Notice::Info(
+                        "Slice canceled. The output file was not changed.".to_string(),
+                    ));
+                } else {
+                    self.set_notice(Notice::Error(error));
+                }
+                self.finish_slice();
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.notice = Some(Notice::Error("The slicing worker stopped".to_string()));
-                self.slice_rx = None;
-                self.slicing = false;
+                if let Some(path) = self.slice_temp.take() {
+                    let _ = std::fs::remove_file(path);
+                }
+                self.set_notice(Notice::Error("The slicing worker stopped".to_string()));
+                self.finish_slice();
             }
         }
     }
@@ -821,7 +1083,7 @@ impl SliceBearApp {
         }
         let paths: Vec<PathBuf> = dropped.into_iter().filter_map(|file| file.path).collect();
         if paths.is_empty() {
-            self.notice = Some(Notice::Error(
+            self.set_notice(Notice::Error(
                 "Drop files from a file manager so the path is available".to_string(),
             ));
         } else {
@@ -853,6 +1115,7 @@ impl SliceBearApp {
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
+                    .max_height((ui.available_height() - 154.0).max(180.0))
                     .show(ui, |ui| {
                 if let Some(catalog) = &self.catalog {
                     let mut machine_changed = false;
@@ -886,6 +1149,7 @@ impl SliceBearApp {
                     }
                     ui.add_space(6.0);
                     ui.label(RichText::new("Material").strong());
+                    let previous_material = self.material_id.clone();
                     egui::ComboBox::from_id_salt("material-select")
                         .width(ui.available_width() - 8.0)
                         .selected_text(catalog.material_name(&self.material_id))
@@ -894,12 +1158,16 @@ impl SliceBearApp {
                                 ui.selectable_value(&mut self.material_id, choice.id.clone(), &choice.name);
                             }
                         });
+                    if self.material_id != previous_material {
+                        self.mark_settings_stale();
+                    }
                 } else if let Some(error) = &self.catalog_error {
                     ui.colored_label(Color32::from_rgb(255, 120, 120), error);
                 }
 
                 ui.add_space(6.0);
                 ui.label(RichText::new("Preset").strong());
+                let previous_preset = self.preset;
                 egui::ComboBox::from_id_salt("preset-select")
                     .width(ui.available_width() - 8.0)
                     .selected_text(preset_label(self.preset))
@@ -908,6 +1176,9 @@ impl SliceBearApp {
                             ui.selectable_value(&mut self.preset, preset, preset_label(preset));
                         }
                     });
+                if self.preset != previous_preset {
+                    self.mark_settings_stale();
+                }
                 ui.add_space(8.0);
                 if ui
                     .checkbox(&mut self.auto_prepare, "Smart Auto-Prepare")
@@ -923,12 +1194,17 @@ impl SliceBearApp {
                             .color(Color32::from_gray(145)),
                     );
                 }
-                if ui.checkbox(&mut self.adaptive, "Adaptive layer height").changed() {
-                    self.report = None;
-                    self.preview = None;
+                if ui
+                    .checkbox(&mut self.adaptive, "Adaptive layer height")
+                    .changed()
+                {
+                    self.mark_settings_stale();
                 }
-                ui.checkbox(&mut self.supports, "Tree supports");
+                if ui.checkbox(&mut self.supports, "Tree supports").changed() {
+                    self.mark_settings_stale();
+                }
                 ui.label(RichText::new("Wall order").small());
+                let previous_wall = self.wall_ordering.clone();
                 egui::ComboBox::from_id_salt("wall-ordering")
                     .width(ui.available_width() - 8.0)
                     .selected_text(match self.wall_ordering.as_str() {
@@ -953,7 +1229,11 @@ impl SliceBearApp {
                             "Innermost, outermost, remaining",
                         );
                     });
+                if self.wall_ordering != previous_wall {
+                    self.mark_settings_stale();
+                }
                 ui.label(RichText::new("Perimeter engine").small());
+                let previous_engine = self.perimeter_engine.clone();
                 egui::ComboBox::from_id_salt("perimeter-engine")
                     .width(ui.available_width() - 8.0)
                     .selected_text(if self.perimeter_engine == "arachne" {
@@ -973,13 +1253,27 @@ impl SliceBearApp {
                             "Experimental thin walls",
                         );
                     });
-                ui.checkbox(
-                    &mut self.reverse_on_odd_overhangs,
-                    "Reverse odd-layer overhang walls",
-                );
-                ui.checkbox(&mut self.scarf_seams, "Scarf seams (experimental)");
+                if self.perimeter_engine != previous_engine {
+                    self.mark_settings_stale();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.reverse_on_odd_overhangs,
+                        "Reverse odd-layer overhang walls",
+                    )
+                    .changed()
+                {
+                    self.mark_settings_stale();
+                }
+                if ui
+                    .checkbox(&mut self.scarf_seams, "Scarf seams (experimental)")
+                    .changed()
+                {
+                    self.mark_settings_stale();
+                }
                 if self.scarf_seams {
                     ui.label(RichText::new("Seam position").small());
+                    let previous_seam = self.seam_position.clone();
                     egui::ComboBox::from_id_salt("seam-position")
                         .width(ui.available_width() - 8.0)
                         .selected_text(match self.seam_position.as_str() {
@@ -998,31 +1292,41 @@ impl SliceBearApp {
                                 "aligned".to_string(),
                                 "Aligned between layers",
                             );
-                            ui.selectable_value(
-                                &mut self.seam_position,
-                                "rear".to_string(),
-                                "Rear",
-                            );
-                        });
-                    ui.add(
-                        egui::Slider::new(&mut self.scarf_length_mm, 1.0..=30.0)
-                            .text("Scarf length (mm)"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut self.scarf_steps, 4..=64)
-                            .text("Scarf steps"),
-                    );
+                                                    ui.selectable_value(
+                            &mut self.seam_position,
+                            "rear".to_string(),
+                            "Rear",
+                        );
+                    });
+                    if self.seam_position != previous_seam {
+                        self.mark_settings_stale();
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.scarf_length_mm, 1.0..=30.0)
+                                .text("Scarf length (mm)"),
+                        )
+                        .changed()
+                    {
+                        self.mark_settings_stale();
+                    }
+                    if ui
+                        .add(egui::Slider::new(&mut self.scarf_steps, 4..=64).text("Scarf steps"))
+                        .changed()
+                    {
+                        self.mark_settings_stale();
+                    }
                 }
                 if ui.button("Save settings to profile").clicked() {
                     match self.save_stage5_profile() {
                         Ok(()) => {
                             self.reload_catalog();
-                            self.notice = Some(Notice::Info(format!(
+                            self.set_notice(Notice::Info(format!(
                                 "Saved settings to {}",
                                 self.machine_id
                             )));
                         }
-                        Err(error) => self.notice = Some(Notice::Error(error)),
+                        Err(error) => self.set_notice(Notice::Error(error)),
                     }
                 }
                 ui.add_space(2.0);
@@ -1064,24 +1368,30 @@ impl SliceBearApp {
                             }
                         });
                     }
-                    if let Some(index) = remove_part.take() {
-                        if index < self.models.len() {
-                            self.models.remove(index);
-                            self.selected = self.models.len().checked_sub(1);
-                            repack = true;
-                        }
+                    if let Some(part) = self.selected_packed_part() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Packed {:.1} x {:.1} mm at {:.1}, {:.1}",
+                                part.footprint_mm[0],
+                                part.footprint_mm[1],
+                                part.position_mm[0],
+                                part.position_mm[1]
+                            ))
+                            .small()
+                            .color(Color32::from_gray(140)),
+                        );
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("Remove selected").clicked() {
-                            if let Some(index) = self.selected.take() {
-                                if index < self.models.len() {
-                                    self.models.remove(index);
-                                    self.selected = self.models.len().checked_sub(1);
-                                    repack = true;
-                                }
-                            }
+                        if ui
+                            .add_enabled(!self.slicing, egui::Button::new("Remove selected"))
+                            .clicked()
+                        {
+                            remove_part = self.selected;
                         }
-                        if ui.button("Clear plate").clicked() {
+                        if ui
+                            .add_enabled(!self.slicing, egui::Button::new("Clear plate"))
+                            .clicked()
+                        {
                             clear = true;
                         }
                     });
@@ -1093,6 +1403,10 @@ impl SliceBearApp {
                             .hint_text("Path to a mesh")
                             .desired_width(ui.available_width() - 58.0),
                     );
+                    if self.focus_add_path {
+                        response.request_focus();
+                        self.focus_add_path = false;
+                    }
                     let add = ui.button("Add").clicked();
                     if add || (response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))) {
                         let path = PathBuf::from(self.add_path.trim());
@@ -1102,35 +1416,12 @@ impl SliceBearApp {
                         }
                     }
                 });
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(RichText::new("Output").strong());
-                ui.text_edit_singleline(&mut self.output);
-                ui.add_space(8.0);
-                if ui
-                    .add_enabled(
-                        !self.slicing && !self.models.is_empty() && self.pack_error.is_none(),
-                        egui::Button::new(if self.slicing { "Slicing..." } else { "Slice plate" }).min_size(egui::vec2(ui.available_width(), 34.0)),
-                    )
-                    .clicked()
-                {
-                    slice = true;
-                }
                 if ui.button("Reload profiles").clicked() {
                     reload = true;
                 }
                 if let Some(error) = &self.pack_error {
                     ui.add_space(6.0);
                     ui.colored_label(Color32::from_rgb(255, 125, 125), error);
-                }
-                if let Some(notice) = &self.notice {
-                    ui.add_space(6.0);
-                    let (color, text) = match notice {
-                        Notice::Info(text) => (Color32::from_rgb(139, 196, 148), text),
-                        Notice::Error(text) => (Color32::from_rgb(255, 125, 125), text),
-                    };
-                    ui.colored_label(color, text);
                 }
                 if let Some(report) = &self.report {
                     ui.add_space(10.0);
@@ -1168,15 +1459,127 @@ impl SliceBearApp {
                     });
                 }
                     });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.label(RichText::new("Output").strong());
+                ui.text_edit_singleline(&mut self.output);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Browse...").clicked() {
+                        if let Some(path) = self.slice_target() {
+                            if let Some(parent) = path
+                                .parent()
+                                .filter(|parent| !parent.as_os_str().is_empty())
+                            {
+                                self.browse_dir = parent.to_path_buf();
+                            }
+                            if let Some(name) = path.file_name() {
+                                self.browse_name = name.to_string_lossy().to_string();
+                            }
+                        }
+                        self.browse_open = true;
+                    }
+                    let has_output = self.slice_target().is_some();
+                    if ui
+                        .add_enabled(has_output, egui::Button::new("Open folder"))
+                        .clicked()
+                    {
+                        if let Some(folder) = self
+                            .slice_target()
+                            .and_then(|path| path.parent().map(Path::to_path_buf))
+                        {
+                            match std::process::Command::new("xdg-open")
+                                .arg(&folder)
+                                .spawn()
+                            {
+                                Ok(_) => {}
+                                Err(error) => self.set_notice(Notice::Error(format!(
+                                    "Cannot open {}: {error}",
+                                    folder.display()
+                                ))),
+                            }
+                        }
+                    }
+                    if ui
+                        .add_enabled(has_output, egui::Button::new("Copy path"))
+                        .clicked()
+                    {
+                        ctx.copy_text(self.output.clone());
+                        self.set_notice(Notice::Info("Output path copied".to_string()));
+                    }
+                });
+                ui.add_space(4.0);
+                if self.slicing {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.slice_canceled,
+                                egui::Button::new(if self.slice_canceled {
+                                    "Cancelling..."
+                                } else {
+                                    "Cancel slice"
+                                })
+                                .min_size(egui::vec2(ui.available_width() * 0.55, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            self.cancel_slice();
+                        }
+                        if let Some(started) = self.slice_started {
+                            ui.label(
+                                RichText::new(format!("{:.0}s", started.elapsed().as_secs_f32()))
+                                    .small()
+                                    .color(Color32::from_gray(155)),
+                            );
+                        }
+                    });
+                } else if ui
+                    .add_enabled(
+                        !self.packing
+                            && !self.models.is_empty()
+                            && self.pack_error.is_none(),
+                        egui::Button::new("Slice plate")
+                            .min_size(egui::vec2(ui.available_width(), 34.0)),
+                    )
+                    .on_hover_text("Slice the packed plate (Ctrl+Enter)")
+                    .clicked()
+                {
+                    slice = true;
+                }
             });
         if clear {
-            self.models.clear();
+            self.pack_generation = self.pack_generation.wrapping_add(1);
+            self.pack_due = None;
+            self.packing = false;
+            let models = std::mem::take(&mut self.models);
+            if !models.is_empty() {
+                self.undo = Some(UndoAction::Clear {
+                    models,
+                    selected: self.selected,
+                });
+            }
             self.selected = None;
             self.packed.clear();
             self.report = None;
             self.preview = None;
+            self.show_layers = false;
+            self.settings_stale = false;
             self.pack_error = None;
-            self.notice = Some(Notice::Info("Plate cleared".to_string()));
+            self.set_notice(Notice::Info("Plate cleared".to_string()));
+        }
+        if let Some(index) = remove_part {
+            if self.slicing {
+                self.set_notice(Notice::Error(
+                    "Cancel the slice before changing the plate".to_string(),
+                ));
+            } else if index < self.models.len() {
+                let model = self.models.remove(index);
+                self.undo = Some(UndoAction::Remove { index, model });
+                self.selected = Some(index.min(self.models.len().saturating_sub(1)));
+                if self.models.is_empty() {
+                    self.selected = None;
+                }
+                repack = true;
+            }
         }
         if reload {
             self.reload_catalog();
@@ -1202,7 +1605,13 @@ impl SliceBearApp {
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(preview) = &self.preview {
+                    if self.packing {
+                        ui.spinner();
+                        ui.label("Packing...");
+                    } else if self.slicing {
+                        ui.spinner();
+                        ui.label("Slicing...");
+                    } else if let Some(preview) = &self.preview {
                         ui.label(format!(
                             "{} layer{}",
                             preview.layers.len(),
@@ -1225,14 +1634,80 @@ impl SliceBearApp {
                     }
                 });
             });
+            let notice = self.notice.as_ref().map(|notice| match notice {
+                Notice::Info(text) => (text.clone(), false),
+                Notice::Error(text) => (text.clone(), true),
+            });
+            let mut dismiss_notice = false;
+            let mut undo_clicked = false;
+            if notice.is_some()
+                || self.undo.is_some()
+                || self.pending_loads > 0
+                || self.pack_error.is_some()
+            {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some((text, is_error)) = &notice {
+                        let color = if *is_error {
+                            Color32::from_rgb(255, 125, 125)
+                        } else {
+                            Color32::from_rgb(139, 196, 148)
+                        };
+                        ui.colored_label(color, text);
+                        if ui.small_button("Dismiss").clicked() {
+                            dismiss_notice = true;
+                        }
+                    } else if let Some(error) = &self.pack_error {
+                        ui.colored_label(Color32::from_rgb(255, 125, 125), error);
+                    }
+                    if self.undo.is_some() && ui.small_button("Undo").clicked() {
+                        undo_clicked = true;
+                    }
+                    if self.pending_loads > 0 {
+                        ui.spinner();
+                        ui.label(format!("Importing {} file(s)", self.pending_loads));
+                    }
+                });
+                ui.separator();
+            }
+            if dismiss_notice {
+                self.notice = None;
+            }
+            if undo_clicked {
+                self.apply_undo();
+            }
             ui.add_space(4.0);
             let bed = self.bed();
+            let layers_available = self.preview.is_some();
+            let layers_visible = self.show_layers && layers_available;
+            let mut show_model = false;
+            let mut show_layers = false;
             ui.horizontal(|ui| {
                 ui.label(RichText::new("View").strong());
-                if ui.button("Fit").clicked() {
+                if ui
+                    .selectable_label(!layers_visible, "Model")
+                    .on_hover_text("Show the packed models on the bed")
+                    .clicked()
+                {
+                    show_model = true;
+                }
+                ui.add_enabled_ui(layers_available, |ui| {
+                    if ui
+                        .selectable_label(layers_visible, "Layers")
+                        .on_hover_text("Show the toolpath from the last slice")
+                        .clicked()
+                    {
+                        show_layers = true;
+                    }
+                });
+                ui.separator();
+                if ui
+                    .button("Fit")
+                    .on_hover_text("Fit the current view in the canvas (F)")
+                    .clicked()
+                {
                     self.fit_view(bed);
                 }
-                let can_fit_selected = self.selected_packed_part().is_some();
+                let can_fit_selected = !layers_visible && self.selected_packed_part().is_some();
                 if ui
                     .add_enabled(can_fit_selected, egui::Button::new("Fit selected"))
                     .on_hover_text("Zoom and centre the model selected in the Models list")
@@ -1240,28 +1715,45 @@ impl SliceBearApp {
                 {
                     self.fit_selected(bed);
                 }
-                if ui.button("Reset").clicked() {
-                    self.reset_view(bed);
-                }
-                if self.preview.is_none() {
-                    if ui.button("Iso").clicked() {
+                if !layers_visible {
+                    if ui
+                        .button("Iso")
+                        .on_hover_text("Isometric camera and fit")
+                        .clicked()
+                    {
                         self.reset_view(bed);
                     }
-                    if ui.button("Top").clicked() {
+                    if ui
+                        .button("Top")
+                        .on_hover_text("Look straight down and fit")
+                        .clicked()
+                    {
                         self.view_yaw = 0.0;
                         self.view_pitch = 0.02;
-                        self.view_pan = egui::Vec2::ZERO;
+                        self.fit_view(bed);
                     }
-                    if ui.button("Front").clicked() {
+                    if ui
+                        .button("Front")
+                        .on_hover_text("Look from the front and fit")
+                        .clicked()
+                    {
                         self.view_yaw = 0.0;
                         self.view_pitch = 1.54;
-                        self.view_pan = egui::Vec2::ZERO;
+                        self.fit_view(bed);
                     }
                 }
-                if ui.small_button("−").clicked() {
+                if ui
+                    .small_button("−")
+                    .on_hover_text("Zoom out (mouse wheel)")
+                    .clicked()
+                {
                     self.zoom_view(1.0 / 1.3, None);
                 }
-                if ui.small_button("+").clicked() {
+                if ui
+                    .small_button("+")
+                    .on_hover_text("Zoom in (mouse wheel)")
+                    .clicked()
+                {
                     self.zoom_view(1.3, None);
                 }
                 ui.label(
@@ -1269,23 +1761,55 @@ impl SliceBearApp {
                         .small()
                         .color(Color32::from_gray(145)),
                 );
-                let hint = if self.preview.is_some() {
-                    "Drag to pan  ·  Wheel to zoom"
+                let hint = if layers_visible {
+                    "Drag to pan  ·  Wheel to zoom  ·  Arrow keys change layer"
                 } else {
                     "Drag to orbit  ·  Wheel to zoom  ·  Middle-drag to pan"
                 };
                 ui.label(RichText::new(hint).small().color(Color32::from_gray(125)));
             });
+            if show_model && self.show_layers {
+                self.show_layers = false;
+                self.fit_view(bed);
+            }
+            if show_layers && !layers_visible {
+                self.show_layers = true;
+                self.fit_view(bed);
+            }
             ui.add_space(4.0);
+            let show_layers = self.show_layers && self.preview.is_some();
+            let has_layers = show_layers
+                && self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|preview| !preview.layers.is_empty());
+            if has_layers && !ui.ctx().wants_keyboard_input() {
+                let max = self
+                    .preview
+                    .as_ref()
+                    .map(|preview| preview.layers.len())
+                    .unwrap_or(0)
+                    .saturating_sub(1);
+                let mut next = self.layer.min(max);
+                ui.input(|input| {
+                    if input.key_pressed(egui::Key::ArrowLeft)
+                        || input.key_pressed(egui::Key::ArrowDown)
+                    {
+                        next = next.saturating_sub(1);
+                    }
+                    if input.key_pressed(egui::Key::ArrowRight)
+                        || input.key_pressed(egui::Key::ArrowUp)
+                    {
+                        next = (next + 1).min(max);
+                    }
+                });
+                self.layer = next;
+            }
             let available = ui.available_size();
-            let has_layers = self
-                .preview
-                .as_ref()
-                .is_some_and(|preview| !preview.layers.is_empty());
             let canvas_size = egui::vec2(
                 available.x,
                 if has_layers {
-                    (available.y - 46.0).max(120.0)
+                    (available.y - 72.0).max(120.0)
                 } else {
                     available.y
                 },
@@ -1293,8 +1817,8 @@ impl SliceBearApp {
             let (response, painter) = ui.allocate_painter(canvas_size, Sense::click_and_drag());
             let rect = response.rect;
             self.view_rect = rect;
-            let has_view = self.preview.is_some() || !self.packed.is_empty();
-            let is_3d = self.preview.is_none() && !self.packed.is_empty();
+            let has_view = show_layers || !self.packed.is_empty();
+            let is_3d = !show_layers && !self.packed.is_empty();
             if has_view {
                 if response.hovered() {
                     let scroll = ui.input(|input| {
@@ -1324,15 +1848,18 @@ impl SliceBearApp {
                     self.reset_view(bed);
                 }
             }
-            if let Some(preview) = &self.preview {
-                preview.draw(
-                    &painter,
-                    rect,
-                    bed,
-                    self.layer,
-                    self.view_zoom,
-                    self.view_pan,
-                );
+            if show_layers {
+                if let Some(preview) = &self.preview {
+                    preview.draw(
+                        &painter,
+                        rect,
+                        bed,
+                        self.layer,
+                        self.view_zoom,
+                        self.view_pan,
+                        self.show_travel,
+                    );
+                }
             } else if !self.packed.is_empty() {
                 crate::preview::draw_meshes_3d(
                     ui.ctx(),
@@ -1340,6 +1867,7 @@ impl SliceBearApp {
                     rect,
                     bed,
                     &self.packed,
+                    self.selected,
                     self.view_yaw,
                     self.view_pitch,
                     self.view_zoom,
@@ -1348,7 +1876,34 @@ impl SliceBearApp {
             } else {
                 draw_bed(&painter, rect, bed, self.view_zoom, self.view_pan);
             }
-            if self.packed.is_empty() && self.pending_loads == 0 {
+            if self.slicing {
+                painter.rect_filled(rect, 6.0, Color32::from_black_alpha(130));
+                let elapsed = self
+                    .slice_started
+                    .map(|started| started.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
+                painter.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    if self.slice_canceled {
+                        "Cancelling...".to_string()
+                    } else {
+                        format!("Slicing plate... {:.0}s", elapsed)
+                    },
+                    FontId::proportional(22.0),
+                    Color32::WHITE,
+                );
+            } else if self.settings_stale && show_layers {
+                painter.rect_filled(rect, 6.0, Color32::from_black_alpha(75));
+                painter.text(
+                    rect.center_top() + egui::vec2(0.0, 22.0),
+                    Align2::CENTER_TOP,
+                    "Settings changed. Slice again.",
+                    FontId::proportional(16.0),
+                    Color32::from_rgb(255, 210, 130),
+                );
+            }
+            if self.packed.is_empty() && self.pending_loads == 0 && !self.packing {
                 let (title, color) = if self.pack_error.is_some() {
                     (
                         "The models do not fit on the build plate",
@@ -1374,33 +1929,247 @@ impl SliceBearApp {
                     );
                 }
             }
-            if let Some(preview) = &self.preview {
-                if !preview.layers.is_empty() {
-                    ui.add_space(6.0);
+            if has_layers {
+                if let Some(preview) = &self.preview {
+                    let max = preview.layers.len().saturating_sub(1);
+                    let layer = self.layer.min(max);
+                    ui.add_space(5.0);
                     ui.horizontal(|ui| {
-                        if ui.button("First").clicked() {
+                        if ui.small_button("First").clicked() {
                             self.layer = 0;
                         }
-                        if ui.button("Prev").clicked() {
-                            self.layer = self.layer.saturating_sub(1);
+                        if ui.small_button("Prev").clicked() {
+                            self.layer = layer.saturating_sub(1);
                         }
-                        let max = preview.layers.len().saturating_sub(1);
-                        ui.add(egui::Slider::new(&mut self.layer, 0..=max).text("Layer"));
-                        if ui.button("Next").clicked() {
-                            self.layer = (self.layer + 1).min(max);
+                        ui.add(
+                            egui::Slider::new(&mut self.layer, 0..=max)
+                                .show_value(false)
+                                .text("Layer"),
+                        );
+                        if ui.small_button("Next").clicked() {
+                            self.layer = (layer + 1).min(max);
                         }
-                        if ui.button("Last").clicked() {
+                        if ui.small_button("Last").clicked() {
                             self.layer = max;
                         }
+                        ui.label(format!("{} / {}", layer + 1, max + 1));
                         ui.label(format!(
                             "z {:.3} mm  |  {} segments",
-                            preview.layers[self.layer.min(max)].z,
-                            preview.layers[self.layer.min(max)].segments.len()
+                            preview.layers[layer].z,
+                            preview.layers[layer].segments.len()
                         ));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("● Arc")
+                                .small()
+                                .color(Color32::from_rgb(108, 210, 255)),
+                        );
+                        ui.label(
+                            RichText::new("● Line")
+                                .small()
+                                .color(Color32::from_rgb(255, 174, 82)),
+                        );
+                        ui.label(
+                            RichText::new("● Hop")
+                                .small()
+                                .color(Color32::from_rgb(176, 132, 220)),
+                        );
+                        ui.label(
+                            RichText::new("● Travel")
+                                .small()
+                                .color(Color32::from_rgb(115, 150, 180)),
+                        );
+                        ui.checkbox(&mut self.show_travel, "Show travel");
                     });
                 }
             }
         });
+    }
+
+    fn process_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) && self.browse_open {
+            self.browse_open = false;
+            return;
+        }
+        if self.confirm_overwrite.is_some() {
+            if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.confirm_overwrite = None;
+            }
+            return;
+        }
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let (fit, add, slice, remove, escape) = ctx.input(|input| {
+            (
+                !input.modifiers.ctrl
+                    && !input.modifiers.command
+                    && input.key_pressed(egui::Key::F),
+                (input.modifiers.ctrl || input.modifiers.command)
+                    && input.key_pressed(egui::Key::O),
+                (input.modifiers.ctrl || input.modifiers.command)
+                    && input.key_pressed(egui::Key::Enter),
+                input.key_pressed(egui::Key::Delete) || input.key_pressed(egui::Key::Backspace),
+                input.key_pressed(egui::Key::Escape),
+            )
+        });
+        if escape {
+            self.notice = None;
+        }
+        if fit {
+            self.fit_view(self.bed());
+        }
+        if add {
+            self.focus_add_path = true;
+        }
+        if slice {
+            self.request_slice(ctx);
+        }
+        if remove && !self.slicing {
+            if let Some(index) = self.selected.take() {
+                if index < self.models.len() {
+                    let model = self.models.remove(index);
+                    self.undo = Some(UndoAction::Remove { index, model });
+                    self.selected = Some(index.min(self.models.len().saturating_sub(1)));
+                    if self.models.is_empty() {
+                        self.selected = None;
+                    }
+                    self.queue_repack(true);
+                }
+            }
+        }
+    }
+
+    fn draw_output_browser(&mut self, ctx: &egui::Context) {
+        if !self.browse_open {
+            return;
+        }
+        let directory = self.browse_dir.clone();
+        let mut entries = Vec::new();
+        let mut read_error = None;
+        match std::fs::read_dir(&directory) {
+            Ok(read) => {
+                for entry in read.flatten() {
+                    let path = entry.path();
+                    let is_dir = path.is_dir();
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if is_dir
+                        || path
+                            .extension()
+                            .and_then(|extension| extension.to_str())
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("gcode"))
+                    {
+                        entries.push((path, is_dir, name));
+                    }
+                }
+                entries.sort_by(|left, right| {
+                    right
+                        .1
+                        .cmp(&left.1)
+                        .then_with(|| left.2.to_lowercase().cmp(&right.2.to_lowercase()))
+                });
+            }
+            Err(error) => read_error = Some(error.to_string()),
+        }
+        let mut close = false;
+        let mut enter = None;
+        let mut choose = None;
+        egui::Window::new("Choose output file")
+            .id(Id::new("output-browser"))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(RichText::new(directory.display().to_string()).small());
+                ui.horizontal(|ui| {
+                    if ui.button("Up").clicked() {
+                        if let Some(parent) = directory.parent() {
+                            enter = Some(parent.to_path_buf());
+                        }
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+                if let Some(error) = &read_error {
+                    ui.colored_label(Color32::from_rgb(255, 125, 125), error);
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        for (path, is_dir, name) in &entries {
+                            let label = if *is_dir {
+                                format!("[dir]  {name}")
+                            } else {
+                                name.clone()
+                            };
+                            if ui.selectable_label(false, label).clicked() {
+                                if *is_dir {
+                                    enter = Some(path.clone());
+                                } else {
+                                    choose = Some(path.clone());
+                                }
+                            }
+                        }
+                    });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.browse_name)
+                            .hint_text("File name.gcode")
+                            .desired_width(300.0),
+                    );
+                    if ui.button("Use this name").clicked() {
+                        let name = self.browse_name.trim();
+                        if !name.is_empty() {
+                            choose = Some(directory.join(name));
+                        }
+                    }
+                });
+            });
+        if let Some(directory) = enter {
+            self.browse_dir = directory;
+        }
+        if let Some(path) = choose {
+            self.output = path.display().to_string();
+            self.browse_open = false;
+        } else if close {
+            self.browse_open = false;
+        }
+    }
+
+    fn draw_overwrite_window(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.confirm_overwrite.clone() else {
+            return;
+        };
+        let mut close = false;
+        let mut overwrite = false;
+        egui::Window::new("Replace output file?")
+            .id(Id::new("overwrite-output"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(format!("{} already exists.", target.display()));
+                ui.label("The new slice will replace it when it finishes.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Overwrite").clicked() {
+                        overwrite = true;
+                    }
+                    if ui.button("Keep existing").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if overwrite {
+            self.confirm_overwrite = None;
+            self.start_slice(ctx, target);
+        } else if close {
+            self.confirm_overwrite = None;
+        }
     }
 
     fn draw_drop_overlay(&self, ctx: &egui::Context) {
@@ -1430,19 +2199,27 @@ impl SliceBearApp {
 impl eframe::App for SliceBearApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_loads();
+        self.drain_packs();
         self.drain_slice();
         self.handle_drop(ctx);
+        self.process_shortcuts(ctx);
         let (repack, slice, _, _) = self.side_panel(ctx);
         if repack {
-            self.repack();
+            self.queue_repack(false);
         }
         if slice {
-            self.start_slice(ctx);
+            self.request_slice(ctx);
         }
+        self.start_due_pack();
         self.central_panel(ctx);
+        self.draw_output_browser(ctx);
+        self.draw_overwrite_window(ctx);
         self.draw_drop_overlay(ctx);
-        if self.pending_loads > 0 || self.slicing {
+        if self.pending_loads > 0 || self.packing || self.slicing {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        if let Some(due) = self.pack_due {
+            ctx.request_repaint_after(due.saturating_duration_since(std::time::Instant::now()));
         }
     }
 }

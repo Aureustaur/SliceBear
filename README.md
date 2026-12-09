@@ -234,9 +234,11 @@ cargo run --release -p slicebear-ui
 cargo run --release -p slicebear-ui -- part.stl other.obj
 ```
 
-The application reads machine profiles from `configs/` (or `SLICEBEAR_CONFIG_DIR`), accepts STL, OBJ and 3MF files by drag-and-drop or command-line path, auto-orients and packs the plate, and slices in a background worker. After a slice it shows the audited G-code as a layer-by-layer toolpath preview; the output path is editable in the control panel.
+The application reads machine profiles from `configs/` (or `SLICEBEAR_CONFIG_DIR`), accepts STL, OBJ and 3MF files by drag-and-drop or command-line path, and packs and slices in background workers. The output path, its file browser, and **Slice plate** stay in a fixed footer. The app asks before it replaces an existing output file. A slice shows its elapsed time and can be canceled; the old output stays in place.
 
-The 3D view fits the loaded parts automatically. **Fit** shows the whole plate, while **Fit selected** zooms and centres the model selected in the Models list. **Reset**, **Iso**, **Top** and **Front** set the camera. Drag to orbit, use the wheel to zoom around the pointer, middle-drag to pan, or double-click to reset. The sliced layer view uses the same wheel zoom and drag-to-pan controls.
+Use **Model** and **Layers** to switch between the packed plate and the last toolpath. **Fit** shows the whole plate or toolpath, while **Fit selected** zooms and centres the model selected in the Models list. **Iso**, **Top** and **Front** set the camera. Drag to orbit, use the wheel to zoom around the pointer, middle-drag to pan, or double-click to reset the camera and fit the view. The layer view has a colour legend, a travel switch, a layer counter, and Left/Right arrow keys. A warning shows when slice settings have changed. Errors stay in the status bar until dismissed, and removing a model or clearing the plate can be undone.
+
+Keyboard shortcuts: **F** fits the view, **Ctrl+O** focuses the mesh path field, **Ctrl+Enter** slices the plate, **Delete** removes the selected model, and **Esc** dismisses the status message or closes the file browser.
 
 > The UI is a presentation layer only. The slicer and all envelope/feedrate auditing remain in `slicebear-core`, so the CLI and desktop application produce the same G-code for the same model and settings.
 

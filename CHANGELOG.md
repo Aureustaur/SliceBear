@@ -37,14 +37,28 @@ Stage 5 perimeter quality controls and Stage 6 motion.
 - Fixed the 3D projection so positive Z moves up and loaded parts sit on the bed.
 - Added a view toolbar, automatic fit on load, pointer-centred wheel zoom, drag-to-pan on
 the layer view, middle-drag panning, and double-click reset.
-- Added **Fit selected** to zoom and centre the model selected in the Models list.
-- Made wheel zoom gentler. **Reset**, **Iso** and double-click now return to the fitted
-camera instead of an arbitrary 100% view.
+- Added **Fit selected** to zoom and centre the model selected in the Models list. It
+finds the packed part by the model's list position, so two models with the same filename
+fit the correct part.
+- Made wheel zoom gentler. **Iso** and double-click now return to the fitted camera
+instead of an arbitrary 100% view.
 - Fixed the layer view so emitted `; LAYER:` and `; Z:` comments with a leading space are
 read. The view now reports the correct layer count and Z height, fits the toolpath when
 a slice finishes, and keeps wheel zoom and drag pan inside the canvas.
 - Draw a circular bed and circular grid for delta printers, and shade mesh faces from
 their normals so small details stay visible.
+- Pack the plate in a background worker after a short pause, so changing the part gap
+or auto-prepare setting does not freeze the window.
+- Added a slice timer and **Cancel slice**. A canceled or failed slice leaves the old
+output in place, and the app asks before it replaces an existing file.
+- Added a **Model** / **Layers** switch, a selected-part highlight with packed size and
+position, and a layer legend, travel switch, layer counter and arrow-key navigation.
+- Moved the output path and **Slice plate** into a fixed footer, with a file browser,
+**Open folder** and **Copy path**. Import and slice messages use one status bar, and
+last errors stay until dismissed.
+- Added **Undo** after removing a model or clearing the plate.
+- Added **F**, **Ctrl+O**, **Ctrl+Enter**, **Delete** and **Esc** shortcuts, plus tooltips on
+the view controls.
 - Accept mesh paths on the `slicebear-ui` command line.
 
 ### Compatibility

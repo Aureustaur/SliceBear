@@ -75,6 +75,9 @@ pub fn orient(
 /// Cartesian beds use a descending-area shelf pack. Delta beds use a deterministic
 /// centre-out ring search with each part represented by its circumscribed footprint
 /// circle, which is deliberately conservative around the circular envelope.
+///
+/// Parts are returned in the same order as the input models, including models that
+/// share a filename.
 pub fn pack_parts(
     models: Vec<(String, Mesh)>,
     machine: &Machine,
@@ -614,6 +617,21 @@ mod tests {
             let radius = bounding_radius(part);
             assert!(part.position_mm[0].hypot(part.position_mm[1]) + radius <= 130.0 + 1e-6);
         }
+    }
+
+    #[test]
+    fn packing_keeps_input_order_for_duplicate_names() {
+        let machine = machine("3dls.toml");
+        let models = vec![
+            ("same.stl".to_string(), cube(10.0)),
+            ("same.stl".to_string(), cube(40.0)),
+        ];
+        let parts = pack_parts(models, &machine, 2.0, true).unwrap();
+        assert_eq!(parts.len(), 2);
+        let (first_min, first_max) = parts[0].mesh.bounds();
+        let (second_min, second_max) = parts[1].mesh.bounds();
+        assert!((first_max[0] - first_min[0] - 10.0).abs() < 1e-6);
+        assert!((second_max[0] - second_min[0] - 40.0).abs() < 1e-6);
     }
 
     #[test]

@@ -173,6 +173,7 @@ impl ToolpathPreview {
         layer: usize,
         zoom: f32,
         pan: egui::Vec2,
+        show_travel: bool,
     ) {
         let painter = painter.with_clip_rect(rect);
         draw_bed(&painter, rect, bed, zoom, pan);
@@ -181,6 +182,9 @@ impl ToolpathPreview {
             return;
         };
         for segment in &layer.segments {
+            if !show_travel && !segment.extruding {
+                continue;
+            }
             let (color, width) = if segment.extruding && segment.arc {
                 (Color32::from_rgb(108, 210, 255), 1.3_f32)
             } else if segment.extruding {
@@ -318,6 +322,7 @@ pub fn draw_meshes_3d(
     rect: Rect,
     bed: BedShape,
     parts: &[PackedPart],
+    selected: Option<usize>,
     yaw: f32,
     pitch: f32,
     zoom: f32,
@@ -401,6 +406,7 @@ pub fn draw_meshes_3d(
         }
     }
     let base = Color32::from_rgb(117, 200, 164);
+    let selected_base = Color32::from_rgb(255, 190, 105);
     // A painter's-order pass cannot correctly display concave or intersecting STL
     // triangles: sorting by each face's average depth lets a far face overwrite a near
     // one. Rasterize into a depth buffer so visibility is decided per pixel instead.
@@ -412,7 +418,12 @@ pub fn draw_meshes_3d(
         let length = (0.35_f32 * 0.35 + 0.55 * 0.55 + 0.76 * 0.76).sqrt();
         [0.35 / length, -0.55 / length, 0.76 / length]
     };
-    for part in parts {
+    for (part_index, part) in parts.iter().enumerate() {
+        let part_base = if selected == Some(part_index) {
+            selected_base
+        } else {
+            base
+        };
         for tri in &part.mesh.triangles {
             let projected = tri.map(project);
             // Shade each face from its normal so curved and stepped surfaces stay
@@ -453,7 +464,7 @@ pub fn draw_meshes_3d(
                         projected[2].1,
                     ),
                 ],
-                base.gamma_multiply(0.48 + 0.52 * lit.clamp(0.0, 1.0)),
+                part_base.gamma_multiply(0.48 + 0.52 * lit.clamp(0.0, 1.0)),
                 extent,
             );
         }
