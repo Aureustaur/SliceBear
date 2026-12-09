@@ -36,6 +36,8 @@ fn bearpole_matches_the_klipper_reference() {
 
     assert!((profile.cooling.min_spin_floor_pct - 12.0).abs() < 1e-9);
     assert!((profile.cooling.max_power_cap_pct - 40.0).abs() < 1e-9);
+    // The VESC CPAP turbine takes about 80 ms to reach a new speed.
+    assert!((profile.cooling.fan_lead_time_ms - 80.0).abs() < 1e-9);
 
     assert_eq!(profile.print.top_solid_layers, 4);
     assert_eq!(profile.print.bottom_solid_layers, 3);
@@ -71,6 +73,8 @@ fn three_dls_matches_the_prusaslicer_printer_profile() {
 
     assert!((profile.speeds.perimeter_mm_s - 70.0).abs() < 1e-9);
     assert!((profile.speeds.external_perimeter_mm_s - 50.0).abs() < 1e-9);
+    // The dual 4010 radial fans spin up slowly.
+    assert!((profile.cooling.fan_lead_time_ms - 350.0).abs() < 1e-9);
     assert!((profile.speeds.infill_mm_s - 85.0).abs() < 1e-9);
     assert!((profile.speeds.solid_infill_mm_s - 30.0).abs() < 1e-9);
     assert!((profile.speeds.first_layer_mm_s - 30.0).abs() < 1e-9);

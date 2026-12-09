@@ -214,6 +214,11 @@ pub struct Cooling {
     pub overhang_boost_pct: f64,
     #[serde(default)]
     pub overhang_boost_enabled: bool,
+    /// Time the blower needs to reach a new speed, in milliseconds. A CPAP turbine takes
+    /// about 80 ms; a small radial fan takes about 350 ms. The emitter raises the blower
+    /// this much before an overhang starts, when the path before it is long enough.
+    #[serde(default)]
+    pub fan_lead_time_ms: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1197,6 +1202,12 @@ impl Cooling {
             0.0,
             100.0,
             "cooling.overhang_boost_pct",
+        )?;
+        in_range(
+            self.fan_lead_time_ms,
+            0.0,
+            2000.0,
+            "cooling.fan_lead_time_ms",
         )?;
         Ok(())
     }

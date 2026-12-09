@@ -98,6 +98,7 @@ type = "axial"
 min_spin_floor_pct = 0.0
 max_power_cap_pct = 100.0
 overhang_boost_pct = 100.0
+fan_lead_time_ms = 0.0
 
 [print]
 top_solid_layers = 3
@@ -264,12 +265,20 @@ from `materials.toml`.
 | `max_power_cap_pct` | `0 .. 100` |
 | `overhang_boost_pct` | `0 .. 100`; fan target on marked overhang paths |
 | `overhang_boost_enabled` | bool, default `false`; opt in to the boost (or pass `--overhang-cooling`) |
+| `fan_lead_time_ms` | `0 .. 2000`, default `0`; time the blower needs to reach a new speed |
 
 For a CPAP blower, a slicer fan command of `p` % becomes
 `floor + p/100 * (cap - floor)` ESC percent; zero still stops the blower. The
 overhang boost is deliberately opt-in: a profile that already sets
 `overhang_boost_pct` keeps its previous fixed-layer fan program until
 `overhang_boost_enabled = true` or `--overhang-cooling` is used.
+
+The boost follows the overhang per segment: an open path is split where its
+per-vertex overhang flags change, so the fan covers only the runs above air.
+`fan_lead_time_ms` lets the fan arrive in time: when the blower must speed up and
+the path before the overhang lasts at least this long, the command is issued at
+the start of that path instead. Bearpole sets `80` (VESC CPAP turbine) and 3DLS
+sets `350` (dual 4010 radial fans). A drop in speed is never early.
 
 ## `[print]` and the preset/material blocks
 

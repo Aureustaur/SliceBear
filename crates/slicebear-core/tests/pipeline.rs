@@ -1008,7 +1008,7 @@ fn an_overhang_gets_the_cpap_fan_boost() {
         "overhang paths did not raise the fan"
     );
     let gcode = std::fs::read_to_string(&output).unwrap();
-    assert!(gcode.contains("; cooling: cpap (overhang boost 100%)"));
+    assert!(gcode.contains("; cooling: cpap (overhang boost 100%, blower lead 80 ms)"));
 }
 
 #[test]
@@ -1440,6 +1440,68 @@ fn write_two_towers(path: &PathBuf) {
     }
     text.push_str("endsolid towers\n");
     std::fs::write(path, text).unwrap();
+}
+
+#[test]
+fn overhang_cooling_raises_the_fan_before_the_overhang_run() {
+    let dir = work_dir("overhang-lead");
+    let model = dir.join("mushroom.stl");
+    // A short stem with a wide cap: the first cap layer overhangs the stem, and the
+    // plain fan ladder is still below full speed there, so the boost is visible.
+    write_ascii_boxes(&model, &[(20.0, 20.0, 1.0, 0.0), (34.0, 34.0, 5.0, 1.0)]);
+    let slice_with = |cooling: bool, name: &str| {
+        let output = dir.join(name);
+        let report = slice(&SliceRequest {
+            model: model.clone(),
+            config_dir: paths::config_dir(),
+            machine_id: "bearpole".to_string(),
+            material_id: "pla".to_string(),
+            preset: Preset::Functional,
+            output: output.clone(),
+            overrides: Overrides {
+                overhang_cooling: cooling,
+                ..Overrides::default()
+            },
+            dispatch: false,
+        })
+        .unwrap();
+        (report, std::fs::read_to_string(output).unwrap())
+    };
+    let (plain_report, plain) = slice_with(false, "plain.gcode");
+    let (report, gcode) = slice_with(true, "cooling.gcode");
+    assert_eq!(
+        plain_report.stats.fan_boosts, 0,
+        "no boost without the flag"
+    );
+    assert!(
+        report.stats.fan_boosts > 0,
+        "no overhang fan boost was counted"
+    );
+    assert!(
+        gcode.contains("blower lead 80 ms"),
+        "the header must state the blower lead time"
+    );
+    // 100% of the fan scale is M106 S255.
+    let boosts = |text: &str| {
+        text.lines()
+            .filter(|line| line.starts_with("M106 S255"))
+            .count()
+    };
+    assert!(
+        boosts(&gcode) > boosts(&plain),
+        "the cooled slice must reach full fan more often than the plain one"
+    );
+    // The boost goes through the CPAP fan map, so it is still a legal ESC pulse.
+    let boost = gcode
+        .lines()
+        .find(|line| line.starts_with("M106 S255"))
+        .expect("a full-speed boost");
+    assert!(
+        boost.contains("CPAP 72.0 deg"),
+        "the boost must use the CPAP top angle: {boost}"
+    );
+    // The lead-time placement itself is unit-tested in plan_fan_commands, because the
+    // first cap layer is overhang from its first path and has nothing to look ahead at.
 }
 
 #[test]

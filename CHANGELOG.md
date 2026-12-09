@@ -4,6 +4,22 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## Unreleased
+
+Stage 7 thermal control.
+
+### Cooling
+
+- Overhang cooling now follows each segment: an open path is split where its
+  per-vertex overhang flags change, so the fan covers only the runs above air
+  instead of the whole path.
+- New `[cooling].fan_lead_time_ms` starts the fan before the overhang. When the
+  blower must speed up and the path before the overhang lasts at least the lead
+  time, the command is issued at the start of that path. Bearpole sets 80 ms for
+  its VESC CPAP turbine; 3DLS sets 350 ms for its dual 4010 radial fans.
+- The overhang boost is no longer limited to CPAP machines, so 3DLS can use it.
+  The header prints the boost and the lead time.
+
 ## v1.5.0 — 2026-12-09
 
 Stage 6 kinematics, motion and Z-axis protection.

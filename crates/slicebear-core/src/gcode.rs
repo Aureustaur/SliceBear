@@ -82,6 +82,68 @@ fn fmt_feed(value: f64) -> String {
     format!("{:.0}", value.round())
 }
 
+/// One path's fan need and how long it lasts, used to place the fan commands.
+#[derive(Debug, Clone, Copy)]
+pub struct FanStep {
+    pub fan: f64,
+    pub duration_s: f64,
+}
+
+/// Place the fan commands for one layer and fold in the blower lead time. A path that
+/// needs more air raises the blower during the path before it when that path is long
+/// enough for the air to arrive by the time the overhang starts. A lower need is never
+/// early, because extra air over a supported run costs nothing.
+pub fn plan_fan_commands(paths: &[FanStep], lead_s: f64) -> Vec<f64> {
+    let mut commands: Vec<f64> = paths.iter().map(|step| step.fan).collect();
+    if lead_s <= 0.0 {
+        return commands;
+    }
+    for index in 0..paths.len().saturating_sub(1) {
+        let next = paths[index + 1].fan;
+        if next > paths[index].fan + 1e-9 && paths[index].duration_s >= lead_s {
+            commands[index] = commands[index].max(next);
+        }
+    }
+    commands
+}
+
+/// Split an open path at each change of the per-point overhang flag, so every run is
+/// printed with one fan value. Closed loops, and paths without per-point flags, stay
+/// whole.
+pub fn overhang_runs(path: &crate::planner::PlannedPath) -> Vec<crate::planner::PlannedPath> {
+    if path.closed || path.points.len() < 2 || path.point_overhang.len() != path.points.len() {
+        return vec![path.clone()];
+    }
+    let last = path.points.len() - 1;
+    let mut runs = Vec::new();
+    let mut start = 0;
+    while start < last {
+        let flag = path.point_overhang[start];
+        let mut end = start + 1;
+        while end < last && path.point_overhang[end] == flag {
+            end += 1;
+        }
+        let mut run = path.clone();
+        run.points = path.points[start..=end].to_vec();
+        run.point_widths_mm = if path.point_widths_mm.len() == path.points.len() {
+            path.point_widths_mm[start..=end].to_vec()
+        } else {
+            Vec::new()
+        };
+        run.point_overhang = vec![flag; run.points.len()];
+        run.overhang = flag;
+        run.closed = false;
+        run.scarf_seam = false;
+        // A bridge needs both of its anchors, so only keep the mark when the run is the
+        // whole span.
+        run.bridge = path.bridge && start == 0 && end == last;
+        run.crosses_boundary = path.crosses_boundary && start == 0;
+        start = end;
+        runs.push(run);
+    }
+    runs
+}
+
 /// Part-cooling fan for one path. A bridge uses its own material speed; otherwise an
 /// overhang can push the layer fan toward 100% on CPAP machines.
 fn path_fan(
@@ -352,31 +414,38 @@ impl<'a> Emitter<'a> {
             let base_fan = self.fan_pct(index);
             self.set_fan(base_fan)?;
             let bridge_fan = self.input.material.bridge_fan_pct.clamp(0.0, 100.0);
+            let boost_pct = self.input.machine.profile.cooling.overhang_boost_pct;
+            let lead_s = self.input.machine.profile.cooling.fan_lead_time_ms.max(0.0) / 1000.0;
+            // Emit per-segment runs so the fan can follow an overhang across a path.
+            let mut runs: Vec<crate::planner::PlannedPath> = Vec::with_capacity(layer.paths.len());
             for path in &layer.paths {
-                let boosted = self.input.overhang_cooling
-                    && path.overhang
-                    && self.input.machine.is_cpap()
-                    && self.input.machine.profile.cooling.overhang_boost_pct > 0.0;
-                // A bridge gets its own fan speed, which wins over the overhang boost.
-                let path_fan = path_fan(
-                    base_fan,
-                    path.bridge,
-                    boosted,
-                    bridge_fan,
-                    self.input.machine.profile.cooling.overhang_boost_pct,
-                );
-                let changed_fan = (path_fan - base_fan).abs() > 1e-9;
-                if changed_fan {
-                    self.set_fan(path_fan)?;
-                }
+                runs.extend(overhang_runs(path));
+            }
+            let mut steps = Vec::with_capacity(runs.len());
+            let mut boosted_runs = 0;
+            for run in &runs {
+                let boosted = self.input.overhang_cooling && run.overhang && boost_pct > 0.0;
                 if boosted {
-                    self.stats.overhang_paths += 1;
-                    self.stats.fan_boosts += 1;
+                    boosted_runs += 1;
                 }
-                self.emit_path(path, layer.thickness_mm)?;
-                if changed_fan {
-                    self.set_fan(base_fan)?;
+                steps.push(FanStep {
+                    fan: path_fan(base_fan, run.bridge, boosted, bridge_fan, boost_pct),
+                    duration_s: self.path_duration_s(run, layer.thickness_mm),
+                });
+            }
+            let commands = plan_fan_commands(&steps, lead_s);
+            self.stats.overhang_paths += boosted_runs;
+            for (run, fan) in runs.iter().zip(commands.iter()) {
+                if (*fan - f64::from(self.fan)).abs() > 0.5 {
+                    self.set_fan(*fan)?;
+                    if *fan > base_fan + 0.5 {
+                        self.stats.fan_boosts += 1;
+                    }
                 }
+                self.emit_path(run, layer.thickness_mm)?;
+            }
+            if (f64::from(self.fan) - base_fan).abs() > 0.5 {
+                self.set_fan(base_fan)?;
             }
             if index == 0 {
                 self.first_layer_temperature_drop();
@@ -506,11 +575,12 @@ impl<'a> Emitter<'a> {
             "z ceiling: {:.3} mm/s",
             self.input.machine.max_z_feed_mm_s()
         ));
-        if self.input.overhang_cooling && self.input.machine.is_cpap() {
+        if self.input.overhang_cooling {
             self.comment(format!(
-                "cooling: {} (overhang boost {:.0}%)",
+                "cooling: {} (overhang boost {:.0}%, blower lead {:.0} ms)",
                 self.input.machine.profile.cooling.cooling_type,
-                self.input.machine.profile.cooling.overhang_boost_pct
+                self.input.machine.profile.cooling.overhang_boost_pct,
+                self.input.machine.profile.cooling.fan_lead_time_ms
             ));
         }
         let motion = &self.input.machine.profile.motion;
@@ -941,6 +1011,23 @@ impl<'a> Emitter<'a> {
         }
         self.retracted = false;
         Ok(())
+    }
+
+    /// Time the nozzle spends on one path at its own print speed. The fan lead time is
+    /// compared against this, so a short path cannot pre-raise the blower in time.
+    fn path_duration_s(&self, path: &crate::planner::PlannedPath, height: f64) -> f64 {
+        let feed = self.feed_for(path.role, path.width_mm, height).max(0.5);
+        let length: f64 = if path.closed {
+            (0..path.points.len())
+                .map(|i| distance2(path.points[i], path.points[(i + 1) % path.points.len()]))
+                .sum()
+        } else {
+            path.points
+                .windows(2)
+                .map(|pair| distance2(pair[0], pair[1]))
+                .sum()
+        };
+        length / feed
     }
 
     fn feed_for(&self, role: Role, width: f64, height: f64) -> f64 {
@@ -1422,6 +1509,110 @@ mod tests {
         assert!((start_z + 0.1).abs() < 1e-9);
         assert_eq!(body_z, 0.0);
         assert!((end_z - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fan_commands_follow_the_lead_time() {
+        let steps = [
+            FanStep {
+                fan: 40.0,
+                duration_s: 0.20,
+            },
+            FanStep {
+                fan: 100.0,
+                duration_s: 0.02,
+            },
+            FanStep {
+                fan: 40.0,
+                duration_s: 0.20,
+            },
+        ];
+        // No lead time: every path changes at its own start.
+        assert_eq!(plan_fan_commands(&steps, 0.0), vec![40.0, 100.0, 40.0]);
+        // 80 ms lead and a 200 ms path before the overhang: the blower starts early.
+        assert_eq!(plan_fan_commands(&steps, 0.08), vec![100.0, 100.0, 40.0]);
+        // A 30 ms path is too short to spin the blower up, so the change waits.
+        let quick = [
+            FanStep {
+                fan: 40.0,
+                duration_s: 0.03,
+            },
+            FanStep {
+                fan: 100.0,
+                duration_s: 0.50,
+            },
+        ];
+        assert_eq!(plan_fan_commands(&quick, 0.35), vec![40.0, 100.0]);
+        // A drop to a lower fan is never early.
+        let drop = [
+            FanStep {
+                fan: 100.0,
+                duration_s: 1.0,
+            },
+            FanStep {
+                fan: 40.0,
+                duration_s: 1.0,
+            },
+        ];
+        assert_eq!(plan_fan_commands(&drop, 0.35), vec![100.0, 40.0]);
+    }
+
+    #[test]
+    fn an_open_path_splits_into_overhang_runs() {
+        let path = crate::planner::PlannedPath {
+            role: Role::SolidInfill,
+            points: vec![
+                [0.0, 0.0],
+                [1.0, 0.0],
+                [2.0, 0.0],
+                [3.0, 0.0],
+                [4.0, 0.0],
+                [5.0, 0.0],
+            ],
+            closed: false,
+            width_mm: 0.45,
+            crosses_boundary: false,
+            overhang: true,
+            bridge: false,
+            scarf_seam: false,
+            point_overhang: vec![false, false, true, true, false, false],
+            point_widths_mm: Vec::new(),
+        };
+        let runs = overhang_runs(&path);
+        assert_eq!(runs.len(), 3, "supported, overhang, supported");
+        assert!(!runs[0].overhang);
+        assert!(runs[1].overhang);
+        assert!(!runs[2].overhang);
+        assert_eq!(
+            runs[0].points.len(),
+            3,
+            "the shared vertex starts the next run"
+        );
+        assert_eq!(runs[1].points.len(), 3);
+        assert_eq!(runs[2].points.len(), 2);
+        assert!(runs
+            .iter()
+            .all(|run| run.point_overhang.len() == run.points.len()));
+        // The runs cover the whole path in order.
+        assert_eq!(runs[0].points.first(), path.points.first());
+        assert_eq!(runs[2].points.last(), path.points.last());
+    }
+
+    #[test]
+    fn a_closed_loop_is_not_split_for_cooling() {
+        let path = crate::planner::PlannedPath {
+            role: Role::OuterPerimeter,
+            points: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
+            closed: true,
+            width_mm: 0.45,
+            crosses_boundary: false,
+            overhang: true,
+            bridge: false,
+            scarf_seam: false,
+            point_overhang: vec![true, false, true],
+            point_widths_mm: Vec::new(),
+        };
+        assert_eq!(overhang_runs(&path).len(), 1);
     }
 
     #[test]

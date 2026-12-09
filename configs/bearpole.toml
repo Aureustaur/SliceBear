@@ -122,6 +122,7 @@ min_spin_floor_pct = 12.0
 max_power_cap_pct = 40.0
 overhang_boost_pct = 100.0               # fan target on overhangs when enabled
 overhang_boost_enabled = false           # opt in with --overhang-cooling
+fan_lead_time_ms = 80.0                  # VESC CPAP turbine spin-up; boost is applied this early
 
 [print]
 # Defaults for PLA on this machine, from [print:FLSun Super Racer].

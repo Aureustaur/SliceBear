@@ -113,12 +113,15 @@ pub struct PlannedPath {
     pub width_mm: f64,
     /// True when the travel into this path leaves the part through a contour.
     pub crosses_boundary: bool,
-    /// True when the path lies over material that is absent on the layer below. CPAP
-    /// profiles use this to raise the part-cooling fan while the overhang is printed.
+    /// True when the path lies over material that is absent on the layer below. The fan
+    /// boost uses this, per run, to raise part cooling while the overhang is printed.
     pub overhang: bool,
     /// True when the path spans open air between two supported ends.
     pub bridge: bool,
     pub scarf_seam: bool,
+    /// Per-vertex overhang flags for an open path; empty when the whole path shares the
+    /// summary `overhang` flag. A closed loop is one run, so it keeps the summary.
+    pub point_overhang: Vec<bool>,
     /// Per-vertex line widths; empty for fixed-width paths.
     pub point_widths_mm: Vec<f64>,
 }
@@ -202,6 +205,7 @@ pub fn plan(
                             overhang: false,
                             bridge: false,
                             scarf_seam: false,
+                            point_overhang: Vec::new(),
                             point_widths_mm: Vec::new(),
                         });
                     }
@@ -273,6 +277,7 @@ pub fn plan(
                         overhang: false,
                         bridge: false,
                         scarf_seam: settings.scarf_seams && ring == 0,
+                        point_overhang: Vec::new(),
                         point_widths_mm: Vec::new(),
                     });
                 }
@@ -759,6 +764,7 @@ fn narrow_wall_centerlines(
                 overhang: false,
                 bridge: false,
                 scarf_seam: false,
+                point_overhang: Vec::new(),
                 point_widths_mm,
             })
             .collect(),
@@ -854,6 +860,7 @@ fn narrow_ring_centerlines(
             overhang: false,
             bridge: false,
             scarf_seam: false,
+            point_overhang: Vec::new(),
             point_widths_mm: widths,
         });
     }
@@ -961,6 +968,7 @@ fn infill_path(points: Vec<Point>, role: Role, width: f64) -> PlannedPath {
         overhang: false,
         bridge: false,
         scarf_seam: false,
+        point_overhang: Vec::new(),
         point_widths_mm: Vec::new(),
     }
 }
@@ -996,10 +1004,19 @@ fn mark_overhang(paths: &mut [PlannedPath], overhang: &[crate::geom::Shape]) {
         return;
     }
     for path in paths {
-        path.overhang = path
+        let flags: Vec<bool> = path
             .points
             .iter()
-            .any(|point| geom::point_in_shapes(*point, overhang));
+            .map(|point| geom::point_in_shapes(*point, overhang))
+            .collect();
+        path.overhang = flags.iter().any(|flag| *flag);
+        // Per-segment cooling: the emitter raises the fan only over the runs that sit
+        // above air. A closed loop is a single run, so it keeps the summary flag.
+        path.point_overhang = if path.closed || path.points.len() < 2 {
+            Vec::new()
+        } else {
+            flags
+        };
     }
 }
 
@@ -1204,6 +1221,36 @@ mod tests {
     }
 
     #[test]
+    fn overhang_flags_are_per_point_on_an_open_path() {
+        let mut paths = vec![infill_path(
+            vec![[-10.0, 0.0], [-5.0, 0.0], [2.0, 0.0], [8.0, 0.0]],
+            Role::SolidInfill,
+            0.45,
+        )];
+        let overhang = geom::normalize(&[vec![[0.0, -5.0], [10.0, -5.0], [10.0, 5.0], [0.0, 5.0]]]);
+        mark_overhang(&mut paths, &overhang);
+        assert!(paths[0].overhang, "the summary flag stays for stats");
+        assert_eq!(
+            paths[0].point_overhang,
+            vec![false, false, true, true],
+            "only the points above air are flagged"
+        );
+
+        let mut closed = vec![infill_path(
+            vec![[-1.0, -1.0], [2.0, -1.0], [2.0, 2.0], [-1.0, 2.0]],
+            Role::OuterPerimeter,
+            0.45,
+        )];
+        closed[0].closed = true;
+        mark_overhang(&mut closed, &overhang);
+        assert!(closed[0].overhang);
+        assert!(
+            closed[0].point_overhang.is_empty(),
+            "a closed loop is one run and keeps the summary"
+        );
+    }
+
+    #[test]
     fn a_solid_path_that_spans_open_air_is_a_bridge() {
         let mut paths = vec![infill_path(
             vec![[-5.0, 0.0], [0.0, 0.5], [5.0, 0.0]],
@@ -1261,6 +1308,7 @@ mod tests {
             overhang: false,
             bridge: false,
             scarf_seam: true,
+            point_overhang: Vec::new(),
             point_widths_mm: Vec::new(),
         };
         let mut nearest = make_path();
