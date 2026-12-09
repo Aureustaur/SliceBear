@@ -187,6 +187,7 @@ pub fn transformed_part(
         orientation: Orientation {
             matrix: base.orientation.matrix,
             overhang_mm2: base.orientation.overhang_mm2,
+            support_mm3: base.orientation.support_mm3,
             contact_mm2: base.orientation.contact_mm2,
             center_of_mass_height_mm: base.orientation.center_of_mass_height_mm,
             height_mm: base.orientation.height_mm,
@@ -382,6 +383,7 @@ mod tests {
             orientation: Orientation {
                 matrix: IDENTITY,
                 overhang_mm2: 0.0,
+                support_mm3: 0.0,
                 contact_mm2: 0.0,
                 center_of_mass_height_mm: 0.0,
                 height_mm: 5.0,

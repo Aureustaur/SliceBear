@@ -96,7 +96,7 @@ A multi-threaded, GPU-accelerated layer preview provides immediate feedback prio
 
 Upon model ingestion, the geometry engine evaluates candidate print orientations across three distinct objective functions:
 
-* Overhang Minimization: Minimizing unsupportable surface areas exceeding the machine-specific critical overhang threshold.  
+* Support Minimization: Every rotation is scored by the support material it would need, taken as each overhang triangle's area times its height above the bed, so a part standing tall on a small footprint scores worse than the same part lying down. The unsupported area, then the bed contact, the centre of mass and the height break ties.  
 * Bed Adhesion Optimization: Maximizing planar contact area at the base while evaluating the center-of-mass height to prevent mechanical detachment.  
 * Support Volume Reduction: Orienting features to allow self-supporting internal bridges over external support structures.
 

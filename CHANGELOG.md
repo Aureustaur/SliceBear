@@ -4,6 +4,17 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## Unreleased
+
+### Auto-orientation
+
+- Auto-orientation now scores each of the 24 rotations by the support material
+  it would need, not by overhang area alone. Each overhang triangle adds its
+  area times its height above the bed, so a part that stands tall on a small
+  footprint scores worse than the same part lying down. Overhang area, bed
+  contact, centre of mass and height still break ties. A mushroom shape now
+  prints cap down.
+
 ## v1.7.0 — 2026-12-09
 
 Stage 8 firmware metadata, live dispatch and a non-crossing cross-hatch.

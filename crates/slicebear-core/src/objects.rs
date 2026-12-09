@@ -214,6 +214,7 @@ mod tests {
             orientation: crate::placement::Orientation {
                 matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
                 overhang_mm2: 0.0,
+                support_mm3: 0.0,
                 contact_mm2: 0.0,
                 center_of_mass_height_mm: 0.0,
                 height_mm: max[2] - min[2],

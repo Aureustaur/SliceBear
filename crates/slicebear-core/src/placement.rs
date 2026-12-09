@@ -16,6 +16,11 @@ pub struct Orientation {
     /// Column-vector rotation applied before the part is dropped onto the bed.
     pub matrix: [[f64; 3]; 3],
     pub overhang_mm2: f64,
+    /// Estimated support material: every overhang triangle times its height above the
+    /// bed (mm³). A large overhang low on the part needs little support; the same
+    /// overhang high up needs a tall column. This over-counts where an overhang sits
+    /// above the part itself, so read it as a cost, not a measurement.
+    pub support_mm3: f64,
     pub contact_mm2: f64,
     pub center_of_mass_height_mm: f64,
     pub height_mm: f64,
@@ -33,10 +38,10 @@ pub struct PackedPart {
     pub orientation: Orientation,
 }
 
-/// Evaluate the 24 proper axis-aligned rotations of a mesh and return the one with the
-/// smallest unsupported overhang area. Ties prefer more bed contact, then a lower centre
-/// of mass, then a shorter part. Iteration order is fixed, so equal models choose the same
-/// orientation on every run.
+/// Evaluate the 24 proper axis-aligned rotations of a mesh and return the one that needs
+/// the least support material. Ties prefer a smaller unsupported overhang area, then more
+/// bed contact, then a lower centre of mass, then a shorter part. Iteration order is
+/// fixed, so equal models choose the same orientation on every run.
 pub fn orient(
     mesh: &Mesh,
     name: impl Into<String>,
@@ -139,6 +144,13 @@ const IDENTITY: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.
 const BED_EPS: f64 = 1e-6;
 
 fn better(candidate: &Orientation, current: &Orientation) -> bool {
+    // Support material is the first cost. An overhang a few layers above the bed needs
+    // almost no support, while the same overhang near the top needs a tall column, and a
+    // plain overhang area cannot tell the two apart.
+    let support = candidate.support_mm3 - current.support_mm3;
+    if support.abs() > 1e-6 {
+        return support < 0.0;
+    }
     let overhang = candidate.overhang_mm2 - current.overhang_mm2;
     if overhang.abs() > 1e-6 {
         return overhang < 0.0;
@@ -159,6 +171,7 @@ fn measure(mesh: &Mesh, matrix: [[f64; 3]; 3], threshold_deg: f64) -> Orientatio
     let floor = min[2] + BED_EPS;
     let cos_threshold = threshold_deg.to_radians().cos();
     let mut overhang = 0.0;
+    let mut support = 0.0;
     let mut contact = 0.0;
     let mut volume = 0.0;
     let mut weighted_z = 0.0;
@@ -173,6 +186,8 @@ fn measure(mesh: &Mesh, matrix: [[f64; 3]; 3], threshold_deg: f64) -> Orientatio
             contact += area;
         } else if normal[2] < -cos_threshold {
             overhang += area;
+            let centroid_z = (triangle[0][2] + triangle[1][2] + triangle[2][2]) / 3.0;
+            support += area * centroid_z.max(0.0);
         }
         let signed = dot(triangle[0], cross(triangle[1], triangle[2])) / 6.0;
         volume += signed;
@@ -186,6 +201,7 @@ fn measure(mesh: &Mesh, matrix: [[f64; 3]; 3], threshold_deg: f64) -> Orientatio
     Orientation {
         matrix,
         overhang_mm2: overhang,
+        support_mm3: support,
         contact_mm2: contact,
         center_of_mass_height_mm: com_height.max(0.0),
         height_mm: max[2] - min[2],
@@ -567,6 +583,74 @@ mod tests {
         let (min, max) = part.mesh.bounds();
         assert!(min[2].abs() < 1e-9);
         assert!((max[2] - 20.0).abs() < 1e-6);
+    }
+
+    fn orientation(support_mm3: f64, overhang_mm2: f64) -> Orientation {
+        Orientation {
+            matrix: IDENTITY,
+            overhang_mm2,
+            support_mm3,
+            contact_mm2: 100.0,
+            center_of_mass_height_mm: 5.0,
+            height_mm: 10.0,
+        }
+    }
+
+    #[test]
+    fn a_flat_part_needs_no_support() {
+        let part = orient(&cube(20.0), "cube", 45.0).unwrap();
+        assert!(part.orientation.support_mm3 < 1e-6);
+        let identity = measure(&cube(20.0), IDENTITY, 45.0);
+        assert!(identity.support_mm3 < 1e-6);
+    }
+
+    #[test]
+    fn the_same_overhang_costs_more_when_it_sits_higher() {
+        // Two mushrooms with the same cap: one on a tall stem, one on a short stem.
+        let low = {
+            let mut mesh = cuboid([-3.0, -3.0, 0.0], [3.0, 3.0, 2.0]);
+            mesh.merge(&cuboid([-10.0, -10.0, 2.0], [10.0, 10.0, 5.0]));
+            mesh
+        };
+        let high = {
+            let mut mesh = cuboid([-3.0, -3.0, 0.0], [3.0, 3.0, 20.0]);
+            mesh.merge(&cuboid([-10.0, -10.0, 20.0], [10.0, 10.0, 23.0]));
+            mesh
+        };
+        // The 400 mm² cap underside sits at z = 2 and at z = 20, so the column is 2 and
+        // 20 mm tall.
+        let low_cost = measure(&low, IDENTITY, 45.0).support_mm3;
+        let high_cost = measure(&high, IDENTITY, 45.0).support_mm3;
+        assert!((low_cost - 800.0).abs() < 1.0, "{low_cost}");
+        assert!((high_cost - 8000.0).abs() < 10.0, "{high_cost}");
+    }
+
+    #[test]
+    fn support_volume_decides_between_equal_overhang_areas() {
+        let low = orientation(400.0, 400.0);
+        let high = orientation(4000.0, 400.0);
+        assert!(better(&low, &high));
+        assert!(!better(&high, &low));
+    }
+
+    #[test]
+    fn auto_orientation_puts_the_wide_part_of_a_mushroom_on_the_bed() {
+        // Stem 6 x 6 x 10 with a 20 x 20 x 3 cap: standing up, the cap underside is a
+        // 400 mm² overhang 10 mm above the bed. Upside down, nothing overhangs.
+        let mut mesh = cuboid([-3.0, -3.0, 0.0], [3.0, 3.0, 10.0]);
+        mesh.merge(&cuboid([-10.0, -10.0, 10.0], [10.0, 10.0, 13.0]));
+        let identity = measure(&mesh, IDENTITY, 45.0);
+        assert!((identity.support_mm3 - 4000.0).abs() < 10.0);
+        let best = orient(&mesh, "mushroom", 45.0).unwrap();
+        // Cap down. A small residual stays because the two-box test mesh keeps the faces
+        // where the stem meets the cap, and one of them now points down.
+        assert!(
+            best.orientation.support_mm3 < identity.support_mm3 / 10.0,
+            "support {}, identity {}",
+            best.orientation.support_mm3,
+            identity.support_mm3
+        );
+        assert!(best.orientation.contact_mm2 > 399.0);
     }
 
     #[test]
