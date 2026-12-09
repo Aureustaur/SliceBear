@@ -592,6 +592,67 @@ fn a_two_part_plate_defines_klipper_objects_and_eddy_mesh_metadata() {
 }
 
 #[test]
+fn a_two_part_plate_tags_marlin_objects_and_sets_linear_advance() {
+    let dir = work_dir("marlin-objects");
+    let model = dir.join("cube20.stl");
+    write_ascii_cube(&model, 20.0);
+    let mesh = Mesh::load(&model).unwrap();
+    let machine = Machine::new(load_machine(&paths::config_file("3dls.toml")).unwrap()).unwrap();
+    let parts = pack_parts(
+        vec![
+            ("left".to_string(), mesh.clone()),
+            ("right".to_string(), mesh),
+        ],
+        &machine,
+        2.0,
+        true,
+    )
+    .unwrap();
+    let output = dir.join("plate.gcode");
+    let request = SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "3dls".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: output.clone(),
+        overrides: Overrides::default(),
+        dispatch: false,
+    };
+    slice_plate(&request, &parts, "two parts").unwrap();
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    assert!(gcode.contains("; linear advance: K 0.050"));
+    assert!(gcode.contains("M900 K0.050 ; linear advance"));
+    assert!(gcode.contains("M486 A\"part_1\""));
+    assert!(gcode.contains("M486 A\"part_2\""));
+    assert!(gcode.contains("M486 S0"));
+    assert!(gcode.contains("M486 S1"));
+    assert!(gcode.contains("M486 S-1 ; no object is printing"));
+    assert!(
+        !gcode.contains("EXCLUDE_OBJECT"),
+        "Marlin must not get Klipper commands"
+    );
+
+    // The object list and K come after the start macro and before the first layer.
+    let start = gcode.find("M117 Building...").unwrap();
+    let k = gcode.find("M900 K0.050").unwrap();
+    let list = gcode.find("M486 A\"part_1\"").unwrap();
+    let layer = gcode.find("; LAYER:0").unwrap();
+    assert!(start < k && k < list && list < layer);
+
+    // Part 1 prints before part 2, both inside the first layer.
+    let s0 = gcode.find("M486 S0").unwrap();
+    let s1 = gcode.find("M486 S1").unwrap();
+    assert!(s0 < s1 && s1 < gcode.find("; LAYER:1").unwrap());
+
+    // The object selection is cleared before the end macro.
+    let clear = gcode.find("M486 S-1").unwrap();
+    let end = gcode.rfind("M84").unwrap();
+    assert!(clear < end);
+    assert_clean_gcode(&gcode);
+}
+
+#[test]
 fn output_is_deterministic() {
     let dir = work_dir("determinism");
     let first = dir.join("first.gcode");

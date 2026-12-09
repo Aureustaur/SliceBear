@@ -80,6 +80,10 @@ full_fan_speed_layer = 5
 
 [materials.pla.overrides.3dls]
 nozzle_temp_c = 205            # Lion PLA 3DLS temperature
+# Marlin linear advance. A conservative starting point for this toolhead: calibrate it
+# with Marlin's LA test print and change this value, not the G-code. Klipper machines
+# ignore it (they set pressure advance in START_PRINT).
+linear_advance_k = 0.05
 first_layer_nozzle_temp_c = 215
 bed_temp_c = 60
 first_layer_bed_temp_c = 60

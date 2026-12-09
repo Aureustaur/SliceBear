@@ -646,6 +646,10 @@ pub struct Material {
     pub retract_multiplier: f64,
     #[serde(default)]
     pub retract_override_mm: Option<f64>,
+    /// Marlin linear advance `K`. `None` leaves the firmware value alone, so no `M900`
+    /// is emitted. Klipper uses pressure advance in its start macro instead.
+    #[serde(default)]
+    pub linear_advance_k: Option<f64>,
     pub avoid_crossing_perimeters: bool,
     pub preferred_infill: String,
     pub support_z_gap_mm: f64,
@@ -687,6 +691,8 @@ pub struct MaterialOverride {
     pub retract_multiplier: Option<f64>,
     #[serde(default)]
     pub retract_override_mm: Option<f64>,
+    #[serde(default)]
+    pub linear_advance_k: Option<f64>,
     #[serde(default)]
     pub avoid_crossing_perimeters: Option<bool>,
     #[serde(default)]
@@ -1532,6 +1538,9 @@ impl Material {
         if let Some(value) = self.retract_override_mm {
             in_range(value, 0.0, 5.0, "retract_override_mm")?;
         }
+        if let Some(value) = self.linear_advance_k {
+            in_range(value, 0.0, 2.0, "linear_advance_k")?;
+        }
         require(
             !self.preferred_infill.is_empty(),
             "preferred_infill must not be empty",
@@ -1587,6 +1596,9 @@ impl Material {
             }
             if let Some(value) = over.retract_override_mm {
                 in_range(value, 0.0, 5.0, "override retract_override_mm")?;
+            }
+            if let Some(value) = over.linear_advance_k {
+                in_range(value, 0.0, 2.0, "override linear_advance_k")?;
             }
             if let Some(value) = over.support_z_gap_mm {
                 in_range(value, 0.0, 1.0, "override support_z_gap_mm")?;
@@ -1649,6 +1661,9 @@ impl Material {
             }
             if let Some(v) = over.retract_override_mm {
                 material.retract_override_mm = Some(v);
+            }
+            if let Some(v) = over.linear_advance_k {
+                material.linear_advance_k = Some(v);
             }
             if let Some(v) = over.avoid_crossing_perimeters {
                 material.avoid_crossing_perimeters = v;

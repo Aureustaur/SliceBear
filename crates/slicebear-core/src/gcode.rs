@@ -413,6 +413,8 @@ impl<'a> Emitter<'a> {
         self.out.push_str(&start);
         self.out.push('\n');
         self.line("M83 ; relative extrusion for the whole print");
+        self.linear_advance();
+        self.declare_objects();
 
         for (index, layer) in layers.iter().enumerate() {
             self.layer_index = index;
@@ -480,6 +482,11 @@ impl<'a> Emitter<'a> {
         }
 
         self.close_object();
+        if !self.input.objects.is_empty()
+            && self.input.machine.profile.machine.firmware == Firmware::Marlin
+        {
+            self.line("M486 S-1 ; no object is printing");
+        }
         self.out.push_str(&end);
         self.out.push('\n');
         Ok(())
@@ -506,6 +513,30 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Marlin needs its object list after the start macro, before the first move that
+    /// prints an object. `M486 A` names the objects in plate order.
+    fn declare_objects(&mut self) {
+        if self.input.objects.is_empty()
+            || self.input.machine.profile.machine.firmware != Firmware::Marlin
+        {
+            return;
+        }
+        for object in self.input.objects {
+            self.line(format!("M486 A\"{}\"", object.name));
+        }
+    }
+
+    /// Marlin linear advance from the material profile. Klipper sets pressure advance in
+    /// its start macro, so nothing is emitted there.
+    fn linear_advance(&mut self) {
+        if self.input.machine.profile.machine.firmware != Firmware::Marlin {
+            return;
+        }
+        if let Some(k) = self.input.material.linear_advance_k {
+            self.line(format!("M900 K{k:.3} ; linear advance"));
+        }
+    }
+
     /// Open the block for one object, closing the previous one first. A path with no
     /// object (support) closes the block and prints outside every object.
     fn select_object(&mut self, object: Option<usize>) {
@@ -515,8 +546,13 @@ impl<'a> Emitter<'a> {
         self.close_object();
         if let Some(index) = object {
             if let Some(plate_object) = self.input.objects.get(index) {
-                if self.input.machine.profile.machine.firmware == Firmware::Klipper {
-                    self.line(format!("EXCLUDE_OBJECT_START NAME={}", plate_object.name));
+                match self.input.machine.profile.machine.firmware {
+                    Firmware::Klipper => {
+                        self.line(format!("EXCLUDE_OBJECT_START NAME={}", plate_object.name));
+                    }
+                    Firmware::Marlin => {
+                        self.line(format!("M486 S{index}"));
+                    }
                 }
             }
         }
@@ -641,6 +677,11 @@ impl<'a> Emitter<'a> {
             "flow limit: {:.3} mm3/s (machine {:.3}, material {:.3})",
             self.input.flow.effective, self.input.flow.machine, self.input.flow.material
         ));
+        if self.input.machine.profile.machine.firmware == Firmware::Marlin {
+            if let Some(k) = self.input.material.linear_advance_k {
+                self.comment(format!("linear advance: K {k:.3}"));
+            }
+        }
         if !self.input.objects.is_empty() {
             let names: Vec<&str> = self
                 .input

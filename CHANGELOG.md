@@ -17,6 +17,13 @@ checksums.
   On Bearpole (`eddy`, adaptive) the header records the printed area and the
   `BED_MESH_CALIBRATE ADAPTIVE=1` command the start macro should run; the start
   macro itself is unchanged because `START_PRINT` already meshes.
+- Marlin gets the same identity as `M486 A"part_N"` after the start macro,
+  `M486 S<n>` when the printed object changes and `M486 S-1` before the end
+  macro, so the printer can skip an object.
+- New optional `linear_advance_k` material key. On Marlin it emits `M900 K<k>`
+  after the start macro and records it in the header; Klipper machines ignore it
+  because their start macro sets pressure advance. 3DLS PLA carries a starting
+  value to calibrate.
 - Single-part plates are sliced exactly as before, with no object commands.
 
 ### Desktop app
