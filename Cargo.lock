@@ -2578,7 +2578,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slicebear-cli"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2587,7 +2587,7 @@ dependencies = [
 
 [[package]]
 name = "slicebear-core"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "i_overlay",
  "quick-xml 0.37.5",
@@ -2602,7 +2602,7 @@ dependencies = [
 
 [[package]]
 name = "slicebear-ui"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "eframe",
  "image",
