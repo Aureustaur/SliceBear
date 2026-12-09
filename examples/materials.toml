@@ -6,9 +6,9 @@
 # reference fleet's tuned examples).
 #
 # Fields the slicer uses today: temperatures, flow cap, fan band, first-layer fan
-# delay, retraction multiplier/override. `avoid_crossing_perimeters`,
-# `preferred_infill`, `support_z_gap_mm`, `auto_brim_mm` and
-# `first_layer_z_offset_mm` are parsed and validated but only used from Phase 2.
+# delay, retraction multiplier/override, `preferred_infill`, and the support
+# interface gap/layer/spacing values. `avoid_crossing_perimeters`, `auto_brim_mm`
+# and `first_layer_z_offset_mm` are parsed and validated but not applied yet.
 #
 # The effective flow ceiling is min(machine.extruder.max_volumetric_flow_mm3_s,
 # material.max_volumetric_flow_mm3_s), clamped at slice time.
@@ -29,6 +29,8 @@ retract_multiplier = 1.0
 avoid_crossing_perimeters = false
 preferred_infill = "rectilinear"
 support_z_gap_mm = 0.20
+support_interface_layers = 3
+support_interface_spacing_mm = 0.45
 auto_brim_mm = 0.0
 first_layer_z_offset_mm = 0.0
 
@@ -48,5 +50,7 @@ retract_multiplier = 1.15
 avoid_crossing_perimeters = true
 preferred_infill = "grid"
 support_z_gap_mm = 0.25
+support_interface_layers = 3
+support_interface_spacing_mm = 0.50
 auto_brim_mm = 4.0
 first_layer_z_offset_mm = 0.04

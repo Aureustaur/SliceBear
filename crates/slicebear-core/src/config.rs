@@ -303,6 +303,14 @@ fn default_tree_clearance() -> f64 {
     0.6
 }
 
+fn default_support_interface_layers() -> u32 {
+    3
+}
+
+fn default_support_interface_spacing_mm() -> f64 {
+    0.45
+}
+
 fn default_wall_ordering() -> String {
     "inner_outer".to_string()
 }
@@ -590,9 +598,9 @@ pub struct MaterialLibrary {
     pub materials: BTreeMap<String, Material>,
 }
 
-/// A material profile. `preferred_infill` feeds `--infill-pattern auto`; `bridge_fan_pct`,
-/// `support_z_gap_mm`, `auto_brim_mm` and `first_layer_z_offset_mm` belong to the project's
-/// material schema for later phases and are validated but not acted on yet.
+/// A material profile. `preferred_infill` feeds `--infill-pattern auto`; the support
+/// interface values are used when tree supports are enabled. `auto_brim_mm` and
+/// `first_layer_z_offset_mm` remain reserved for later phases.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Material {
@@ -613,6 +621,10 @@ pub struct Material {
     pub avoid_crossing_perimeters: bool,
     pub preferred_infill: String,
     pub support_z_gap_mm: f64,
+    #[serde(default = "default_support_interface_layers")]
+    pub support_interface_layers: u32,
+    #[serde(default = "default_support_interface_spacing_mm")]
+    pub support_interface_spacing_mm: f64,
     pub auto_brim_mm: f64,
     pub first_layer_z_offset_mm: f64,
     #[serde(default)]
@@ -653,6 +665,10 @@ pub struct MaterialOverride {
     pub preferred_infill: Option<String>,
     #[serde(default)]
     pub support_z_gap_mm: Option<f64>,
+    #[serde(default)]
+    pub support_interface_layers: Option<u32>,
+    #[serde(default)]
+    pub support_interface_spacing_mm: Option<f64>,
     #[serde(default)]
     pub auto_brim_mm: Option<f64>,
     #[serde(default)]
@@ -1485,6 +1501,16 @@ impl Material {
         InfillPattern::parse(&self.preferred_infill)
             .map_err(|_| Error::config("preferred_infill must be a known infill pattern"))?;
         in_range(self.support_z_gap_mm, 0.0, 1.0, "support_z_gap_mm")?;
+        require(
+            (1..=20).contains(&self.support_interface_layers),
+            "support_interface_layers must be within 1..=20",
+        )?;
+        in_range(
+            self.support_interface_spacing_mm,
+            0.1,
+            5.0,
+            "support_interface_spacing_mm",
+        )?;
         in_range(self.auto_brim_mm, 0.0, 20.0, "auto_brim_mm")?;
         in_range(
             self.first_layer_z_offset_mm,
@@ -1526,6 +1552,15 @@ impl Material {
             }
             if let Some(value) = over.support_z_gap_mm {
                 in_range(value, 0.0, 1.0, "override support_z_gap_mm")?;
+            }
+            if let Some(value) = over.support_interface_layers {
+                require(
+                    (1..=20).contains(&value),
+                    "override support_interface_layers must be within 1..=20",
+                )?;
+            }
+            if let Some(value) = over.support_interface_spacing_mm {
+                in_range(value, 0.1, 5.0, "override support_interface_spacing_mm")?;
             }
             if let Some(value) = over.auto_brim_mm {
                 in_range(value, 0.0, 20.0, "override auto_brim_mm")?;
@@ -1585,6 +1620,12 @@ impl Material {
             }
             if let Some(v) = over.support_z_gap_mm {
                 material.support_z_gap_mm = v;
+            }
+            if let Some(v) = over.support_interface_layers {
+                material.support_interface_layers = v;
+            }
+            if let Some(v) = over.support_interface_spacing_mm {
+                material.support_interface_spacing_mm = v;
             }
             if let Some(v) = over.auto_brim_mm {
                 material.auto_brim_mm = v;

@@ -299,6 +299,7 @@ fn slice_impl(
             .scarf_steps
             .unwrap_or(machine.profile.seam.scarf_steps),
         scarf_z_ramp_start_ratio: machine.profile.seam.z_ramp_start_ratio,
+        support_interface_spacing_mm: material.support_interface_spacing_mm.clamp(0.1, 5.0),
     };
     let mut support_settings =
         support::SupportSettings::from_config(&machine.profile, &material, params.layer_height_mm);
@@ -314,7 +315,7 @@ fn slice_impl(
     } else {
         None
     };
-    let planned = planner::plan(&raw_layers, &settings, support_regions.as_deref());
+    let planned = planner::plan(&raw_layers, &settings, support_regions.as_ref());
     let layer_height_min_mm = planned
         .iter()
         .map(|layer| layer.thickness_mm)

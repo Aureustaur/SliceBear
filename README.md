@@ -23,7 +23,7 @@
 
 SliceBear (`v1.3.0`) is a fast, deterministic 3D slicer written in Rust for **any printer you can describe in TOML**: delta or Cartesian, Klipper or Marlin. Every kinematic limit, thermal curve, retraction setting, and start/end G-code macro lives in a machine profile rather than a buried UI dialogue, so adding a printer is a new file, not a new build. Two fully reconciled profiles ship as worked examples: **Bearpole** (a modified FLSUN Super Racer delta running Klipper) and **3DLS** (a leadscrew Cartesian machine running Marlin).
 
-SliceBear is completely local by default: no account, no cloud slicer, no AI/ML inference in the shipped software, and no telemetry. **Phase 1 (Headless Core MVP & CLI)**, **Phase 2 (Adaptive Slicing & Dispatch)** and **Phase 3 (Native Desktop UI & Smart Placement)** are implemented and test-verified. Phase 3 adds `slicebear-ui`, a native `eframe`/`egui` desktop application with drag-and-drop STL/OBJ/3MF import, asynchronous slicing, a layer-by-layer audited toolpath preview, auto-orientation scoring and circular/rectangular plate packing. Organic tree supports remain Phase 4. See the [Goals and Features Specification](docs/SPEC.md) and [Agent Build Instructions](INSTRUCTIONS.md) for the full design.
+SliceBear is completely local by default: no account, no cloud slicer, no AI/ML inference in the shipped software, and no telemetry. **Phase 1 (Headless Core MVP & CLI)**, **Phase 2 (Adaptive Slicing & Dispatch)** and **Phase 3 (Native Desktop UI & Smart Placement)** are implemented and test-verified. Phase 3 adds `slicebear-ui`, a native `eframe`/`egui` desktop application with drag-and-drop STL/OBJ/3MF import, asynchronous slicing, a layer-by-layer audited toolpath preview, auto-orientation scoring and circular/rectangular plate packing. Phase 4 adds organic tree supports, material-tuned contact gaps and dense support interfaces; it is in progress. See the [Goals and Features Specification](docs/SPEC.md) and [Agent Build Instructions](INSTRUCTIONS.md) for the full design.
 
 ## Bear Built Ecosystem
 
@@ -339,7 +339,7 @@ cargo run --release -- slice tests/100mm_test_cube.stl \
 | **Phase 1: Headless Core MVP** | TOML config reconciliation, STL import/placement, fixed-layer slicing, `i_overlay` perimeters & infill, delta cone & leadscrew guards, Klipper/Marlin G-code emitter, `slicebear` CLI | **Implemented** |
 | **Phase 2: Adaptive Slicing & Dispatch** | Surface-slope adaptive layer height, auto-selected Gyroid / Adaptive Cubic / Lightning infill, opt-in CPAP overhang boost, opt-in local / Moonraker / OctoPrint dispatch | **Implemented** |
 | **Phase 3: Native Desktop UI** | Native `eframe`/`egui` app (`slicebear-ui`), drag-and-drop STL/3MF/OBJ import, depth-buffered 3D mesh view, auto-orientation & radial/box plate packing | **Implemented** |
-| **Phase 4: Organic Supports** | Overhang & bridge analysis, collision-aware organic tree supports, material Z-gap and support controls | In progress |
+| **Phase 4: Organic Supports** | Overhang & bridge analysis, collision-aware organic tree supports, material Z-gap and dense interface controls | In progress |
 
 See [docs/SPEC.md](docs/SPEC.md) for detailed architecture notes across all four phases.
 

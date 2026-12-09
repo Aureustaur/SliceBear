@@ -6,9 +6,10 @@
 //! printable bridge and excluded from support. Trees are grown top-down from the
 //! remaining regions as tapering discs whose centres stay fixed (zero lateral
 //! drift); a disc that would intersect the model truncates the tree there so the
-//! trunk rests on the model surface instead of cutting through it. Support regions
-//! are emitted per plane with the model subtracted, so printed support can never
-//! overlap the part.
+//! trunk rests on the model surface instead of cutting through it. Each tree starts
+//! with a dense material-tuned contact interface and tapers into a sparse body.
+//! Support regions are emitted per plane with the model subtracted, so printed
+//! support can never overlap the part.
 
 use crate::config::{MachineProfile, Material};
 use crate::geom::{bounds, difference, point_in_shapes, union, Contour, Point, Shape, Shapes};
@@ -36,8 +37,19 @@ pub struct SupportTree {
     /// the last is the trunk base on the bed (or where the trunk was truncated by
     /// the model).
     pub stack: Vec<(usize, f64, Point)>,
+    /// The first `interface_count` stack entries are the dense contact interface.
+    /// The rest are the load-bearing body and trunk.
+    pub interface_count: usize,
     /// The layer index the tree's interface disc supports.
     pub top_layer: usize,
+}
+
+/// Support regions split by role. Interface layers print dense paths; body layers use
+/// the sparse tree fill. Both are already subtracted from the model.
+#[derive(Debug, Clone, Default)]
+pub struct SupportRegions {
+    pub body: Vec<Shapes>,
+    pub interface: Vec<Shapes>,
 }
 
 /// Settings derived from the machine profile and the resolved material.
@@ -45,10 +57,14 @@ pub struct SupportTree {
 pub struct SupportSettings {
     pub enabled: bool,
     pub bridge_span_mm: f64,
-    /// Vertical clearance honoured by the interface plane: the interface disc prints
-    /// `z_gap_mm` (the material's `support_z_gap_mm`) below the supported surface,
-    /// rounded down to whole layer planes.
+    /// Vertical clearance honoured by the interface plane: the first interface disc
+    /// prints `z_gap_mm` (the material's `support_z_gap_mm`) below the supported
+    /// surface, rounded down to whole layer planes.
     pub z_gap_mm: f64,
+    /// Number of dense contact layers under each interface plane.
+    pub interface_layers: u32,
+    /// Scanline pitch for the dense contact layers, in millimetres.
+    pub interface_spacing_mm: f64,
     pub layer_height_mm: f64,
     pub branch_spacing_mm: f64,
     pub trunk_diameter_mm: f64,
@@ -67,6 +83,8 @@ impl SupportSettings {
             enabled: print.tree_supports,
             bridge_span_mm: BRIDGE_SPAN_MM,
             z_gap_mm: material.support_z_gap_mm.clamp(0.0, 1.0),
+            interface_layers: material.support_interface_layers.clamp(1, 20),
+            interface_spacing_mm: material.support_interface_spacing_mm.clamp(0.1, 5.0),
             layer_height_mm,
             branch_spacing_mm: print.tree_branch_spacing_mm,
             trunk_diameter_mm: print.tree_trunk_diameter_mm,
@@ -213,19 +231,39 @@ fn grow_one(
     // The interface disc prints below the overhang with the material's z gap,
     // rounded down to whole planes so the clearance is never thinner than asked.
     let gap_planes = (settings.z_gap_mm / settings.layer_height_mm.max(1e-6)).floor() as usize;
-    let interface = top_layer.saturating_sub(1 + gap_planes);
-    let bottom = interface + 1; // exclusive lower bound: the interface plane itself
-    let mut stack = vec![(interface, tip_radius, tip_center)];
-    for plane in (0..interface).rev() {
-        let t = (interface - plane) as f64 / interface.max(1) as f64;
-        let radius = (tip_radius + (trunk_radius - tip_radius) * t).max(tip_radius);
-        if disc_hits_model(tip_center, radius, &layers[plane].shapes, settings) {
+    let interface_top = top_layer.saturating_sub(1 + gap_planes);
+    let mut stack = Vec::new();
+    for offset in 0..settings.interface_layers as usize {
+        let Some(plane) = interface_top.checked_sub(offset) else {
+            break;
+        };
+        // The uppermost contact disc is always kept; the model subtraction removes any
+        // overlap. Lower interface discs stop when they would enter the model.
+        if offset > 0 && disc_hits_model(tip_center, tip_radius, &layers[plane].shapes, settings) {
             break;
         }
-        stack.push((plane, radius, tip_center));
+        stack.push((plane, tip_radius, tip_center));
     }
-    let _ = bottom;
-    SupportTree { stack, top_layer }
+    let interface_count = stack.len();
+    let body_start = stack
+        .last()
+        .map(|entry| entry.0.saturating_sub(1))
+        .unwrap_or(0);
+    if interface_count > 0 && stack.last().is_some_and(|entry| entry.0 > 0) {
+        for plane in (0..=body_start).rev() {
+            let t = (body_start - plane) as f64 / body_start.max(1) as f64;
+            let radius = (tip_radius + (trunk_radius - tip_radius) * t).max(tip_radius);
+            if disc_hits_model(tip_center, radius, &layers[plane].shapes, settings) {
+                break;
+            }
+            stack.push((plane, radius, tip_center));
+        }
+    }
+    SupportTree {
+        stack,
+        interface_count,
+        top_layer,
+    }
 }
 
 fn disc_hits_model(
@@ -273,26 +311,41 @@ pub fn support_regions_per_layer(
     trees: &[SupportTree],
     layers: &[RawLayer],
     _settings: &SupportSettings,
-) -> Vec<Shapes> {
-    let mut per_plane: Vec<Shapes> = vec![Vec::new(); layers.len()];
+) -> SupportRegions {
+    let mut body: Vec<Shapes> = vec![Vec::new(); layers.len()];
+    let mut interface: Vec<Shapes> = vec![Vec::new(); layers.len()];
     for tree in trees {
-        for &(plane, radius, center) in &tree.stack {
-            if plane < per_plane.len() {
-                per_plane[plane].push(vec![circle_contour(center, radius)]);
+        for (position, &(plane, radius, center)) in tree.stack.iter().enumerate() {
+            if plane >= body.len() {
+                continue;
             }
+            let target = if position < tree.interface_count {
+                &mut interface[plane]
+            } else {
+                &mut body[plane]
+            };
+            target.push(vec![circle_contour(center, radius)]);
         }
     }
-    per_plane
-        .into_iter()
-        .zip(layers.iter())
-        .map(|(discs, layer)| {
-            if discs.is_empty() {
-                return Vec::new();
-            }
-            let merged = union(&discs, &[]);
-            difference(&merged, &layer.shapes)
-        })
-        .collect()
+    let finish = |discs: Shapes, layer: &RawLayer| -> Shapes {
+        if discs.is_empty() {
+            return Vec::new();
+        }
+        let merged = union(&discs, &[]);
+        difference(&merged, &layer.shapes)
+    };
+    SupportRegions {
+        body: body
+            .into_iter()
+            .zip(layers.iter())
+            .map(|(discs, layer)| finish(discs, layer))
+            .collect(),
+        interface: interface
+            .into_iter()
+            .zip(layers.iter())
+            .map(|(discs, layer)| finish(discs, layer))
+            .collect(),
+    }
 }
 
 #[cfg(test)]
@@ -318,6 +371,8 @@ mod tests {
             enabled: true,
             bridge_span_mm: BRIDGE_SPAN_MM,
             z_gap_mm: 0.25,
+            interface_layers: 3,
+            interface_spacing_mm: 0.45,
             layer_height_mm: 0.2,
             branch_spacing_mm: spacing,
             trunk_diameter_mm: 3.0,
@@ -426,26 +481,56 @@ mod tests {
         let s = settings(6.0);
         let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
         let regions = support_regions_per_layer(&trees, &layers, &s);
-        assert_eq!(regions.len(), layers.len());
+        assert_eq!(regions.body.len(), layers.len());
+        assert_eq!(regions.interface.len(), layers.len());
         // No support above the interface plane: the cap layers carry themselves.
-        assert!(regions[10..].iter().all(|r| r.is_empty()));
+        assert!(regions.interface[10..].iter().all(|r| r.is_empty()));
         // Some support was actually generated below the cap.
-        assert!(regions[..10].iter().any(|r| !r.is_empty()));
-        for (index, region) in regions.iter().enumerate() {
-            // Overlap measured by area: intersecting the support region with the
-            // model must yield essentially nothing (boundary-touching vertices are
-            // fine; overlap area is what would print badly).
-            let overlap = crate::geom::overlay(
-                region,
-                &layers[index].shapes,
-                i_overlay::core::overlay_rule::OverlayRule::Intersect,
-            );
-            let overlap_area = crate::geom::area(&overlap);
-            assert!(
-                overlap_area < 1e-3,
-                "support overlaps the model by {overlap_area:.4} mm2 at layer {index}"
-            );
+        assert!(regions.body[..10].iter().any(|r| !r.is_empty()));
+        for (index, layer) in layers.iter().enumerate() {
+            for region in [&regions.body[index], &regions.interface[index]] {
+                // Overlap measured by area: intersecting the support region with the
+                // model must yield essentially nothing (boundary-touching vertices are
+                // fine; overlap area is what would print badly).
+                let overlap = crate::geom::overlay(
+                    region,
+                    &layer.shapes,
+                    i_overlay::core::overlay_rule::OverlayRule::Intersect,
+                );
+                let overlap_area = crate::geom::area(&overlap);
+                assert!(
+                    overlap_area < 1e-3,
+                    "support overlaps the model by {overlap_area:.4} mm2 at layer {index}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn material_interface_layers_are_separate_from_the_body() {
+        let layers = stem_and_cap();
+        let mut s = settings(6.0);
+        s.interface_layers = 2;
+        s.interface_spacing_mm = 0.4;
+        let overhangs = classify_overhangs(&layers, &s);
+        let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
+        assert!(!trees.is_empty());
+        let tree = trees
+            .iter()
+            .max_by_key(|tree| tree.interface_count)
+            .expect("at least one tree");
+        assert_eq!(tree.interface_count, 2);
+        assert_eq!(tree.stack[0].0, 8);
+        assert_eq!(tree.stack[1].0, 7);
+        assert_eq!(tree.stack[2].0, 6);
+        assert!(trees
+            .iter()
+            .all(|tree| tree.interface_count <= settings(6.0).interface_layers as usize));
+        let regions = support_regions_per_layer(&trees, &layers, &s);
+        assert!(regions.interface[8].iter().flat_map(|s| s.iter()).count() > 0);
+        assert!(regions.interface[7].iter().flat_map(|s| s.iter()).count() > 0);
+        assert!(regions.interface[6].iter().flat_map(|s| s.iter()).count() == 0);
+        assert!(regions.body[6].iter().flat_map(|s| s.iter()).count() > 0);
     }
 
     #[test]

@@ -39,10 +39,10 @@
 # A machine may tune any subset of the four presets; the rest fall back to step 2.
 #
 # Phase 2 status: preferred_infill feeds `--infill-pattern auto`; avoid_crossing_perimeters,
-# bridge_fan_pct, support_z_gap_mm, auto_brim_mm and first_layer_z_offset_mm are still parsed
-# and range-checked but not applied. The planner takes its retraction policy from the machine
-# profile's retract_on_crossing_only. They stay in the schema for later phases without a
-# config churn.
+# bridge_fan_pct, auto_brim_mm and first_layer_z_offset_mm are still parsed and
+# range-checked but not applied. Phase 4 applies support_z_gap_mm and the
+# support_interface_* fields when tree supports are enabled. The planner takes its
+# retraction policy from the machine profile's retract_on_crossing_only.
 
 [materials.pla]
 name = "PLA"
@@ -62,6 +62,8 @@ retract_multiplier = 1.0
 avoid_crossing_perimeters = false
 preferred_infill = "rectilinear"
 support_z_gap_mm = 0.20
+support_interface_layers = 3         # dense contact layers under PLA overhangs
+support_interface_spacing_mm = 0.45
 auto_brim_mm = 0.0
 first_layer_z_offset_mm = 0.0
 
@@ -109,6 +111,8 @@ retract_multiplier = 1.0
 avoid_crossing_perimeters = false
 preferred_infill = "gyroid"
 support_z_gap_mm = 0.20
+support_interface_layers = 3         # dense contact layers under PLA overhangs
+support_interface_spacing_mm = 0.45
 auto_brim_mm = 0.0
 first_layer_z_offset_mm = 0.0
 
@@ -137,6 +141,8 @@ retract_multiplier = 1.15
 avoid_crossing_perimeters = true
 preferred_infill = "gyroid"
 support_z_gap_mm = 0.25
+support_interface_layers = 3
+support_interface_spacing_mm = 0.50
 auto_brim_mm = 0.0
 first_layer_z_offset_mm = 0.04
 
@@ -156,6 +162,8 @@ retract_multiplier = 1.0
 avoid_crossing_perimeters = false
 preferred_infill = "rectilinear"
 support_z_gap_mm = 0.22
+support_interface_layers = 3
+support_interface_spacing_mm = 0.50
 auto_brim_mm = 5.0
 first_layer_z_offset_mm = 0.0
 
@@ -179,5 +187,7 @@ retract_override_mm = 0.2      # docs/SPEC.md: zero or 0.2 mm micro-retraction, 
 avoid_crossing_perimeters = true
 preferred_infill = "gyroid"
 support_z_gap_mm = 0.25
+support_interface_layers = 3
+support_interface_spacing_mm = 0.50
 auto_brim_mm = 0.0
 first_layer_z_offset_mm = 0.05

@@ -1081,6 +1081,8 @@ fn reconcile_materials(
                 .support_z_gap_mm
                 .unwrap_or(defaults.support_z_gap)
                 .clamp(0.0, 1.0),
+            support_interface_layers: 3,
+            support_interface_spacing_mm: 0.45,
             auto_brim_mm: base_raw
                 .auto_brim_mm
                 .unwrap_or(defaults.auto_brim)

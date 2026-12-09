@@ -179,8 +179,10 @@ Status: `slicebear-ui` provides asynchronous STL/OBJ/3MF import, placement scori
 
 Current implementation status: the core pipeline can classify layer overhang deltas,
 exclude narrow bridge-like regions, generate tapered tree support regions, subtract model
-geometry, and emit support toolpaths. The material `support_z_gap_mm` is applied when
-placing the support contact plane. Support generation can be enabled in a machine profile,
-with `slicebear slice --supports`, or from the desktop controls. Dense, material-tuned
-interface layers and calibration remain in progress.
+geometry, and emit support toolpaths. Support generation can be enabled in a machine profile,
+with `slicebear slice --supports`, or from the desktop controls. The material
+`support_z_gap_mm` sets the contact clearance. `support_interface_layers` and
+`support_interface_spacing_mm` produce dense, material-tuned contact layers with their own
+`support-interface` toolpath role. Remaining calibration work is physical print validation
+on the reference machines.
 

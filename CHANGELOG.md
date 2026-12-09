@@ -18,10 +18,19 @@ Stage 5 perimeter quality controls and Stage 6 motion.
   and Z-ramp steps, plus variable-width extrusion and flow-capped speed for thin walls.
 - Desktop controls for all Stage 5 settings, with an atomic profile save that preserves
   comments and unrelated fields.
+- The Save slice window shows a Send as control when the selected machine profile has a
+  `[network]` destination, and states that the window is save-only when it does not.
 - Local install scripts and a systemd user watcher that install completed release builds.
   A Git post-commit hook and a pause marker make unfinished work safe.
 - CLI overrides: `--wall-ordering`, `--perimeter-engine`, `--reverse-on-odd-overhangs`,
   `--scarf-seams` / `--scarf`, `--scarf-length`, `--scarf-steps`, and `--seam-position`.
+
+### Supports
+
+- Material-tuned support interfaces: `support_interface_layers` and
+  `support_interface_spacing_mm` create dense contact layers below the material
+  `support_z_gap_mm`. Interface paths use the `support-interface` role and print at solid
+  infill speed. The reference PLA, PETG, ASA and TPU profiles carry their own values.
 
 ### Stage 6 motion
 

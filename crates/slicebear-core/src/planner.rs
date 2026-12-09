@@ -1,8 +1,9 @@
 //! Toolpath planning: perimeters, solid skin and infill for every layer.
 
-use crate::geom::{self, area, difference, inset, Point, Shapes};
+use crate::geom::{self, area, difference, inset, Point};
 use crate::infill;
 use crate::slicer::RawLayer;
+use crate::support::SupportRegions;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -11,6 +12,7 @@ pub enum Role {
     SolidInfill,
     SparseInfill,
     Support,
+    SupportInterface,
 }
 
 impl Role {
@@ -21,6 +23,7 @@ impl Role {
             Role::SolidInfill => "solid-infill",
             Role::SparseInfill => "sparse-infill",
             Role::Support => "support",
+            Role::SupportInterface => "support-interface",
         }
     }
 }
@@ -51,6 +54,7 @@ pub struct PlanSettings {
     pub scarf_length_mm: f64,
     pub scarf_steps: u32,
     pub scarf_z_ramp_start_ratio: f64,
+    pub support_interface_spacing_mm: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,15 +99,15 @@ pub struct PlannedLayer {
 
 /// Build the ordered toolpaths for every sliced layer.
 ///
-/// `support` holds one optional support-region set per raw layer (same indexing as
-/// `layers`, from [`crate::support::support_regions_per_layer`]); `None` disables
+/// `support` holds the body and dense-interface regions per raw layer (same indexing
+/// as `layers`, from [`crate::support::support_regions_per_layer`]); `None` disables
 /// supports entirely. Support paths are appended after the model paths of their
 /// layer so the part is built first and the tree is anchored to the bed or model
 /// before it carries load.
 pub fn plan(
     layers: &[RawLayer],
     settings: &PlanSettings,
-    support: Option<&[Shapes]>,
+    support: Option<&SupportRegions>,
 ) -> Vec<PlannedLayer> {
     let mut planned: Vec<PlannedLayer> = Vec::with_capacity(layers.len());
     let count = layers.len();
@@ -116,11 +120,15 @@ pub fn plan(
     let mut first_emitted = true;
 
     for (index, layer) in layers.iter().enumerate() {
-        let support_shapes = support
-            .and_then(|all| all.get(index))
+        let support_body = support
+            .and_then(|all| all.body.get(index))
             .cloned()
             .unwrap_or_default();
-        if layer.shapes.is_empty() && support_shapes.is_empty() {
+        let support_interface = support
+            .and_then(|all| all.interface.get(index))
+            .cloned()
+            .unwrap_or_default();
+        if layer.shapes.is_empty() && support_body.is_empty() && support_interface.is_empty() {
             continue;
         }
         let width = if first_emitted {
@@ -336,9 +344,18 @@ pub fn plan(
             }
         }
 
-        if !support_shapes.is_empty() {
-            let support_region = inset(&support_shapes, width * 0.35);
-            let spacing = width * 2.0;
+        for (shapes, role, spacing) in [
+            (&support_body, Role::Support, width * 2.0),
+            (
+                &support_interface,
+                Role::SupportInterface,
+                settings.support_interface_spacing_mm.max(width * 0.5),
+            ),
+        ] {
+            if shapes.is_empty() {
+                continue;
+            }
+            let support_region = inset(shapes, width * 0.35);
             let segments = infill::scanlines(
                 &support_region,
                 std::f64::consts::FRAC_PI_4,
@@ -347,7 +364,7 @@ pub fn plan(
             );
             let support_paths = chain_segments(segments, &support_region, width, spacing)
                 .into_iter()
-                .map(|points| infill_path(points, Role::Support, width))
+                .map(|points| infill_path(points, role, width))
                 .collect();
             paths.extend(order_group(support_paths, cursor));
         }
@@ -949,6 +966,7 @@ mod tests {
             scarf_length_mm: 12.0,
             scarf_steps: 14,
             scarf_z_ramp_start_ratio: 0.5,
+            support_interface_spacing_mm: 0.45,
         }
     }
 
@@ -1354,6 +1372,31 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(reversed_wall.points[0], original_wall.points[0]);
+    }
+
+    #[test]
+    fn support_interface_uses_its_own_dense_role() {
+        let layer = square_layer(0.2);
+        let region = layer.shapes.clone();
+        let support = SupportRegions {
+            body: vec![region.clone()],
+            interface: vec![region],
+        };
+        let mut settings = settings();
+        settings.support_interface_spacing_mm = 0.45;
+        let planned = plan(&[layer], &settings, Some(&support));
+        let interface_paths = planned[0]
+            .paths
+            .iter()
+            .filter(|path| path.role == Role::SupportInterface)
+            .count();
+        let body_paths = planned[0]
+            .paths
+            .iter()
+            .filter(|path| path.role == Role::Support)
+            .count();
+        assert!(interface_paths > 0, "interface role must be planned");
+        assert!(body_paths > 0, "tree body role must still be planned");
     }
 
     #[test]

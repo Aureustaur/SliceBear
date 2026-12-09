@@ -378,9 +378,12 @@ Each material needs `name`, `nozzle_temp_c` and `first_layer_nozzle_temp_c`
 `full_fan_speed_layer`, `retract_multiplier` (`0 .. 3`), optional
 `retract_override_mm` (`0 .. 5`), `avoid_crossing_perimeters`,
 `preferred_infill` (a known pattern name; used by `--infill-pattern auto`),
-`support_z_gap_mm` (`0 .. 1`), `auto_brim_mm` (`0 .. 20`) and
-`first_layer_z_offset_mm` (`-0.2 .. 0.2`). `support_z_gap_mm`, `auto_brim_mm`
-and `first_layer_z_offset_mm` are reserved for later phases.
+`support_z_gap_mm` (`0 .. 1`), `support_interface_layers` (`1 .. 20`),
+`support_interface_spacing_mm` (`0.1 .. 5.0`), `auto_brim_mm` (`0 .. 20`) and
+`first_layer_z_offset_mm` (`-0.2 .. 0.2`). The support values apply when tree
+supports are enabled. `auto_brim_mm` and `first_layer_z_offset_mm` are reserved
+for later phases. The three support values can also appear in a per-machine
+override.
 
 ## `[network]` (optional)
 
