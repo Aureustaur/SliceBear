@@ -4,6 +4,14 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## Unreleased
+
+### Desktop app
+
+- `slicebear-ui --version` (or `-V`) prints the crate version and exits without
+  opening a window, so an installed build can be checked without inspecting the
+  binary.
+
 ## v1.6.0 — 2026-12-09
 
 Stage 7 thermal control.

@@ -8,12 +8,41 @@ mod branding;
 mod preview;
 mod transform;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use eframe::egui;
 
+/// What the command line asks the binary to do.
+#[derive(Debug, PartialEq, Eq)]
+enum Launch {
+    /// Print the crate version and exit, without opening a window.
+    Version,
+    /// Open the window with these files.
+    Window(Vec<PathBuf>),
+}
+
+/// `--version` and `-V` print the version. Every other argument is a file to open, so a
+/// model whose name starts with a dash still loads.
+fn parse_args(args: impl Iterator<Item = OsString>) -> Launch {
+    let mut open_paths = Vec::new();
+    for arg in args {
+        if arg == "--version" || arg == "-V" {
+            return Launch::Version;
+        }
+        open_paths.push(PathBuf::from(arg));
+    }
+    Launch::Window(open_paths)
+}
+
 fn main() -> eframe::Result<()> {
-    let open_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let open_paths = match parse_args(std::env::args_os().skip(1)) {
+        Launch::Version => {
+            println!("slicebear-ui {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Launch::Window(open_paths) => open_paths,
+    };
     // Enable native file drag-and-drop explicitly; some desktop backends default this off.
     let options = eframe::NativeOptions {
         event_loop_builder: Some(Box::new(|builder| {
@@ -34,4 +63,37 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(app::SliceBearApp::new(cc, open_paths)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> impl Iterator<Item = OsString> {
+        values
+            .iter()
+            .map(|value| OsString::from(*value))
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    #[test]
+    fn version_flags_print_the_version() {
+        assert_eq!(parse_args(args(&["--version"])), Launch::Version);
+        assert_eq!(parse_args(args(&["-V"])), Launch::Version);
+        assert_eq!(
+            parse_args(args(&["model.stl", "--version"])),
+            Launch::Version,
+            "the flag wins wherever it sits"
+        );
+    }
+
+    #[test]
+    fn other_arguments_are_files_to_open() {
+        assert_eq!(
+            parse_args(args(&["a.stl", "b.3mf"])),
+            Launch::Window(vec![PathBuf::from("a.stl"), PathBuf::from("b.3mf")])
+        );
+        assert_eq!(parse_args(args(&[])), Launch::Window(Vec::new()));
+    }
 }
