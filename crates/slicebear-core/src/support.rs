@@ -4,12 +4,14 @@
 //! when it exists on the current layer but not on the one below, and a contiguous
 //! such region narrower than [`BRIDGE_SPAN_MM`] in both X and Y is treated as a
 //! printable bridge and excluded from support. Trees are grown top-down from the
-//! remaining regions as tapering discs whose centres stay fixed (zero lateral
-//! drift); a disc that would intersect the model truncates the tree there so the
-//! trunk rests on the model surface instead of cutting through it. Each tree starts
-//! with a dense material-tuned contact interface and tapers into a sparse body.
-//! Support regions are emitted per plane with the model subtracted, so printed
-//! support can never overlap the part.
+//! remaining regions as tapering discs. The branches of one overhang lean toward a
+//! shared gather centre with a smooth curve as they descend, so they converge into a
+//! bundle of trunks that looks organic, while every tip stays under the overhang it
+//! carries. A leaning disc that would enter the model backs off, then drops the lean;
+//! one that still hits truncates the tree there, so a trunk rests on the model surface
+//! instead of cutting through it. Each tree starts with a dense material-tuned contact
+//! interface and tapers into a sparse body. Support regions are emitted per plane with
+//! the model subtracted, so printed support can never overlap the part.
 
 use crate::config::{MachineProfile, Material};
 use crate::geom::{bounds, difference, point_in_shapes, union, Contour, Point, Shape, Shapes};
@@ -35,7 +37,7 @@ pub struct SupportTree {
     /// Per-plane stack from the interface downward: `(plane_index, radius, center)`.
     /// The first entry is the interface disc one plane below the supported surface;
     /// the last is the trunk base on the bed (or where the trunk was truncated by
-    /// the model).
+    /// the model). Centres lean toward the gather centre as the stack descends.
     pub stack: Vec<(usize, f64, Point)>,
     /// The first `interface_count` stack entries are the dense contact interface.
     /// The rest are the load-bearing body and trunk.
@@ -180,11 +182,12 @@ fn circle_contour(center: Point, radius: f64) -> Contour {
 
 /// Grow tapering trees under the classified overhangs.
 ///
-/// Seeds sit on the branch-spacing grid inside each overhang region. The tip disc is
-/// small; going down, the radius grows linearly toward the trunk diameter while the
-/// centre stays put, so the trunk lands directly under the overhang it carries —
-/// zero lateral drift by construction, within the configured `max_tip_drift_mm`
-/// budget. A disc that would intersect the model truncates the tree there.
+/// Seeds sit on the branch-spacing grid inside each overhang region. Every second seed
+/// on each grid axis keeps its own trunk; the seeds between them lean into the nearest
+/// trunk seed, so four branches merge into one trunk. Each tree keeps its tip under the
+/// overhang it carries, then leans toward its trunk with a smooth curve as it descends.
+/// The lean never exceeds the `max_tip_drift_mm` budget, and a leaning disc that would
+/// enter the model backs off before the tree is cut short.
 pub fn grow_trees(
     layers: &[RawLayer],
     overhangs: &[OverhangLayer],
@@ -192,6 +195,7 @@ pub fn grow_trees(
     settings: &SupportSettings,
 ) -> Vec<SupportTree> {
     let tip_radius = (settings.trunk_diameter_mm * 0.4).max(0.6);
+    let spacing = settings.branch_spacing_mm.max(0.5);
     let mut trees = Vec::new();
     for over in overhangs {
         if over.shapes.is_empty() || over.index == 0 {
@@ -200,9 +204,9 @@ pub fn grow_trees(
         let Some((min, max)) = bounds(&over.shapes) else {
             continue;
         };
-        let spacing = settings.branch_spacing_mm;
         let cols = (((max[0] - min[0]) / spacing).ceil() as i64).max(1);
         let rows = (((max[1] - min[1]) / spacing).ceil() as i64).max(1);
+        let mut seeds: Vec<(Point, i64, i64)> = Vec::new();
         for row in 0..rows {
             for col in 0..cols {
                 let center = [
@@ -212,18 +216,52 @@ pub fn grow_trees(
                 if !point_in_shapes(center, &over.shapes) {
                     continue;
                 }
-                let center = clamp_to_bed(center, machine);
-                trees.push(grow_one(layers, over.index, center, tip_radius, settings));
+                seeds.push((clamp_to_bed(center, machine), row, col));
             }
+        }
+        let trunks = gather_targets(&seeds, spacing * 2.0);
+        for (seed, gather) in seeds.iter().zip(trunks) {
+            trees.push(grow_one(
+                layers, over.index, seed.0, gather, tip_radius, settings,
+            ));
         }
     }
     trees
+}
+
+/// Where each seed's trunk should stand. Every second seed on each grid axis is a trunk
+/// seed and keeps its place; the seeds between them lean to the nearest trunk seed inside
+/// `merge_mm`, which is what makes their branches merge. A seed with no trunk seed in
+/// reach stands on its own.
+fn gather_targets(seeds: &[(Point, i64, i64)], merge_mm: f64) -> Vec<Point> {
+    let trunks: Vec<Point> = seeds
+        .iter()
+        .filter(|(_, row, col)| row % 2 == 0 && col % 2 == 0)
+        .map(|(center, _, _)| *center)
+        .collect();
+    seeds
+        .iter()
+        .map(|(center, row, col)| {
+            if row % 2 == 0 && col % 2 == 0 {
+                return *center;
+            }
+            let mut best: Option<(f64, Point)> = None;
+            for trunk in &trunks {
+                let distance = (trunk[0] - center[0]).hypot(trunk[1] - center[1]);
+                if distance <= merge_mm && best.is_none_or(|(closest, _)| distance < closest) {
+                    best = Some((distance, *trunk));
+                }
+            }
+            best.map_or(*center, |(_, trunk)| trunk)
+        })
+        .collect()
 }
 
 fn grow_one(
     layers: &[RawLayer],
     top_layer: usize,
     tip_center: Point,
+    gather: Point,
     tip_radius: f64,
     settings: &SupportSettings,
 ) -> SupportTree {
@@ -253,10 +291,30 @@ fn grow_one(
         for plane in (0..=body_start).rev() {
             let t = (body_start - plane) as f64 / body_start.max(1) as f64;
             let radius = (tip_radius + (trunk_radius - tip_radius) * t).max(tip_radius);
-            if disc_hits_model(tip_center, radius, &layers[plane].shapes, settings) {
-                break;
+            // Smooth step: the trunk stays upright right under the tip and gathers
+            // toward the shared centre lower down, like a branch curving to a trunk.
+            let lean = t * t * (3.0 - 2.0 * t);
+            let mut landed = None;
+            // A disc that would enter the model backs off from its lean first, and only
+            // truncates the tree when even the straight drop hits the model.
+            for factor in [1.0, 0.6, 0.3, 0.0] {
+                let candidate = clamp_drift(
+                    tip_center,
+                    [
+                        tip_center[0] + (gather[0] - tip_center[0]) * lean * factor,
+                        tip_center[1] + (gather[1] - tip_center[1]) * lean * factor,
+                    ],
+                    settings.max_tip_drift_mm,
+                );
+                if !disc_hits_model(candidate, radius, &layers[plane].shapes, settings) {
+                    landed = Some(candidate);
+                    break;
+                }
             }
-            stack.push((plane, radius, tip_center));
+            let Some(center) = landed else {
+                break;
+            };
+            stack.push((plane, radius, center));
         }
     }
     SupportTree {
@@ -264,6 +322,21 @@ fn grow_one(
         interface_count,
         top_layer,
     }
+}
+
+/// Keep the lateral travel from the tip within the configured budget.
+fn clamp_drift(tip: Point, candidate: Point, budget: f64) -> Point {
+    if !budget.is_finite() || budget <= 0.0 {
+        return tip;
+    }
+    let dx = candidate[0] - tip[0];
+    let dy = candidate[1] - tip[1];
+    let distance = (dx * dx + dy * dy).sqrt();
+    if distance <= budget {
+        return candidate;
+    }
+    let scale = budget / distance;
+    [tip[0] + dx * scale, tip[1] + dy * scale]
 }
 
 fn disc_hits_model(
@@ -470,6 +543,58 @@ mod tests {
             // Radii grow monotonically downward (taper toward the trunk).
             for w in tree.stack.windows(2) {
                 assert!(w[0].1 <= w[1].1 + 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn branches_lean_toward_their_gather_centre_within_the_budget() {
+        let layers = stem_and_cap();
+        let s = settings(6.0);
+        let overhangs = classify_overhangs(&layers, &s);
+        let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
+        let leaning: Vec<&SupportTree> = trees.iter().filter(|tree| tree.stack.len() > 1).collect();
+        assert!(leaning.len() > 1, "need several branches");
+        for tree in &leaning {
+            let tip = tree.stack[0].2;
+            let base = tree.stack.last().unwrap().2;
+            let drift = (base[0] - tip[0]).hypot(base[1] - tip[1]);
+            assert!(
+                drift <= s.max_tip_drift_mm + 1e-6,
+                "a branch drifted {drift} mm, budget {}",
+                s.max_tip_drift_mm
+            );
+            // The tip stays under the overhang it carries.
+            assert!(point_in_shapes(tip, &overhangs[9].shapes));
+        }
+        // The branches gather: their bases cover less of the overhang than their tips.
+        let span = |pick: fn(&SupportTree) -> Point| {
+            let (min, max) = leaning
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), tree| {
+                    (min.min(pick(tree)[0]), max.max(pick(tree)[0]))
+                });
+            max - min
+        };
+        assert!(
+            span(|tree| tree.stack.last().unwrap().2) < span(|tree| tree.stack[0].2),
+            "the trunks must merge inward"
+        );
+    }
+
+    #[test]
+    fn a_zero_drift_budget_keeps_the_trunks_straight() {
+        let layers = stem_and_cap();
+        let mut s = settings(6.0);
+        s.max_tip_drift_mm = 0.0;
+        let overhangs = classify_overhangs(&layers, &s);
+        let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
+        assert!(!trees.is_empty());
+        for tree in &trees {
+            let tip = tree.stack[0].2;
+            for (_, _, centre) in &tree.stack {
+                assert!((centre[0] - tip[0]).abs() < 1e-9);
+                assert!((centre[1] - tip[1]).abs() < 1e-9);
             }
         }
     }

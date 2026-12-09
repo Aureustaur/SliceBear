@@ -288,8 +288,9 @@ pub struct PrintConfig {
     /// Diameter of a tree trunk at the build plate in millimetres.
     #[serde(default = "default_tree_trunk_diameter")]
     pub tree_trunk_diameter_mm: f64,
-    /// Maximum distance a branch tip may be from the overhang point it carries in
-    /// millimetres; longer offsets would print slanted walls that lose accuracy.
+    /// Maximum lateral travel a branch may make from its tip to its base, in millimetres.
+    /// Branches lean toward a shared gather centre so they merge into trunks; a longer
+    /// offset would print a wall too slanting to carry the overhang.
     #[serde(default = "default_tree_max_tip_drift")]
     pub tree_max_tip_drift_mm: f64,
     /// Layout margin kept between a support structure and the model in millimetres.

@@ -6,6 +6,14 @@ checksums.
 
 ## Unreleased
 
+### Supports
+
+- Tree supports are organic. Every second seed on each axis becomes a trunk, and the
+  branches between them lean into the nearest trunk with a smooth curve, so up to four
+  branches merge into one trunk instead of standing as separate columns. The lean stays
+  within `max_tip_drift_mm`; a branch that would enter the model backs off, then loses
+  the lean before the tree is cut short, and a zero budget keeps the trunks straight.
+
 ### Auto-orientation
 
 - Auto-orientation now scores each of the 24 rotations by the support material
