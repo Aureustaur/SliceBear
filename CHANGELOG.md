@@ -18,6 +18,8 @@ Stage 5 perimeter quality controls and Stage 6 motion.
   and Z-ramp steps, plus variable-width extrusion and flow-capped speed for thin walls.
 - Desktop controls for all Stage 5 settings, with an atomic profile save that preserves
   comments and unrelated fields.
+- Local install scripts and a systemd user watcher that install completed release builds.
+  A Git post-commit hook and a pause marker make unfinished work safe.
 - CLI overrides: `--wall-ordering`, `--perimeter-engine`, `--reverse-on-odd-overhangs`,
   `--scarf-seams` / `--scarf`, `--scarf-length`, `--scarf-steps`, and `--seam-position`.
 
@@ -50,9 +52,15 @@ their normals so small details stay visible.
 - Pack the plate in a background worker after a short pause, so changing the part gap
 or auto-prepare setting does not freeze the window.
 - Added a slice timer and **Cancel slice**. A canceled or failed slice leaves the old
-output in place, and the app asks before it replaces an existing file.
+  output in place. A completed slice saves under the first part name without an overwrite
+  question, then opens a **Save slice** window with **Save as**, **Open folder**, **Copy
+  path** and **Keep this name**. Closing the window keeps the part-name file.
 - Added a **Model** / **Layers** switch, a selected-part highlight with packed size and
-position, and a layer legend, travel switch, layer counter and arrow-key navigation.
+  position, and a layer legend, travel switch, layer counter and arrow-key navigation.
+- **Layers** opens an orbitable 3D stack of the sliced model by default. The current
+  layer is orange, other layers are dim, and the **3D** button returns to one flat layer.
+  **Fit**, **Iso**, **Top** and **Front** frame the whole stack; shift-drag pans in 3D.
+- Fixed the swapped **Top** and **Front** camera buttons.
 - Moved the output path and **Slice plate** into a fixed footer, with a file browser,
 **Open folder** and **Copy path**. Import and slice messages use one status bar, and
 last errors stay until dismissed.

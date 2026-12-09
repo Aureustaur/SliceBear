@@ -215,6 +215,30 @@ cargo build --release --locked
 
 The compiled CLI binary is written to `target/release/slicebear`, and the native desktop application to `target/release/slicebear-ui`.
 
+To rebuild and replace the desktop copy used by the local launcher, run:
+
+```bash
+scripts/install-local.sh
+```
+
+This installs `slicebear-ui` in `~/.local/bin` by default. Set `SLICEBEAR_INSTALL_DIR` to use another directory. Restart SliceBear after the script finishes.
+
+To keep the local copy current after each release build or commit:
+
+```bash
+scripts/auto-install.sh enable
+```
+
+This adds a user service that watches `target/release/slicebear-ui` and a post-commit hook. Debug builds are not installed. The installed file changes atomically, and concurrent builds wait for each other.
+
+Before unfinished work, pause automatic installs:
+
+```bash
+scripts/auto-install.sh pause
+```
+
+Use `scripts/auto-install.sh resume` to build the newest source and turn automatic installs back on. `scripts/auto-install.sh status` shows the state and the last log lines.
+
 ### Releases
 
 Pushing a `v*.*.*` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml).
@@ -234,9 +258,9 @@ cargo run --release -p slicebear-ui
 cargo run --release -p slicebear-ui -- part.stl other.obj
 ```
 
-The application reads machine profiles from `configs/` (or `SLICEBEAR_CONFIG_DIR`), accepts STL, OBJ and 3MF files by drag-and-drop or command-line path, and packs and slices in background workers. The output path, its file browser, and **Slice plate** stay in a fixed footer. The app asks before it replaces an existing output file. A slice shows its elapsed time and can be canceled; the old output stays in place.
+The application reads machine profiles from `configs/` (or `SLICEBEAR_CONFIG_DIR`), accepts STL, OBJ and 3MF files by drag-and-drop or command-line path, and packs and slices in background workers. The output path, its file browser, and **Slice plate** stay in a fixed footer. **Slice plate** uses the first part name by default and replaces an existing file without a warning. After the slice, a **Save slice** window can save under another name or folder, open the folder, or copy the path. Clicking **Keep this name** keeps the part-name file. A slice shows its elapsed time and can be canceled; the old output stays in place.
 
-Use **Model** and **Layers** to switch between the packed plate and the last toolpath. **Fit** shows the whole plate or toolpath, while **Fit selected** zooms and centres the model selected in the Models list. **Iso**, **Top** and **Front** set the camera. Drag to orbit, use the wheel to zoom around the pointer, middle-drag to pan, or double-click to reset the camera and fit the view. The layer view has a colour legend, a travel switch, a layer counter, and Left/Right arrow keys. A warning shows when slice settings have changed. Errors stay in the status bar until dismissed, and removing a model or clearing the plate can be undone.
+Use **Model** and **Layers** to switch between the packed plate and the last toolpath. **Fit** shows the whole plate or toolpath, while **Fit selected** zooms and centres the model selected in the Models list. **Iso**, **Top** and **Front** set the camera. Drag to orbit, use the wheel to zoom around the pointer, shift-drag, right-drag or middle-drag to pan, or double-click to reset the camera and fit the view. **Iso**, **Top** and **Front** also work in the 3D layer view. **Layers** opens a 3D stack of the sliced model by default; the current layer is orange while the other layers are dim. Drag to orbit the stack, or click **3D** to switch to one flat layer that pans with a drag. The layer view has a colour legend, a travel switch, a layer counter, and Left/Right arrow keys. A warning shows when slice settings have changed. Errors stay in the status bar until dismissed, and removing a model or clearing the plate can be undone.
 
 Keyboard shortcuts: **F** fits the view, **Ctrl+O** focuses the mesh path field, **Ctrl+Enter** slices the plate, **Delete** removes the selected model, and **Esc** dismisses the status message or closes the file browser.
 

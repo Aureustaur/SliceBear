@@ -349,27 +349,34 @@ pub fn draw_meshes_3d(
         project_mesh_point(v, center, yaw, pitch, scale, rect.center(), pan)
     };
     let outline = Stroke::new(1.5_f32, Color32::from_rgb(109, 139, 163));
+    let bed_fill = Color32::from_rgb(20, 27, 35);
+    let grid = Stroke::new(0.5_f32, Color32::from_rgb(42, 55, 68));
     match bed {
         BedShape::Box { .. } => {
-            // One-centimetre square bed grid.
-            for mm in (0..=bed_dims[0] as usize).step_by(10) {
-                let x = bed_min[0] + mm as f64;
-                let (a, _) = project([x, bed_min[1], 0.0]);
-                let (b, _) = project([x, bed_min[1] + bed_dims[1], 0.0]);
-                painter.line_segment([a, b], Stroke::new(0.5_f32, Color32::from_rgb(37, 48, 60)));
-            }
-            for mm in (0..=bed_dims[1] as usize).step_by(10) {
-                let y = bed_min[1] + mm as f64;
-                let (a, _) = project([bed_min[0], y, 0.0]);
-                let (b, _) = project([bed_min[0] + bed_dims[0], y, 0.0]);
-                painter.line_segment([a, b], Stroke::new(0.5_f32, Color32::from_rgb(37, 48, 60)));
-            }
             let corners = [
                 project([bed_min[0], bed_min[1], 0.0]).0,
                 project([bed_min[0] + bed_dims[0], bed_min[1], 0.0]).0,
                 project([bed_min[0] + bed_dims[0], bed_min[1] + bed_dims[1], 0.0]).0,
                 project([bed_min[0], bed_min[1] + bed_dims[1], 0.0]).0,
             ];
+            painter.add(egui::Shape::convex_polygon(
+                corners.to_vec(),
+                bed_fill,
+                Stroke::NONE,
+            ));
+            // One-centimetre square bed grid.
+            for mm in (0..=bed_dims[0] as usize).step_by(10) {
+                let x = bed_min[0] + mm as f64;
+                let (a, _) = project([x, bed_min[1], 0.0]);
+                let (b, _) = project([x, bed_min[1] + bed_dims[1], 0.0]);
+                painter.line_segment([a, b], grid);
+            }
+            for mm in (0..=bed_dims[1] as usize).step_by(10) {
+                let y = bed_min[1] + mm as f64;
+                let (a, _) = project([bed_min[0], y, 0.0]);
+                let (b, _) = project([bed_min[0] + bed_dims[0], y, 0.0]);
+                painter.line_segment([a, b], grid);
+            }
             painter.add(egui::Shape::closed_line(corners.to_vec(), outline));
         }
         BedShape::Delta { radius_mm } => {
@@ -386,11 +393,13 @@ pub fn draw_meshes_3d(
                     })
                     .collect()
             };
+            painter.add(egui::Shape::convex_polygon(
+                ring(1.0),
+                bed_fill,
+                Stroke::NONE,
+            ));
             for scale in [0.25, 0.5, 0.75] {
-                painter.add(egui::Shape::closed_line(
-                    ring(scale),
-                    Stroke::new(0.5_f32, Color32::from_rgb(37, 48, 60)),
-                ));
+                painter.add(egui::Shape::closed_line(ring(scale), grid));
             }
             for angle in [0.0, 0.25, 0.5, 0.75] {
                 let direction = std::f64::consts::TAU * angle;
@@ -400,13 +409,15 @@ pub fn draw_meshes_3d(
                     radius_mm * direction.sin(),
                     0.0,
                 ]);
-                painter.line_segment([a, b], Stroke::new(0.5_f32, Color32::from_rgb(37, 48, 60)));
+                painter.line_segment([a, b], grid);
             }
             painter.add(egui::Shape::closed_line(ring(1.0), outline));
         }
     }
-    let base = Color32::from_rgb(117, 200, 164);
-    let selected_base = Color32::from_rgb(255, 190, 105);
+    // A light neutral body reads better against the dark bed than a saturated green.
+    // Selection uses a warm outline so the body shading stays neutral.
+    let base = Color32::from_rgb(158, 180, 196);
+    let selected_index = selected.unwrap_or(usize::MAX);
     // A painter's-order pass cannot correctly display concave or intersecting STL
     // triangles: sorting by each face's average depth lets a far face overwrite a near
     // one. Rasterize into a depth buffer so visibility is decided per pixel instead.
@@ -414,16 +425,28 @@ pub fn draw_meshes_3d(
     let height = rect.height().ceil().clamp(1.0, 2048.0) as usize;
     let mut image = egui::ColorImage::new([width, height], Color32::TRANSPARENT);
     let mut depths = vec![f32::NEG_INFINITY; width * height];
-    let light = {
-        let length = (0.35_f32 * 0.35 + 0.55 * 0.55 + 0.76 * 0.76).sqrt();
-        [0.35 / length, -0.55 / length, 0.76 / length]
+    let mut owners = vec![usize::MAX; width * height];
+    let mut normals = vec![[0.0_f32, 0.0, 1.0]; width * height];
+    // One key light from the upper-left of the view. Several lights made every face
+    // almost equally bright, which hid the shape.
+    let (view_sy, view_cy) = yaw.sin_cos();
+    let (view_sp, view_cp) = pitch.sin_cos();
+    let screen_right = [view_cy, -view_sy, 0.0];
+    let screen_up = [-view_sy * view_sp, -view_cy * view_sp, view_cp];
+    let to_viewer = [view_sy * view_sp, view_cy * view_sp, view_cp];
+    let left_light = [-screen_right[0], -screen_right[1], -screen_right[2]];
+    let key_light = {
+        let light = [
+            -0.50 * screen_right[0] + 0.55 * screen_up[0] + 0.55 * to_viewer[0],
+            -0.50 * screen_right[1] + 0.55 * screen_up[1] + 0.55 * to_viewer[1],
+            -0.50 * screen_right[2] + 0.55 * screen_up[2] + 0.55 * to_viewer[2],
+        ];
+        let length = (light[0] * light[0] + light[1] * light[1] + light[2] * light[2]).sqrt();
+        [light[0] / length, light[1] / length, light[2] / length]
     };
     for (part_index, part) in parts.iter().enumerate() {
-        let part_base = if selected == Some(part_index) {
-            selected_base
-        } else {
-            base
-        };
+        let (part_min, part_max) = part.mesh.bounds();
+        let part_height = (part_max[2] - part_min[2]).max(1e-9) as f32;
         for tri in &part.mesh.triangles {
             let projected = tri.map(project);
             // Shade each face from its normal so curved and stepped surfaces stay
@@ -437,16 +460,38 @@ pub fn draw_meshes_3d(
             let normal = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
             let normal_length =
                 (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+            let unit_normal = if normal_length > 1e-12 {
+                [
+                    normal[0] / normal_length,
+                    normal[1] / normal_length,
+                    normal[2] / normal_length,
+                ]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
             let lit = if normal_length > 1e-12 {
-                ((normal[0] * light[0] + normal[1] * light[1] + normal[2] * light[2])
-                    / normal_length)
-                    .abs()
+                let nx = unit_normal[0];
+                let ny = unit_normal[1];
+                let nz = unit_normal[2];
+                let key = (nx * key_light[0] + ny * key_light[1] + nz * key_light[2]).max(0.0);
+                let left = (nx * left_light[0] + ny * left_light[1] + nz * left_light[2]).max(0.0);
+                let facing = (nx * to_viewer[0] + ny * to_viewer[1] + nz * to_viewer[2]).max(0.0);
+                // A rim on the left side, strongest at the silhouette. It falls off
+                // toward the centre and gives round faces a clear highlight.
+                let rim = left * (1.0 - facing).max(0.0);
+                let centre_z = ((tri[0][2] + tri[1][2] + tri[2][2]) / 3.0) as f32;
+                let height = ((centre_z - part_min[2] as f32) / part_height).clamp(0.0, 1.0);
+                (0.16 + 0.78 * key + 0.55 * rim + 0.03 * height).clamp(0.0, 1.0)
             } else {
                 0.5
             };
             rasterize_triangle(
                 &mut image,
                 &mut depths,
+                &mut owners,
+                &mut normals,
+                part_index,
+                unit_normal,
                 [
                     (
                         projected[0].0.x - rect.min.x,
@@ -464,9 +509,56 @@ pub fn draw_meshes_3d(
                         projected[2].1,
                     ),
                 ],
-                part_base.gamma_multiply(0.48 + 0.52 * lit.clamp(0.0, 1.0)),
+                base.gamma_multiply(0.12 + 0.88 * lit.clamp(0.0, 1.0)),
                 extent,
             );
+        }
+    }
+    // Add a light silhouette. The body colour alone gives smooth shapes too little
+    // boundary on a dark bed, so mark covered pixels that touch an empty pixel. The
+    // selected part gets a wider warm border.
+    let edge = Color32::from_rgb(208, 226, 239);
+    let selected_edge = Color32::from_rgb(255, 174, 76);
+    let crease = Color32::from_rgb(30, 41, 51);
+    for y in 1..height.saturating_sub(1) {
+        for x in 1..width.saturating_sub(1) {
+            let index = y * width + x;
+            if !depths[index].is_finite() {
+                continue;
+            }
+            let selected_here = owners[index] == selected_index;
+            let reach = if selected_here { 2 } else { 1 };
+            let mut on_edge = false;
+            for distance in 1..=reach {
+                if (x >= distance && !depths[index - distance].is_finite())
+                    || (x + distance < width && !depths[index + distance].is_finite())
+                    || (y >= distance && !depths[index - distance * width].is_finite())
+                    || (y + distance < height && !depths[index + distance * width].is_finite())
+                {
+                    on_edge = true;
+                    break;
+                }
+            }
+            if on_edge {
+                image.pixels[index] = if selected_here { selected_edge } else { edge };
+            } else {
+                // A large change of normal marks a real crease. Smooth cylinder sides
+                // keep their shading, while a box edge or a top rim gets a line.
+                let normal = normals[index];
+                let creases = [index - 1, index + 1, index - width, index + width]
+                    .into_iter()
+                    .any(|neighbour| {
+                        depths[neighbour].is_finite()
+                            && (normal[0] * normals[neighbour][0]
+                                + normal[1] * normals[neighbour][1]
+                                + normal[2] * normals[neighbour][2])
+                                .abs()
+                                < 0.72
+                    });
+                if creases {
+                    image.pixels[index] = crease;
+                }
+            }
         }
     }
     let texture = ctx.load_texture(
@@ -480,6 +572,172 @@ pub fn draw_meshes_3d(
         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
         Color32::WHITE,
     );
+}
+
+/// A tilted view of the finished toolpath stack. Other layers stay dim and sampled;
+/// the current layer is drawn in full so the layer controls remain useful.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_toolpath_3d(
+    painter: &egui::Painter,
+    rect: Rect,
+    bed: BedShape,
+    preview: &ToolpathPreview,
+    layer: usize,
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+    pan: egui::Vec2,
+    show_travel: bool,
+) {
+    let painter = painter.with_clip_rect(rect);
+    painter.rect_filled(rect, 6.0, Color32::from_rgb(15, 19, 25));
+    let (bed_min, bed_dims) = match bed {
+        BedShape::Box {
+            width_mm,
+            height_mm,
+        } => ([0.0, 0.0], [width_mm, height_mm]),
+        BedShape::Delta { radius_mm } => {
+            ([-radius_mm, -radius_mm], [2.0 * radius_mm, 2.0 * radius_mm])
+        }
+    };
+    let center = [
+        bed_min[0] + bed_dims[0] * 0.5,
+        bed_min[1] + bed_dims[1] * 0.5,
+    ];
+    let extent = bed_dims[0].max(bed_dims[1]) as f32;
+    let scale = (rect.width().min(rect.height()) * 0.68 / extent.max(1.0)) * zoom;
+    let project = |v: [f64; 3]| -> Pos2 {
+        project_mesh_point(v, center, yaw, pitch, scale, rect.center(), pan).0
+    };
+
+    // Bed plane. The toolpath is drawn over it without depth sorting, because lines
+    // need no per-pixel buffer and the current layer is always drawn last.
+    let bed_fill = Color32::from_rgb(20, 27, 35);
+    let grid = Stroke::new(0.5_f32, Color32::from_rgb(42, 55, 68));
+    let outline = Stroke::new(1.5_f32, Color32::from_rgb(109, 139, 163));
+    match bed {
+        BedShape::Box { .. } => {
+            let corners = [
+                project([bed_min[0], bed_min[1], 0.0]),
+                project([bed_min[0] + bed_dims[0], bed_min[1], 0.0]),
+                project([bed_min[0] + bed_dims[0], bed_min[1] + bed_dims[1], 0.0]),
+                project([bed_min[0], bed_min[1] + bed_dims[1], 0.0]),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                corners.to_vec(),
+                bed_fill,
+                Stroke::NONE,
+            ));
+            for mm in (0..=bed_dims[0] as usize).step_by(10) {
+                let x = bed_min[0] + mm as f64;
+                painter.line_segment(
+                    [
+                        project([x, bed_min[1], 0.0]),
+                        project([x, bed_min[1] + bed_dims[1], 0.0]),
+                    ],
+                    grid,
+                );
+            }
+            for mm in (0..=bed_dims[1] as usize).step_by(10) {
+                let y = bed_min[1] + mm as f64;
+                painter.line_segment(
+                    [
+                        project([bed_min[0], y, 0.0]),
+                        project([bed_min[0] + bed_dims[0], y, 0.0]),
+                    ],
+                    grid,
+                );
+            }
+            painter.add(egui::Shape::closed_line(corners.to_vec(), outline));
+        }
+        BedShape::Delta { radius_mm } => {
+            let ring = |fraction: f64| -> Vec<Pos2> {
+                (0..=96)
+                    .map(|index| {
+                        let angle = std::f64::consts::TAU * index as f64 / 96.0;
+                        project([
+                            radius_mm * fraction * angle.cos(),
+                            radius_mm * fraction * angle.sin(),
+                            0.0,
+                        ])
+                    })
+                    .collect()
+            };
+            painter.add(egui::Shape::convex_polygon(
+                ring(1.0),
+                bed_fill,
+                Stroke::NONE,
+            ));
+            for fraction in [0.25, 0.5, 0.75] {
+                painter.add(egui::Shape::closed_line(ring(fraction), grid));
+            }
+            for angle in [0.0, 0.25, 0.5, 0.75] {
+                let direction = std::f64::consts::TAU * angle;
+                painter.line_segment(
+                    [
+                        project([0.0, 0.0, 0.0]),
+                        project([
+                            radius_mm * direction.cos(),
+                            radius_mm * direction.sin(),
+                            0.0,
+                        ]),
+                    ],
+                    grid,
+                );
+            }
+            painter.add(egui::Shape::closed_line(ring(1.0), outline));
+        }
+    }
+
+    if preview.layers.is_empty() {
+        return;
+    }
+    let current = layer.min(preview.layers.len() - 1);
+    let layer_stride = (preview.layers.len() / 40).max(1);
+    let dim = Color32::from_rgba_unmultiplied(105, 138, 160, 105);
+    for (index, path_layer) in preview.layers.iter().enumerate() {
+        if index == current || index % layer_stride != 0 {
+            continue;
+        }
+        let segment_stride = (path_layer.segments.len() / 1_200).max(1);
+        for (segment_index, segment) in path_layer.segments.iter().enumerate() {
+            if segment_index % segment_stride != 0 || !segment.extruding {
+                continue;
+            }
+            painter.line_segment(
+                [
+                    project([segment.a[0], segment.a[1], path_layer.z]),
+                    project([segment.b[0], segment.b[1], path_layer.z]),
+                ],
+                Stroke::new(0.55_f32, dim),
+            );
+        }
+    }
+
+    let Some(path_layer) = preview.layers.get(current) else {
+        return;
+    };
+    for segment in &path_layer.segments {
+        if !show_travel && !segment.extruding {
+            continue;
+        }
+        let (color, width) = if segment.extruding && segment.arc {
+            (Color32::from_rgb(108, 210, 255), 1.3_f32)
+        } else if segment.extruding {
+            (Color32::from_rgb(255, 174, 82), 1.15_f32)
+        } else if segment.sloped {
+            (Color32::from_rgb(176, 132, 220), 0.8_f32)
+        } else {
+            (Color32::from_rgb(62, 92, 120), 0.6_f32)
+        };
+        painter.line_segment(
+            [
+                project([segment.a[0], segment.a[1], path_layer.z]),
+                project([segment.b[0], segment.b[1], path_layer.z]),
+            ],
+            Stroke::new(width, color),
+        );
+    }
 }
 
 fn project_mesh_point(
@@ -508,9 +766,14 @@ fn project_mesh_point(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rasterize_triangle(
     image: &mut egui::ColorImage,
     depth_buffer: &mut [f32],
+    owners: &mut [usize],
+    normals: &mut [[f32; 3]],
+    owner: usize,
+    normal: [f32; 3],
     vertices: [(f32, f32, f32); 3],
     base: Color32,
     extent: f32,
@@ -551,8 +814,14 @@ fn rasterize_triangle(
                 continue;
             }
             depth_buffer[index] = depth;
-            let shade = (0.72 + depth / (extent * 8.0).max(1.0)).clamp(0.35, 1.0);
-            image.pixels[index] = base.gamma_multiply(shade);
+            owners[index] = owner;
+            normals[index] = normal;
+            let depth_light = (0.72 + depth / (extent * 8.0).max(1.0)).clamp(0.35, 1.0);
+            // Light comes from above the canvas. This vertical falloff gives smooth
+            // vertical faces a readable top and bottom even when all their normals
+            // point sideways.
+            let height_light = 0.56 + 0.44 * (1.0 - y as f32 / height as f32);
+            image.pixels[index] = base.gamma_multiply(depth_light * height_light);
         }
     }
 }
@@ -672,16 +941,42 @@ mod tests {
     fn mesh_depth_buffer_keeps_nearer_faces_when_far_faces_are_drawn_later() {
         let mut image = egui::ColorImage::new([4, 4], Color32::TRANSPARENT);
         let mut depths = vec![f32::NEG_INFINITY; 16];
+        let mut owners = vec![usize::MAX; 16];
+        let mut normals = vec![[0.0_f32, 0.0, 1.0]; 16];
         let triangle = [(0.0, 0.0, 1.0), (4.0, 0.0, 1.0), (0.0, 4.0, 1.0)];
-        rasterize_triangle(&mut image, &mut depths, triangle, Color32::RED, 100.0);
         rasterize_triangle(
             &mut image,
             &mut depths,
+            &mut owners,
+            &mut normals,
+            0,
+            [0.0, 0.0, 1.0],
+            triangle,
+            Color32::RED,
+            100.0,
+        );
+        rasterize_triangle(
+            &mut image,
+            &mut depths,
+            &mut owners,
+            &mut normals,
+            0,
+            [0.0, 0.0, 1.0],
             triangle.map(|(x, y, _)| (x, y, 2.0)),
             Color32::GREEN,
             100.0,
         );
-        rasterize_triangle(&mut image, &mut depths, triangle, Color32::RED, 100.0);
+        rasterize_triangle(
+            &mut image,
+            &mut depths,
+            &mut owners,
+            &mut normals,
+            0,
+            [0.0, 0.0, 1.0],
+            triangle,
+            Color32::RED,
+            100.0,
+        );
 
         let index = image.size[0] + 1;
         assert_eq!(depths[index], 2.0);
