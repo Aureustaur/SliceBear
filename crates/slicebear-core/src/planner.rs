@@ -201,26 +201,27 @@ pub fn plan(
                     settings.nozzle_diameter_mm * settings.max_line_width_ratio,
                 ) {
                     thin_wall_paths.extend(paths);
-                } else if let Some(path) = narrow_ring_centerline(
+                } else if let Some(paths) = narrow_ring_centerlines(
                     shape,
                     settings.nozzle_diameter_mm,
                     width,
                     settings.nozzle_diameter_mm * settings.min_feature_size_ratio,
                     settings.nozzle_diameter_mm * settings.max_line_width_ratio,
                 ) {
-                    let mut path = path;
-                    if settings.scarf_seams {
-                        let aligned_target = seam_anchor.unwrap_or(cursor);
-                        place_contour_seam(
-                            &mut path,
-                            settings.seam_position,
-                            cursor,
-                            aligned_target,
-                        );
-                        path.scarf_seam = true;
-                        seam_anchor = path.points.first().copied();
+                    for mut path in paths {
+                        if settings.scarf_seams {
+                            let aligned_target = seam_anchor.unwrap_or(cursor);
+                            place_contour_seam(
+                                &mut path,
+                                settings.seam_position,
+                                cursor,
+                                aligned_target,
+                            );
+                            path.scarf_seam = true;
+                            seam_anchor = path.points.first().copied();
+                        }
+                        thin_wall_paths.push(path);
                     }
-                    thin_wall_paths.push(path);
                 } else {
                     eligible.push(shape.clone());
                 }
@@ -671,10 +672,8 @@ fn narrow_wall_centerlines(
         .iter()
         .map(|width| (width / max_width).ceil().max(1.0) as usize)
         .collect();
-    if bead_counts
-        .iter()
-        .enumerate()
-        .any(|(index, count)| *count > 4 || minimum_widths[index] / (*count as f64) < min_width)
+    if bead_counts.iter().any(|count| *count > 4)
+        || minimum_widths.iter().any(|width| *width < min_width)
     {
         return None;
     }
@@ -693,15 +692,35 @@ fn narrow_wall_centerlines(
         .collect();
     for (station, intervals) in sections {
         for (index, (lower, upper)) in intervals.into_iter().enumerate() {
-            let bead_count = bead_counts[index];
             let section_width = upper - lower;
-            let bead_width = section_width / bead_count as f64;
+            // Smooth bead-count transition: a section that narrows below the minimum bead
+            // drops a bead instead of squeezing every bead under the printable width.
+            // The dropped lane simply ends there, so the wall tapers instead of failing.
+            let mut bead_count = bead_counts[index];
+            while bead_count > 1 && section_width / (bead_count as f64) < min_width {
+                bead_count -= 1;
+            }
+            let bead_width = (section_width / bead_count as f64).clamp(min_width, max_width);
+            let band = bead_width * bead_count as f64;
+            let start = lower + (section_width - band) * 0.5;
             for (lane, (points, widths)) in tracks[index].iter_mut().enumerate() {
-                let middle = lower + bead_width * (lane as f64 + 0.5);
-                points.push([
+                if lane >= bead_count {
+                    continue;
+                }
+                let middle = start + bead_width * (lane as f64 + 0.5);
+                let point = [
                     axis[0] * station + normal[0] * middle,
                     axis[1] * station + normal[1] * middle,
-                ]);
+                ];
+                // A bead that does not move between stations must not emit a zero-length
+                // move; the emitter would drop it, but the planner keeps the path clean.
+                if points
+                    .last()
+                    .is_some_and(|previous| geom::distance(*previous, point) <= 1e-9)
+                {
+                    continue;
+                }
+                points.push(point);
                 widths.push(bead_width);
             }
         }
@@ -710,6 +729,7 @@ fn narrow_wall_centerlines(
         tracks
             .into_iter()
             .flatten()
+            .filter(|(points, _)| points.len() >= 2)
             .map(|(points, point_widths_mm)| PlannedPath {
                 role: Role::OuterPerimeter,
                 points,
@@ -725,82 +745,99 @@ fn narrow_wall_centerlines(
     )
 }
 
-/// Recover a narrow annular wall as one closed variable-width medial loop. Only one
-/// outer contour and one hole are accepted; complex multi-hole regions remain classic.
-fn narrow_ring_centerline(
+/// Recover narrow annular walls as closed variable-width medial loops, one loop per
+/// hole. Each hole is paired with the nearest material boundary (the outer contour or
+/// another hole), so a plate with several slots recovers one loop per slot instead of
+/// falling back to classic insets for the whole region.
+fn narrow_ring_centerlines(
     shape: &crate::geom::Shape,
     nozzle: f64,
     nominal_width: f64,
     min_width: f64,
     max_width: f64,
-) -> Option<PlannedPath> {
-    if shape.len() != 2 || shape[0].len() < 3 || shape[1].len() < 3 {
+) -> Option<Vec<PlannedPath>> {
+    if shape.len() < 2 || shape.iter().any(|ring| ring.len() < 3) {
         return None;
     }
-    let outer = &shape[0];
-    let hole = &shape[1];
     let step = (nozzle * 0.5).clamp(0.1, 1.0);
-    if (geom::contour_perimeter(outer) / step).ceil() > 20_000.0 {
-        return None;
-    }
-    let mut points = Vec::new();
-    let mut widths = Vec::new();
-    for index in 0..outer.len() {
-        let start = outer[index];
-        let end = outer[(index + 1) % outer.len()];
-        let length = geom::distance(start, end);
-        let count = (length / step).ceil().max(1.0) as usize;
-        for sample in 0..count {
-            let t = sample as f64 / count as f64;
-            let boundary = [
-                start[0] + (end[0] - start[0]) * t,
-                start[1] + (end[1] - start[1]) * t,
-            ];
-            let opposite = hole
-                .iter()
-                .enumerate()
-                .map(|(edge, a)| {
-                    closest_point_on_segment(boundary, *a, hole[(edge + 1) % hole.len()])
-                })
-                .min_by(|a, b| {
-                    geom::distance(boundary, *a).total_cmp(&geom::distance(boundary, *b))
-                })?;
-            let middle = [
-                (boundary[0] + opposite[0]) * 0.5,
-                (boundary[1] + opposite[1]) * 0.5,
-            ];
-            let local_radius =
-                distance_to_contour(middle, outer).min(distance_to_contour(middle, hole));
-            let width = local_radius * 2.0;
-            if !(min_width..=max_width).contains(&width)
-                || !geom::point_in_shapes(middle, std::slice::from_ref(shape))
-            {
-                return None;
-            }
-            if points
-                .last()
-                .is_some_and(|previous| geom::distance(*previous, middle) <= 1e-9)
-            {
-                continue;
-            }
-            points.push(middle);
-            widths.push(width);
+    let mut loops = Vec::with_capacity(shape.len() - 1);
+    for hole_index in 1..shape.len() {
+        let hole = &shape[hole_index];
+        if (geom::contour_perimeter(hole) / step).ceil() > 20_000.0 {
+            return None;
         }
+        let mut points = Vec::new();
+        let mut widths = Vec::new();
+        for index in 0..hole.len() {
+            let start = hole[index];
+            let end = hole[(index + 1) % hole.len()];
+            let length = geom::distance(start, end);
+            let count = (length / step).ceil().max(1.0) as usize;
+            for sample in 0..count {
+                let t = sample as f64 / count as f64;
+                let boundary = [
+                    start[0] + (end[0] - start[0]) * t,
+                    start[1] + (end[1] - start[1]) * t,
+                ];
+                // Nearest point on any other contour keeps the loop inside the material.
+                let mut nearest: Option<(f64, Point)> = None;
+                for (other_index, contour) in shape.iter().enumerate() {
+                    if other_index == hole_index {
+                        continue;
+                    }
+                    for edge in 0..contour.len() {
+                        let candidate = closest_point_on_segment(
+                            boundary,
+                            contour[edge],
+                            contour[(edge + 1) % contour.len()],
+                        );
+                        let distance = geom::distance(boundary, candidate);
+                        if nearest.is_none_or(|(best, _)| distance < best) {
+                            nearest = Some((distance, candidate));
+                        }
+                    }
+                }
+                let (_, opposite) = nearest?;
+                let middle = [
+                    (boundary[0] + opposite[0]) * 0.5,
+                    (boundary[1] + opposite[1]) * 0.5,
+                ];
+                let local_radius = shape
+                    .iter()
+                    .map(|contour| distance_to_contour(middle, contour))
+                    .fold(f64::INFINITY, f64::min);
+                let width = local_radius * 2.0;
+                if !(min_width..=max_width).contains(&width)
+                    || !geom::point_in_shapes(middle, std::slice::from_ref(shape))
+                {
+                    return None;
+                }
+                if points
+                    .last()
+                    .is_some_and(|previous| geom::distance(*previous, middle) <= 1e-9)
+                {
+                    continue;
+                }
+                points.push(middle);
+                widths.push(width);
+            }
+        }
+        if points.len() < 3 {
+            return None;
+        }
+        loops.push(PlannedPath {
+            role: Role::OuterPerimeter,
+            points,
+            closed: true,
+            width_mm: nominal_width,
+            crosses_boundary: false,
+            overhang: false,
+            bridge: false,
+            scarf_seam: false,
+            point_widths_mm: widths,
+        });
     }
-    if points.len() < 3 {
-        return None;
-    }
-    Some(PlannedPath {
-        role: Role::OuterPerimeter,
-        points,
-        closed: true,
-        width_mm: nominal_width,
-        crosses_boundary: false,
-        overhang: false,
-        bridge: false,
-        scarf_seam: false,
-        point_widths_mm: widths,
-    })
+    Some(loops)
 }
 
 fn closest_point_on_segment(point: Point, start: Point, end: Point) -> Point {
@@ -1329,9 +1366,17 @@ mod tests {
             normalize(&[vec![[-5.0, -0.08], [5.0, -0.21], [5.0, 0.21], [-5.0, 0.08]]]);
         assert!(narrow_wall_centerlines(&too_narrow_at_tip[0], 0.4, 0.45, 0.26, 0.54).is_none());
 
+        // A wall that widens past one bead grows a second bead instead of falling back to
+        // classic insets. That is the smooth bead-count transition.
         let too_wide_at_tip =
             normalize(&[vec![[-5.0, -0.2], [5.0, -0.35], [5.0, 0.35], [-5.0, 0.2]]]);
-        assert!(narrow_wall_centerlines(&too_wide_at_tip[0], 0.4, 0.45, 0.26, 0.54).is_none());
+        let widened = narrow_wall_centerlines(&too_wide_at_tip[0], 0.4, 0.45, 0.26, 0.54)
+            .expect("a widening wall keeps its first bead and adds a second");
+        assert_eq!(widened.len(), 2, "one bead at the tip, two at the wide end");
+        assert!(
+            widened[1].points.len() < widened[0].points.len(),
+            "the second bead starts where the wall is wide enough"
+        );
     }
 
     #[test]
@@ -1410,7 +1455,9 @@ mod tests {
         ]);
         assert_eq!(shapes.len(), 1);
         assert_eq!(shapes[0].len(), 2);
-        let path = narrow_ring_centerline(&shapes[0], 0.4, 0.45, 0.26, 0.54).unwrap();
+        let paths = narrow_ring_centerlines(&shapes[0], 0.4, 0.45, 0.26, 0.54).unwrap();
+        assert_eq!(paths.len(), 1, "one hole, one loop");
+        let path = &paths[0];
         assert!(path.closed);
         assert!(path.points.len() > 100);
         assert_eq!(path.points.len(), path.point_widths_mm.len());
@@ -1435,6 +1482,71 @@ mod tests {
             .paths
             .iter()
             .any(|path| path.closed && !path.point_widths_mm.is_empty() && path.scarf_seam));
+    }
+
+    #[test]
+    fn arachne_recovers_one_centerline_per_hole_on_a_multi_hole_wall() {
+        // A two-cell lattice: a 0.4 mm wall around both cells and between them.
+        let shapes = normalize(&[
+            vec![[-4.4, -2.0], [4.4, -2.0], [4.4, 2.0], [-4.4, 2.0]],
+            vec![[-4.0, -1.6], [-0.2, -1.6], [-0.2, 1.6], [-4.0, 1.6]],
+            vec![[0.2, -1.6], [4.0, -1.6], [4.0, 1.6], [0.2, 1.6]],
+        ]);
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].len(), 3, "outer wall and two holes");
+        let paths = narrow_ring_centerlines(&shapes[0], 0.4, 0.45, 0.26, 0.54).unwrap();
+        assert_eq!(paths.len(), 2, "one recovered loop per hole");
+        for path in &paths {
+            assert!(path.closed);
+            assert_eq!(path.points.len(), path.point_widths_mm.len());
+            assert!(path.points.len() > 10);
+            assert!(path
+                .points
+                .iter()
+                .all(|point| geom::point_in_shapes(*point, &shapes)));
+        }
+    }
+
+    #[test]
+    fn arachne_taper_drops_a_bead_instead_of_squeezing_it() {
+        // A wall that narrows from 2.0 mm to 0.5 mm along X.
+        let shapes = normalize(&[vec![[-5.0, -1.0], [5.0, -0.25], [5.0, 0.25], [-5.0, 1.0]]]);
+        let paths = narrow_wall_centerlines(&shapes[0], 0.4, 0.45, 0.26, 0.54).unwrap();
+        assert!(!paths.is_empty());
+        let widest = paths.iter().map(|path| path.points.len()).max().unwrap();
+        let narrowest = paths.iter().map(|path| path.points.len()).min().unwrap();
+        assert!(
+            widest > narrowest,
+            "the narrow end must carry fewer stations than the wide end"
+        );
+        for path in &paths {
+            assert_eq!(path.points.len(), path.point_widths_mm.len());
+            assert!(
+                path.point_widths_mm
+                    .iter()
+                    .all(|width| (0.26..=0.54).contains(width)),
+                "every bead stays printable: {:?}",
+                path.point_widths_mm
+            );
+            assert!(
+                path.points
+                    .windows(2)
+                    .all(|pair| geom::distance(pair[0], pair[1]) > 1e-9),
+                "no zero-length move"
+            );
+        }
+    }
+
+    #[test]
+    fn arachne_output_is_deterministic() {
+        let shapes = normalize(&[vec![[-5.0, -0.18], [5.0, -0.18], [5.0, 0.18], [-5.0, 0.18]]]);
+        let first = narrow_wall_centerlines(&shapes[0], 0.4, 0.45, 0.26, 0.54).unwrap();
+        let second = narrow_wall_centerlines(&shapes[0], 0.4, 0.45, 0.26, 0.54).unwrap();
+        assert_eq!(first.len(), second.len());
+        for (a, b) in first.iter().zip(second.iter()) {
+            assert_eq!(a.points, b.points);
+            assert_eq!(a.point_widths_mm, b.point_widths_mm);
+        }
     }
 
     #[test]

@@ -12,8 +12,12 @@ Stage 5 perimeter quality controls and Stage 6 motion.
 
 - Selectable perimeter ordering: inner/outer, outer/inner, or innermost-outermost-remaining.
 - Experimental `arachne` perimeter engine with sampled variable-width centerlines for thin
-  walls, annular walls and stable multi-interval features. Branching or unstable features
-  fall back to classic insets rather than emitting under-width or disconnected paths.
+  walls, annular walls and stable multi-interval features. Thin rings recover one closed
+  loop per hole, so lattice and multi-slot walls no longer fall back to classic insets.
+  A section that narrows below the minimum bead width drops a bead instead of squeezing
+  the bead under width, which gives smooth bead-count transitions. Bead widths stay inside
+  the printable band, zero-length moves are dropped, and the output is deterministic.
+  Unstable features fall back to classic insets rather than emitting disconnected paths.
 - Experimental scarf seams with nearest, aligned or rear placement, configurable length
   and Z-ramp steps, plus variable-width extrusion and flow-capped speed for thin walls.
 - Desktop controls for all Stage 5 settings, with an atomic profile save that preserves
