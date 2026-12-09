@@ -182,12 +182,12 @@ fn circle_contour(center: Point, radius: f64) -> Contour {
 
 /// Grow tapering trees under the classified overhangs.
 ///
-/// Seeds sit on the branch-spacing grid inside each overhang region. Every second seed
-/// on each grid axis keeps its own trunk; the seeds between them lean into the nearest
-/// trunk seed, so four branches merge into one trunk. Each tree keeps its tip under the
-/// overhang it carries, then leans toward its trunk with a smooth curve as it descends.
-/// The lean never exceeds the `max_tip_drift_mm` budget, and a leaning disc that would
-/// enter the model backs off before the tree is cut short.
+/// Seeds sit on the branch-spacing grid inside each overhang region. The possible trunks
+/// sit on a coarser lattice, `4 x branch spacing` apart, and every seed leans toward the
+/// nearest trunk point with a smooth curve as it descends, so a whole overhang converges
+/// into a few trunks instead of a rigid grid of columns. Each tree keeps its tip under
+/// the overhang it carries. The lean never exceeds the `max_tip_drift_mm` budget, and a
+/// leaning disc that would enter the model backs off before the tree is cut short.
 pub fn grow_trees(
     layers: &[RawLayer],
     overhangs: &[OverhangLayer],
@@ -206,7 +206,7 @@ pub fn grow_trees(
         };
         let cols = (((max[0] - min[0]) / spacing).ceil() as i64).max(1);
         let rows = (((max[1] - min[1]) / spacing).ceil() as i64).max(1);
-        let mut seeds: Vec<(Point, i64, i64)> = Vec::new();
+        let mut seeds = Vec::new();
         for row in 0..rows {
             for col in 0..cols {
                 let center = [
@@ -216,43 +216,57 @@ pub fn grow_trees(
                 if !point_in_shapes(center, &over.shapes) {
                     continue;
                 }
-                seeds.push((clamp_to_bed(center, machine), row, col));
+                seeds.push(clamp_to_bed(center, machine));
             }
         }
-        let trunks = gather_targets(&seeds, spacing * 2.0);
-        for (seed, gather) in seeds.iter().zip(trunks) {
+        let gathers = gather_targets(&seeds, min, max, spacing * 4.0, machine);
+        for (seed, gather) in seeds.iter().zip(gathers) {
             trees.push(grow_one(
-                layers, over.index, seed.0, gather, tip_radius, settings,
+                layers, over.index, *seed, gather, tip_radius, settings,
             ));
         }
     }
     trees
 }
 
-/// Where each seed's trunk should stand. Every second seed on each grid axis is a trunk
-/// seed and keeps its place; the seeds between them lean to the nearest trunk seed inside
-/// `merge_mm`, which is what makes their branches merge. A seed with no trunk seed in
-/// reach stands on its own.
-fn gather_targets(seeds: &[(Point, i64, i64)], merge_mm: f64) -> Vec<Point> {
-    let trunks: Vec<Point> = seeds
-        .iter()
-        .filter(|(_, row, col)| row % 2 == 0 && col % 2 == 0)
-        .map(|(center, _, _)| *center)
-        .collect();
+/// Where each seed's trunk should stand: the nearest point of the coarse trunk lattice.
+/// The lattice is laid over the overhang's bounding box, so a small overhang gets one
+/// trunk and a wide one gets a few, and every branch in a cell fans from its tip to the
+/// same trunk point. The lean is clamped later by `max_tip_drift_mm`.
+fn gather_targets(
+    seeds: &[Point],
+    min: Point,
+    max: Point,
+    pitch: f64,
+    machine: &Machine,
+) -> Vec<Point> {
+    let pitch = pitch.max(1.0);
+    let mut points = Vec::new();
+    let mut y = min[1] + pitch * 0.5;
+    while y <= max[1] + pitch * 0.5 {
+        let mut x = min[0] + pitch * 0.5;
+        while x <= max[0] + pitch * 0.5 {
+            points.push(clamp_to_bed([x, y], machine));
+            x += pitch;
+        }
+        y += pitch;
+    }
+    if points.is_empty() {
+        return seeds.to_vec();
+    }
     seeds
         .iter()
-        .map(|(center, row, col)| {
-            if row % 2 == 0 && col % 2 == 0 {
-                return *center;
-            }
-            let mut best: Option<(f64, Point)> = None;
-            for trunk in &trunks {
-                let distance = (trunk[0] - center[0]).hypot(trunk[1] - center[1]);
-                if distance <= merge_mm && best.is_none_or(|(closest, _)| distance < closest) {
-                    best = Some((distance, *trunk));
+        .map(|seed| {
+            let mut best = points[0];
+            let mut closest = f64::INFINITY;
+            for point in &points {
+                let distance = (point[0] - seed[0]).hypot(point[1] - seed[1]);
+                if distance < closest {
+                    closest = distance;
+                    best = *point;
                 }
             }
-            best.map_or(*center, |(_, trunk)| trunk)
+            best
         })
         .collect()
 }
@@ -567,19 +581,27 @@ mod tests {
             // The tip stays under the overhang it carries.
             assert!(point_in_shapes(tip, &overhangs[9].shapes));
         }
-        // The branches gather: their bases cover less of the overhang than their tips.
-        let span = |pick: fn(&SupportTree) -> Point| {
-            let (min, max) = leaning
-                .iter()
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), tree| {
-                    (min.min(pick(tree)[0]), max.max(pick(tree)[0]))
-                });
+        // The branches gather on the coarse trunk lattice. This 22 x 20 mm cap has one
+        // trunk cell, so every base moves inward and the trunks end up close together.
+        let span = |pick: fn(&SupportTree) -> Point, axis: usize| {
+            let (min, max) =
+                leaning
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), tree| {
+                        let value = pick(tree)[axis];
+                        (min.min(value), max.max(value))
+                    });
             max - min
         };
-        assert!(
-            span(|tree| tree.stack.last().unwrap().2) < span(|tree| tree.stack[0].2),
-            "the trunks must merge inward"
-        );
+        for axis in 0..2 {
+            let tips = span(|tree| tree.stack[0].2, axis);
+            let bases = span(|tree| tree.stack.last().unwrap().2, axis);
+            assert!(
+                bases < tips,
+                "axis {axis}: tips {tips} mm, bases {bases} mm"
+            );
+            assert!(bases <= 20.0, "axis {axis}: bases spread {bases} mm");
+        }
     }
 
     #[test]
