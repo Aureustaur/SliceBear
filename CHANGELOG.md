@@ -4,7 +4,7 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
-## Unreleased
+## v1.6.0 — 2026-12-09
 
 Stage 7 thermal control.
 
