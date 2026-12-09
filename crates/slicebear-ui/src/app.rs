@@ -3140,6 +3140,11 @@ impl SliceBearApp {
                                         .small()
                                         .color(crate::preview::HOP_COLOR),
                                 );
+                                ui.label(
+                                    RichText::new("● Support")
+                                        .small()
+                                        .color(crate::preview::SUPPORT_COLOR),
+                                );
                             }
                             PreviewColor::Flow => {
                                 let ceiling = preview.flow_limit_mm3_s as f32;

@@ -8,6 +8,9 @@ checksums.
 
 ### Supports
 
+- Support paths are marked in the G-code with `; TYPE:support`, and the app's Layers
+  preview draws them in their own green, so the tree shape is visible under **Role**
+  before a print. The legend has a new **Support** entry.
 - Tree supports are organic. The possible trunks sit on a coarse lattice, four branch
   spacings apart, and every branch curves toward the nearest trunk point as it descends,
   so a whole overhang converges into a few trunks instead of a rigid grid of columns.

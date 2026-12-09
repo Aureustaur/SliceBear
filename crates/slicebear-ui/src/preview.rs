@@ -143,6 +143,9 @@ pub const ARC_COLOR: Color32 = Color32::from_rgb(108, 210, 255);
 /// Colour of a Z-hop travel. The move is retracted and above the layer plane, so it
 /// must never look like a normal travel that could drag the nozzle through the part.
 pub const HOP_COLOR: Color32 = Color32::from_rgb(238, 120, 212);
+/// Colour of an extruded support move. The emitter writes `; TYPE:support` around these
+/// paths, so the tree branches show apart from the part they carry.
+pub const SUPPORT_COLOR: Color32 = Color32::from_rgb(116, 220, 140);
 
 /// Cross-section of the 1.75 mm stock every bundled profile uses, mm². The melt rate of
 /// a move is its extrusion per millimetre of path times this area times the feed.
@@ -217,6 +220,8 @@ pub struct Segment {
     pub flow_mm3_s: f32,
     /// Part-cooling fan in force while the move runs, percent.
     pub fan_pct: f32,
+    /// True under a `; TYPE:support` block: a tree branch or its contact interface.
+    pub support: bool,
 }
 
 impl Segment {
@@ -227,6 +232,7 @@ impl Segment {
         }
         if self.extruding {
             return match mode {
+                PreviewColor::Role if self.support => (SUPPORT_COLOR, 1.3_f32),
                 PreviewColor::Role if self.arc => (ARC_COLOR, 1.3_f32),
                 PreviewColor::Role => (Color32::from_rgb(255, 174, 82), 1.2_f32),
                 PreviewColor::Flow => (flow_colour(self.flow_mm3_s, ceiling_mm3_s), 1.2_f32),
@@ -265,12 +271,15 @@ impl ToolpathPreview {
         let mut seen_layer_comment = false;
         let mut feed_mm_min = 0.0;
         let mut fan_pct = 0.0f32;
+        let mut support = false;
 
         for raw_line in gcode.lines() {
             let line = raw_line.trim();
             if let Some(comment) = line.strip_prefix(';') {
                 let comment = comment.trim();
-                if comment.starts_with("LAYER:") {
+                if let Some(kind) = comment.strip_prefix("TYPE:") {
+                    support = kind.trim().starts_with("support");
+                } else if comment.starts_with("LAYER:") {
                     if seen_layer_comment {
                         preview.layers.push(std::mem::take(&mut current));
                     }
@@ -387,6 +396,7 @@ impl ToolpathPreview {
                                 hop: false,
                                 flow_mm3_s: flow,
                                 fan_pct,
+                                support,
                             };
                             current.segments.push(segment);
                             update_bounds(&mut preview.bounds, segment);
@@ -412,6 +422,7 @@ impl ToolpathPreview {
                         hop: !extruding && next_z.unwrap_or(z).max(z) > current.z + 1e-6,
                         flow_mm3_s: melt_rate(length),
                         fan_pct,
+                        support,
                     };
                     current.segments.push(segment);
                     update_bounds(&mut preview.bounds, segment);
@@ -1044,6 +1055,7 @@ G1 X10 Y0 E0.5 F1800
             hop: false,
             flow_mm3_s: 0.0,
             fan_pct: 100.0,
+            support: false,
         };
         assert_eq!(
             travel.colour(PreviewColor::Flow, 15.0),
@@ -1052,6 +1064,38 @@ G1 X10 Y0 E0.5 F1800
         assert_eq!(
             travel.colour(PreviewColor::Cooling, 15.0),
             travel.colour(PreviewColor::Role, 15.0)
+        );
+    }
+
+    #[test]
+    fn support_paths_get_their_own_colour() {
+        let gcode = "\
+; LAYER:0
+; Z:0.2
+G90
+G0 X0 Y0
+G1 X1 Y0 E1 F1800
+; TYPE:support
+G1 X10 Y0 E2
+; TYPE:model
+G1 X20 Y0 E3
+";
+        let preview = ToolpathPreview::parse(gcode);
+        let segments = &preview.layers[0].segments;
+        assert_eq!(segments.len(), 3);
+        assert!(!segments[0].support, "the first path is the part");
+        assert!(
+            segments[1].support,
+            "the path under TYPE:support is support"
+        );
+        assert!(!segments[2].support, "TYPE:model ends the support block");
+        assert_eq!(
+            segments[1].colour(PreviewColor::Role, 15.0).0,
+            SUPPORT_COLOR
+        );
+        assert_ne!(
+            segments[1].colour(PreviewColor::Role, 15.0).0,
+            segments[2].colour(PreviewColor::Role, 15.0).0
         );
     }
 

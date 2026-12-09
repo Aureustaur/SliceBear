@@ -366,6 +366,8 @@ struct Emitter<'a> {
     layer_index: usize,
     /// Object whose block is open, for `EXCLUDE_OBJECT_START` and `M486 S`.
     current_object: Option<usize>,
+    /// True while the open path is support, so `; TYPE:` is written only on a change.
+    in_support: bool,
     stats: Stats,
 }
 
@@ -390,6 +392,7 @@ impl<'a> Emitter<'a> {
             retract_mm,
             layer_index: 0,
             current_object: None,
+            in_support: false,
             stats: Stats::default(),
         }
     }
@@ -468,6 +471,18 @@ impl<'a> Emitter<'a> {
             let commands = plan_fan_commands(&steps, lead_s);
             self.stats.overhang_paths += boosted_runs;
             for (run, fan) in runs.iter().zip(commands.iter()) {
+                // Mark the support paths so a preview can colour them apart from the part.
+                // The comment is written only where the kind changes, so a layer of solid
+                // support costs one line, not one per path.
+                let support = matches!(run.role, Role::Support | Role::SupportInterface);
+                if support != self.in_support {
+                    self.comment(if support {
+                        "TYPE:support"
+                    } else {
+                        "TYPE:model"
+                    });
+                    self.in_support = support;
+                }
                 self.select_object(run.object);
                 if (*fan - f64::from(self.fan)).abs() > 0.5 {
                     self.set_fan(*fan)?;
