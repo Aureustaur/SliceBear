@@ -339,6 +339,7 @@ fn slice_impl(
         let trees = support::grow_trees(&raw_layers, &overhangs, &machine, &support_settings);
         Some(support::support_regions_per_layer(
             &trees,
+            &overhangs,
             &raw_layers,
             &support_settings,
         ))

@@ -8,6 +8,12 @@ checksums.
 
 ### Support
 
+- The overhang classifier no longer flags a probe point that already has model on the plane
+  where its support would stand: a shallow slit, or the sliver an adaptive layer leaves on
+  a nearly flat surface, carries itself. On the app's own slice of
+  `Lion Effector OG rods - 75mm.STL` this drops 887 of 2996 probes (30 %), 914 of 2800 mm²
+  of flagged overhang (33 %) and 71 of 271 trees (26 %) that produced no support material.
+
 - Tree supports now seed from the overhang classifier's own probe points instead of a
   fixed lattice laid over the overhang's bounding box. Thin and small overhangs no longer
   fall between lattice points and print unsupported, and no tree is left standing in the
@@ -15,6 +21,11 @@ checksums.
   `Lion Effector OG rods - 75mm.STL` (Bearpole, PLA, Functional, adaptive) the share of
   overhang probe points that have support below them rises from 10.7 % to 45.5 %, and the
   support path grows from 357.8 m to 549.6 m.
+- Support now prints a dense contact roof on the plane under each overhang, carried by the
+  trees. Branch tips stand a whole branch spacing apart, so most of a wide ledge used to
+  print on air between them: on the app's own slice of
+  `Lion Effector OG rods - 75mm.STL` only 20 % of the overhang points that have free air
+  under them had support below, and now every one of them does.
 - A trunk now steps around a wall with a ring of 16 headings at one and two layer-steps,
   instead of five fixed deflections that were too short and too sparse. The clearance band
   used to stop those trunks a few hundredths of a millimetre short. A trunk that still

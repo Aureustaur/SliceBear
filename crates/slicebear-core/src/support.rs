@@ -105,21 +105,28 @@ impl SupportSettings {
 
 /// Which regions of `layers[index]` need support, given the layer below.
 ///
-/// The overhang region (current layer minus the layer below) is probed on a 1 mm
+/// The overhang region (current layer minus the layer below) is probed on a 0.75 mm
 /// grid; a probe cell whose model-free run stays within `bridge_span_mm` in both X
-/// and Y counts as a bridge and is dropped. Surviving probes are re-unified into
-/// regions, so classification is deterministic for a given slice.
+/// and Y counts as a bridge and is dropped, and so is a probe that already has model on
+/// the plane where its support would stand. Surviving probes are re-unified into regions,
+/// so classification is deterministic for a given slice.
 pub fn classify_overhangs(layers: &[RawLayer], settings: &SupportSettings) -> Vec<OverhangLayer> {
     if layers.len() <= 1 {
         return Vec::new();
     }
+    let gap_planes = (settings.z_gap_mm / settings.layer_height_mm.max(1e-6)).floor() as usize;
     let indices: Vec<usize> = (1..layers.len()).collect();
     crate::geom::par_map(&indices, |_, &index| {
-        layer_overhangs(layers, index, settings.bridge_span_mm)
+        layer_overhangs(layers, index, settings.bridge_span_mm, gap_planes)
     })
 }
 
-fn layer_overhangs(layers: &[RawLayer], index: usize, bridge_span_mm: f64) -> OverhangLayer {
+fn layer_overhangs(
+    layers: &[RawLayer],
+    index: usize,
+    bridge_span_mm: f64,
+    gap_planes: usize,
+) -> OverhangLayer {
     let mut out = OverhangLayer {
         index,
         z: layers[index].z,
@@ -188,7 +195,6 @@ fn layer_overhangs(layers: &[RawLayer], index: usize, bridge_span_mm: f64) -> Ov
     for shape in &floating {
         push_shape_probes(shape, PROBE, &mut probes);
     }
-    let mut discs: Shapes = floating;
     for row in 0..rows {
         for col in 0..cols {
             let p = [
@@ -196,12 +202,23 @@ fn layer_overhangs(layers: &[RawLayer], index: usize, bridge_span_mm: f64) -> Ov
                 min[1] + (row as f64 + 0.5) * PROBE,
             ];
             if indexed_over.contains(p) && needs_support(p, &indexed_over, bridge_span_mm) {
-                discs.push(vec![circle_contour(p, PROBE)]);
                 probes.push(p);
             }
         }
     }
-    if !discs.is_empty() {
+    // Support can only stand where the plane under it is free. A probe that already has
+    // model on the plane its disc would sit on needs none: a shallow slit, or the sliver an
+    // adaptive layer leaves on a nearly flat surface, carries itself. Keeping such a probe
+    // inflated the overhang and the support estimate, and the disc was subtracted to
+    // nothing anyway.
+    let support_plane = index.saturating_sub(1 + gap_planes);
+    let indexed_support = crate::geom::IndexedShapes::build(&layers[support_plane].shapes);
+    probes.retain(|p| !indexed_support.contains(*p));
+    if !probes.is_empty() {
+        let discs: Shapes = probes
+            .iter()
+            .map(|&p| vec![circle_contour(p, PROBE)])
+            .collect();
         out.shapes = union(&discs, &[]);
         out.probes = probes;
     }
@@ -571,12 +588,14 @@ fn clamp_to_bed(center: Point, machine: &Machine) -> Point {
     }
 }
 
-/// Union all tree discs per plane and subtract the model, so a support region can
-/// never overlap the part it serves. Returns one `Shapes` per plane index 0..count.
+/// Union all tree discs per plane, add the dense contact roof under each overhang, and
+/// subtract the model, so a support region can never overlap the part it serves. Returns
+/// one `Shapes` per plane index 0..count.
 pub fn support_regions_per_layer(
     trees: &[SupportTree],
+    overhangs: &[OverhangLayer],
     layers: &[RawLayer],
-    _settings: &SupportSettings,
+    settings: &SupportSettings,
 ) -> SupportRegions {
     let mut body: Vec<Shapes> = vec![Vec::new(); layers.len()];
     let mut interface: Vec<Shapes> = vec![Vec::new(); layers.len()];
@@ -591,6 +610,20 @@ pub fn support_regions_per_layer(
                 &mut body[plane]
             };
             target.push(vec![circle_contour(center, radius)]);
+        }
+    }
+    // Branches stand a whole branch spacing apart, so their discs leave most of a wide
+    // overhang printing on air. Cover the contact plane with the classified overhang
+    // itself, and let the trunks below carry that roof. The model subtraction keeps the
+    // roof clear of the part, exactly like the discs.
+    let gap_planes = (settings.z_gap_mm / settings.layer_height_mm.max(1e-6)).floor() as usize;
+    for over in overhangs {
+        if over.shapes.is_empty() || over.index == 0 {
+            continue;
+        }
+        let plane = over.index.saturating_sub(1 + gap_planes);
+        if plane < interface.len() {
+            interface[plane].extend(over.shapes.iter().cloned());
         }
     }
     let finish = |discs: &Shapes, layer: &RawLayer| -> Shapes {
@@ -724,6 +757,67 @@ mod tests {
     }
 
     #[test]
+    fn an_overhang_with_model_on_its_support_plane_is_not_flagged() {
+        let plate = || {
+            normalize(&[vec![
+                [-20.0, -20.0],
+                [20.0, -20.0],
+                [20.0, 20.0],
+                [-20.0, 20.0],
+            ]])
+        };
+        // The same plate with a 20 x 20 mm opening in the middle.
+        let slotted = || {
+            normalize(&[
+                vec![[-20.0, -20.0], [20.0, -20.0], [20.0, 20.0], [-20.0, 20.0]],
+                vec![[-10.0, -10.0], [-10.0, 10.0], [10.0, 10.0], [10.0, -10.0]],
+            ])
+        };
+        let layer = |i: usize, shapes: Shapes| RawLayer {
+            z: i as f64 * 0.2 + 0.2,
+            shapes,
+            open_chains: 0,
+        };
+
+        // A one-layer slit: the material is restored straight away, so the overhang it
+        // makes has model one plane below its support plane. Nothing can stand there and
+        // nothing is needed.
+        let mut slit = Vec::new();
+        for i in 0..10 {
+            slit.push(layer(i, plate()));
+        }
+        slit.push(layer(10, slotted()));
+        for i in 11..14 {
+            slit.push(layer(i, plate()));
+        }
+        let overhangs = classify_overhangs(&slit, &settings(6.0));
+        // Layer 11 is the one that covers the slit.
+        assert!(
+            overhangs[10].probes.is_empty() && overhangs[10].shapes.is_empty(),
+            "a slit over its own floor must not be flagged"
+        );
+
+        // The same opening four layers deep is a real pocket: its ceiling has air under it
+        // and must still be flagged.
+        let mut pocket = Vec::new();
+        for i in 0..8 {
+            pocket.push(layer(i, plate()));
+        }
+        for i in 8..12 {
+            pocket.push(layer(i, slotted()));
+        }
+        for i in 12..15 {
+            pocket.push(layer(i, plate()));
+        }
+        let overhangs = classify_overhangs(&pocket, &settings(6.0));
+        // Layer 12 covers the pocket.
+        assert!(
+            !overhangs[11].probes.is_empty(),
+            "a pocket four layers deep must still need support"
+        );
+    }
+
+    #[test]
     fn trees_reach_the_bed_and_taper() {
         let layers = stem_and_cap();
         let overhangs = classify_overhangs(&layers, &settings(6.0));
@@ -805,13 +899,79 @@ mod tests {
         }
     }
 
+    /// A 40 x 40 mm cap on a 4 x 4 mm stem: the cap underside is a wide overhang that the
+    /// branches, standing six millimetres apart, cannot cover on their own.
+    fn stem_and_wide_cap() -> Vec<RawLayer> {
+        let mut layers = Vec::new();
+        for i in 0..10 {
+            layers.push(square_at_xy(i as f64 * 0.2 + 0.2, 110.0, 110.0, 2.0));
+        }
+        for i in 10..20 {
+            layers.push(square_at_xy(i as f64 * 0.2 + 0.2, 110.0, 110.0, 20.0));
+        }
+        layers
+    }
+
+    #[test]
+    fn a_wide_overhang_is_covered_across_its_contact_plane() {
+        let layers = stem_and_wide_cap();
+        let s = settings(6.0);
+        let overhangs = classify_overhangs(&layers, &s);
+        let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
+        assert!(!trees.is_empty(), "the cap needs support");
+        let regions = support_regions_per_layer(&trees, &overhangs, &layers, &s);
+        // The cap overhang is on layer 10; the contact plane sits one z gap and one
+        // plane below it.
+        let gap_planes = (s.z_gap_mm / s.layer_height_mm).floor() as usize;
+        let roof = 10 - 1 - gap_planes;
+        assert_eq!(roof, 8);
+        let tips: Vec<Point> = trees.iter().map(|tree| tree.stack[0].2).collect();
+        let tip_radius = trees[0].stack[0].1;
+        // Samples that a tip disc could reach, and samples that only the roof can reach.
+        let (mut samples, mut near_tip) = (0usize, 0usize);
+        let mut y = 90.5;
+        while y < 130.0 {
+            let mut x = 90.5;
+            while x < 130.0 {
+                let p = [x, y];
+                x += 1.0;
+                // Only points with free air under them can carry support.
+                if !point_in_shapes(p, &overhangs[9].shapes)
+                    || point_in_shapes(p, &layers[roof].shapes)
+                {
+                    continue;
+                }
+                samples += 1;
+                assert!(
+                    point_in_shapes(p, &regions.interface[roof])
+                        || point_in_shapes(p, &regions.body[roof]),
+                    "no support under {p:?} on the contact plane"
+                );
+                if tips
+                    .iter()
+                    .any(|tip| (tip[0] - p[0]).hypot(tip[1] - p[1]) <= tip_radius)
+                {
+                    near_tip += 1;
+                }
+            }
+            y += 1.0;
+        }
+        assert!(samples > 300, "only {samples} free-air samples on the cap");
+        // The branch tips alone reach only the discs around them. The roof has to carry the
+        // rest of the contact plane, so most samples must be out of every tip's reach.
+        assert!(
+            near_tip * 3 < samples,
+            "the roof, not the tips, must cover the plane: {near_tip} of {samples} samples are within {tip_radius} mm of a tip"
+        );
+    }
+
     #[test]
     fn support_regions_never_overlap_the_model() {
         let layers = stem_and_cap();
         let overhangs = classify_overhangs(&layers, &settings(6.0));
         let s = settings(6.0);
         let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
-        let regions = support_regions_per_layer(&trees, &layers, &s);
+        let regions = support_regions_per_layer(&trees, &overhangs, &layers, &s);
         assert_eq!(regions.body.len(), layers.len());
         assert_eq!(regions.interface.len(), layers.len());
         // No support above the interface plane: the cap layers carry themselves.
@@ -857,7 +1017,7 @@ mod tests {
         assert!(trees
             .iter()
             .all(|tree| tree.interface_count <= settings(6.0).interface_layers as usize));
-        let regions = support_regions_per_layer(&trees, &layers, &s);
+        let regions = support_regions_per_layer(&trees, &overhangs, &layers, &s);
         assert!(regions.interface[8].iter().flat_map(|s| s.iter()).count() > 0);
         assert!(regions.interface[7].iter().flat_map(|s| s.iter()).count() > 0);
         assert!(regions.interface[6].iter().flat_map(|s| s.iter()).count() == 0);
@@ -928,7 +1088,7 @@ mod tests {
         // The ledge is 40 mm long at 6 mm spacing, so it carries several branches.
         assert!(trees.len() >= 4, "only {} trees for the ledge", trees.len());
         // Support material actually reaches the planes under the ledge.
-        let regions = support_regions_per_layer(&trees, &layers, &s);
+        let regions = support_regions_per_layer(&trees, &overhangs, &layers, &s);
         let under = (8..=9)
             .any(|plane| !regions.interface[plane].is_empty() || !regions.body[plane].is_empty());
         assert!(under, "no support under the ledge");
