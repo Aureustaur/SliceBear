@@ -26,6 +26,17 @@ checksums.
   print on air between them: on the app's own slice of
   `Lion Effector OG rods - 75mm.STL` only 20 % of the overhang points that have free air
   under them had support below, and now every one of them does.
+- A step that repeats over several layers now counts as an overhang. A dome that closes its
+  opening a little at every layer adds a thin band each time, and the band is short in both
+  X and Y, so the bridge test skipped it and the top of a tube printed on air. A band that
+  shows up again within half a bridge span on the layers just above or below is kept. A
+  single step still counts as a bridge and gets no support.
+- The support region under an overhang used to be the grid of probes, rounded out by their
+  radius, so it reached past the overhang onto material the layer below already has. The
+  roof then hit that material and was clipped, which left 53-57 % of the reported overhang
+  bare. The region is now trimmed to the material that really appears on the layer. On
+  `Lion Effector OG rods - 75mm.STL` the reported overhang drops from 6 010 to 2 653 mm2
+  and all of it is covered, with no support on the part.
 - A trunk now steps around a wall with a ring of 16 headings at one and two layer-steps,
   instead of five fixed deflections that were too short and too sparse. The clearance band
   used to stop those trunks a few hundredths of a millimetre short. A trunk that still

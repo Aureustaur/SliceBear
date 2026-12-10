@@ -116,13 +116,27 @@ pub fn classify_overhangs(layers: &[RawLayer], settings: &SupportSettings) -> Ve
     }
     let gap_planes = (settings.z_gap_mm / settings.layer_height_mm.max(1e-6)).floor() as usize;
     let indices: Vec<usize> = (1..layers.len()).collect();
+    // The new material of every layer, so a step can be compared with the steps just above
+    // it: a dome adds a thin band layer after layer, and a single step does not.
+    let steps: Vec<Shapes> = crate::geom::par_map(&indices, |_, &index| {
+        difference(&layers[index].shapes, &layers[index - 1].shapes)
+    });
     crate::geom::par_map(&indices, |_, &index| {
-        layer_overhangs(layers, index, settings.bridge_span_mm, gap_planes)
+        let mut over = layer_overhangs(layers, &steps, index, settings.bridge_span_mm, gap_planes);
+        // The probes round the overhang out by their radius, and the rounded part reaches
+        // over material that is already there on the layer below. Trim the region back to
+        // the material that really appears on this layer, so the contact roof and the
+        // coverage it gives are measured against the overhang itself.
+        if !over.shapes.is_empty() {
+            over.shapes = crate::geom::intersection(&over.shapes, &steps[index - 1]);
+        }
+        over
     })
 }
 
 fn layer_overhangs(
     layers: &[RawLayer],
+    steps: &[Shapes],
     index: usize,
     bridge_span_mm: f64,
     gap_planes: usize,
@@ -201,7 +215,10 @@ fn layer_overhangs(
                 min[0] + (col as f64 + 0.5) * PROBE,
                 min[1] + (row as f64 + 0.5) * PROBE,
             ];
-            if indexed_over.contains(p) && needs_support(p, &indexed_over, bridge_span_mm) {
+            if indexed_over.contains(p)
+                && (needs_support(p, &indexed_over, bridge_span_mm)
+                    || step_repeats(steps, index, p, bridge_span_mm))
+            {
                 probes.push(p);
             }
         }
@@ -244,6 +261,44 @@ fn push_shape_probes(shape: &crate::geom::Shape, step: f64, out: &mut Vec<Point>
             }
         }
     }
+}
+
+/// Does the same spot gain new material again over the next few layers?
+///
+/// A dome closes its opening a little at every layer, so the thin band it adds sits within a
+/// millimetre of the last one. The run test calls each such band a bridge, because a curved
+/// band is short in both X and Y, and the top of the part would print on air. A single step
+/// adds one band and nothing above it, so it stays a bridge.
+fn step_repeats(steps: &[Shapes], index: usize, p: Point, bridge_span_mm: f64) -> bool {
+    // How far up to look, how many of those layers must repeat the step, and how close the
+    // next band has to be to count as the same step.
+    const WINDOW: usize = 3;
+    const REPEATS_NEEDED: usize = 2;
+    // A step that comes back within half a bridge span is the same step again, not a
+    // neighbouring feature: a stair or a dome never moves further than that per layer.
+    let reach = (bridge_span_mm * 0.5).max(1.0);
+    let mut repeats = 0;
+    for offset in 1..=WINDOW {
+        for neighbour in [index as i64 + offset as i64, index as i64 - offset as i64] {
+            // `steps[plane]` holds the new material of plane `plane + 1`.
+            let Some(step) = usize::try_from(neighbour - 1)
+                .ok()
+                .and_then(|plane| steps.get(plane))
+            else {
+                continue;
+            };
+            if step.is_empty() {
+                continue;
+            }
+            if crate::geom::IndexedShapes::build(step).intersects_disc(p, reach) {
+                repeats += 1;
+                if repeats >= REPEATS_NEEDED {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// A probe point needs support when the model-free run through it in X or in Y is
@@ -720,6 +775,72 @@ mod tests {
             ]]),
             open_chains: 0,
         }
+    }
+
+    #[test]
+    fn a_stepped_dome_is_flagged_and_a_single_step_is_not() {
+        let plate = || {
+            normalize(&[vec![
+                [-20.0, -20.0],
+                [20.0, -20.0],
+                [20.0, 20.0],
+                [-20.0, 20.0],
+            ]])
+        };
+        // A 4 mm wide ledge that reaches `reach` mm out from the plate's left face.
+        let ledge = |reach: f64| {
+            normalize(&[vec![
+                [-20.0 - reach, -2.0],
+                [-20.0, -2.0],
+                [-20.0, 2.0],
+                [-20.0 - reach, 2.0],
+            ]])
+        };
+        let layer = |i: usize, shapes: Shapes| RawLayer {
+            z: i as f64 * 0.2 + 0.2,
+            shapes,
+            open_chains: 0,
+        };
+        let s = settings(6.0);
+
+        // A staircase: three layers each add a 3 mm step outward. Each single step is within
+        // the bridge span both ways, so only the repeat over several layers makes it support.
+        let mut stair = Vec::new();
+        for i in 0..8 {
+            let reach = match i {
+                3 => 3.0,
+                4 => 6.0,
+                5 => 9.0,
+                _ => 0.0,
+            };
+            let shapes = if reach > 0.0 {
+                union(&plate(), &ledge(reach))
+            } else {
+                plate()
+            };
+            stair.push(layer(i, shapes));
+        }
+        let overhangs = classify_overhangs(&stair, &s);
+        assert!(
+            !overhangs[3].probes.is_empty(),
+            "layer 4 repeats the step, so it must need support"
+        );
+
+        // One step only: the same 3 mm ledge on one layer, then a straight wall.
+        let mut single = Vec::new();
+        for i in 0..8 {
+            let shapes = if i == 3 {
+                union(&plate(), &ledge(3.0))
+            } else {
+                plate()
+            };
+            single.push(layer(i, shapes));
+        }
+        let overhangs = classify_overhangs(&single, &s);
+        assert!(
+            overhangs.iter().all(|o| o.shapes.is_empty()),
+            "a single step is a bridge and must not need support"
+        );
     }
 
     fn test_machine() -> Machine {
