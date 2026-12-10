@@ -53,7 +53,6 @@ impl ThemeMode {
 /// Theme-aware palette for subtle text, cards, warnings, and accents.
 #[derive(Debug, Clone, Copy)]
 pub struct UiPalette {
-    pub dark: bool,
     pub muted_text: Color32,
     pub subtle_text: Color32,
     pub error_text: Color32,
@@ -62,16 +61,12 @@ pub struct UiPalette {
     pub card_fill: Color32,
     pub card_stroke: Color32,
     pub primary_fill: Color32,
-    pub secondary_fill: Color32,
-    pub disabled_fill: Color32,
-    pub disabled_text: Color32,
 }
 
 impl UiPalette {
     pub fn from_visuals(visuals: &egui::Visuals) -> Self {
         if visuals.dark_mode {
             Self {
-                dark: true,
                 muted_text: Color32::from_gray(155),
                 subtle_text: Color32::from_gray(130),
                 error_text: Color32::from_rgb(255, 125, 125),
@@ -80,13 +75,9 @@ impl UiPalette {
                 card_fill: Color32::from_rgba_unmultiplied(20, 25, 33, 232),
                 card_stroke: Color32::from_gray(58),
                 primary_fill: Color32::from_rgb(38, 128, 224),
-                secondary_fill: Color32::from_rgb(218, 108, 32),
-                disabled_fill: Color32::from_gray(52),
-                disabled_text: Color32::from_gray(145),
             }
         } else {
             Self {
-                dark: false,
                 muted_text: Color32::from_gray(95),
                 subtle_text: Color32::from_gray(115),
                 error_text: Color32::from_rgb(192, 42, 42),
@@ -95,9 +86,6 @@ impl UiPalette {
                 card_fill: Color32::from_rgba_unmultiplied(248, 250, 252, 238),
                 card_stroke: Color32::from_gray(196),
                 primary_fill: Color32::from_rgb(28, 114, 212),
-                secondary_fill: Color32::from_rgb(212, 98, 24),
-                disabled_fill: Color32::from_gray(214),
-                disabled_text: Color32::from_gray(130),
             }
         }
     }

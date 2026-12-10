@@ -112,6 +112,19 @@ impl PrintEdits {
     }
 }
 
+/// Print settings that have no widget of their own in [`PrintEdits`]: they are chosen in
+/// the workspace tabs and saved with the rest of the print settings.
+#[derive(Debug, Clone, Copy)]
+pub struct Stage5Settings<'a> {
+    pub wall_ordering: &'a str,
+    pub perimeter_engine: &'a str,
+    pub reverse_on_odd_overhangs: bool,
+    pub scarf_seams: bool,
+    pub seam_position: &'a str,
+    pub scarf_length_mm: f64,
+    pub scarf_steps: u32,
+}
+
 /// Editable Filament profile state (backed by `configs/materials.toml`).
 #[derive(Debug, Clone)]
 pub struct FilamentEdits {
@@ -374,13 +387,7 @@ pub fn save_print_edits_to_machine(
     edits: &PrintEdits,
     adaptive: bool,
     supports: bool,
-    wall_ordering: &str,
-    perimeter_engine: &str,
-    reverse_on_odd_overhangs: bool,
-    scarf_seams: bool,
-    seam_position: &str,
-    scarf_length_mm: f64,
-    scarf_steps: u32,
+    stage5: &Stage5Settings<'_>,
 ) -> Result<(), String> {
     let path = config_dir.join(format!("{machine_id}.toml"));
     let mut text = std::fs::read_to_string(&path)
@@ -433,19 +440,19 @@ pub fn save_print_edits_to_machine(
         &text,
         "print",
         "wall_ordering",
-        &format!("\"{wall_ordering}\""),
+        &format!("\"{}\"", stage5.wall_ordering),
     );
     text = upsert_toml_key(
         &text,
         "print",
         "perimeter_engine",
-        &format!("\"{perimeter_engine}\""),
+        &format!("\"{}\"", stage5.perimeter_engine),
     );
     text = upsert_toml_key(
         &text,
         "print",
         "reverse_on_odd_overhangs",
-        if reverse_on_odd_overhangs {
+        if stage5.reverse_on_odd_overhangs {
             "true"
         } else {
             "false"
@@ -497,16 +504,26 @@ pub fn save_print_edits_to_machine(
         &text,
         "seam",
         "enabled",
-        if scarf_seams { "true" } else { "false" },
+        if stage5.scarf_seams { "true" } else { "false" },
     );
-    text = upsert_toml_key(&text, "seam", "position", &format!("\"{seam_position}\""));
+    text = upsert_toml_key(
+        &text,
+        "seam",
+        "position",
+        &format!("\"{}\"", stage5.seam_position),
+    );
     text = upsert_toml_key(
         &text,
         "seam",
         "scarf_length_mm",
-        &format!("{:.1}", scarf_length_mm),
+        &format!("{:.1}", stage5.scarf_length_mm),
     );
-    text = upsert_toml_key(&text, "seam", "scarf_steps", &scarf_steps.to_string());
+    text = upsert_toml_key(
+        &text,
+        "seam",
+        "scarf_steps",
+        &stage5.scarf_steps.to_string(),
+    );
 
     std::fs::write(&path, text).map_err(|e| format!("Cannot write {}: {e}", path.display()))
 }
@@ -841,4 +858,63 @@ pub fn section_card(
             body(ui);
         });
     ui.add_space(10.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile_dir(name: &str, text: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("slicebear-pages-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("test.toml"), text).unwrap();
+        dir
+    }
+
+    #[test]
+    fn saving_print_edits_writes_the_stage5_settings_and_keeps_comments() {
+        let dir = profile_dir(
+            "stage5",
+            "[print]\nwall_ordering = \"inner_outer\" # keep this note\nperimeters = 4\n",
+        );
+        let stage5 = Stage5Settings {
+            wall_ordering: "inner_outer_inner",
+            perimeter_engine: "arachne",
+            reverse_on_odd_overhangs: true,
+            scarf_seams: true,
+            seam_position: "rear",
+            scarf_length_mm: 16.0,
+            scarf_steps: 20,
+        };
+        let saved =
+            save_print_edits_to_machine(&dir, "test", &PrintEdits::default(), true, true, &stage5)
+                .and_then(|()| {
+                    std::fs::read_to_string(dir.join("test.toml"))
+                        .map_err(|error| error.to_string())
+                })
+                .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let profile: toml::Value = toml::from_str(&saved).unwrap();
+        assert_eq!(
+            profile["print"]["wall_ordering"].as_str(),
+            Some("inner_outer_inner")
+        );
+        assert_eq!(
+            profile["print"]["perimeter_engine"].as_str(),
+            Some("arachne")
+        );
+        assert_eq!(
+            profile["print"]["reverse_on_odd_overhangs"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(profile["seam"]["enabled"].as_bool(), Some(true));
+        assert_eq!(profile["seam"]["position"].as_str(), Some("rear"));
+        assert_eq!(profile["seam"]["scarf_length_mm"].as_float(), Some(16.0));
+        assert_eq!(profile["seam"]["scarf_steps"].as_integer(), Some(20));
+        assert!(
+            saved.contains("# keep this note"),
+            "the comment on an unrelated key must survive: {saved}"
+        );
+    }
 }

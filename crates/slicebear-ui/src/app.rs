@@ -17,7 +17,8 @@ use slicebear_core::{
 
 use crate::pages::{
     infill_pattern_label, sanitize_profile_id, save_filament_edits, save_print_edits_to_machine,
-    save_printer_edits, section_card, FilamentEdits, PrintEdits, PrinterEdits, WorkspaceTab,
+    save_printer_edits, section_card, FilamentEdits, PrintEdits, PrinterEdits, Stage5Settings,
+    WorkspaceTab,
 };
 use crate::preview::{draw_bed, BedShape, PreviewColor, ToolpathPreview};
 use crate::theme::{color_swatch, load_theme_mode, save_theme_mode, ThemeMode, UiPalette};
@@ -257,114 +258,6 @@ fn prepare_saved_target(saved: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-struct Stage5Settings<'a> {
-    wall_ordering: &'a str,
-    perimeter_engine: &'a str,
-    reverse_on_odd_overhangs: bool,
-    scarf_enabled: bool,
-    seam_position: &'a str,
-    scarf_length_mm: f64,
-    scarf_steps: u32,
-}
-
-fn updated_stage5_profile(text: &str, settings: &Stage5Settings<'_>) -> Result<String, String> {
-    let _: toml::Value =
-        toml::from_str(text).map_err(|error| format!("Cannot parse printer profile: {error}"))?;
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    upsert_profile_key(
-        &mut lines,
-        "print",
-        "wall_ordering",
-        &format!("\"{}\"", settings.wall_ordering),
-    )?;
-    upsert_profile_key(
-        &mut lines,
-        "print",
-        "perimeter_engine",
-        &format!("\"{}\"", settings.perimeter_engine),
-    )?;
-    upsert_profile_key(
-        &mut lines,
-        "print",
-        "reverse_on_odd_overhangs",
-        &settings.reverse_on_odd_overhangs.to_string(),
-    )?;
-    upsert_profile_key(
-        &mut lines,
-        "seam",
-        "enabled",
-        &settings.scarf_enabled.to_string(),
-    )?;
-    upsert_profile_key(
-        &mut lines,
-        "seam",
-        "position",
-        &format!("\"{}\"", settings.seam_position),
-    )?;
-    upsert_profile_key(
-        &mut lines,
-        "seam",
-        "scarf_length_mm",
-        &settings.scarf_length_mm.to_string(),
-    )?;
-    upsert_profile_key(
-        &mut lines,
-        "seam",
-        "scarf_steps",
-        &settings.scarf_steps.to_string(),
-    )?;
-    let updated = format!("{}\n", lines.join("\n"));
-    let _: toml::Value = toml::from_str(&updated)
-        .map_err(|error| format!("Updated printer profile is invalid: {error}"))?;
-    Ok(updated)
-}
-
-fn upsert_profile_key(
-    lines: &mut Vec<String>,
-    section: &str,
-    key: &str,
-    value: &str,
-) -> Result<(), String> {
-    let header = format!("[{section}]");
-    let Some(start) = lines.iter().position(|line| line.trim() == header) else {
-        if section == "print" {
-            return Err("Printer profile is missing its [print] table".to_string());
-        }
-        if lines.last().is_some_and(|line| !line.trim().is_empty()) {
-            lines.push(String::new());
-        }
-        lines.push(header);
-        lines.push(format!("{key} = {value}"));
-        return Ok(());
-    };
-    let end = lines
-        .iter()
-        .enumerate()
-        .skip(start + 1)
-        .find(|(_, line)| {
-            let trimmed = line.trim();
-            trimmed.starts_with('[') && trimmed.ends_with(']')
-        })
-        .map(|(index, _)| index)
-        .unwrap_or(lines.len());
-    if let Some(index) = (start + 1..end).find(|index| {
-        lines[*index]
-            .split_once('=')
-            .is_some_and(|(left, _)| left.trim() == key)
-    }) {
-        let line = &lines[index];
-        let indent = &line[..line.len() - line.trim_start().len()];
-        let comment = line
-            .find('#')
-            .map(|at| format!(" {}", &line[at..]))
-            .unwrap_or_default();
-        lines[index] = format!("{indent}{key} = {value}{comment}");
-    } else {
-        lines.insert(end, format!("{key} = {value}"));
-    }
-    Ok(())
-}
-
 #[derive(Clone)]
 enum Notice {
     Info(String),
@@ -471,44 +364,6 @@ pub struct SliceBearApp {
 }
 
 impl SliceBearApp {
-    fn save_stage5_profile(&self) -> Result<(), String> {
-        let path = config::machine_path(&self.config_dir, &self.machine_id)
-            .map_err(|error| error.to_string())?;
-        let text = std::fs::read_to_string(&path)
-            .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
-        let permissions = std::fs::metadata(&path)
-            .map_err(|error| format!("Cannot inspect {}: {error}", path.display()))?
-            .permissions();
-        let serialized = updated_stage5_profile(
-            &text,
-            &Stage5Settings {
-                wall_ordering: &self.wall_ordering,
-                perimeter_engine: &self.perimeter_engine,
-                reverse_on_odd_overhangs: self.reverse_on_odd_overhangs,
-                scarf_enabled: self.scarf_seams,
-                seam_position: &self.seam_position,
-                scarf_length_mm: self.scarf_length_mm,
-                scarf_steps: self.scarf_steps,
-            },
-        )
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-        let temporary = path.with_extension("toml.tmp");
-        std::fs::write(&temporary, serialized)
-            .map_err(|error| format!("Cannot write {}: {error}", temporary.display()))?;
-        if let Err(error) = std::fs::set_permissions(&temporary, permissions) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(format!(
-                "Cannot preserve permissions on {}: {error}",
-                path.display()
-            ));
-        }
-        if let Err(error) = std::fs::rename(&temporary, &path) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(format!("Cannot replace {}: {error}", path.display()));
-        }
-        Ok(())
-    }
-
     pub fn new(cc: &eframe::CreationContext<'_>, open_paths: Vec<PathBuf>) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::from_rgb(23, 27, 34);
@@ -4309,13 +4164,15 @@ impl SliceBearApp {
                             &self.print_edits,
                             self.adaptive,
                             self.supports,
-                            &self.wall_ordering,
-                            &self.perimeter_engine,
-                            self.reverse_on_odd_overhangs,
-                            self.scarf_seams,
-                            &self.seam_position,
-                            self.scarf_length_mm,
-                            self.scarf_steps,
+                            &Stage5Settings {
+                                wall_ordering: &self.wall_ordering,
+                                perimeter_engine: &self.perimeter_engine,
+                                reverse_on_odd_overhangs: self.reverse_on_odd_overhangs,
+                                scarf_seams: self.scarf_seams,
+                                seam_position: &self.seam_position,
+                                scarf_length_mm: self.scarf_length_mm,
+                                scarf_steps: self.scarf_steps,
+                            },
                         ) {
                             Ok(()) => {
                                 self.reload_catalog();
@@ -5443,8 +5300,8 @@ mod tests {
         camera_screen_offset, fit_transform, format_bytes, format_filament, format_slice_time,
         format_travel, network_destination, orbit_focus_from_pan, orbit_pan_for_focus,
         orientation_lines, prepare_saved_target, resolve_save_target, status_text,
-        updated_stage5_profile, view_preset_for_key, SavePrompt, Stage5Settings, ViewPreset,
-        BOTTOM_PITCH, FRONT_PITCH, PITCH_MAX, PITCH_MIN, SIDE_YAW, TOP_PITCH,
+        view_preset_for_key, SavePrompt, ViewPreset, BOTTOM_PITCH, FRONT_PITCH, PITCH_MAX,
+        PITCH_MIN, SIDE_YAW, TOP_PITCH,
     };
     use eframe::egui;
     use slicebear_core::dispatch::PrinterStatus;
@@ -5746,71 +5603,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn stage5_profile_save_round_trips_order_and_scarf_settings() {
-        let source =
-            std::fs::read_to_string(slicebear_core::paths::config_file("bearpole.toml")).unwrap();
-        let saved = updated_stage5_profile(
-            &source,
-            &Stage5Settings {
-                wall_ordering: "inner_outer_inner",
-                perimeter_engine: "arachne",
-                reverse_on_odd_overhangs: true,
-                scarf_enabled: true,
-                seam_position: "rear",
-                scarf_length_mm: 16.0,
-                scarf_steps: 20,
-            },
-        )
-        .unwrap();
-        let profile: toml::Value = toml::from_str(&saved).unwrap();
-        assert_eq!(
-            profile["print"]["wall_ordering"].as_str(),
-            Some("inner_outer_inner")
-        );
-        assert_eq!(
-            profile["print"]["perimeter_engine"].as_str(),
-            Some("arachne")
-        );
-        assert_eq!(
-            profile["print"]["reverse_on_odd_overhangs"].as_bool(),
-            Some(true)
-        );
-        assert_eq!(profile["seam"]["enabled"].as_bool(), Some(true));
-        assert_eq!(profile["seam"]["position"].as_str(), Some("rear"));
-        assert_eq!(
-            profile["seam"]["scarf_length_mm"]
-                .as_float()
-                .or_else(|| profile["seam"]["scarf_length_mm"]
-                    .as_integer()
-                    .map(|n| n as f64)),
-            Some(16.0)
-        );
-        assert_eq!(profile["seam"]["scarf_steps"].as_integer(), Some(20));
-        assert!(profile["machine"]["id"].as_str().is_some());
-    }
-
-    #[test]
-    fn stage5_profile_save_preserves_unrelated_comments_and_fields() {
-        let source = "[print]\nwall_ordering = \"inner_outer\" # keep this note\nperimeters = 4\n";
-        let saved = updated_stage5_profile(
-            source,
-            &Stage5Settings {
-                wall_ordering: "outer_inner",
-                perimeter_engine: "classic",
-                reverse_on_odd_overhangs: false,
-                scarf_enabled: false,
-                seam_position: "aligned",
-                scarf_length_mm: 10.0,
-                scarf_steps: 12,
-            },
-        )
-        .unwrap();
-        assert!(saved.contains("wall_ordering = \"outer_inner\" # keep this note"));
-        assert!(saved.contains("perimeters = 4"));
-        let profile: toml::Value = toml::from_str(&saved).unwrap();
-        assert_eq!(profile["seam"]["position"].as_str(), Some("aligned"));
     }
 }
