@@ -4,6 +4,16 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## Unreleased
+
+### Packaging
+
+- `scripts/install-local.sh` now owns the launcher. It writes
+  `slicebear.desktop` with `Icon=slicebear` and `StartupWMClass=slicebear`,
+  copies the icon into the icon theme, and removes the older `slicebear-ui.desktop`
+  entry. Before this, the local launcher pointed at a theme icon that candy-icons
+  does not provide, so a reinstall could leave the entry without an icon.
+
 ## v1.8.0 — 2026-12-09
 
 Support-volume scoring for auto-orientation, and organic tree supports.

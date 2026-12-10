@@ -222,7 +222,7 @@ To rebuild and replace the desktop copy used by the local launcher, run:
 scripts/install-local.sh
 ```
 
-This installs `slicebear-ui` in `~/.local/bin` by default. Set `SLICEBEAR_INSTALL_DIR` to use another directory. Restart SliceBear after the script finishes.
+This installs `slicebear-ui` in `~/.local/bin` by default. Set `SLICEBEAR_INSTALL_DIR` to use another directory. The script also writes the launcher entry `~/.local/share/applications/slicebear.desktop` with `Icon=slicebear`, installs `~/.local/share/icons/hicolor/256x256/apps/slicebear.png`, and removes the older `slicebear-ui.desktop` entry, so a reinstall keeps the icon. Restart SliceBear after the script finishes.
 
 To keep the local copy current after each release build or commit:
 
