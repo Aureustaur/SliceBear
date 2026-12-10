@@ -422,6 +422,7 @@ pub struct SliceBearApp {
     slice_canceled: bool,
     slice_temp: Option<PathBuf>,
     slice_output: Option<PathBuf>,
+    send_after_slice: bool,
     slice_seq: u64,
     save_prompt: Option<SavePrompt>,
     dispatch_rx: Option<Receiver<DispatchMessage>>,
@@ -648,6 +649,7 @@ impl SliceBearApp {
             slice_canceled: false,
             slice_temp: None,
             slice_output: None,
+            send_after_slice: false,
             slice_seq: 0,
             save_prompt: None,
             dispatch_rx: None,
@@ -1076,6 +1078,33 @@ impl SliceBearApp {
         best.map(|(index, _)| index)
     }
 
+    /// Normal and plane offset of the nearest face under the pointer, used by Place on face.
+    fn pick_face_plane_at(
+        &self,
+        index: usize,
+        pointer: egui::Pos2,
+        rect: egui::Rect,
+        bed: BedShape,
+    ) -> Option<([f64; 3], f64)> {
+        let part = self.packed.get(index)?;
+        let (origin, direction) = self.pick_ray(pointer, rect, bed)?;
+        let mut best: Option<(f64, [f64; 3], f64)> = None;
+        for triangle in &part.mesh.triangles {
+            let Some(t) = ray_hits_triangle(origin, direction, triangle) else {
+                continue;
+            };
+            if best.is_none_or(|(nearest, _, _)| t > nearest) {
+                if let Some(normal) = face_normal(triangle) {
+                    let dist = normal[0] * triangle[0][0]
+                        + normal[1] * triangle[0][1]
+                        + normal[2] * triangle[0][2];
+                    best = Some((t, normal, dist));
+                }
+            }
+        }
+        best.map(|(_, normal, dist)| (normal, dist))
+    }
+
     /// Normal of the nearest face under the pointer, used by Place on face.
     fn pick_face_at(
         &self,
@@ -1084,20 +1113,8 @@ impl SliceBearApp {
         rect: egui::Rect,
         bed: BedShape,
     ) -> Option<[f64; 3]> {
-        let part = self.packed.get(index)?;
-        let (origin, direction) = self.pick_ray(pointer, rect, bed)?;
-        let mut best: Option<(f64, [f64; 3])> = None;
-        for triangle in &part.mesh.triangles {
-            let Some(t) = ray_hits_triangle(origin, direction, triangle) else {
-                continue;
-            };
-            if best.is_none_or(|(nearest, _)| t > nearest) {
-                if let Some(normal) = face_normal(triangle) {
-                    best = Some((t, normal));
-                }
-            }
-        }
-        best.map(|(_, normal)| normal)
+        self.pick_face_plane_at(index, pointer, rect, bed)
+            .map(|(normal, _)| normal)
     }
 
     /// Keep a drag inside the printable area.
@@ -1680,6 +1697,39 @@ impl SliceBearApp {
         }
     }
 
+    fn last_sliced_path(&self) -> Option<PathBuf> {
+        self.report.as_ref().map(|report| report.output.clone())
+    }
+
+    fn has_fresh_slice(&self) -> bool {
+        self.report.is_some() && self.preview.is_some() && !self.settings_stale && !self.slicing
+    }
+
+    fn printer_destination(&self) -> Option<String> {
+        self.catalog
+            .as_ref()
+            .and_then(|catalog| catalog.machine(&self.machine_id))
+            .and_then(|machine| machine.profile.network.as_ref())
+            .and_then(network_destination)
+    }
+
+    fn open_export_prompt(&mut self) {
+        let Some(saved) = self.last_sliced_path() else {
+            self.set_notice(Notice::Error("Slice a plate before exporting".to_string()));
+            return;
+        };
+        let target = self
+            .slice_target()
+            .unwrap_or_else(|| saved.clone())
+            .display()
+            .to_string();
+        self.save_prompt = Some(SavePrompt {
+            saved,
+            target,
+            error: None,
+        });
+    }
+
     fn slice_target(&self) -> Option<PathBuf> {
         let text = self.output.trim();
         if text.is_empty() {
@@ -1689,8 +1739,14 @@ impl SliceBearApp {
         path.file_name().is_some().then_some(path)
     }
 
-    fn request_slice(&mut self, ctx: &egui::Context) {
+    fn request_slice(&mut self, ctx: &egui::Context, send_after: bool) {
         if self.slicing {
+            return;
+        }
+        if send_after && self.printer_destination().is_none() {
+            self.set_notice(Notice::Error(
+                "This machine has no [network] block to send to".to_string(),
+            ));
             return;
         }
         if self.output_auto {
@@ -1702,10 +1758,10 @@ impl SliceBearApp {
             ));
             return;
         };
-        self.start_slice(ctx, output);
+        self.start_slice(ctx, output, send_after);
     }
 
-    fn start_slice(&mut self, ctx: &egui::Context, output: PathBuf) {
+    fn start_slice(&mut self, ctx: &egui::Context, output: PathBuf, send_after: bool) {
         if self.slicing {
             return;
         }
@@ -1789,6 +1845,7 @@ impl SliceBearApp {
         self.slice_settings_version = self.settings_version;
         self.slice_temp = Some(temporary);
         self.slice_output = Some(output.clone());
+        self.send_after_slice = send_after;
         self.set_notice(Notice::Info(format!(
             "Slicing {} for {}...",
             name,
@@ -1827,6 +1884,7 @@ impl SliceBearApp {
             });
         }
         self.slice_output = None;
+        self.send_after_slice = false;
         self.slice_started = None;
         self.slice_canceled = false;
         self.slicing = false;
@@ -1841,6 +1899,7 @@ impl SliceBearApp {
         self.slice_started = None;
         self.slice_canceled = false;
         self.slice_output = None;
+        self.send_after_slice = false;
     }
 
     fn drain_dispatch(&mut self) {
@@ -1901,7 +1960,7 @@ impl SliceBearApp {
         }
     }
 
-    fn drain_slice(&mut self) {
+    fn drain_slice(&mut self, ctx: &egui::Context) {
         let Some(receiver) = &self.slice_rx else {
             return;
         };
@@ -1949,12 +2008,13 @@ impl SliceBearApp {
                             .slice_elapsed_secs
                             .map(format_slice_time)
                             .unwrap_or_else(|| "unknown time".to_string());
-                        // The top layer is often a small feature. Start at the first
-                        // layer with a path so the whole footprint is visible after a slice.
+                        // Start at the top non-empty layer (PrusaSlicer style) so the whole
+                        // sliced print and any tree supports are visible immediately, and
+                        // dragging the layer slider down slices away upper layers.
                         self.layer = preview
                             .layers
                             .iter()
-                            .position(|layer| !layer.segments.is_empty())
+                            .rposition(|layer| !layer.segments.is_empty())
                             .unwrap_or(0);
                         self.set_notice(Notice::Info(format!(
                             "Wrote {} ({} layers, {} in {})",
@@ -1967,16 +2027,17 @@ impl SliceBearApp {
                         if let Some(name) = target.file_name() {
                             self.browse_name = name.to_string_lossy().to_string();
                         }
-                        self.save_prompt = Some(SavePrompt {
-                            saved: target.clone(),
-                            target: target.display().to_string(),
-                            error: None,
-                        });
                         self.report = Some(report);
                         self.preview = Some(preview);
                         self.show_layers = true;
                         self.settings_stale = self.settings_version != self.slice_settings_version;
                         self.fit_view(self.bed());
+                        let auto_send = self.send_after_slice;
+                        self.finish_slice();
+                        if auto_send {
+                            self.send_current_slice(ctx);
+                        }
+                        return;
                     }
                     Err(error) => self.set_notice(Notice::Error(error)),
                 }
@@ -2024,6 +2085,8 @@ impl SliceBearApp {
     fn side_panel(&mut self, ctx: &egui::Context) -> (bool, bool, bool, bool) {
         let mut repack = false;
         let mut slice = false;
+        let mut slice_and_send = false;
+        let mut export_gcode = false;
         let mut clear = false;
         let mut reload = false;
         let mut reset_view = false;
@@ -2031,11 +2094,221 @@ impl SliceBearApp {
         let mut transform_inputs = false;
         let mut send_slice = false;
         let mut refresh_status = false;
+        let destination = self.printer_destination();
         egui::SidePanel::left("controls")
             .resizable(true)
             .default_width(340.0)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
+                // Pin the primary Slice / Export / Send action bar to the bottom of the sidebar
+                // (PrusaSlicer style) so it is always visible regardless of window height.
+                egui::TopBottomPanel::bottom("slice-actions")
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                        left: 0,
+                        right: 0,
+                        top: 6,
+                        bottom: 4,
+                    }))
+                    .show_inside(ui, |ui| {
+                        ui.separator();
+                        ui.add_space(6.0);
+                        if self.slicing {
+                            if self.send_after_slice {
+                                ui.label(
+                                    RichText::new("Will send to printer when finished")
+                                        .small()
+                                        .color(Color32::from_rgb(245, 175, 95)),
+                                );
+                            }
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !self.slice_canceled,
+                                        egui::Button::new(if self.slice_canceled {
+                                            "Cancelling..."
+                                        } else {
+                                            "Cancel slice"
+                                        })
+                                        .min_size(egui::vec2(ui.available_width() * 0.65, 36.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.cancel_slice();
+                                }
+                                if let Some(started) = self.slice_started {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:.0}s",
+                                            started.elapsed().as_secs_f32()
+                                        ))
+                                        .small()
+                                        .color(Color32::from_gray(155)),
+                                    );
+                                }
+                            });
+                        } else if self.has_fresh_slice() {
+                            if let Some(report) = &self.report {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} layers  |  {}  |  {}",
+                                        report.layers,
+                                        format_filament(report.stats.filament_mm),
+                                        format_bytes(report.output_bytes),
+                                    ))
+                                    .small()
+                                    .color(Color32::from_gray(165)),
+                                );
+                            }
+                            let sending = self.dispatch_rx.is_some();
+                            let export_fill = Color32::from_rgb(38, 128, 224);
+                            let send_fill = Color32::from_rgb(218, 108, 32);
+                            if let Some(dest) = &destination {
+                                let spacing = ui.spacing().item_spacing.x;
+                                let half = ((ui.available_width() - spacing) * 0.5).max(80.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Export G-code...")
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(export_fill)
+                                            .min_size(egui::vec2(half, 36.0)),
+                                        )
+                                        .on_hover_text("Save or rename the sliced G-code file")
+                                        .clicked()
+                                    {
+                                        export_gcode = true;
+                                    }
+                                    let send_label = if sending {
+                                        "Sending..."
+                                    } else {
+                                        "Send to printer"
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            !sending,
+                                            egui::Button::new(
+                                                RichText::new(send_label)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(send_fill)
+                                            .min_size(egui::vec2(half, 36.0)),
+                                        )
+                                        .on_hover_text(format!(
+                                            "Send sliced G-code to {dest} (Ctrl+Shift+Enter)"
+                                        ))
+                                        .clicked()
+                                    {
+                                        send_slice = true;
+                                    }
+                                });
+                            } else if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Export G-code...")
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(export_fill)
+                                    .min_size(egui::vec2(ui.available_width(), 36.0)),
+                                )
+                                .on_hover_text("Save or rename the sliced G-code file")
+                                .clicked()
+                            {
+                                export_gcode = true;
+                            }
+                        } else {
+                            let can_slice = !self.packing
+                                && !self.models.is_empty()
+                                && self.pack_error.is_none();
+                            let slice_label = if self.settings_stale && self.report.is_some() {
+                                "Re-slice"
+                            } else {
+                                "Slice now"
+                            };
+                            let slice_fill = if can_slice {
+                                Color32::from_rgb(38, 128, 224)
+                            } else {
+                                Color32::from_gray(52)
+                            };
+                            let send_enabled = can_slice && self.dispatch_rx.is_none();
+                            let send_fill = if send_enabled {
+                                Color32::from_rgb(218, 108, 32)
+                            } else {
+                                Color32::from_gray(52)
+                            };
+                            if let Some(dest) = &destination {
+                                let spacing = ui.spacing().item_spacing.x;
+                                let half = ((ui.available_width() - spacing) * 0.5).max(80.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            can_slice,
+                                            egui::Button::new(
+                                                RichText::new(slice_label)
+                                                    .strong()
+                                                    .color(if can_slice {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        Color32::from_gray(145)
+                                                    }),
+                                            )
+                                            .fill(slice_fill)
+                                            .min_size(egui::vec2(half, 36.0)),
+                                        )
+                                        .on_hover_text("Slice the plate and preview layers (Ctrl+Enter)")
+                                        .clicked()
+                                    {
+                                        slice = true;
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            send_enabled,
+                                            egui::Button::new(
+                                                RichText::new("Slice & Send")
+                                                    .strong()
+                                                    .color(if send_enabled {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        Color32::from_gray(145)
+                                                    }),
+                                            )
+                                            .fill(send_fill)
+                                            .min_size(egui::vec2(half, 36.0)),
+                                        )
+                                        .on_hover_text(format!(
+                                            "Slice the plate and send to {dest} (Ctrl+Shift+Enter)"
+                                        ))
+                                        .clicked()
+                                    {
+                                        slice_and_send = true;
+                                    }
+                                });
+                            } else if ui
+                                .add_enabled(
+                                    can_slice,
+                                    egui::Button::new(
+                                        RichText::new(slice_label)
+                                            .strong()
+                                            .color(if can_slice {
+                                                Color32::WHITE
+                                            } else {
+                                                Color32::from_gray(145)
+                                            }),
+                                    )
+                                    .fill(slice_fill)
+                                    .min_size(egui::vec2(ui.available_width(), 36.0)),
+                                )
+                                .on_hover_text("Slice the plate and preview layers (Ctrl+Enter)")
+                                .clicked()
+                            {
+                                slice = true;
+                            }
+                        }
+                    });
                 ui.add_space(6.0);
                 if let Some(logo) = &self.logo {
                     let width = ui.available_width().min(300.0);
@@ -2053,11 +2326,8 @@ impl SliceBearApp {
                 ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(8.0);
-                // Leave room below the list for the transform fields and the output row.
-                let reserved = if self.selected.is_some() { 330.0 } else { 154.0 };
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .max_height((ui.available_height() - reserved).max(180.0))
                     .show(ui, |ui| {
                 if let Some(catalog) = &self.catalog {
                     let mut machine_changed = false;
@@ -2425,8 +2695,9 @@ impl SliceBearApp {
                         ui.label(format!("Importing {} file(s)", self.pending_loads));
                     });
                 }
-                    });
                 if let Some(index) = self.selected {
+                    ui.add_space(6.0);
+                    ui.separator();
                     transform_inputs = self.transform_inputs(ui, index);
                 }
                 ui.add_space(4.0);
@@ -2488,43 +2759,7 @@ impl SliceBearApp {
                     }
                 });
                 ui.add_space(4.0);
-                if self.slicing {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                !self.slice_canceled,
-                                egui::Button::new(if self.slice_canceled {
-                                    "Cancelling..."
-                                } else {
-                                    "Cancel slice"
-                                })
-                                .min_size(egui::vec2(ui.available_width() * 0.55, 34.0)),
-                            )
-                            .clicked()
-                        {
-                            self.cancel_slice();
-                        }
-                        if let Some(started) = self.slice_started {
-                            ui.label(
-                                RichText::new(format!("{:.0}s", started.elapsed().as_secs_f32()))
-                                    .small()
-                                    .color(Color32::from_gray(155)),
-                            );
-                        }
                     });
-                } else if ui
-                    .add_enabled(
-                        !self.packing
-                            && !self.models.is_empty()
-                            && self.pack_error.is_none(),
-                        egui::Button::new("Slice plate")
-                            .min_size(egui::vec2(ui.available_width(), 34.0)),
-                    )
-                    .on_hover_text("Slice the packed plate (Ctrl+Enter)")
-                    .clicked()
-                {
-                    slice = true;
-                }
             });
         if clear {
             self.pack_generation = self.pack_generation.wrapping_add(1);
@@ -2578,6 +2813,12 @@ impl SliceBearApp {
         }
         if reset_view {
             self.reset_view(self.bed());
+        }
+        if export_gcode {
+            self.open_export_prompt();
+        }
+        if slice_and_send {
+            self.request_slice(ctx, true);
         }
         if send_slice {
             self.send_current_slice(ctx);
@@ -2807,14 +3048,22 @@ impl SliceBearApp {
                     }
                     ui.separator();
                     if ui
-                        .button("Place on face")
-                        .on_hover_text("Click a face to put it on the bed (Shift+F)")
+                        .selectable_label(self.pending_face, "Place on face")
+                        .on_hover_text("Highlight candidate faces and click one to put it on the bed (Shift+F)")
                         .clicked()
                     {
-                        self.pending_face = true;
-                        self.set_notice(Notice::Info(
-                            "Click a face to place it on the bed".to_string(),
-                        ));
+                        self.pending_face = !self.pending_face;
+                        if self.pending_face {
+                            if self.selected.is_none() && !self.packed.is_empty() {
+                                self.selected = Some(0);
+                            }
+                            self.set_notice(Notice::Info(
+                                "Click a highlighted face to place it on the bed (drag to orbit, Esc to cancel)"
+                                    .to_string(),
+                            ));
+                        } else {
+                            self.notice = None;
+                        }
                     }
                     if ui
                         .button("Auto-arrange")
@@ -2922,7 +3171,8 @@ impl SliceBearApp {
                     }
                 }
                 if response.drag_started_by(egui::PointerButton::Primary) {
-                    let orbit = ui.input(|input| input.modifiers.shift || input.modifiers.alt);
+                    let orbit =
+                        self.pending_face || ui.input(|input| input.modifiers.shift || input.modifiers.alt);
                     let hit = if editable && is_3d && !orbit {
                         response
                             .interact_pointer_pos()
@@ -2983,6 +3233,7 @@ impl SliceBearApp {
                 if let Some(preview) = &self.preview {
                     if self.layers_3d {
                         crate::preview::draw_toolpath_3d(
+                            ui.ctx(),
                             &painter,
                             rect,
                             bed,
@@ -3009,6 +3260,24 @@ impl SliceBearApp {
                     }
                 }
             } else if !self.packed.is_empty() {
+                let face_overlay = if self.pending_face {
+                    let target = self
+                        .selected
+                        .filter(|&index| index < self.packed.len())
+                        .or(Some(0));
+                    target.map(|part_index| {
+                        let hovered_plane = response
+                            .hover_pos()
+                            .and_then(|pointer| self.pick_face_plane_at(part_index, pointer, rect, bed))
+                            .map(|(n, d)| ([n[0] as f32, n[1] as f32, n[2] as f32], d as f32));
+                        crate::preview::FaceOverlay {
+                            part_index,
+                            hovered_plane,
+                        }
+                    })
+                } else {
+                    None
+                };
                 crate::preview::draw_meshes_3d(
                     ui.ctx(),
                     &painter,
@@ -3016,12 +3285,15 @@ impl SliceBearApp {
                     bed,
                     &self.packed,
                     self.selected,
+                    face_overlay,
                     self.view_yaw,
                     self.view_pitch,
                     self.view_zoom,
                     self.view_pan,
                 );
-                self.draw_transform_gizmo(&painter, rect, bed);
+                if !self.pending_face {
+                    self.draw_transform_gizmo(&painter, rect, bed);
+                }
             } else {
                 draw_bed(&painter, rect, bed, self.view_zoom, self.view_pan);
             }
@@ -3203,20 +3475,22 @@ impl SliceBearApp {
         if ctx.wants_keyboard_input() {
             return;
         }
-        let (fit, add, slice, remove, escape) = ctx.input(|input| {
+        let (fit, add, slice, slice_and_send, remove, escape) = ctx.input(|input| {
+            let cmd = input.modifiers.ctrl || input.modifiers.command;
+            let enter = input.key_pressed(egui::Key::Enter);
             (
                 !input.modifiers.ctrl
                     && !input.modifiers.command
                     && input.key_pressed(egui::Key::F),
-                (input.modifiers.ctrl || input.modifiers.command)
-                    && input.key_pressed(egui::Key::O),
-                (input.modifiers.ctrl || input.modifiers.command)
-                    && input.key_pressed(egui::Key::Enter),
+                cmd && input.key_pressed(egui::Key::O),
+                cmd && !input.modifiers.shift && enter,
+                cmd && input.modifiers.shift && enter,
                 input.key_pressed(egui::Key::Delete) || input.key_pressed(egui::Key::Backspace),
                 input.key_pressed(egui::Key::Escape),
             )
         });
         if escape {
+            self.pending_face = false;
             self.notice = None;
         }
         if fit {
@@ -3226,7 +3500,14 @@ impl SliceBearApp {
             self.focus_add_path = true;
         }
         if slice {
-            self.request_slice(ctx);
+            self.request_slice(ctx, false);
+        }
+        if slice_and_send {
+            if self.has_fresh_slice() {
+                self.send_current_slice(ctx);
+            } else {
+                self.request_slice(ctx, true);
+            }
         }
         if remove && !self.slicing {
             if let Some(index) = self.selected.take() {
@@ -3350,13 +3631,7 @@ impl SliceBearApp {
     fn printer_panel(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
         let mut send = false;
         let mut refresh = false;
-        let Some(destination) = self
-            .catalog
-            .as_ref()
-            .and_then(|catalog| catalog.machine(&self.machine_id))
-            .and_then(|machine| machine.profile.network.as_ref())
-            .and_then(network_destination)
-        else {
+        let Some(destination) = self.printer_destination() else {
             return (false, false);
         };
         ui.add_space(10.0);
@@ -3384,7 +3659,7 @@ impl SliceBearApp {
         }
         ui.horizontal_wrapped(|ui| {
             let can_send =
-                self.slice_output.is_some() && self.dispatch_rx.is_none() && !self.slicing;
+                self.last_sliced_path().is_some() && self.dispatch_rx.is_none() && !self.slicing;
             if ui
                 .add_enabled(can_send, egui::Button::new("Send slice"))
                 .on_hover_text("Send the last slice to this printer")
@@ -3403,7 +3678,7 @@ impl SliceBearApp {
                 ui.spinner();
             }
         });
-        if self.slice_output.is_none() {
+        if self.last_sliced_path().is_none() {
             ui.label(
                 RichText::new("Slice a plate to enable Send.")
                     .small()
@@ -3422,7 +3697,7 @@ impl SliceBearApp {
             ));
             return;
         }
-        let Some(temp) = self.slice_output.clone() else {
+        let Some(temp) = self.last_sliced_path() else {
             self.set_notice(Notice::Error("Slice a plate before sending".to_string()));
             return;
         };
@@ -3774,7 +4049,7 @@ impl eframe::App for SliceBearApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_loads();
         self.drain_packs();
-        self.drain_slice();
+        self.drain_slice(ctx);
         self.drain_dispatch();
         self.drain_status();
         self.poll_status(ctx);
@@ -3785,7 +4060,7 @@ impl eframe::App for SliceBearApp {
             self.queue_repack(false);
         }
         if slice {
-            self.request_slice(ctx);
+            self.request_slice(ctx, false);
         }
         self.start_due_pack();
         self.central_panel(ctx);

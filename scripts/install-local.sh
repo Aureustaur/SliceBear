@@ -30,14 +30,12 @@ install_launcher() {
 
     if ! cmp -s "${root}/assets/slicebear-icon.png" "${icon}"; then
         temporary="${icon}.new.$$"
-        trap 'rm -f "${temporary}"' EXIT
         install -m644 "${root}/assets/slicebear-icon.png" "${temporary}"
         mv -f "${temporary}" "${icon}"
         changed=1
     fi
 
     temporary="${entry}.new.$$"
-    trap 'rm -f "${temporary}"' EXIT
     cat >"${temporary}" <<ENTRY
 [Desktop Entry]
 Type=Application

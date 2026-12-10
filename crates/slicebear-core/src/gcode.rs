@@ -1294,8 +1294,27 @@ impl<'a> Emitter<'a> {
         }
         self.travel(path.points[0], path.crosses_boundary)?;
         if path.closed {
-            let total = (0..path.points.len())
-                .map(|i| distance2(path.points[i], path.points[(i + 1) % path.points.len()]))
+            // Decimate uniform-width scarf loops within the machine's chordal tolerance
+            // so raw 0.01 mm STL micro-facets don't bloat G-code outside the ramp.
+            let decimated_ring: Option<Vec<Point>> = if uniform_width && path.points.len() > 3 {
+                let tol = self
+                    .input
+                    .machine
+                    .profile
+                    .motion
+                    .arc_fitting
+                    .chordal_tolerance_mm;
+                let mut pts = arc_fitting::decimate(&path.points, tol, true);
+                if pts.len() > 1 && distance2(pts[0], *pts.last().unwrap()) <= 1e-9 {
+                    pts.pop();
+                }
+                (pts.len() >= 3).then_some(pts)
+            } else {
+                None
+            };
+            let ring_points: &[Point] = decimated_ring.as_deref().unwrap_or(&path.points);
+            let total = (0..ring_points.len())
+                .map(|i| distance2(ring_points[i], ring_points[(i + 1) % ring_points.len()]))
                 .sum::<f64>();
             let seam_len = if path.scarf_seam {
                 self.input.settings.scarf_length_mm.min(total * 0.4)
@@ -1304,12 +1323,14 @@ impl<'a> Emitter<'a> {
             };
             let ramp = seam_len * 0.5;
             let mut along = 0.0;
-            for i in 0..path.points.len() {
-                let to = path.points[(i + 1) % path.points.len()];
-                let from = path.points[i];
+            for i in 0..ring_points.len() {
+                let to = ring_points[(i + 1) % ring_points.len()];
+                let from = ring_points[i];
                 let length = distance2(from, to);
-                let width = if path.point_widths_mm.len() == path.points.len() {
-                    (path.point_widths_mm[i] + path.point_widths_mm[(i + 1) % path.points.len()])
+                let width = if decimated_ring.is_none()
+                    && path.point_widths_mm.len() == ring_points.len()
+                {
+                    (path.point_widths_mm[i] + path.point_widths_mm[(i + 1) % ring_points.len()])
                         * 0.5
                 } else {
                     path.width_mm
@@ -1432,6 +1453,13 @@ impl<'a> Emitter<'a> {
         let expected = radius_mm * sweep_rad;
         if length_mm <= 1e-9 || (expected - length_mm).abs() > 1e-6 {
             return Ok(());
+        }
+        // Guard against 3-decimal coordinate rounding turning a short/large-radius arc
+        // into a full 360° wrap-around in Klipper or sample_arc.
+        let rounded_ok = arc_fitting::arc_sweep([from.x, from.y], to, center, direction)
+            .is_some_and(|(_, rounded_sweep)| (rounded_sweep - sweep_rad).abs() <= 0.05);
+        if !rounded_ok {
+            return self.extrude(to, width, height, role);
         }
         let samples = arc_fitting::sample_arc([from.x, from.y], to, center, direction, 0.5);
         let mut previous = from;

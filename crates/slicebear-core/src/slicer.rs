@@ -15,19 +15,17 @@ pub struct RawLayer {
     pub open_chains: usize,
 }
 
-/// Slice the mesh at every requested plane.
+/// Slice the mesh at every requested plane (in parallel across CPU cores, preserving
+/// exact plane order for deterministic output).
 pub fn slice_mesh(mesh: &Mesh, planes: &[f64]) -> Vec<RawLayer> {
-    planes
-        .iter()
-        .map(|&z| {
-            let (contours, open_chains) = layer_contours(&mesh.triangles, z);
-            RawLayer {
-                z,
-                shapes: normalize(&contours),
-                open_chains,
-            }
-        })
-        .collect()
+    crate::geom::par_map(planes, |_, &z| {
+        let (contours, open_chains) = layer_contours(&mesh.triangles, z);
+        RawLayer {
+            z,
+            shapes: normalize(&contours),
+            open_chains,
+        }
+    })
 }
 
 /// Raw segments and stitching for a single plane.

@@ -219,11 +219,17 @@ fn fit_arc(run: &[Point], config: &ArcFittingConfig) -> Option<FittedGeometry> {
         }
     }
     for pair in run.windows(2) {
+        let chord = distance(pair[0], pair[1]);
+        // Reject coarse polygonal corners (like a square or octagon) while still
+        // allowing standard 48–64 facet STL cylinders to fit into smooth G2/G3 arcs.
+        if chord > radius * 0.25 {
+            return None;
+        }
         let midpoint = [
             (pair[0][0] + pair[1][0]) * 0.5,
             (pair[0][1] + pair[1][1]) * 0.5,
         ];
-        if (distance(midpoint, center) - radius).abs() > tolerance {
+        if (distance(midpoint, center) - radius).abs() > tolerance.max(0.025) {
             return None;
         }
     }
@@ -254,6 +260,11 @@ fn fit_arc(run: &[Point], config: &ArcFittingConfig) -> Option<FittedGeometry> {
     }
     let length = radius * sweep;
     if length < 0.2 {
+        return None;
+    }
+    // Reject wrong-way / wrap-around arcs whose swept length disagrees with the polyline.
+    let poly_len: f64 = run.windows(2).map(|pair| distance(pair[0], pair[1])).sum();
+    if length > poly_len * 1.05 + 0.05 || length < poly_len * 0.95 - 0.05 {
         return None;
     }
     Some(FittedGeometry::Arc {

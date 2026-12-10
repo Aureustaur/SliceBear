@@ -261,6 +261,7 @@ pub fn gyroid_paths(
             + phase_z.sin() * (k * x).cos()
     };
 
+    let indexed = geom::IndexedShapes::build(shapes);
     let mut segments: Vec<(Point, Point)> = Vec::new();
     for j in 0..ny {
         let y0 = min[1] + j as f64 * dy;
@@ -279,10 +280,10 @@ pub fn gyroid_paths(
                 (points[0][1] + points[1][1]) * 0.5,
             ];
             if geom::distance(points[0], points[1]) < min_length_mm * 0.5
-                || !geom::point_in_shapes(midpoint, shapes)
-                || !geom::point_in_shapes(points[0], shapes)
-                || !geom::point_in_shapes(points[1], shapes)
-                || geom::segment_crosses_shapes(points[0], points[1], shapes)
+                || !indexed.contains(midpoint)
+                || !indexed.contains(points[0])
+                || !indexed.contains(points[1])
+                || indexed.segment_crosses(points[0], points[1])
             {
                 continue;
             }

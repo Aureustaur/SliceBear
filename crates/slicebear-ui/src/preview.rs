@@ -3,6 +3,8 @@
 //! The preview is deliberately a paint pass over the audited G-code rather than a second
 //! geometry pipeline: what the user sees is exactly the program that will be written.
 
+use std::collections::{HashMap, HashSet};
+
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, StrokeKind};
 use slicebear_core::arc_fitting::{sample_arc, ArcDirection};
 use slicebear_core::placement::PackedPart;
@@ -584,6 +586,66 @@ pub fn draw_bed(painter: &egui::Painter, rect: Rect, bed: BedShape, zoom: f32, p
 
 /// Isometric mesh view with an orbit camera. Bed coordinates and the imported triangle
 /// soup use the same millimetre space as slicing, so this previews the actual placed mesh.
+/// Optional Place-on-Face highlight state for `draw_meshes_3d`.
+#[derive(Debug, Clone, Copy)]
+pub struct FaceOverlay {
+    pub part_index: usize,
+    /// Unit outward normal and plane distance (`dot(normal, v0)`) of the hovered face.
+    pub hovered_plane: Option<([f32; 3], f32)>,
+}
+
+type PlaneBucket = (i32, i32, i32, i32);
+
+fn plane_bucket(normal: [f32; 3], v0: [f64; 3]) -> PlaneBucket {
+    let dist = normal[0] * v0[0] as f32 + normal[1] * v0[1] as f32 + normal[2] * v0[2] as f32;
+    (
+        (normal[0] * 16.0).round() as i32,
+        (normal[1] * 16.0).round() as i32,
+        (normal[2] * 16.0).round() as i32,
+        (dist * 4.0).round() as i32,
+    )
+}
+
+fn candidate_face_planes(triangles: &[[[f64; 3]; 3]]) -> HashSet<PlaneBucket> {
+    let mut areas: HashMap<PlaneBucket, f64> = HashMap::new();
+    let mut total_area = 0.0_f64;
+    for tri in triangles {
+        let ux = tri[1][0] - tri[0][0];
+        let uy = tri[1][1] - tri[0][1];
+        let uz = tri[1][2] - tri[0][2];
+        let vx = tri[2][0] - tri[0][0];
+        let vy = tri[2][1] - tri[0][1];
+        let vz = tri[2][2] - tri[0][2];
+        let nx = uy * vz - uz * vy;
+        let ny = uz * vx - ux * vz;
+        let nz = ux * vy - uy * vx;
+        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+        if len <= 1e-12 {
+            continue;
+        }
+        let area = 0.5 * len;
+        total_area += area;
+        let unit = [(nx / len) as f32, (ny / len) as f32, (nz / len) as f32];
+        let bucket = plane_bucket(unit, tri[0]);
+        *areas.entry(bucket).or_insert(0.0) += area;
+    }
+    let min_area = (total_area * 0.003).clamp(2.0, 25.0);
+    let mut ranked: Vec<(PlaneBucket, f64)> = areas.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut result: HashSet<PlaneBucket> = ranked
+        .iter()
+        .filter(|(_, area)| *area >= min_area)
+        .take(32)
+        .map(|(bucket, _)| *bucket)
+        .collect();
+    if result.is_empty() {
+        for (bucket, _) in ranked.into_iter().take(6) {
+            result.insert(bucket);
+        }
+    }
+    result
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_meshes_3d(
     ctx: &egui::Context,
@@ -592,6 +654,7 @@ pub fn draw_meshes_3d(
     bed: BedShape,
     parts: &[PackedPart],
     selected: Option<usize>,
+    face_overlay: Option<FaceOverlay>,
     yaw: f32,
     pitch: f32,
     zoom: f32,
@@ -648,7 +711,11 @@ pub fn draw_meshes_3d(
         let length = (light[0] * light[0] + light[1] * light[1] + light[2] * light[2]).sqrt();
         [light[0] / length, light[1] / length, light[2] / length]
     };
+    let candidate_planes = face_overlay
+        .and_then(|overlay| parts.get(overlay.part_index))
+        .map(|part| candidate_face_planes(&part.mesh.triangles));
     for (part_index, part) in parts.iter().enumerate() {
+        let is_face_target = face_overlay.is_some_and(|overlay| overlay.part_index == part_index);
         let (part_min, part_max) = part.mesh.bounds();
         let part_height = (part_max[2] - part_min[2]).max(1e-9) as f32;
         for tri in &part.mesh.triangles {
@@ -689,6 +756,36 @@ pub fn draw_meshes_3d(
             } else {
                 0.5
             };
+            let tri_color = if is_face_target {
+                let is_hovered = face_overlay
+                    .and_then(|overlay| overlay.hovered_plane)
+                    .is_some_and(|(hover_n, hover_d)| {
+                        let dot = unit_normal[0] * hover_n[0]
+                            + unit_normal[1] * hover_n[1]
+                            + unit_normal[2] * hover_n[2];
+                        if dot < 0.994 {
+                            return false;
+                        }
+                        let dist = unit_normal[0] * tri[0][0] as f32
+                            + unit_normal[1] * tri[0][1] as f32
+                            + unit_normal[2] * tri[0][2] as f32;
+                        (dist - hover_d).abs() <= 0.25
+                    });
+                let is_candidate = candidate_planes
+                    .as_ref()
+                    .is_some_and(|planes| planes.contains(&plane_bucket(unit_normal, tri[0])));
+                if is_hovered {
+                    Color32::from_rgb(255, 168, 56)
+                        .gamma_multiply(0.45 + 0.55 * lit.clamp(0.0, 1.0))
+                } else if is_candidate {
+                    Color32::from_rgb(225, 240, 255)
+                        .gamma_multiply(0.35 + 0.65 * lit.clamp(0.0, 1.0))
+                } else {
+                    base.gamma_multiply((0.12 + 0.88 * lit.clamp(0.0, 1.0)) * 0.62)
+                }
+            } else {
+                base.gamma_multiply(0.12 + 0.88 * lit.clamp(0.0, 1.0))
+            };
             rasterize_triangle(
                 &mut image,
                 &mut depths,
@@ -713,7 +810,7 @@ pub fn draw_meshes_3d(
                         projected[2].1,
                     ),
                 ],
-                base.gamma_multiply(0.12 + 0.88 * lit.clamp(0.0, 1.0)),
+                tri_color,
                 extent,
             );
         }
@@ -778,10 +875,12 @@ pub fn draw_meshes_3d(
     );
 }
 
-/// A tilted view of the finished toolpath stack. Other layers stay dim and sampled;
-/// the current layer is drawn in full so the layer controls remain useful.
+/// A depth-buffered 3D view of the sliced toolpath from layer 0 up to `layer`.
+/// Every layer up to `layer` is drawn in full with its role/flow/cooling colour so
+/// individual layer lines and tree supports read clearly as a solid print.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_toolpath_3d(
+    ctx: &egui::Context,
     painter: &egui::Painter,
     rect: Rect,
     bed: BedShape,
@@ -811,55 +910,175 @@ pub fn draw_toolpath_3d(
     ];
     let extent = bed_dims[0].max(bed_dims[1]) as f32;
     let scale = (rect.width().min(rect.height()) * 0.68 / extent.max(1.0)) * zoom;
-    let project = |v: [f64; 3]| -> Pos2 {
-        project_mesh_point(v, center, yaw, pitch, scale, rect.center(), pan).0
+    let project = |v: [f64; 3]| -> (Pos2, f32) {
+        project_mesh_point(v, center, yaw, pitch, scale, rect.center(), pan)
     };
 
-    // Bed plane. The toolpath is drawn over it without depth sorting, because lines
-    // need no per-pixel buffer and the current layer is always drawn last.
-    draw_bed_plate_3d(&painter, &project, bed, bed_min, bed_dims);
+    draw_bed_plate_3d(&painter, &|v| project(v).0, bed, bed_min, bed_dims);
 
     if preview.layers.is_empty() {
         return;
     }
     let current = layer.min(preview.layers.len() - 1);
-    let layer_stride = (preview.layers.len() / 40).max(1);
-    let dim = Color32::from_rgba_unmultiplied(105, 138, 160, 105);
-    for (index, path_layer) in preview.layers.iter().enumerate() {
-        if index == current || index % layer_stride != 0 {
-            continue;
-        }
-        let segment_stride = (path_layer.segments.len() / 1_200).max(1);
-        for (segment_index, segment) in path_layer.segments.iter().enumerate() {
-            if segment_index % segment_stride != 0 || !segment.extruding {
+    let width = rect.width().ceil().clamp(1.0, 2048.0) as usize;
+    let height = rect.height().ceil().clamp(1.0, 2048.0) as usize;
+    let mut image = egui::ColorImage::new([width, height], Color32::TRANSPARENT);
+    let mut depths = vec![f32::NEG_INFINITY; width * height];
+    let ceiling = preview.flow_limit_mm3_s as f32;
+    let radius_px = if scale < 1.2 {
+        0
+    } else {
+        (0.20 * scale).round().clamp(1.0, 3.0) as i32
+    };
+    let max_index = current.max(1) as f32;
+
+    for (index, path_layer) in preview.layers.iter().take(current + 1).enumerate() {
+        let is_current = index == current;
+        // Subtle vertical gradient + alternating layer shade makes stacked 0.2mm beads
+        // readable as distinct layers, with the active top layer slightly brighter.
+        let height_shade = 0.80 + 0.18 * (index as f32 / max_index);
+        let stripe = if index % 2 == 0 { 1.0 } else { 0.93 };
+        let layer_shade = if is_current {
+            1.12
+        } else {
+            height_shade * stripe
+        };
+        for segment in &path_layer.segments {
+            if !segment.extruding {
                 continue;
             }
-            painter.line_segment(
-                [
-                    project([segment.a[0], segment.a[1], path_layer.z]),
-                    project([segment.b[0], segment.b[1], path_layer.z]),
-                ],
-                Stroke::new(0.55_f32, dim),
+            let (base_color, _) = segment.colour(color_mode, ceiling);
+            let core_color = scale_color(base_color, layer_shade);
+            let edge_color = scale_color(base_color, layer_shade * 0.68);
+            let (pa, da) = project([segment.a[0], segment.a[1], path_layer.z]);
+            let (pb, db) = project([segment.b[0], segment.b[1], path_layer.z]);
+            rasterize_bead_segment(
+                &mut image,
+                &mut depths,
+                (pa.x - rect.min.x, pa.y - rect.min.y, da),
+                (pb.x - rect.min.x, pb.y - rect.min.y, db),
+                radius_px,
+                core_color,
+                edge_color,
             );
         }
     }
 
-    let Some(path_layer) = preview.layers.get(current) else {
+    let texture = ctx.load_texture(
+        "slicebear-toolpath-preview",
+        image,
+        egui::TextureOptions::LINEAR,
+    );
+    painter.image(
+        texture.id(),
+        rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+
+    if show_travel {
+        if let Some(path_layer) = preview.layers.get(current) {
+            for segment in &path_layer.segments {
+                if segment.extruding {
+                    continue;
+                }
+                let (color, stroke_width) = segment.colour(color_mode, ceiling);
+                painter.line_segment(
+                    [
+                        project([segment.a[0], segment.a[1], path_layer.z]).0,
+                        project([segment.b[0], segment.b[1], path_layer.z]).0,
+                    ],
+                    Stroke::new(stroke_width, color),
+                );
+            }
+        }
+    }
+}
+
+fn scale_color(color: Color32, factor: f32) -> Color32 {
+    let factor = factor.clamp(0.0, 1.4);
+    Color32::from_rgba_unmultiplied(
+        (color.r() as f32 * factor).min(255.0) as u8,
+        (color.g() as f32 * factor).min(255.0) as u8,
+        (color.b() as f32 * factor).min(255.0) as u8,
+        color.a(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_bead_segment(
+    image: &mut egui::ColorImage,
+    depth_buffer: &mut [f32],
+    a: (f32, f32, f32),
+    b: (f32, f32, f32),
+    radius_px: i32,
+    core_color: Color32,
+    edge_color: Color32,
+) {
+    if !a.0.is_finite()
+        || !a.1.is_finite()
+        || !a.2.is_finite()
+        || !b.0.is_finite()
+        || !b.1.is_finite()
+        || !b.2.is_finite()
+    {
         return;
-    };
-    let ceiling = preview.flow_limit_mm3_s as f32;
-    for segment in &path_layer.segments {
-        if !show_travel && !segment.extruding {
+    }
+    let width = image.size[0] as i32;
+    let height = image.size[1] as i32;
+    let margin = radius_px as f32 + 1.0;
+    if (a.0 < -margin && b.0 < -margin)
+        || (a.0 > width as f32 + margin && b.0 > width as f32 + margin)
+        || (a.1 < -margin && b.1 < -margin)
+        || (a.1 > height as f32 + margin && b.1 > height as f32 + margin)
+    {
+        return;
+    }
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let dz = b.2 - a.2;
+    let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+    let inv_steps = 1.0 / steps as f32;
+    let r2 = radius_px * radius_px;
+    for step in 0..=steps {
+        let t = step as f32 * inv_steps;
+        let cx = (a.0 + dx * t).round() as i32;
+        let cy = (a.1 + dy * t).round() as i32;
+        let depth = a.2 + dz * t;
+        if radius_px <= 0 {
+            if cx >= 0 && cx < width && cy >= 0 && cy < height {
+                let idx = (cy * width + cx) as usize;
+                if depth > depth_buffer[idx] {
+                    depth_buffer[idx] = depth;
+                    image.pixels[idx] = core_color;
+                }
+            }
             continue;
         }
-        let (color, width) = segment.colour(color_mode, ceiling);
-        painter.line_segment(
-            [
-                project([segment.a[0], segment.a[1], path_layer.z]),
-                project([segment.b[0], segment.b[1], path_layer.z]),
-            ],
-            Stroke::new(width, color),
-        );
+        for oy in -radius_px..=radius_px {
+            let py = cy + oy;
+            if py < 0 || py >= height {
+                continue;
+            }
+            let row = py * width;
+            for ox in -radius_px..=radius_px {
+                let px = cx + ox;
+                if px < 0 || px >= width {
+                    continue;
+                }
+                let dist2 = ox * ox + oy * oy;
+                if dist2 > r2 + 1 {
+                    continue;
+                }
+                let is_core = dist2 == 0;
+                let sample_depth = if is_core { depth } else { depth - 0.16 };
+                let idx = (row + px) as usize;
+                if sample_depth > depth_buffer[idx] {
+                    depth_buffer[idx] = sample_depth;
+                    image.pixels[idx] = if is_core { core_color } else { edge_color };
+                }
+            }
+        }
     }
 }
 
@@ -1239,6 +1458,32 @@ G1 X50 Y40 E4
             egui::Vec2::ZERO,
         );
         assert!(part.0.y < bed.0.y, "positive Z must move up the screen");
+    }
+
+    #[test]
+    fn candidate_face_planes_finds_all_six_cube_faces() {
+        let cube = [
+            // Bottom (z = 0)
+            [[0.0, 0.0, 0.0], [0.0, 10.0, 0.0], [10.0, 10.0, 0.0]],
+            [[0.0, 0.0, 0.0], [10.0, 10.0, 0.0], [10.0, 0.0, 0.0]],
+            // Top (z = 10)
+            [[0.0, 0.0, 10.0], [10.0, 10.0, 10.0], [0.0, 10.0, 10.0]],
+            [[0.0, 0.0, 10.0], [10.0, 0.0, 10.0], [10.0, 10.0, 10.0]],
+            // Front (y = 0)
+            [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 0.0, 10.0]],
+            [[0.0, 0.0, 0.0], [10.0, 0.0, 10.0], [0.0, 0.0, 10.0]],
+            // Back (y = 10)
+            [[0.0, 10.0, 0.0], [10.0, 10.0, 10.0], [10.0, 10.0, 0.0]],
+            [[0.0, 10.0, 0.0], [0.0, 10.0, 10.0], [10.0, 10.0, 10.0]],
+            // Left (x = 0)
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 10.0], [0.0, 10.0, 10.0]],
+            [[0.0, 0.0, 0.0], [0.0, 10.0, 10.0], [0.0, 10.0, 0.0]],
+            // Right (x = 10)
+            [[10.0, 0.0, 0.0], [10.0, 10.0, 10.0], [10.0, 0.0, 10.0]],
+            [[10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [10.0, 10.0, 10.0]],
+        ];
+        let planes = candidate_face_planes(&cube);
+        assert_eq!(planes.len(), 6);
     }
 
     #[test]

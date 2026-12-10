@@ -14,7 +14,9 @@
 //! the model subtracted, so printed support can never overlap the part.
 
 use crate::config::{MachineProfile, Material};
-use crate::geom::{bounds, difference, point_in_shapes, union, Contour, Point, Shape, Shapes};
+#[cfg(test)]
+use crate::geom::point_in_shapes;
+use crate::geom::{bounds, difference, union, Contour, Point, Shapes};
 use crate::machine::Machine;
 use crate::slicer::RawLayer;
 
@@ -103,9 +105,13 @@ impl SupportSettings {
 /// and Y counts as a bridge and is dropped. Surviving probes are re-unified into
 /// regions, so classification is deterministic for a given slice.
 pub fn classify_overhangs(layers: &[RawLayer], settings: &SupportSettings) -> Vec<OverhangLayer> {
-    (1..layers.len())
-        .map(|index| layer_overhangs(layers, index, settings.bridge_span_mm))
-        .collect()
+    if layers.len() <= 1 {
+        return Vec::new();
+    }
+    let indices: Vec<usize> = (1..layers.len()).collect();
+    crate::geom::par_map(&indices, |_, &index| {
+        layer_overhangs(layers, index, settings.bridge_span_mm)
+    })
 }
 
 fn layer_overhangs(layers: &[RawLayer], index: usize, bridge_span_mm: f64) -> OverhangLayer {
@@ -124,6 +130,7 @@ fn layer_overhangs(layers: &[RawLayer], index: usize, bridge_span_mm: f64) -> Ov
     let Some((min, max)) = bounds(&over) else {
         return out;
     };
+    let indexed = crate::geom::IndexedShapes::build(&over);
     const PROBE: f64 = 1.0;
     let cols = (((max[0] - min[0]) / PROBE).ceil() as i64).max(1);
     let rows = (((max[1] - min[1]) / PROBE).ceil() as i64).max(1);
@@ -134,7 +141,7 @@ fn layer_overhangs(layers: &[RawLayer], index: usize, bridge_span_mm: f64) -> Ov
                 min[0] + (col as f64 + 0.5) * PROBE,
                 min[1] + (row as f64 + 0.5) * PROBE,
             ];
-            if point_in_shapes(p, &over) && needs_support(p, &over, bridge_span_mm) {
+            if indexed.contains(p) && needs_support(p, &indexed, bridge_span_mm) {
                 discs.push(vec![circle_contour(p, PROBE)]);
             }
         }
@@ -147,19 +154,24 @@ fn layer_overhangs(layers: &[RawLayer], index: usize, bridge_span_mm: f64) -> Ov
 
 /// A probe point needs support when the model-free run through it in X or in Y is
 /// longer than the bridge span: narrow in both directions is a printable bridge.
-fn needs_support(p: Point, region: &Shapes, bridge_span_mm: f64) -> bool {
-    let run_x = free_run(p, region, [1.0, 0.0]) + free_run(p, region, [-1.0, 0.0]);
-    let run_y = free_run(p, region, [0.0, 1.0]) + free_run(p, region, [0.0, -1.0]);
-    run_x > bridge_span_mm || run_y > bridge_span_mm
+fn needs_support(p: Point, region: &crate::geom::IndexedShapes, bridge_span_mm: f64) -> bool {
+    let limit = bridge_span_mm + 1.0;
+    let run_x = free_run(p, region, [1.0, 0.0], limit) + free_run(p, region, [-1.0, 0.0], limit);
+    if run_x > bridge_span_mm {
+        return true;
+    }
+    let run_y = free_run(p, region, [0.0, 1.0], limit) + free_run(p, region, [0.0, -1.0], limit);
+    run_y > bridge_span_mm
 }
 
-/// Length of the straight run from `p` in `dir` that stays inside `region`.
-fn free_run(p: Point, region: &Shapes, dir: Point) -> f64 {
+/// Length of the straight run from `p` in `dir` that stays inside `region`, capped at `limit`.
+fn free_run(p: Point, region: &crate::geom::IndexedShapes, dir: Point, limit: f64) -> f64 {
     let mut t = 0.0;
     let step = 0.5;
-    for _ in 0..400 {
+    let max_steps = ((limit / step).ceil() as usize).clamp(1, 400);
+    for _ in 0..max_steps {
         let q = [p[0] + dir[0] * t, p[1] + dir[1] * t];
-        if !point_in_shapes(q, region) {
+        if !region.contains(q) {
             return t;
         }
         t += step;
@@ -196,7 +208,7 @@ pub fn grow_trees(
 ) -> Vec<SupportTree> {
     let tip_radius = (settings.trunk_diameter_mm * 0.4).max(0.6);
     let spacing = settings.branch_spacing_mm.max(0.5);
-    let mut trees = Vec::new();
+    let mut tasks: Vec<(usize, Point, Point)> = Vec::new();
     for over in overhangs {
         if over.shapes.is_empty() || over.index == 0 {
             continue;
@@ -204,6 +216,7 @@ pub fn grow_trees(
         let Some((min, max)) = bounds(&over.shapes) else {
             continue;
         };
+        let indexed_over = crate::geom::IndexedShapes::build(&over.shapes);
         let cols = (((max[0] - min[0]) / spacing).ceil() as i64).max(1);
         let rows = (((max[1] - min[1]) / spacing).ceil() as i64).max(1);
         let mut seeds = Vec::new();
@@ -213,20 +226,33 @@ pub fn grow_trees(
                     min[0] + (col as f64 + 0.5) * spacing,
                     min[1] + (row as f64 + 0.5) * spacing,
                 ];
-                if !point_in_shapes(center, &over.shapes) {
+                if !indexed_over.contains(center) {
                     continue;
                 }
                 seeds.push(clamp_to_bed(center, machine));
             }
         }
         let gathers = gather_targets(&seeds, min, max, spacing * 4.0, machine);
-        for (seed, gather) in seeds.iter().zip(gathers) {
-            trees.push(grow_one(
-                layers, over.index, *seed, gather, tip_radius, settings,
-            ));
+        for (seed, gather) in seeds.into_iter().zip(gathers) {
+            tasks.push((over.index, seed, gather));
         }
     }
-    trees
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+    let indexed_layers = crate::geom::par_map(layers, |_, layer| {
+        crate::geom::IndexedShapes::build(&layer.shapes)
+    });
+    crate::geom::par_map(&tasks, |_, &(top_layer, seed, gather)| {
+        grow_one(
+            &indexed_layers,
+            top_layer,
+            seed,
+            gather,
+            tip_radius,
+            settings,
+        )
+    })
 }
 
 /// Where each seed's trunk should stand: the nearest point of the coarse trunk lattice.
@@ -272,7 +298,7 @@ fn gather_targets(
 }
 
 fn grow_one(
-    layers: &[RawLayer],
+    layers: &[crate::geom::IndexedShapes],
     top_layer: usize,
     tip_center: Point,
     gather: Point,
@@ -291,7 +317,7 @@ fn grow_one(
         };
         // The uppermost contact disc is always kept; the model subtraction removes any
         // overlap. Lower interface discs stop when they would enter the model.
-        if offset > 0 && disc_hits_model(tip_center, tip_radius, &layers[plane].shapes, settings) {
+        if offset > 0 && disc_hits_model(tip_center, tip_radius, &layers[plane], settings) {
             break;
         }
         stack.push((plane, tip_radius, tip_center));
@@ -320,7 +346,7 @@ fn grow_one(
                     ],
                     settings.max_tip_drift_mm,
                 );
-                if !disc_hits_model(candidate, radius, &layers[plane].shapes, settings) {
+                if !disc_hits_model(candidate, radius, &layers[plane], settings) {
                     landed = Some(candidate);
                     break;
                 }
@@ -356,20 +382,10 @@ fn clamp_drift(tip: Point, candidate: Point, budget: f64) -> Point {
 fn disc_hits_model(
     center: Point,
     radius: f64,
-    model: &[Shape],
+    model: &crate::geom::IndexedShapes,
     settings: &SupportSettings,
 ) -> bool {
-    if model.is_empty() {
-        return false;
-    }
-    let probe = radius + settings.clearance_mm;
-    let disc = [vec![circle_contour(center, probe)]];
-    let overlap = crate::geom::overlay(
-        &disc,
-        model,
-        i_overlay::core::overlay_rule::OverlayRule::Intersect,
-    );
-    crate::geom::area(&overlap) > 1e-3
+    model.intersects_disc(center, radius + settings.clearance_mm)
 }
 
 /// Keep a disc centre where the machine can reach it: 0..width / 0..height on a
@@ -414,24 +430,29 @@ pub fn support_regions_per_layer(
             target.push(vec![circle_contour(center, radius)]);
         }
     }
-    let finish = |discs: Shapes, layer: &RawLayer| -> Shapes {
+    let finish = |discs: &Shapes, layer: &RawLayer| -> Shapes {
         if discs.is_empty() {
             return Vec::new();
         }
-        let merged = union(&discs, &[]);
+        let merged = union(discs, &[]);
         difference(&merged, &layer.shapes)
     };
+    let indices: Vec<usize> = (0..layers.len()).collect();
+    let results = crate::geom::par_map(&indices, |_, &i| {
+        (
+            finish(&body[i], &layers[i]),
+            finish(&interface[i], &layers[i]),
+        )
+    });
+    let mut out_body = Vec::with_capacity(layers.len());
+    let mut out_interface = Vec::with_capacity(layers.len());
+    for (b, iface) in results {
+        out_body.push(b);
+        out_interface.push(iface);
+    }
     SupportRegions {
-        body: body
-            .into_iter()
-            .zip(layers.iter())
-            .map(|(discs, layer)| finish(discs, layer))
-            .collect(),
-        interface: interface
-            .into_iter()
-            .zip(layers.iter())
-            .map(|(discs, layer)| finish(discs, layer))
-            .collect(),
+        body: out_body,
+        interface: out_interface,
     }
 }
 

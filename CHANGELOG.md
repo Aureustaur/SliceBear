@@ -6,6 +6,25 @@ checksums.
 
 ## Unreleased
 
+## v1.9.0 — 2026-12-10
+
+PrusaSlicer-style desktop workflow, depth-buffered 3D layer preview, Place on face highlights, and a 35–40× faster multi-core slicing engine.
+
+### Engine & Performance
+
+- Replaced the hand-rolled Minkowski circle-union in `geom::inset` / `geom::outset` with `i_overlay`'s native `OutlineOffset` (`MathMode::Float`), cutting perimeter offsetting time by ~35×.
+- Added a Y-slab `IndexedShapes` spatial index for 2D point-in-polygon, segment-crossing, and disc-overlap queries, and parallelized mesh slicing, overhang classification, tree support growth, support region merging, and per-layer toolpath planning across CPU cores with `std::thread::scope` while preserving byte-for-byte deterministic output.
+- Switched top/bottom solid infill from whole-layer solid conversion to local per-region skins so sloped or chamfered layers keep sparse infill outside exposed top/bottom surfaces.
+- Added chordal-tolerance decimation to uniform-width scarf-seam loops so raw STL micro-facets no longer bloat G-code outside the scarf ramp.
+- Fixed a G2/G3 arc-fitting wrap-around edge case by enforcing a polyline-vs-arc length check in `arc_fitting::fit_arc` and a post-rounding sweep guard in `gcode::extrude_arc` that falls back cleanly to `G1`.
+
+### Desktop UI
+
+- Pinned a PrusaSlicer-style **Slice now / Slice & Send** action bar to the bottom of the left sidebar (`Ctrl+Enter` / `Ctrl+Shift+Enter`) so it is never clipped off-screen; after slicing, the viewport lands directly in the Layers preview and switches the footer to **Export G-code...** and **Send to printer**.
+- Fixed `Send slice` remaining disabled after slicing by reading the finished output path from the slice report.
+- Upgraded the 3D Layers view to a depth-buffered full-layer bead renderer showing every layer from `0..=current` in full Role / Flow / Cooling color (including green tree supports), starting at the top layer so the layer slider acts as a clean cutaway.
+- Added a **Place on face** overlay that dims non-flat geometry, highlights all planar candidate faces in bright white/ice-blue, highlights the hovered coplanar face in orange, and lets left-drag orbit while choosing a face.
+
 ### Packaging
 
 - `scripts/install-local.sh` now owns the launcher. It writes
@@ -13,6 +32,7 @@ checksums.
   copies the icon into the icon theme, and removes the older `slicebear-ui.desktop`
   entry. Before this, the local launcher pointed at a theme icon that candy-icons
   does not provide, so a reinstall could leave the entry without an icon.
+- Fixed an unbound `temporary` variable error in `scripts/install-local.sh`'s exit trap.
 
 ## v1.8.0 — 2026-12-09
 

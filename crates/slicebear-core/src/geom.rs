@@ -8,6 +8,9 @@
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::float::single::SingleFloatOverlay;
+use i_overlay::mesh::float::outline::offset::OutlineOffset;
+use i_overlay::mesh::float::style::{LineJoin, OutlineStyle};
+use i_overlay::mesh::math::MathMode;
 
 /// A 2D point in millimetres.
 pub type Point = [f64; 2];
@@ -141,18 +144,21 @@ pub fn intersection(subject: &[Shape], clip: &[Shape]) -> Shapes {
     overlay(subject, clip, OverlayRule::Intersect)
 }
 
-/// Dilate by `distance` with the same Minkowski band that [`inset`] subtracts. The
-/// result is the set of points within `distance` of the filled shapes, which is the
-/// curve a brim loop is printed on.
+/// Dilate by `distance` using `i_overlay`'s native polygon offsetter. The result is
+/// the set of points within `distance` of the filled shapes, which is the curve a brim
+/// loop is printed on.
 pub fn outset(shapes: &[Shape], distance_mm: f64) -> Shapes {
     if distance_mm <= 0.0 || shapes.is_empty() {
         return shapes.to_vec();
     }
-    let band = boundary_band(shapes, distance_mm);
-    if band.is_empty() {
-        return shapes.to_vec();
-    }
-    union(shapes, &[band])
+    let style = OutlineStyle::new(distance_mm)
+        .line_join(LineJoin::Round(std::f64::consts::TAU / ARC_SEGMENTS as f64))
+        .math(MathMode::Float);
+    let result = shapes.to_vec().outline(&style);
+    result
+        .into_iter()
+        .filter(|s| shape_area(s) > AREA_EPS)
+        .collect()
 }
 
 /// Printable XY area of the plate. A brim is clipped to this outline so it never
@@ -192,65 +198,23 @@ impl PlateBoundary {
     }
 }
 
-/// Erode by `distance` using a boundary band subtraction.
+/// Erode by `distance` using `i_overlay`'s native polygon offsetter.
 ///
-/// The band is the Minkowski sum of every boundary edge with a disc of radius
-/// `distance`, built from one quad per edge and one polygon per vertex. Subtracting
-/// it leaves exactly the points at least `distance` away from the original boundary,
-/// which is the offset curve the perimeters are printed on.
+/// This leaves the points at least `distance` inside the original boundary, which is
+/// the offset curve the perimeters are printed on.
 pub fn inset(shapes: &[Shape], distance_mm: f64) -> Shapes {
     if distance_mm <= 0.0 || shapes.is_empty() {
         return shapes.to_vec();
     }
-    let band = boundary_band(shapes, distance_mm);
-    if band.is_empty() {
-        return shapes.to_vec();
-    }
-    difference(shapes, &[band])
-}
-
-fn boundary_band(shapes: &[Shape], distance_mm: f64) -> Shape {
-    let mut contours: Shape = Vec::new();
-    for shape in shapes {
-        for contour in shape {
-            if contour.len() < 2 {
-                continue;
-            }
-            for i in 0..contour.len() {
-                let a = contour[i];
-                let b = contour[(i + 1) % contour.len()];
-                if distance(a, b) <= SNAP {
-                    continue;
-                }
-                contours.push(edge_quad(a, b, distance_mm));
-            }
-            for p in contour {
-                contours.push(circle(*p, distance_mm));
-            }
-        }
-    }
-    contours
-}
-
-fn edge_quad(a: Point, b: Point, half_width: f64) -> Contour {
-    let dx = b[0] - a[0];
-    let dy = b[1] - a[1];
-    let len = (dx * dx + dy * dy).sqrt();
-    if len <= SNAP {
-        return Vec::new();
-    }
-    let nx = -dy / len * half_width;
-    let ny = dx / len * half_width;
-    let mut quad = vec![
-        [a[0] + nx, a[1] + ny],
-        [b[0] + nx, b[1] + ny],
-        [b[0] - nx, b[1] - ny],
-        [a[0] - nx, a[1] - ny],
-    ];
-    if signed_area(&quad) < 0.0 {
-        quad.reverse();
-    }
-    quad
+    let style = OutlineStyle::new(-distance_mm)
+        .line_join(LineJoin::Round(std::f64::consts::TAU / 48.0))
+        .miter_min_turn(0.0)
+        .math(MathMode::Float);
+    let result = shapes.to_vec().outline_as::<i64>(&style);
+    result
+        .into_iter()
+        .filter(|s| shape_area(s) > AREA_EPS)
+        .collect()
 }
 
 fn circle(center: Point, radius: f64) -> Contour {
@@ -345,6 +309,298 @@ pub fn point_in_shape(point: Point, shape: &Shape) -> bool {
 
 pub fn point_in_shapes(point: Point, shapes: &[Shape]) -> bool {
     shapes.iter().any(|shape| point_in_shape(point, shape))
+}
+
+/// Y-slab indexed 2D shapes for fast, exact `contains` and `segment_crosses` queries
+/// when testing thousands of points or segments against the same layer contours.
+#[derive(Debug, Clone)]
+pub struct IndexedShapes {
+    shapes: Vec<IndexedShape>,
+}
+
+#[derive(Debug, Clone)]
+struct IndexedShape {
+    outer: IndexedContour,
+    holes: Vec<IndexedContour>,
+}
+
+#[derive(Debug, Clone)]
+struct IndexedContour {
+    min: Point,
+    max: Point,
+    edges: Vec<(Point, Point)>,
+    bands: Vec<Vec<u32>>,
+    inv_band_h: f64,
+}
+
+impl IndexedContour {
+    fn build(contour: &[Point]) -> Option<Self> {
+        if contour.len() < 3 {
+            return None;
+        }
+        let mut min = [f64::INFINITY, f64::INFINITY];
+        let mut max = [f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let mut edges = Vec::with_capacity(contour.len());
+        for i in 0..contour.len() {
+            let a = contour[i];
+            let b = contour[(i + 1) % contour.len()];
+            min[0] = min[0].min(a[0]);
+            min[1] = min[1].min(a[1]);
+            max[0] = max[0].max(a[0]);
+            max[1] = max[1].max(a[1]);
+            edges.push((a, b));
+        }
+        let span_y = (max[1] - min[1]).max(1e-9);
+        let band_count = (edges.len() / 8).clamp(1, 64);
+        let inv_band_h = band_count as f64 / span_y;
+        let mut bands = vec![Vec::new(); band_count];
+        for (idx, &(a, b)) in edges.iter().enumerate() {
+            let y0 = a[1].min(b[1]);
+            let y1 = a[1].max(b[1]);
+            let lo = (((y0 - min[1]) * inv_band_h).floor() as isize)
+                .clamp(0, band_count as isize - 1) as usize;
+            let hi = (((y1 - min[1]) * inv_band_h).floor() as isize)
+                .clamp(0, band_count as isize - 1) as usize;
+            let idx = idx as u32;
+            for band in &mut bands[lo..=hi] {
+                band.push(idx);
+            }
+        }
+        Some(Self {
+            min,
+            max,
+            edges,
+            bands,
+            inv_band_h,
+        })
+    }
+
+    #[inline]
+    fn band_for_y(&self, y: f64) -> usize {
+        let count = self.bands.len() as isize;
+        (((y - self.min[1]) * self.inv_band_h).floor() as isize).clamp(0, count - 1) as usize
+    }
+
+    fn contains(&self, point: Point) -> bool {
+        const EPS: f64 = 1e-9;
+        if point[0] < self.min[0] - EPS
+            || point[0] > self.max[0] + EPS
+            || point[1] < self.min[1] - EPS
+            || point[1] > self.max[1] + EPS
+        {
+            return false;
+        }
+        let band = &self.bands[self.band_for_y(point[1])];
+        let mut inside = false;
+        for &edge_idx in band {
+            let (a, b) = self.edges[edge_idx as usize];
+            if point_on_segment(point, a, b) {
+                return true;
+            }
+            if (a[1] > point[1]) != (b[1] > point[1]) {
+                let x = a[0] + (point[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+                if x > point[0] {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    }
+
+    fn crosses_segment(&self, a: Point, b: Point) -> bool {
+        const EPS: f64 = 1e-9;
+        let seg_min_x = a[0].min(b[0]);
+        let seg_max_x = a[0].max(b[0]);
+        let seg_min_y = a[1].min(b[1]);
+        let seg_max_y = a[1].max(b[1]);
+        if seg_max_x < self.min[0] - EPS
+            || seg_min_x > self.max[0] + EPS
+            || seg_max_y < self.min[1] - EPS
+            || seg_min_y > self.max[1] + EPS
+        {
+            return false;
+        }
+        let lo = self.band_for_y(seg_min_y);
+        let hi = self.band_for_y(seg_max_y);
+        for band in &self.bands[lo..=hi] {
+            for &edge_idx in band {
+                let (c, d) = self.edges[edge_idx as usize];
+                if c[0].max(d[0]) < seg_min_x - EPS || c[0].min(d[0]) > seg_max_x + EPS {
+                    continue;
+                }
+                if segments_cross(a, b, c, d) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn edge_within_radius(&self, center: Point, radius: f64) -> bool {
+        if center[0] + radius < self.min[0]
+            || center[0] - radius > self.max[0]
+            || center[1] + radius < self.min[1]
+            || center[1] - radius > self.max[1]
+        {
+            return false;
+        }
+        let r2 = radius * radius;
+        let lo = self.band_for_y(center[1] - radius);
+        let hi = self.band_for_y(center[1] + radius);
+        for band in &self.bands[lo..=hi] {
+            for &edge_idx in band {
+                let (a, b) = self.edges[edge_idx as usize];
+                if a[0].max(b[0]) < center[0] - radius || a[0].min(b[0]) > center[0] + radius {
+                    continue;
+                }
+                if point_to_segment_dist2(center, a, b) < r2 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+#[inline]
+fn point_to_segment_dist2(p: Point, a: Point, b: Point) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 1e-18 {
+        let ex = p[0] - a[0];
+        let ey = p[1] - a[1];
+        return ex * ex + ey * ey;
+    }
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+    let ex = p[0] - (a[0] + dx * t);
+    let ey = p[1] - (a[1] + dy * t);
+    ex * ex + ey * ey
+}
+
+impl IndexedShapes {
+    pub fn build(shapes: &[Shape]) -> Self {
+        let indexed = shapes
+            .iter()
+            .filter_map(|shape| {
+                let outer = IndexedContour::build(shape.first()?)?;
+                let holes = shape[1..]
+                    .iter()
+                    .filter_map(|hole| IndexedContour::build(hole))
+                    .collect();
+                Some(IndexedShape { outer, holes })
+            })
+            .collect();
+        Self { shapes: indexed }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.shapes.is_empty()
+    }
+
+    pub fn contains(&self, point: Point) -> bool {
+        self.shapes.iter().any(|shape| {
+            shape.outer.contains(point) && !shape.holes.iter().any(|hole| hole.contains(point))
+        })
+    }
+
+    pub fn segment_crosses(&self, a: Point, b: Point) -> bool {
+        self.shapes.iter().any(|shape| {
+            shape.outer.crosses_segment(a, b)
+                || shape.holes.iter().any(|hole| hole.crosses_segment(a, b))
+        })
+    }
+
+    /// True if an open disc `(center, radius)` overlaps any filled region of these shapes.
+    pub fn intersects_disc(&self, center: Point, radius: f64) -> bool {
+        if self.shapes.is_empty() || radius <= 0.0 {
+            return false;
+        }
+        let r2 = radius * radius;
+        for shape in &self.shapes {
+            if center[0] + radius < shape.outer.min[0]
+                || center[0] - radius > shape.outer.max[0]
+                || center[1] + radius < shape.outer.min[1]
+                || center[1] - radius > shape.outer.max[1]
+            {
+                continue;
+            }
+            // Case 1: disc centre is inside the filled shape (inside outer and outside all holes).
+            if shape.outer.contains(center) && !shape.holes.iter().any(|hole| hole.contains(center))
+            {
+                return true;
+            }
+            // Case 2: disc boundary crosses the outer ring or any hole boundary.
+            if shape.outer.edge_within_radius(center, radius)
+                || shape
+                    .holes
+                    .iter()
+                    .any(|hole| hole.edge_within_radius(center, radius))
+            {
+                return true;
+            }
+            // Case 3: entire shape lies inside the disc.
+            if let Some(&(v, _)) = shape.outer.edges.first() {
+                let dx = v[0] - center[0];
+                let dy = v[1] - center[1];
+                if dx * dx + dy * dy < r2 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Deterministic multi-threaded map using `std::thread::scope` (zero external dependencies).
+/// Preserves exact input order so output is byte-for-byte identical regardless of core count.
+pub fn par_map<T, R, F>(items: &[T], f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(usize, &T) -> R + Sync,
+{
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(items.len());
+    if workers <= 1 || items.len() < 4 {
+        return items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| f(i, item))
+            .collect();
+    }
+    let chunk_size = items.len().div_ceil(workers);
+    let f_ref = &f;
+    let chunks: Vec<Vec<R>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(chunk_size)
+            .enumerate()
+            .map(|(chunk_idx, chunk)| {
+                let base = chunk_idx * chunk_size;
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, item)| f_ref(base + offset, item))
+                        .collect::<Vec<R>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("worker thread panicked"))
+            .collect()
+    });
+    let mut out = Vec::with_capacity(items.len());
+    for chunk in chunks {
+        out.extend(chunk);
+    }
+    out
 }
 
 /// Axis aligned bounds as `(min, max)`.
