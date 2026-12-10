@@ -4,7 +4,8 @@
 //! when it exists on the current layer but not on the one below, and a contiguous
 //! such region narrower than [`BRIDGE_SPAN_MM`] in both X and Y is treated as a
 //! printable bridge and excluded from support. Trees are grown top-down from the
-//! remaining regions as tapering discs. The branches of one overhang lean toward a
+//! remaining regions as tapering discs: a branch starts as a thin tip under the overhang
+//! and its trunk widens toward the bed. The branches of one overhang lean toward a
 //! shared gather centre with a smooth curve as they descend, so they converge into a
 //! bundle of trunks that looks organic, while every tip stays under the overhang it
 //! carries. A leaning disc that would enter the model backs off, then drops the lean;
@@ -79,6 +80,8 @@ pub struct SupportSettings {
     pub trunk_diameter_mm: f64,
     pub max_tip_drift_mm: f64,
     pub clearance_mm: f64,
+    /// One printed line width, so a branch tip is never thinner than a bead.
+    pub extrusion_width_mm: f64,
 }
 
 impl SupportSettings {
@@ -99,6 +102,7 @@ impl SupportSettings {
             trunk_diameter_mm: print.tree_trunk_diameter_mm,
             max_tip_drift_mm: print.tree_max_tip_drift_mm,
             clearance_mm: print.tree_clearance_mm,
+            extrusion_width_mm: profile.machine.extrusion_width_mm,
         }
     }
 }
@@ -356,7 +360,13 @@ pub fn grow_trees(
     machine: &Machine,
     settings: &SupportSettings,
 ) -> Vec<SupportTree> {
-    let tip_radius = (settings.trunk_diameter_mm * 0.4).max(0.6);
+    // A tip is two fifths of its trunk, and never thinner than one line width so the
+    // branch can print. The tip used to be four fifths of the trunk radius, so every tree
+    // printed as a straight column instead of a tapering one.
+    let trunk_radius = settings.trunk_diameter_mm * 0.5;
+    let tip_radius = (trunk_radius * 0.4)
+        .max(settings.extrusion_width_mm)
+        .min(trunk_radius);
     let spacing = settings.branch_spacing_mm.max(0.5);
     let mut tasks: Vec<(usize, Point, Point)> = Vec::new();
     for over in overhangs {
@@ -495,11 +505,12 @@ fn grow_one(
                 .copied()
                 .unwrap_or(z + settings.layer_height_mm);
             let dz = (prev_z - z).max(0.05);
-            // Smooth taper toward trunk_radius, plus a gentle flared foot on the bottom 2 mm
-            // for bed stability (always monotonically non-decreasing downward).
+            // The upper body stays near the tip width and the trunk widens toward the bed,
+            // so a tree reads as a taper instead of a column. A gentle flared foot on the
+            // bottom 2 mm adds bed stability (always non-decreasing downward).
             let foot_t = ((2.0 - z) / 2.0).clamp(0.0, 1.0);
             let foot_flare = 1.0 + 0.35 * foot_t * foot_t;
-            let target_radius = (tip_radius + (trunk_radius - tip_radius) * t) * foot_flare;
+            let target_radius = (tip_radius + (trunk_radius - tip_radius) * t * t) * foot_flare;
             let radius = target_radius.max(prev_radius);
 
             // Smooth step toward the shared trunk gather point, strictly limited per layer
@@ -737,6 +748,7 @@ mod tests {
             trunk_diameter_mm: 3.0,
             max_tip_drift_mm: 8.0,
             clearance_mm: 0.6,
+            extrusion_width_mm: 0.45,
         }
     }
 
@@ -957,6 +969,49 @@ mod tests {
             for w in tree.stack.windows(2) {
                 assert!(w[0].1 <= w[1].1 + 1e-9);
             }
+        }
+    }
+
+    #[test]
+    fn a_branch_starts_thin_and_its_trunk_widens_toward_the_bed() {
+        // A 40 x 40 mm plate that starts 100 layers above an empty bed: a tall tree whose
+        // body has nothing to dodge on the way down.
+        let mut layers: Vec<RawLayer> = (0..100)
+            .map(|i| RawLayer {
+                z: i as f64 * 0.2 + 0.2,
+                shapes: Vec::new(),
+                open_chains: 0,
+            })
+            .collect();
+        for i in 100..110 {
+            layers.push(square_at_xy(i as f64 * 0.2 + 0.2, 110.0, 110.0, 20.0));
+        }
+        let s = settings(6.0);
+        let overhangs = classify_overhangs(&layers, &s);
+        let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
+        let tree = trees
+            .iter()
+            .max_by_key(|tree| tree.stack.len())
+            .expect("a tall tree");
+        let tip = tree.stack[0].1;
+        let base = tree.stack.last().unwrap().1;
+        assert!(
+            (tip - 0.6).abs() < 1e-6,
+            "the tip of a 3 mm trunk must be 0.6 mm, got {tip}"
+        );
+        assert!(
+            tip >= s.extrusion_width_mm - 1e-9,
+            "a tip thinner than one line cannot print: {tip} mm"
+        );
+        assert!(
+            base > 2.5 * tip,
+            "tip {tip} mm, base {base} mm: the trunk does not taper"
+        );
+        // The upper half stays slim, so the taper shows along the whole body.
+        let middle = tree.stack[tree.stack.len() / 2].1;
+        assert!(middle < 1.0, "the middle of the trunk is {middle} mm");
+        for w in tree.stack.windows(2) {
+            assert!(w[0].1 <= w[1].1 + 1e-9, "radius shrank downward: {w:?}");
         }
     }
 
