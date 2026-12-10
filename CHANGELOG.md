@@ -45,9 +45,12 @@ checksums.
   height before the change; the tips now start at 0.6 mm and grow to 1.9 mm at the bed,
   and the support path falls from 335.6 m to 322.3 m.
 - A contact strip thinner than twice the interface inset holds no scanline, so it printed
-  nothing under its overhang. Such a strip now gets one line down its middle. The line runs
-  from side to side inside the strip, so the bead never leaves the overhang, and a strip
-  shorter than one line is left alone.
+  nothing under its overhang. Such a strip now gets one line down its middle. The test used
+  to ask whether the inset left any area of the strip; it now asks whether a scanline lands
+  on it, so a strip the inset narrows into a sliver is caught too. The line runs from side to
+  side inside the strip, so the bead never leaves the overhang, and a strip shorter than one
+  line is left alone. On `Lion Effector OG rods - 75mm.STL` the covered rim of the overhang
+  rises from 46.6 % to 47.1 % for 0.05 m of new contact line.
 - A trunk now steps around a wall with a ring of 16 headings at one and two layer-steps,
   instead of five fixed deflections that were too short and too sparse. The clearance band
   used to stop those trunks a few hundredths of a millimetre short. A trunk that still

@@ -495,23 +495,9 @@ pub fn plan(
                 let offset = width * 0.5 + ring as f64 * width;
                 for shape in inset(&support_body, offset) {
                     for contour in shape {
-                        let points = geom::clean_contour(&contour);
-                        if points.len() < 3 || geom::signed_area(&points).abs() < 1e-4 {
-                            continue;
+                        if let Some(path) = ring_path(&contour, Role::Support, width) {
+                            body_paths.push(path);
                         }
-                        body_paths.push(PlannedPath {
-                            role: Role::Support,
-                            points,
-                            closed: true,
-                            width_mm: width,
-                            crosses_boundary: false,
-                            overhang: false,
-                            bridge: false,
-                            scarf_seam: false,
-                            object: None,
-                            point_overhang: Vec::new(),
-                            point_widths_mm: Vec::new(),
-                        });
                     }
                 }
             }
@@ -545,20 +531,21 @@ pub fn plan(
                 spacing,
                 width * 0.2,
             );
+            let unprinted: Vec<&geom::Shape> = support_interface
+                .iter()
+                .filter(|island| {
+                    let one: &[geom::Shape] = std::slice::from_ref(*island);
+                    !segments
+                        .iter()
+                        .any(|(start, _)| geom::point_in_shapes(*start, one))
+                })
+                .collect();
             let mut interface_paths: Vec<PlannedPath> =
                 chain_segments(segments, &interface_region, width, spacing)
                     .into_iter()
                     .map(|points| infill_path(points, Role::SupportInterface, width))
                     .collect();
-            // A strip thinner than twice the inset holds no scanline after the inset, so
-            // it would print nothing under its overhang. Give such a strip one line down
-            // its middle. The line stays inside the strip, so the support never leaves the
-            // overhang.
-            for island in &support_interface {
-                let one = std::slice::from_ref(island);
-                if area(&intersection(one, &interface_region)) > 0.01 {
-                    continue;
-                }
+            for island in unprinted {
                 if let Some(points) = centre_line(island, width) {
                     interface_paths.push(infill_path(points, Role::SupportInterface, width));
                 }
@@ -1159,6 +1146,27 @@ fn chain_segments(
         paths.push(current);
     }
     paths
+}
+
+/// A closed ring path along one contour, or `None` when the contour is too small to print.
+fn ring_path(contour: &[Point], role: Role, width: f64) -> Option<PlannedPath> {
+    let points = geom::clean_contour(contour);
+    if points.len() < 3 || geom::signed_area(&points).abs() < 1e-4 {
+        return None;
+    }
+    Some(PlannedPath {
+        role,
+        points,
+        closed: true,
+        width_mm: width,
+        crosses_boundary: false,
+        overhang: false,
+        bridge: false,
+        scarf_seam: false,
+        object: None,
+        point_overhang: Vec::new(),
+        point_widths_mm: Vec::new(),
+    })
 }
 
 /// One line down the middle of a strip too thin to hold a scanline: the longest chord
@@ -1991,6 +1999,64 @@ mod tests {
             [-0.15, 0.11],
         ]]);
         assert!(centre_line(&stub[0], 0.42).is_none());
+    }
+
+    #[test]
+    fn the_interface_fill_checks_each_island_against_its_scanlines() {
+        // The 0.35 line-width inset leaves a 0.015 mm sliver of this 0.33 x 10 mm strip.
+        // No scanline fits in that sliver, so the strip gets no fill, but the old test only
+        // asked whether the inset left area of it (0.145 mm2 here) and skipped the line.
+        let strip = normalize(&[vec![[-2.33, 0.0], [-2.0, 0.0], [-2.0, 10.0], [-2.33, 10.0]]]);
+        // A 10 x 10 square beside it is wide enough for scanlines, and must keep only them.
+        let square = normalize(&[vec![[2.0, 0.0], [12.0, 0.0], [12.0, 10.0], [2.0, 10.0]]]);
+        let interface: Shapes = strip.into_iter().chain(square).collect();
+        let support = SupportRegions {
+            body: vec![Vec::new()],
+            interface: vec![interface],
+        };
+        let layer = RawLayer {
+            z: 0.2,
+            shapes: Vec::new(),
+            open_chains: 0,
+        };
+        let planned = plan(&[layer], &settings(), Some(&support));
+        let paths: Vec<&PlannedPath> = planned[0]
+            .paths
+            .iter()
+            .filter(|path| path.role == Role::SupportInterface)
+            .collect();
+        let (strip_paths, square_paths): (Vec<&PlannedPath>, Vec<&PlannedPath>) = paths
+            .into_iter()
+            .partition(|path| path.points.iter().all(|point| point[0] < 0.0));
+        assert_eq!(strip_paths.len(), 1, "the strip needs one line");
+        let line = &strip_paths[0].points;
+        assert_eq!(line.len(), 2, "the line is one chord: {line:?}");
+        assert!(
+            (line[0][1] - line[1][1]).abs() > 9.0,
+            "the line must run the strip: {line:?}"
+        );
+        for point in line {
+            assert!(
+                (-2.33..=-2.0).contains(&point[0]),
+                "the line left the strip at {point:?}"
+            );
+        }
+        let square_length: f64 = square_paths
+            .iter()
+            .flat_map(|path| path.points.windows(2))
+            .map(|pair| (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]))
+            .sum();
+        assert!(
+            square_length > 50.0,
+            "the square keeps its scanlines, got {square_length} mm"
+        );
+        for path in square_paths {
+            let points = &path.points;
+            let ends = (points.len() - 1, 0);
+            let horizontal = (points[ends.0][1] - points[ends.1][1]).abs() < 1e-6
+                && (points[ends.0][0] - points[ends.1][0]).abs() > 5.0;
+            assert!(!horizontal, "the square got a centre line: {points:?}");
+        }
     }
 
     #[test]
