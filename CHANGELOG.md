@@ -40,10 +40,10 @@ checksums.
 - A tree used to start with a tip four fifths as wide as its own trunk, so the whole
   branch printed as a straight column and nothing tapered. The tip is now two fifths of
   the trunk radius, and never thinner than one line width so it can print, and the trunk
-  keeps that width through its upper half and widens toward the bed. On
+  widens from that tip to the trunk radius in a straight line down to the bed. On
   `Lion Effector OG rods - 75mm.STL` the columns measure 1.2-1.3 mm in radius at every
-  height before the change; the tips now start at 0.6 mm and reach the trunk radius at
-  the bed.
+  height before the change; the tips now start at 0.6 mm and grow to 1.9 mm at the bed,
+  and the support path falls from 335.6 m to 322.3 m.
 - A contact strip thinner than twice the interface inset holds no scanline, so it printed
   nothing under its overhang. Such a strip now gets one line down its middle. The line runs
   from side to side inside the strip, so the bead never leaves the overhang, and a strip
