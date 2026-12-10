@@ -9,7 +9,8 @@
 //! bundle of trunks that looks organic, while every tip stays under the overhang it
 //! carries. A leaning disc that would enter the model backs off, then drops the lean;
 //! one that still hits truncates the tree there, so a trunk rests on the model surface
-//! instead of cutting through it. Each tree starts with a dense material-tuned contact
+//! instead of cutting through it. A trunk that cannot reach the bed and cannot rest on the
+//! part is not emitted at all, because every disc of it would hang in the air. Each tree starts with a dense material-tuned contact
 //! interface and tapers into a sparse body. Support regions are emitted per plane with
 //! the model subtracted, so printed support can never overlap the part.
 
@@ -322,7 +323,7 @@ pub fn grow_trees(
         crate::geom::IndexedShapes::build(&layer.shapes)
     });
     let layer_zs: Vec<f64> = layers.iter().map(|layer| layer.z).collect();
-    crate::geom::par_map(&tasks, |_, &(top_layer, seed, gather)| {
+    let mut trees = crate::geom::par_map(&tasks, |_, &(top_layer, seed, gather)| {
         grow_one(
             &indexed_layers,
             &layer_zs,
@@ -332,7 +333,10 @@ pub fn grow_trees(
             tip_radius,
             settings,
         )
-    })
+    });
+    // `grow_one` returns an empty stack for a trunk that would hang in the air.
+    trees.retain(|tree| !tree.stack.is_empty());
+    trees
 }
 
 /// Where each seed's trunk should stand: the nearest point of the coarse trunk lattice.
@@ -464,22 +468,24 @@ fn grow_one(
             candidates.push(prev_center);
             if settings.max_tip_drift_mm > 0.0 && max_step > 1e-9 {
                 let (ax, ay) = if dist > 1e-9 { (ux, uy) } else { (1.0, 0.0) };
-                let avoid = max_step * 0.75;
-                for angle in [
-                    std::f64::consts::FRAC_PI_4,
-                    -std::f64::consts::FRAC_PI_4,
-                    std::f64::consts::FRAC_PI_2,
-                    -std::f64::consts::FRAC_PI_2,
-                    std::f64::consts::PI,
-                ] {
-                    let (s, c) = angle.sin_cos();
-                    let rx = ax * c - ay * s;
-                    let ry = ax * s + ay * c;
-                    candidates.push(clamp_drift(
-                        tip_center,
-                        [prev_center[0] + rx * avoid, prev_center[1] + ry * avoid],
-                        settings.max_tip_drift_mm,
-                    ));
+                // A ring of headings around the straight-ahead direction, at the normal
+                // step and at twice it. The five fixed deflections used to be too short
+                // and too sparse: a trunk one clearance-width from a wall stopped in the
+                // air instead of stepping the few hundredths of a millimetre that clears
+                // it. The wide ring is a steeper move, so it comes last.
+                for scale in [1.0, 2.0] {
+                    let reach = max_step * scale;
+                    for heading in 0..16 {
+                        let angle = std::f64::consts::TAU * heading as f64 / 16.0;
+                        let (s, c) = angle.sin_cos();
+                        let rx = ax * c - ay * s;
+                        let ry = ax * s + ay * c;
+                        candidates.push(clamp_drift(
+                            tip_center,
+                            [prev_center[0] + rx * reach, prev_center[1] + ry * reach],
+                            settings.max_tip_drift_mm,
+                        ));
+                    }
                 }
             }
 
@@ -497,6 +503,22 @@ fn grow_one(
             prev_radius = radius;
             stack.push((plane, radius, center));
         }
+    }
+    // A trunk that ran out of free space is only useful when it stands on the bed or on
+    // the part. Otherwise every disc below the stop hangs in the air, so the tree supports
+    // nothing: drop it rather than print a floating column.
+    let rests = match stack.last() {
+        Some(&(plane, radius, centre)) => {
+            plane == 0 || layers[plane - 1].intersects_disc(centre, radius)
+        }
+        None => false,
+    };
+    if !rests {
+        return SupportTree {
+            stack: Vec::new(),
+            interface_count: 0,
+            top_layer,
+        };
     }
     SupportTree {
         stack,
@@ -842,11 +864,9 @@ mod tests {
         assert!(regions.body[6].iter().flat_map(|s| s.iter()).count() > 0);
     }
 
-    #[test]
-    fn a_thin_ledge_gets_trees_under_its_whole_length() {
-        // A 40 x 1.4 mm ledge along the top edge of a plate. A 6 mm seed lattice over the
-        // bounding box puts no point inside it, so this ledge used to get no support at
-        // all; the seeds must now come from the overhang itself.
+    /// A 40 x 1.4 mm ledge along the top edge of a 40 x 40 mm plate. A 6 mm seed lattice
+    /// over the bounding box puts no point inside it.
+    fn thin_ledge() -> Vec<RawLayer> {
         let mut layers = Vec::new();
         for i in 0..10 {
             layers.push(square_at_xy(i as f64 * 0.2 + 0.2, 110.0, 110.0, 20.0));
@@ -861,6 +881,34 @@ mod tests {
                 open_chains: 0,
             });
         }
+        layers
+    }
+
+    #[test]
+    fn every_tree_stands_on_the_bed_or_the_part() {
+        // A trunk that stops in the air prints as a floating column and supports nothing,
+        // so it must either reach the bed, rest on the part, or not be emitted.
+        for layers in [stem_and_cap(), thin_ledge()] {
+            let s = settings(6.0);
+            let overhangs = classify_overhangs(&layers, &s);
+            let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
+            assert!(!trees.is_empty(), "support must still be generated");
+            for tree in &trees {
+                let (plane, radius, centre) = *tree.stack.last().unwrap();
+                assert!(
+                    plane == 0
+                        || crate::geom::IndexedShapes::build(&layers[plane - 1].shapes)
+                            .intersects_disc(centre, radius),
+                    "the tree for layer {} stops at plane {plane} in the air",
+                    tree.top_layer
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_thin_ledge_gets_trees_under_its_whole_length() {
+        let layers = thin_ledge();
         let s = settings(6.0);
         let overhangs = classify_overhangs(&layers, &s);
         let ledge = &overhangs[9];

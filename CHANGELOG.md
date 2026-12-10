@@ -15,6 +15,12 @@ checksums.
   `Lion Effector OG rods - 75mm.STL` (Bearpole, PLA, Functional, adaptive) the share of
   overhang probe points that have support below them rises from 10.7 % to 45.5 %, and the
   support path grows from 357.8 m to 549.6 m.
+- A trunk now steps around a wall with a ring of 16 headings at one and two layer-steps,
+  instead of five fixed deflections that were too short and too sparse. The clearance band
+  used to stop those trunks a few hundredths of a millimetre short. A trunk that still
+  cannot reach the bed or rest on the part is dropped instead of being printed as a
+  floating column: on the same part 18 floating trees become 9 trees that reach the bed
+  and 9 that are gone, and the support path rises from 549.6 m to 576.8 m.
 
 ## v1.9.0 — 2026-12-10
 
