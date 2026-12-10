@@ -37,6 +37,10 @@ checksums.
   bare. The region is now trimmed to the material that really appears on the layer. On
   `Lion Effector OG rods - 75mm.STL` the reported overhang drops from 6 010 to 2 653 mm2
   and all of it is covered, with no support on the part.
+- A contact strip thinner than twice the interface inset holds no scanline, so it printed
+  nothing under its overhang. Such a strip now gets one line down its middle. The line runs
+  from side to side inside the strip, so the bead never leaves the overhang, and a strip
+  shorter than one line is left alone.
 - A trunk now steps around a wall with a ring of 16 headings at one and two layer-steps,
   instead of five fixed deflections that were too short and too sparse. The clearance band
   used to stop those trunks a few hundredths of a millimetre short. A trunk that still

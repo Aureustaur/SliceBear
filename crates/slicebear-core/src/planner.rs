@@ -545,11 +545,24 @@ pub fn plan(
                 spacing,
                 width * 0.2,
             );
-            let interface_paths: Vec<PlannedPath> =
+            let mut interface_paths: Vec<PlannedPath> =
                 chain_segments(segments, &interface_region, width, spacing)
                     .into_iter()
                     .map(|points| infill_path(points, Role::SupportInterface, width))
                     .collect();
+            // A strip thinner than twice the inset holds no scanline after the inset, so
+            // it would print nothing under its overhang. Give such a strip one line down
+            // its middle. The line stays inside the strip, so the support never leaves the
+            // overhang.
+            for island in &support_interface {
+                let one = std::slice::from_ref(island);
+                if area(&intersection(one, &interface_region)) > 0.01 {
+                    continue;
+                }
+                if let Some(points) = centre_line(island, width) {
+                    interface_paths.push(infill_path(points, Role::SupportInterface, width));
+                }
+            }
             if !interface_paths.is_empty() {
                 support_groups.push(interface_paths);
             }
@@ -1146,6 +1159,58 @@ fn chain_segments(
         paths.push(current);
     }
     paths
+}
+
+/// One line down the middle of a strip too thin to hold a scanline: the longest chord
+/// of the strip's interior. The chord must stay whole inside a hair-thin erosion of the
+/// strip, so the bead never leaves the overhang. Returns `None` when no such chord exists.
+fn centre_line(island: &crate::geom::Shape, width: f64) -> Option<Vec<Point>> {
+    let one = vec![island.clone()];
+    let mut core = Vec::new();
+    for radius in [0.02, 0.01] {
+        core = inset(&one, radius);
+        if area(&core) > 1e-4 {
+            break;
+        }
+    }
+    if area(&core) <= 1e-4 {
+        return None;
+    }
+    let points: Vec<Point> = core
+        .iter()
+        .flat_map(|shape| shape.iter())
+        .flatten()
+        .copied()
+        .collect();
+    if points.len() < 2 {
+        return None;
+    }
+    let mut best = (0.0, points[0], points[1]);
+    for (i, a) in points.iter().enumerate() {
+        for b in points.iter().skip(i + 1) {
+            let dx = a[0] - b[0];
+            let dy = a[1] - b[1];
+            let distance = (dx * dx + dy * dy).sqrt();
+            if distance > best.0 {
+                best = (distance, *a, *b);
+            }
+        }
+    }
+    if best.0 < width.max(0.5) {
+        return None;
+    }
+    let indexed = geom::IndexedShapes::build(&core);
+    for step in 0..=8 {
+        let t = step as f64 / 8.0;
+        let p = [
+            best.1[0] + (best.2[0] - best.1[0]) * t,
+            best.1[1] + (best.2[1] - best.1[1]) * t,
+        ];
+        if !indexed.contains(p) {
+            return None;
+        }
+    }
+    Some(vec![best.1, best.2])
 }
 
 fn infill_path(points: Vec<Point>, role: Role, width: f64) -> PlannedPath {
@@ -1900,6 +1965,32 @@ mod tests {
                 "connector on the region edge: {a:?} -> {b:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_strip_too_thin_for_a_scanline_gets_one_centre_line() {
+        // A 0.22 x 4 mm strip: the 0.35 line-width inset erases it, so a scanline never
+        // reaches it. It must still get one line, and that line must stay in the strip.
+        let strip =
+            crate::geom::normalize(&[vec![[-2.0, -0.11], [2.0, -0.11], [2.0, 0.11], [-2.0, 0.11]]]);
+        let line = centre_line(&strip[0], 0.42).expect("the strip needs a line");
+        assert_eq!(line.len(), 2);
+        for point in &line {
+            assert!(
+                crate::geom::point_in_shapes(*point, &strip),
+                "the line left the strip at {point:?}"
+            );
+        }
+        let length = ((line[1][0] - line[0][0]).powi(2) + (line[1][1] - line[0][1]).powi(2)).sqrt();
+        assert!(length > 3.0, "the line must run the strip, got {length} mm");
+        // A stub shorter than one line is not worth a bead.
+        let stub = crate::geom::normalize(&[vec![
+            [-0.15, -0.11],
+            [0.15, -0.11],
+            [0.15, 0.11],
+            [-0.15, 0.11],
+        ]]);
+        assert!(centre_line(&stub[0], 0.42).is_none());
     }
 
     #[test]
