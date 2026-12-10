@@ -6,6 +6,16 @@ checksums.
 
 ## Unreleased
 
+### Support
+
+- Tree supports now seed from the overhang classifier's own probe points instead of a
+  fixed lattice laid over the overhang's bounding box. Thin and small overhangs no longer
+  fall between lattice points and print unsupported, and no tree is left standing in the
+  inflated probe margin beside its ledge instead of under it. On
+  `Lion Effector OG rods - 75mm.STL` (Bearpole, PLA, Functional, adaptive) the share of
+  overhang probe points that have support below them rises from 10.7 % to 45.5 %, and the
+  support path grows from 357.8 m to 549.6 m.
+
 ## v1.9.0 — 2026-12-10
 
 PrusaSlicer-style desktop workflow, depth-buffered 3D layer preview, Place on face highlights, and a 35–40× faster multi-core slicing engine.
