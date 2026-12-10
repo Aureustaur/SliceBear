@@ -148,6 +148,99 @@ pub const HOP_COLOR: Color32 = Color32::from_rgb(238, 120, 212);
 /// Colour of an extruded support move. The emitter writes `; TYPE:support` around these
 /// paths, so the tree branches show apart from the part they carry.
 pub const SUPPORT_COLOR: Color32 = Color32::from_rgb(116, 220, 140);
+pub const SUPPORT_INTERFACE_COLOR: Color32 = Color32::from_rgb(160, 240, 134);
+pub const OUTER_WALL_COLOR: Color32 = Color32::from_rgb(255, 152, 56);
+pub const INNER_WALL_COLOR: Color32 = Color32::from_rgb(245, 208, 92);
+pub const SOLID_INFILL_COLOR: Color32 = Color32::from_rgb(198, 122, 224);
+pub const SPARSE_INFILL_COLOR: Color32 = Color32::from_rgb(218, 94, 80);
+pub const OVERHANG_COLOR: Color32 = Color32::from_rgb(76, 172, 250);
+pub const BRIDGE_COLOR: Color32 = Color32::from_rgb(104, 134, 255);
+pub const BRIM_COLOR: Color32 = Color32::from_rgb(94, 174, 168);
+
+/// Parsed `; TYPE:...` feature role for PrusaSlicer-style toolpath colouring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FeatureRole {
+    #[default]
+    OuterWall,
+    InnerWall,
+    SolidInfill,
+    SparseInfill,
+    Overhang,
+    Bridge,
+    Brim,
+    Support,
+    SupportInterface,
+}
+
+impl FeatureRole {
+    pub const ALL: [FeatureRole; 9] = [
+        Self::OuterWall,
+        Self::InnerWall,
+        Self::SolidInfill,
+        Self::SparseInfill,
+        Self::Overhang,
+        Self::Bridge,
+        Self::Brim,
+        Self::Support,
+        Self::SupportInterface,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::OuterWall => 0,
+            Self::InnerWall => 1,
+            Self::SolidInfill => 2,
+            Self::SparseInfill => 3,
+            Self::Overhang => 4,
+            Self::Bridge => 5,
+            Self::Brim => 6,
+            Self::Support => 7,
+            Self::SupportInterface => 8,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OuterWall => "External perimeter",
+            Self::InnerWall => "Perimeter",
+            Self::SolidInfill => "Solid infill",
+            Self::SparseInfill => "Sparse infill",
+            Self::Overhang => "Overhang perimeter",
+            Self::Bridge => "Bridge infill",
+            Self::Brim => "Brim",
+            Self::Support => "Support material",
+            Self::SupportInterface => "Support interface",
+        }
+    }
+
+    fn from_type_comment(kind: &str) -> Self {
+        match kind.trim() {
+            "support_interface" => Self::SupportInterface,
+            k if k.starts_with("support") => Self::Support,
+            "brim" => Self::Brim,
+            "bridge" => Self::Bridge,
+            "overhang" => Self::Overhang,
+            "inner_wall" => Self::InnerWall,
+            "solid_fill" | "solid_infill" => Self::SolidInfill,
+            "sparse_fill" | "sparse_infill" => Self::SparseInfill,
+            _ => Self::OuterWall,
+        }
+    }
+
+    pub fn color(self) -> Color32 {
+        match self {
+            Self::OuterWall => OUTER_WALL_COLOR,
+            Self::InnerWall => INNER_WALL_COLOR,
+            Self::SolidInfill => SOLID_INFILL_COLOR,
+            Self::SparseInfill => SPARSE_INFILL_COLOR,
+            Self::Overhang => OVERHANG_COLOR,
+            Self::Bridge => BRIDGE_COLOR,
+            Self::Brim => BRIM_COLOR,
+            Self::Support => SUPPORT_COLOR,
+            Self::SupportInterface => SUPPORT_INTERFACE_COLOR,
+        }
+    }
+}
 
 /// Cross-section of the 1.75 mm stock every bundled profile uses, mm². The melt rate of
 /// a move is its extrusion per millimetre of path times this area times the feed.
@@ -156,22 +249,57 @@ pub const FILAMENT_AREA_MM2: f64 = std::f64::consts::PI * 0.875 * 0.875;
 /// How the preview colours a move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PreviewColor {
-    /// One colour per move kind: arc, line, hop, travel.
+    /// One colour per feature role (PrusaSlicer style).
     #[default]
     Role,
+    /// Adaptive / fixed layer height (mm).
+    LayerHeight,
     /// Melt rate of the move against the flow ceiling printed in the file header.
     Flow,
     /// Part-cooling fan percentage in force while the move prints.
     Cooling,
+    /// Highlight G2/G3 fitted arcs vs linear G1 moves.
+    Arcs,
 }
 
 impl PreviewColor {
+    pub const ALL: [PreviewColor; 5] = [
+        PreviewColor::Role,
+        PreviewColor::LayerHeight,
+        PreviewColor::Flow,
+        PreviewColor::Cooling,
+        PreviewColor::Arcs,
+    ];
+
     pub fn label(&self) -> &'static str {
         match self {
-            PreviewColor::Role => "Role",
+            PreviewColor::Role => "Feature type",
+            PreviewColor::LayerHeight => "Layer height",
             PreviewColor::Flow => "Flow",
             PreviewColor::Cooling => "Cooling",
+            PreviewColor::Arcs => "Arcs",
         }
+    }
+}
+
+/// Layer height colour ramp: fine (0.08 mm, blue) -> mid (0.16 mm, green) -> thick (0.28 mm, orange).
+pub fn layer_height_colour(height_mm: f32, min_mm: f32, max_mm: f32) -> Color32 {
+    let span = (max_mm - min_mm).max(0.02);
+    let ratio = ((height_mm - min_mm) / span).clamp(0.0, 1.0);
+    let lerp = |a: [f32; 3], b: [f32; 3], t: f32| -> Color32 {
+        Color32::from_rgb(
+            (a[0] + (b[0] - a[0]) * t) as u8,
+            (a[1] + (b[1] - a[1]) * t) as u8,
+            (a[2] + (b[2] - a[2]) * t) as u8,
+        )
+    };
+    let fine = [64.0, 148.0, 240.0];
+    let mid = [94.0, 214.0, 128.0];
+    let thick = [245.0, 148.0, 56.0];
+    if ratio < 0.5 {
+        lerp(fine, mid, ratio * 2.0)
+    } else {
+        lerp(mid, thick, (ratio - 0.5) * 2.0)
     }
 }
 
@@ -224,6 +352,8 @@ pub struct Segment {
     pub fan_pct: f32,
     /// True under a `; TYPE:support` block: a tree branch or its contact interface.
     pub support: bool,
+    /// Parsed `; TYPE:...` feature role.
+    pub role: FeatureRole,
 }
 
 impl Segment {
@@ -234,11 +364,15 @@ impl Segment {
         }
         if self.extruding {
             return match mode {
-                PreviewColor::Role if self.support => (SUPPORT_COLOR, 1.3_f32),
-                PreviewColor::Role if self.arc => (ARC_COLOR, 1.3_f32),
-                PreviewColor::Role => (Color32::from_rgb(255, 174, 82), 1.2_f32),
+                PreviewColor::Role => (
+                    self.role.color(),
+                    if self.support { 1.3_f32 } else { 1.2_f32 },
+                ),
+                PreviewColor::LayerHeight => (OUTER_WALL_COLOR, 1.2_f32),
                 PreviewColor::Flow => (flow_colour(self.flow_mm3_s, ceiling_mm3_s), 1.2_f32),
                 PreviewColor::Cooling => (cooling_colour(self.fan_pct), 1.2_f32),
+                PreviewColor::Arcs if self.arc => (ARC_COLOR, 1.3_f32),
+                PreviewColor::Arcs => (Color32::from_rgb(122, 134, 150), 1.0_f32),
             };
         }
         (Color32::from_rgb(55, 82, 110), 0.7_f32)
@@ -258,6 +392,10 @@ pub struct ToolpathPreview {
     /// The effective hotend flow ceiling the file was made with, mm³/s. Read from the
     /// header comment, so the flow overlay is scaled by the same number the emitter used.
     pub flow_limit_mm3_s: f64,
+    /// Total extruded path length per `FeatureRole`, in mm (for the Legend breakdown).
+    pub role_path_mm: [f64; 9],
+    /// Min and max layer thicknesses (mm) observed across layers.
+    pub layer_height_range_mm: (f32, f32),
 }
 
 impl ToolpathPreview {
@@ -274,13 +412,15 @@ impl ToolpathPreview {
         let mut feed_mm_min = 0.0;
         let mut fan_pct = 0.0f32;
         let mut support = false;
+        let mut role = FeatureRole::OuterWall;
 
         for raw_line in gcode.lines() {
             let line = raw_line.trim();
             if let Some(comment) = line.strip_prefix(';') {
                 let comment = comment.trim();
                 if let Some(kind) = comment.strip_prefix("TYPE:") {
-                    support = kind.trim().starts_with("support");
+                    role = FeatureRole::from_type_comment(kind);
+                    support = matches!(role, FeatureRole::Support | FeatureRole::SupportInterface);
                 } else if comment.starts_with("LAYER:") {
                     if seen_layer_comment {
                         preview.layers.push(std::mem::take(&mut current));
@@ -399,6 +539,7 @@ impl ToolpathPreview {
                                 flow_mm3_s: flow,
                                 fan_pct,
                                 support,
+                                role,
                             };
                             current.segments.push(segment);
                             update_bounds(&mut preview.bounds, segment);
@@ -425,6 +566,7 @@ impl ToolpathPreview {
                         flow_mm3_s: melt_rate(length),
                         fan_pct,
                         support,
+                        role,
                     };
                     current.segments.push(segment);
                     update_bounds(&mut preview.bounds, segment);
@@ -443,6 +585,31 @@ impl ToolpathPreview {
         if seen_layer_comment || !current.segments.is_empty() {
             preview.layers.push(current);
         }
+        let mut min_h = f32::INFINITY;
+        let mut max_h = 0.0_f32;
+        let mut prev_z = 0.0_f64;
+        for (idx, layer) in preview.layers.iter().enumerate() {
+            let dz = if idx == 0 {
+                layer.z
+            } else {
+                (layer.z - prev_z).max(0.01)
+            } as f32;
+            prev_z = layer.z;
+            min_h = min_h.min(dz);
+            max_h = max_h.max(dz);
+            for seg in &layer.segments {
+                if seg.extruding {
+                    let len =
+                        ((seg.b[0] - seg.a[0]).powi(2) + (seg.b[1] - seg.a[1]).powi(2)).sqrt();
+                    preview.role_path_mm[seg.role.index()] += len;
+                }
+            }
+        }
+        preview.layer_height_range_mm = if min_h.is_finite() {
+            (min_h, max_h.max(min_h + 0.01))
+        } else {
+            (0.08, 0.28)
+        };
         preview
     }
 
@@ -875,6 +1042,94 @@ pub fn draw_meshes_3d(
     );
 }
 
+/// Draw the dark canvas background and 3D bed grid used behind the GPU toolpath pass.
+pub fn draw_toolpath_bed_backdrop(
+    painter: &egui::Painter,
+    rect: Rect,
+    bed: BedShape,
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+    pan: egui::Vec2,
+) {
+    let painter = painter.with_clip_rect(rect);
+    painter.rect_filled(rect, 6.0, CANVAS_FILL);
+    let (bed_min, bed_dims) = match bed {
+        BedShape::Box {
+            width_mm,
+            height_mm,
+        } => ([0.0, 0.0], [width_mm, height_mm]),
+        BedShape::Delta { radius_mm } => {
+            ([-radius_mm, -radius_mm], [2.0 * radius_mm, 2.0 * radius_mm])
+        }
+    };
+    let center = [
+        bed_min[0] + bed_dims[0] * 0.5,
+        bed_min[1] + bed_dims[1] * 0.5,
+    ];
+    let extent = bed_dims[0].max(bed_dims[1]) as f32;
+    let scale = (rect.width().min(rect.height()) * 0.68 / extent.max(1.0)) * zoom;
+    let project = |v: [f64; 3]| -> Pos2 {
+        project_mesh_point(v, center, yaw, pitch, scale, rect.center(), pan).0
+    };
+    draw_bed_plate_3d(&painter, &project, bed, bed_min, bed_dims);
+}
+
+/// Draw non-extruding travel and Z-hop lines for the active top layer over the GPU pass.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_toolpath_active_travels(
+    painter: &egui::Painter,
+    rect: Rect,
+    bed: BedShape,
+    preview: &ToolpathPreview,
+    layer: usize,
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+    pan: egui::Vec2,
+    color_mode: PreviewColor,
+) {
+    let Some(path_layer) = preview
+        .layers
+        .get(layer.min(preview.layers.len().saturating_sub(1)))
+    else {
+        return;
+    };
+    let painter = painter.with_clip_rect(rect);
+    let (bed_min, bed_dims) = match bed {
+        BedShape::Box {
+            width_mm,
+            height_mm,
+        } => ([0.0, 0.0], [width_mm, height_mm]),
+        BedShape::Delta { radius_mm } => {
+            ([-radius_mm, -radius_mm], [2.0 * radius_mm, 2.0 * radius_mm])
+        }
+    };
+    let center = [
+        bed_min[0] + bed_dims[0] * 0.5,
+        bed_min[1] + bed_dims[1] * 0.5,
+    ];
+    let extent = bed_dims[0].max(bed_dims[1]) as f32;
+    let scale = (rect.width().min(rect.height()) * 0.68 / extent.max(1.0)) * zoom;
+    let project = |v: [f64; 3]| -> Pos2 {
+        project_mesh_point(v, center, yaw, pitch, scale, rect.center(), pan).0
+    };
+    let ceiling = preview.flow_limit_mm3_s as f32;
+    for segment in &path_layer.segments {
+        if segment.extruding {
+            continue;
+        }
+        let (color, stroke_width) = segment.colour(color_mode, ceiling);
+        painter.line_segment(
+            [
+                project([segment.a[0], segment.a[1], path_layer.z]),
+                project([segment.b[0], segment.b[1], path_layer.z]),
+            ],
+            Stroke::new(stroke_width, color),
+        );
+    }
+}
+
 /// A depth-buffered 3D view of the sliced toolpath from layer 0 up to `layer`.
 /// Every layer up to `layer` is drawn in full with its role/flow/cooling colour so
 /// individual layer lines and tree supports read clearly as a solid print.
@@ -1275,6 +1530,7 @@ G1 X10 Y0 E0.5 F1800
             flow_mm3_s: 0.0,
             fan_pct: 100.0,
             support: false,
+            role: FeatureRole::OuterWall,
         };
         assert_eq!(
             travel.colour(PreviewColor::Flow, 15.0),

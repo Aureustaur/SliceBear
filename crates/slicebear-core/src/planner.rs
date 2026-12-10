@@ -304,8 +304,7 @@ pub fn plan(
             perimeter_groups.push((ring, group));
         }
 
-        // Compute layer-minus-previous ONCE and reuse it for both solid-skin detection
-        // and overhang/bridge classification.
+        // Compute layer-minus-previous ONCE for overhang and bridge classification.
         let overhang = if is_first || index == 0 {
             Vec::new()
         } else {
@@ -440,30 +439,120 @@ pub fn plan(
         let mut sparse_infill_group = sparse_infill_group;
 
         let mut support_groups = Vec::new();
-        for (shapes, role, spacing) in [
-            (&support_body, Role::Support, width * 2.0),
-            (
-                &support_interface,
-                Role::SupportInterface,
-                settings.support_interface_spacing_mm.max(width * 0.5),
-            ),
-        ] {
-            if shapes.is_empty() {
-                continue;
+        // Always anchor tree support bases with a dedicated bed-adhesion brim on the
+        // first layer, trimmed clear of the part footprint so it never fuses to the model.
+        if is_first && !support_body.is_empty() {
+            const SUPPORT_BRIM_MM: f64 = 4.0;
+            let model_keepout = if layer.shapes.is_empty() {
+                Vec::new()
+            } else {
+                outset(&layer.shapes, width * 0.75)
+            };
+            let mut brim_group = Vec::new();
+            let mut distance = width * 0.5;
+            let mut loops = 0;
+            while distance <= SUPPORT_BRIM_MM + 1e-9 && loops < 16 {
+                let mut expanded = outset(&support_body, distance);
+                if let Some(plate) = settings.plate {
+                    expanded = intersection(&expanded, &[plate.shape()]);
+                }
+                if !model_keepout.is_empty() {
+                    expanded = difference(&expanded, &model_keepout);
+                }
+                for shape in expanded {
+                    for contour in shape {
+                        let points = geom::clean_contour(&contour);
+                        if points.len() < 3 || geom::signed_area(&points).abs() < 1e-4 {
+                            continue;
+                        }
+                        brim_group.push(PlannedPath {
+                            role: Role::Support,
+                            points,
+                            closed: true,
+                            width_mm: width,
+                            crosses_boundary: false,
+                            overhang: false,
+                            bridge: false,
+                            scarf_seam: false,
+                            object: None,
+                            point_overhang: Vec::new(),
+                            point_widths_mm: Vec::new(),
+                        });
+                    }
+                }
+                distance += width;
+                loops += 1;
             }
-            let support_region = inset(shapes, width * 0.35);
+            if !brim_group.is_empty() {
+                support_groups.push(brim_group);
+            }
+        }
+        // Print tree support trunks and branches as hollow organic perimeter shells
+        // (2 walls where room permits), with a solid first-layer pad for bed adhesion.
+        if !support_body.is_empty() {
+            let mut body_paths = Vec::new();
+            for ring in 0..2u32 {
+                let offset = width * 0.5 + ring as f64 * width;
+                for shape in inset(&support_body, offset) {
+                    for contour in shape {
+                        let points = geom::clean_contour(&contour);
+                        if points.len() < 3 || geom::signed_area(&points).abs() < 1e-4 {
+                            continue;
+                        }
+                        body_paths.push(PlannedPath {
+                            role: Role::Support,
+                            points,
+                            closed: true,
+                            width_mm: width,
+                            crosses_boundary: false,
+                            overhang: false,
+                            bridge: false,
+                            scarf_seam: false,
+                            object: None,
+                            point_overhang: Vec::new(),
+                            point_widths_mm: Vec::new(),
+                        });
+                    }
+                }
+            }
+            if is_first {
+                let pad_region = inset(&support_body, width * 1.5);
+                if area(&pad_region) > 0.05 {
+                    let segments = infill::scanlines(
+                        &pad_region,
+                        std::f64::consts::FRAC_PI_4,
+                        width,
+                        width * 0.2,
+                    );
+                    body_paths.extend(
+                        chain_segments(segments, &pad_region, width, width)
+                            .into_iter()
+                            .map(|points| infill_path(points, Role::Support, width)),
+                    );
+                }
+            }
+            if !body_paths.is_empty() {
+                support_groups.push(body_paths);
+            }
+        }
+        // Contact interface stays dense rectilinear scanlines directly below overhangs.
+        if !support_interface.is_empty() {
+            let spacing = settings.support_interface_spacing_mm.max(width * 0.5);
+            let interface_region = inset(&support_interface, width * 0.35);
             let segments = infill::scanlines(
-                &support_region,
+                &interface_region,
                 std::f64::consts::FRAC_PI_4,
                 spacing,
                 width * 0.2,
             );
-            let support_paths: Vec<PlannedPath> =
-                chain_segments(segments, &support_region, width, spacing)
+            let interface_paths: Vec<PlannedPath> =
+                chain_segments(segments, &interface_region, width, spacing)
                     .into_iter()
-                    .map(|points| infill_path(points, role, width))
+                    .map(|points| infill_path(points, Role::SupportInterface, width))
                     .collect();
-            support_groups.push(support_paths);
+            if !interface_paths.is_empty() {
+                support_groups.push(interface_paths);
+            }
         }
 
         if !overhang.is_empty() {
@@ -1129,7 +1218,14 @@ fn mark_overhang_indexed(paths: &mut [PlannedPath], overhang: &geom::IndexedShap
             .iter()
             .map(|point| overhang.contains(*point))
             .collect();
-        path.overhang = flags.iter().any(|flag| *flag);
+        let hit_count = flags.iter().filter(|flag| **flag).count();
+        // On a long closed perimeter loop, require a meaningful overhanging run rather
+        // than a single chamfer vertex so mostly-vertical walls do not stripe blue.
+        path.overhang = if path.closed && flags.len() >= 12 {
+            hit_count * 5 >= flags.len()
+        } else {
+            hit_count > 0
+        };
         // Per-segment cooling: the emitter raises the fan only over the runs that sit
         // above air. A closed loop is a single run, so it keeps the summary flag.
         path.point_overhang = if path.closed || path.points.len() < 2 {

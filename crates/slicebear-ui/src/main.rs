@@ -5,7 +5,10 @@
 
 mod app;
 mod branding;
+mod gl_view;
+mod pages;
 mod preview;
+mod theme;
 mod transform;
 
 use std::ffi::OsString;
@@ -56,6 +59,8 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([900.0, 600.0])
             .with_drag_and_drop(true),
+        depth_buffer: 24,
+        multisampling: 4,
         ..Default::default()
     };
     eframe::run_native(

@@ -15,7 +15,12 @@ use slicebear_core::{
     SliceRequest,
 };
 
+use crate::pages::{
+    infill_pattern_label, sanitize_profile_id, save_filament_edits, save_print_edits_to_machine,
+    save_printer_edits, section_card, FilamentEdits, PrintEdits, PrinterEdits, WorkspaceTab,
+};
 use crate::preview::{draw_bed, BedShape, PreviewColor, ToolpathPreview};
+use crate::theme::{color_swatch, load_theme_mode, save_theme_mode, ThemeMode, UiPalette};
 use crate::transform::{
     bed_drag_delta, clamp_footprint_center, compose, face_normal, matrix_to_euler, ortho_ray,
     ray_hits_box, ray_hits_triangle, rotation_from_to, rotation_matrix, transformed_part,
@@ -48,6 +53,7 @@ struct MachineChoice {
 struct MaterialChoice {
     id: String,
     name: String,
+    material: slicebear_core::Material,
 }
 
 struct Catalog {
@@ -80,6 +86,7 @@ impl Catalog {
             .map(|(id, material)| MaterialChoice {
                 id: id.clone(),
                 name: material.name.clone(),
+                material: material.clone(),
             })
             .collect();
         Ok(Catalog {
@@ -101,6 +108,13 @@ impl Catalog {
             .find(|choice| choice.id == id)
             .map(|choice| choice.name.as_str())
             .unwrap_or(id)
+    }
+
+    fn material(&self, id: &str) -> Option<&slicebear_core::Material> {
+        self.materials
+            .iter()
+            .find(|choice| choice.id == id)
+            .map(|choice| &choice.material)
     }
 
     fn material_name<'a>(&'a self, id: &'a str) -> &'a str {
@@ -403,6 +417,8 @@ pub struct SliceBearApp {
     pending_face: bool,
     pack_error: Option<String>,
     preview: Option<ToolpathPreview>,
+    preview_generation: u64,
+    gl_renderer: Option<crate::gl_view::ToolpathGlRenderer>,
     report: Option<SliceReport>,
     layer: usize,
     load_tx: Sender<LoadMessage>,
@@ -441,8 +457,14 @@ pub struct SliceBearApp {
     show_layers: bool,
     layers_3d: bool,
     show_travel: bool,
-    /// How the layer preview colours moves: role, melt rate or cooling.
+    /// How the layer preview colours moves: role, layer height, melt rate, cooling or arcs.
     preview_color: PreviewColor,
+    legend_open: bool,
+    active_tab: WorkspaceTab,
+    theme_mode: ThemeMode,
+    print_edits: PrintEdits,
+    filament_edits: FilamentEdits,
+    printer_edits: PrinterEdits,
     undo: Option<UndoAction>,
     focus_add_path: bool,
     notice: Option<Notice>,
@@ -588,6 +610,23 @@ impl SliceBearApp {
             .to_string();
         let (load_tx, load_rx) = mpsc::channel();
         let (pack_tx, pack_rx) = mpsc::channel();
+        let theme_mode = load_theme_mode();
+        theme_mode.apply(&cc.egui_ctx);
+        let print_edits = catalog
+            .as_ref()
+            .and_then(|cat| cat.machine(&machine_id))
+            .map(|m| PrintEdits::from_profile(&m.profile, Preset::Functional, &material_id))
+            .unwrap_or_default();
+        let filament_edits = catalog
+            .as_ref()
+            .and_then(|cat| cat.material(&material_id))
+            .map(|mat| FilamentEdits::from_material(mat, &machine_id))
+            .unwrap_or_default();
+        let printer_edits = catalog
+            .as_ref()
+            .and_then(|cat| cat.machine(&machine_id))
+            .map(|m| PrinterEdits::from_profile(&m.profile))
+            .unwrap_or_default();
         let mut app = Self {
             config_dir,
             catalog,
@@ -630,6 +669,11 @@ impl SliceBearApp {
             pending_face: false,
             pack_error: None,
             preview: None,
+            preview_generation: 0,
+            gl_renderer: cc
+                .gl
+                .as_deref()
+                .and_then(crate::gl_view::ToolpathGlRenderer::new),
             report: None,
             layer: 0,
             load_tx,
@@ -668,6 +712,12 @@ impl SliceBearApp {
             layers_3d: true,
             show_travel: true,
             preview_color: PreviewColor::Role,
+            legend_open: true,
+            active_tab: WorkspaceTab::Plater,
+            theme_mode,
+            print_edits,
+            filament_edits,
+            printer_edits,
             undo: None,
             focus_add_path: false,
             notice: None,
@@ -1819,7 +1869,24 @@ impl SliceBearApp {
             preset: self.preset,
             output: temporary.clone(),
             overrides: Overrides {
+                layer_height_mm: self
+                    .print_edits
+                    .dirty
+                    .then_some(self.print_edits.layer_height_mm),
+                perimeters: self
+                    .print_edits
+                    .dirty
+                    .then_some(self.print_edits.perimeters),
+                infill_density: self
+                    .print_edits
+                    .dirty
+                    .then_some((self.print_edits.infill_density_pct / 100.0).clamp(0.0, 1.0)),
+                infill_pattern: self
+                    .print_edits
+                    .dirty
+                    .then_some(self.print_edits.infill_pattern),
                 adaptive: self.adaptive,
+                overhang_cooling: self.print_edits.overhang_cooling,
                 supports: self.supports,
                 wall_ordering: Some(self.wall_ordering.clone()),
                 perimeter_engine: Some(self.perimeter_engine.clone()),
@@ -1828,7 +1895,6 @@ impl SliceBearApp {
                 scarf_length_mm: Some(self.scarf_length_mm),
                 scarf_steps: Some(self.scarf_steps),
                 seam_position: Some(self.seam_position.clone()),
-                ..Overrides::default()
             },
             dispatch: false,
         };
@@ -2029,6 +2095,7 @@ impl SliceBearApp {
                         }
                         self.report = Some(report);
                         self.preview = Some(preview);
+                        self.preview_generation = self.preview_generation.wrapping_add(1);
                         self.show_layers = true;
                         self.settings_stale = self.settings_version != self.slice_settings_version;
                         self.fit_view(self.bed());
@@ -2329,8 +2396,9 @@ impl SliceBearApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                let mut machine_changed = false;
+                let mut material_changed = false;
                 if let Some(catalog) = &self.catalog {
-                    let mut machine_changed = false;
                     ui.label(RichText::new("Machine").strong());
                     egui::ComboBox::from_id_salt("machine-select")
                         .width(ui.available_width() - 8.0)
@@ -2347,19 +2415,6 @@ impl SliceBearApp {
                                 }
                             }
                         });
-                    if machine_changed {
-                        reset_view = true;
-                        if let Some(machine) = catalog.machine(&self.machine_id) {
-                            self.wall_ordering = machine.profile.print.wall_ordering.clone();
-                            self.perimeter_engine = machine.profile.print.perimeter_engine.clone();
-                            self.reverse_on_odd_overhangs =
-                                machine.profile.print.reverse_on_odd_overhangs;
-                            self.scarf_seams = machine.profile.seam.enabled;
-                            self.scarf_length_mm = machine.profile.seam.scarf_length_mm;
-                            self.scarf_steps = machine.profile.seam.scarf_steps;
-                            self.seam_position = machine.profile.seam.position.clone();
-                        }
-                    }
                     ui.add_space(6.0);
                     ui.label(RichText::new("Material").strong());
                     let previous_material = self.material_id.clone();
@@ -2371,11 +2426,18 @@ impl SliceBearApp {
                                 ui.selectable_value(&mut self.material_id, choice.id.clone(), &choice.name);
                             }
                         });
-                    if self.material_id != previous_material {
-                        self.mark_settings_stale();
-                    }
+                    material_changed = self.material_id != previous_material;
                 } else if let Some(error) = &self.catalog_error {
-                    ui.colored_label(Color32::from_rgb(255, 120, 120), error);
+                    let palette = UiPalette::from_visuals(ui.visuals());
+                    ui.colored_label(palette.error_text, error);
+                }
+                if machine_changed {
+                    reset_view = true;
+                    self.sync_edits_from_catalog();
+                }
+                if material_changed {
+                    self.sync_edits_from_catalog();
+                    self.mark_settings_stale();
                 }
 
                 ui.add_space(6.0);
@@ -2390,12 +2452,16 @@ impl SliceBearApp {
                         }
                     });
                 if self.preset != previous_preset {
+                    self.sync_edits_from_catalog();
                     self.mark_settings_stale();
                 }
                 let (send, refresh) = self.printer_panel(ui);
                 send_slice |= send;
                 refresh_status |= refresh;
-                ui.add_space(8.0);
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.label(RichText::new("Quick settings").strong());
                 if ui
                     .checkbox(&mut self.auto_prepare, "Smart Auto-Prepare")
                     .on_hover_text("Auto-orient each part, then pack the plate")
@@ -2404,156 +2470,45 @@ impl SliceBearApp {
                     repack = true;
                     self.pack_fit = true;
                 }
-                if self.auto_prepare {
-                    ui.label(
-                        RichText::new("Support estimate + bed-contact scoring")
-                            .small()
-                            .color(Color32::from_gray(145)),
-                    );
-                }
                 if ui
                     .checkbox(&mut self.adaptive, "Adaptive layer height")
                     .changed()
                 {
+                    self.print_edits.dirty = true;
                     self.mark_settings_stale();
                 }
                 if ui.checkbox(&mut self.supports, "Tree supports").changed() {
-                    self.mark_settings_stale();
-                }
-                ui.label(RichText::new("Wall order").small());
-                let previous_wall = self.wall_ordering.clone();
-                egui::ComboBox::from_id_salt("wall-ordering")
-                    .width(ui.available_width() - 8.0)
-                    .selected_text(match self.wall_ordering.as_str() {
-                        "outer_inner" => "Outer to inner",
-                        "inner_outer_inner" => "Inner, outer, middle walls",
-                        _ => "Inner to outer",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.wall_ordering,
-                            "inner_outer".to_string(),
-                            "Inner to outer",
-                        );
-                        ui.selectable_value(
-                            &mut self.wall_ordering,
-                            "outer_inner".to_string(),
-                            "Outer to inner",
-                        );
-                        ui.selectable_value(
-                            &mut self.wall_ordering,
-                            "inner_outer_inner".to_string(),
-                            "Innermost, outermost, remaining",
-                        );
-                    });
-                if self.wall_ordering != previous_wall {
-                    self.mark_settings_stale();
-                }
-                ui.label(RichText::new("Perimeter engine").small());
-                let previous_engine = self.perimeter_engine.clone();
-                egui::ComboBox::from_id_salt("perimeter-engine")
-                    .width(ui.available_width() - 8.0)
-                    .selected_text(if self.perimeter_engine == "arachne" {
-                        "Experimental thin walls"
-                    } else {
-                        "Classic"
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.perimeter_engine,
-                            "classic".to_string(),
-                            "Classic",
-                        );
-                        ui.selectable_value(
-                            &mut self.perimeter_engine,
-                            "arachne".to_string(),
-                            "Experimental thin walls",
-                        );
-                    });
-                if self.perimeter_engine != previous_engine {
+                    self.print_edits.dirty = true;
                     self.mark_settings_stale();
                 }
                 if ui
-                    .checkbox(
-                        &mut self.reverse_on_odd_overhangs,
-                        "Reverse odd-layer overhang walls",
+                    .add(
+                        egui::Slider::new(&mut self.print_edits.infill_density_pct, 0.0..=100.0)
+                            .fixed_decimals(0)
+                            .suffix("%")
+                            .text("Infill"),
                     )
                     .changed()
                 {
+                    self.print_edits.dirty = true;
                     self.mark_settings_stale();
                 }
-                if ui
-                    .checkbox(&mut self.scarf_seams, "Scarf seams (experimental)")
-                    .changed()
-                {
-                    self.mark_settings_stale();
-                }
-                if self.scarf_seams {
-                    ui.label(RichText::new("Seam position").small());
-                    let previous_seam = self.seam_position.clone();
-                    egui::ComboBox::from_id_salt("seam-position")
-                        .width(ui.available_width() - 8.0)
-                        .selected_text(match self.seam_position.as_str() {
-                            "aligned" => "Aligned between layers",
-                            "rear" => "Rear",
-                            _ => "Nearest nozzle position",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.seam_position,
-                                "nearest".to_string(),
-                                "Nearest nozzle position",
-                            );
-                            ui.selectable_value(
-                                &mut self.seam_position,
-                                "aligned".to_string(),
-                                "Aligned between layers",
-                            );
-                                                    ui.selectable_value(
-                            &mut self.seam_position,
-                            "rear".to_string(),
-                            "Rear",
-                        );
-                    });
-                    if self.seam_position != previous_seam {
-                        self.mark_settings_stale();
-                    }
+                ui.horizontal(|ui| {
                     if ui
-                        .add(
-                            egui::Slider::new(&mut self.scarf_length_mm, 1.0..=30.0)
-                                .text("Scarf length (mm)"),
-                        )
-                        .changed()
+                        .small_button("All print settings...")
+                        .on_hover_text("Open the Print Settings tab")
+                        .clicked()
                     {
-                        self.mark_settings_stale();
+                        self.active_tab = WorkspaceTab::PrintSettings;
                     }
-                    if ui
-                        .add(egui::Slider::new(&mut self.scarf_steps, 4..=64).text("Scarf steps"))
-                        .changed()
-                    {
-                        self.mark_settings_stale();
+                    if self.print_edits.dirty {
+                        let palette = UiPalette::from_visuals(ui.visuals());
+                        ui.label(RichText::new("* modified").small().color(palette.warn_text));
                     }
-                }
-                if ui.button("Save settings to profile").clicked() {
-                    match self.save_stage5_profile() {
-                        Ok(()) => {
-                            self.reload_catalog();
-                            self.set_notice(Notice::Info(format!(
-                                "Saved settings to {}",
-                                self.machine_id
-                            )));
-                        }
-                        Err(error) => self.set_notice(Notice::Error(error)),
-                    }
-                }
-                ui.add_space(2.0);
-                let gap = ui.add(egui::Slider::new(&mut self.gap_mm, 0.0..=20.0).text("Part gap (mm)"));
-                if gap.changed() {
-                    repack = true;
-                }
-                ui.add_space(8.0);
+                });
+                ui.add_space(6.0);
                 ui.separator();
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.label(RichText::new("Models").strong());
                 if self.models.is_empty() {
                     ui.label(
@@ -3232,20 +3187,38 @@ impl SliceBearApp {
             if show_layers {
                 if let Some(preview) = &self.preview {
                     if self.layers_3d {
-                        crate::preview::draw_toolpath_3d(
-                            ui.ctx(),
-                            &painter,
-                            rect,
-                            bed,
-                            preview,
-                            self.layer,
-                            self.view_yaw,
-                            self.view_pitch,
-                            self.view_zoom,
-                            self.view_pan,
-                            self.show_travel,
-                            self.preview_color,
-                        );
+                        if let Some(renderer) = &self.gl_renderer {
+                            crate::gl_view::draw_toolpath_3d_gpu(
+                                renderer,
+                                self.preview_generation,
+                                &painter,
+                                rect,
+                                bed,
+                                preview,
+                                self.layer,
+                                self.view_yaw,
+                                self.view_pitch,
+                                self.view_zoom,
+                                self.view_pan,
+                                self.show_travel,
+                                self.preview_color,
+                            );
+                        } else {
+                            crate::preview::draw_toolpath_3d(
+                                ui.ctx(),
+                                &painter,
+                                rect,
+                                bed,
+                                preview,
+                                self.layer,
+                                self.view_yaw,
+                                self.view_pitch,
+                                self.view_zoom,
+                                self.view_pan,
+                                self.show_travel,
+                                self.preview_color,
+                            );
+                        }
                     } else {
                         preview.draw(
                             &painter,
@@ -3354,6 +3327,287 @@ impl SliceBearApp {
                 if let Some(preview) = &self.preview {
                     let max = preview.layers.len().saturating_sub(1);
                     let layer = self.layer.min(max);
+                    // PrusaSlicer-style floating Legend card in the top-left of the 3D viewport.
+                    if rect.width() > 260.0 && rect.height() > 160.0 {
+                        let palette = UiPalette::from_visuals(ui.visuals());
+                        let legend_pos = rect.left_top() + egui::vec2(12.0, 12.0);
+                        egui::Area::new(Id::new("slice-legend-card"))
+                            .fixed_pos(legend_pos)
+                            .order(Order::Middle)
+                            .show(ctx, |ui| {
+                                egui::Frame::NONE
+                                    .fill(palette.card_fill)
+                                    .stroke(egui::Stroke::new(1.0_f32, palette.card_stroke))
+                                    .corner_radius(6.0)
+                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(215.0);
+                                        ui.horizontal(|ui| {
+                                            let toggle = if self.legend_open {
+                                                "v Legend"
+                                            } else {
+                                                "> Legend"
+                                            };
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(toggle).strong(),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.legend_open = !self.legend_open;
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    egui::ComboBox::from_id_salt("legend-color-mode")
+                                                        .width(108.0)
+                                                        .selected_text(self.preview_color.label())
+                                                        .show_ui(ui, |ui| {
+                                                            for mode in PreviewColor::ALL {
+                                                                ui.selectable_value(
+                                                                    &mut self.preview_color,
+                                                                    mode,
+                                                                    mode.label(),
+                                                                );
+                                                            }
+                                                        });
+                                                },
+                                            );
+                                        });
+                                        if self.legend_open {
+                                            ui.add_space(4.0);
+                                            ui.separator();
+                                            ui.add_space(4.0);
+                                            match self.preview_color {
+                                                PreviewColor::Role => {
+                                                    let total_mm: f64 =
+                                                        preview.role_path_mm.iter().sum();
+                                                    egui::Grid::new("legend-role-grid")
+                                                        .num_columns(2)
+                                                        .spacing([12.0, 3.0])
+                                                        .show(ui, |ui| {
+                                                            for role in
+                                                                crate::preview::FeatureRole::ALL
+                                                            {
+                                                                let len = preview.role_path_mm
+                                                                    [role.index()];
+                                                                if len <= 0.01 && total_mm > 0.0 {
+                                                                    continue;
+                                                                }
+                                                                ui.horizontal(|ui| {
+                                                                    color_swatch(
+                                                                        ui,
+                                                                        role.color(),
+                                                                        10.0,
+                                                                    );
+                                                                    ui.label(
+                                                                        RichText::new(role.label())
+                                                                            .small(),
+                                                                    );
+                                                                });
+                                                                let pct = if total_mm > 0.0 {
+                                                                    (len / total_mm) * 100.0
+                                                                } else {
+                                                                    0.0
+                                                                };
+                                                                ui.with_layout(
+                                                                    egui::Layout::right_to_left(
+                                                                        egui::Align::Center,
+                                                                    ),
+                                                                    |ui| {
+                                                                        ui.label(
+                                                                            RichText::new(format!(
+                                                                                "{pct:4.1}%"
+                                                                            ))
+                                                                            .small()
+                                                                            .color(
+                                                                                palette.muted_text,
+                                                                            ),
+                                                                        );
+                                                                    },
+                                                                );
+                                                                ui.end_row();
+                                                            }
+                                                        });
+                                                }
+                                                PreviewColor::LayerHeight => {
+                                                    let (min_h, max_h) =
+                                                        preview.layer_height_range_mm;
+                                                    let mid_h = (min_h + max_h) * 0.5;
+                                                    let cur_h = if layer == 0 {
+                                                        preview.layers[0].z as f32
+                                                    } else {
+                                                        (preview.layers[layer].z
+                                                            - preview.layers[layer - 1].z)
+                                                            as f32
+                                                    };
+                                                    ui.horizontal(|ui| {
+                                                        color_swatch(
+                                                            ui,
+                                                            crate::preview::layer_height_colour(
+                                                                min_h, min_h, max_h,
+                                                            ),
+                                                            10.0,
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(format!("{min_h:.2} mm"))
+                                                                .small(),
+                                                        );
+                                                        color_swatch(
+                                                            ui,
+                                                            crate::preview::layer_height_colour(
+                                                                mid_h, min_h, max_h,
+                                                            ),
+                                                            10.0,
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(format!("{mid_h:.2}"))
+                                                                .small(),
+                                                        );
+                                                        color_swatch(
+                                                            ui,
+                                                            crate::preview::layer_height_colour(
+                                                                max_h, min_h, max_h,
+                                                            ),
+                                                            10.0,
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(format!("{max_h:.2} mm"))
+                                                                .small(),
+                                                        );
+                                                    });
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "Current layer: {cur_h:.3} mm"
+                                                        ))
+                                                        .small()
+                                                        .color(palette.muted_text),
+                                                    );
+                                                }
+                                                PreviewColor::Flow => {
+                                                    let ceiling =
+                                                        preview.flow_limit_mm3_s as f32;
+                                                    ui.horizontal(|ui| {
+                                                        color_swatch(
+                                                            ui,
+                                                            crate::preview::flow_colour(
+                                                                0.0, ceiling,
+                                                            ),
+                                                            10.0,
+                                                        );
+                                                        ui.label(RichText::new("Low").small());
+                                                        color_swatch(
+                                                            ui,
+                                                            crate::preview::flow_colour(
+                                                                ceiling * 0.5,
+                                                                ceiling,
+                                                            ),
+                                                            10.0,
+                                                        );
+                                                        ui.label(RichText::new("Mid").small());
+                                                        color_swatch(
+                                                            ui,
+                                                            crate::preview::flow_colour(
+                                                                ceiling, ceiling,
+                                                            ),
+                                                            10.0,
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{ceiling:.1} mm³/s"
+                                                            ))
+                                                            .small(),
+                                                        );
+                                                    });
+                                                }
+                                                PreviewColor::Cooling => {
+                                                    ui.horizontal(|ui| {
+                                                        color_swatch(
+                                                            ui,
+                                                            crate::preview::cooling_colour(0.0),
+                                                            10.0,
+                                                        );
+                                                        ui.label(RichText::new("0% fan").small());
+                                                        color_swatch(
+                                                            ui,
+                                                            crate::preview::cooling_colour(100.0),
+                                                            10.0,
+                                                        );
+                                                        ui.label(RichText::new("100% fan").small());
+                                                    });
+                                                }
+                                                PreviewColor::Arcs => {
+                                                    ui.horizontal(|ui| {
+                                                        color_swatch(
+                                                            ui,
+                                                            crate::preview::ARC_COLOR,
+                                                            10.0,
+                                                        );
+                                                        ui.label(
+                                                            RichText::new("G2/G3 arc").small(),
+                                                        );
+                                                        color_swatch(
+                                                            ui,
+                                                            Color32::from_rgb(122, 134, 150),
+                                                            10.0,
+                                                        );
+                                                        ui.label(RichText::new("G1 line").small());
+                                                    });
+                                                }
+                                            }
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                ui.checkbox(&mut self.show_travel, "Show travel");
+                                                color_swatch(ui, crate::preview::HOP_COLOR, 8.0);
+                                                ui.label(RichText::new("Hop").small());
+                                            });
+                                        }
+                                    });
+                            });
+                    }
+                    // PrusaSlicer-style vertical Z-layer scrubber docked along the right edge
+                    // of the 3D canvas for fast scrubbing through tall adaptive prints.
+                    if rect.height() > 180.0 && max > 0 {
+                        let scrub_h = (rect.height() - 60.0).clamp(120.0, 560.0);
+                        let scrub_pos = egui::pos2(
+                            rect.right() - 48.0,
+                            rect.center().y - scrub_h * 0.5 - 16.0,
+                        );
+                        let z_mm = preview.layers[layer].z;
+                        egui::Area::new(Id::new("vertical-z-scrubber"))
+                            .fixed_pos(scrub_pos)
+                            .order(Order::Middle)
+                            .show(ctx, |ui| {
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgba_unmultiplied(18, 23, 30, 210))
+                                    .corner_radius(6.0)
+                                    .inner_margin(egui::Margin::symmetric(5, 6))
+                                    .show(ui, |ui| {
+                                        ui.vertical_centered(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("{}", layer + 1))
+                                                    .small()
+                                                    .strong()
+                                                    .color(Color32::from_rgb(255, 174, 82)),
+                                            );
+                                            ui.spacing_mut().slider_width = scrub_h;
+                                            ui.add(
+                                                egui::Slider::new(&mut self.layer, 0..=max)
+                                                    .vertical()
+                                                    .show_value(false),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("{z_mm:.1}"))
+                                                    .small()
+                                                    .color(Color32::from_gray(165)),
+                                            );
+                                        });
+                                    });
+                            });
+                    }
                     ui.add_space(5.0);
                     ui.horizontal(|ui| {
                         if ui.small_button("First").clicked() {
@@ -3380,12 +3634,8 @@ impl SliceBearApp {
                             preview.layers[layer].segments.len()
                         ));
                         ui.separator();
-                        ui.label(RichText::new("Colour").small());
-                        for mode in [
-                            PreviewColor::Role,
-                            PreviewColor::Flow,
-                            PreviewColor::Cooling,
-                        ] {
+                        ui.label(RichText::new("View").small());
+                        for mode in PreviewColor::ALL {
                             if ui
                                 .selectable_label(self.preview_color == mode, mode.label())
                                 .clicked()
@@ -3393,68 +3643,6 @@ impl SliceBearApp {
                                 self.preview_color = mode;
                             }
                         }
-                    });
-                    ui.horizontal(|ui| {
-                        match self.preview_color {
-                            PreviewColor::Role => {
-                                ui.label(
-                                    RichText::new("● Arc")
-                                        .small()
-                                        .color(crate::preview::ARC_COLOR),
-                                );
-                                ui.label(
-                                    RichText::new("● Line")
-                                        .small()
-                                        .color(Color32::from_rgb(255, 174, 82)),
-                                );
-                                ui.label(
-                                    RichText::new("● Hop")
-                                        .small()
-                                        .color(crate::preview::HOP_COLOR),
-                                );
-                                ui.label(
-                                    RichText::new("● Support")
-                                        .small()
-                                        .color(crate::preview::SUPPORT_COLOR),
-                                );
-                            }
-                            PreviewColor::Flow => {
-                                let ceiling = preview.flow_limit_mm3_s as f32;
-                                ui.label(
-                                    RichText::new("● low")
-                                        .small()
-                                        .color(crate::preview::flow_colour(0.0, ceiling)),
-                                );
-                                ui.label(
-                                    RichText::new("● ceiling")
-                                        .small()
-                                        .color(crate::preview::flow_colour(ceiling, ceiling)),
-                                );
-                                ui.label(
-                                    RichText::new(format!("{ceiling:.1} mm³/s"))
-                                        .small()
-                                        .color(Color32::from_gray(170)),
-                                );
-                            }
-                            PreviewColor::Cooling => {
-                                ui.label(
-                                    RichText::new("● 0%")
-                                        .small()
-                                        .color(crate::preview::cooling_colour(0.0)),
-                                );
-                                ui.label(
-                                    RichText::new("● 100%")
-                                        .small()
-                                        .color(crate::preview::cooling_colour(100.0)),
-                                );
-                            }
-                        }
-                        ui.label(
-                            RichText::new("● Travel")
-                                .small()
-                                .color(Color32::from_rgb(115, 150, 180)),
-                        );
-                        ui.checkbox(&mut self.show_travel, "Show travel");
                     });
                 }
             }
@@ -3629,61 +3817,53 @@ impl SliceBearApp {
     /// button. Returns (send clicked, refresh clicked). Empty when the machine has no
     /// destination, so an offline profile shows nothing.
     fn printer_panel(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
-        let mut send = false;
+        let send = false;
         let mut refresh = false;
         let Some(destination) = self.printer_destination() else {
             return (false, false);
         };
-        ui.add_space(10.0);
-        ui.separator();
+        let palette = UiPalette::from_visuals(ui.visuals());
         ui.add_space(6.0);
-        ui.label(RichText::new("Printer").strong());
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Printer").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        self.status_rx.is_none(),
+                        egui::Button::new("Refresh").small(),
+                    )
+                    .on_hover_text("Ask the printer for its state now")
+                    .clicked()
+                {
+                    refresh = true;
+                }
+                if self.dispatch_rx.is_some() {
+                    ui.spinner();
+                }
+            });
+        });
         ui.label(
-            RichText::new(destination)
+            RichText::new(&destination)
                 .small()
-                .color(Color32::from_gray(150)),
+                .color(palette.muted_text),
         );
         match (&self.printer_status, &self.printer_error) {
             (Some(status), _) => {
-                ui.label(status_text(status));
+                ui.colored_label(palette.ok_text, status_text(status));
             }
             (None, Some(error)) => {
-                ui.colored_label(
-                    Color32::from_rgb(255, 125, 125),
-                    format!("No reply: {error}"),
-                );
+                ui.colored_label(palette.warn_text, "Offline (hover for details)")
+                    .on_hover_text(error);
             }
             (None, None) => {
-                ui.label(RichText::new("Checking...").color(Color32::from_gray(140)));
+                ui.label(
+                    RichText::new("Checking...")
+                        .small()
+                        .color(palette.subtle_text),
+                );
             }
-        }
-        ui.horizontal_wrapped(|ui| {
-            let can_send =
-                self.last_sliced_path().is_some() && self.dispatch_rx.is_none() && !self.slicing;
-            if ui
-                .add_enabled(can_send, egui::Button::new("Send slice"))
-                .on_hover_text("Send the last slice to this printer")
-                .clicked()
-            {
-                send = true;
-            }
-            if ui
-                .add_enabled(self.status_rx.is_none(), egui::Button::new("Refresh"))
-                .on_hover_text("Ask the printer for its state now")
-                .clicked()
-            {
-                refresh = true;
-            }
-            if self.dispatch_rx.is_some() {
-                ui.spinner();
-            }
-        });
-        if self.last_sliced_path().is_none() {
-            ui.label(
-                RichText::new("Slice a plate to enable Send.")
-                    .small()
-                    .color(Color32::from_gray(130)),
-            );
         }
         (send, refresh)
     }
@@ -4021,6 +4201,931 @@ impl SliceBearApp {
         }
     }
 
+    fn sync_edits_from_catalog(&mut self) {
+        if let Some(catalog) = &self.catalog {
+            if let Some(machine) = catalog.machine(&self.machine_id) {
+                self.wall_ordering = machine.profile.print.wall_ordering.clone();
+                self.perimeter_engine = machine.profile.print.perimeter_engine.clone();
+                self.reverse_on_odd_overhangs = machine.profile.print.reverse_on_odd_overhangs;
+                self.scarf_seams = machine.profile.seam.enabled;
+                self.scarf_length_mm = machine.profile.seam.scarf_length_mm;
+                self.scarf_steps = machine.profile.seam.scarf_steps;
+                self.seam_position = machine.profile.seam.position.clone();
+                self.print_edits =
+                    PrintEdits::from_profile(&machine.profile, self.preset, &self.material_id);
+                self.printer_edits = PrinterEdits::from_profile(&machine.profile);
+            }
+            if let Some(material) = catalog.material(&self.material_id) {
+                self.filament_edits = FilamentEdits::from_material(material, &self.machine_id);
+            }
+        }
+    }
+
+    fn top_tab_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("workspace-tabs")
+            .frame(
+                egui::Frame::side_top_panel(&ctx.style())
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for tab in WorkspaceTab::ALL {
+                        let dirty = match tab {
+                            WorkspaceTab::PrintSettings => self.print_edits.dirty,
+                            WorkspaceTab::Filaments => self.filament_edits.dirty,
+                            WorkspaceTab::Printers => self.printer_edits.dirty,
+                            WorkspaceTab::Plater => false,
+                        };
+                        let label = if dirty {
+                            format!("{} *", tab.label())
+                        } else {
+                            tab.label().to_string()
+                        };
+                        let selected = self.active_tab == tab;
+                        if ui
+                            .selectable_label(selected, RichText::new(label).strong())
+                            .clicked()
+                        {
+                            self.active_tab = tab;
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let previous = self.theme_mode;
+                        egui::ComboBox::from_id_salt("theme-select")
+                            .width(82.0)
+                            .selected_text(self.theme_mode.label())
+                            .show_ui(ui, |ui| {
+                                for mode in ThemeMode::ALL {
+                                    ui.selectable_value(&mut self.theme_mode, mode, mode.label());
+                                }
+                            });
+                        if self.theme_mode != previous {
+                            self.theme_mode.apply(ctx);
+                            save_theme_mode(self.theme_mode);
+                        }
+                        ui.label(RichText::new("Theme").small());
+                    });
+                });
+            });
+    }
+
+    fn print_settings_page(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let palette = UiPalette::from_visuals(ui.visuals());
+            ui.horizontal(|ui| {
+                ui.heading("Print Settings");
+                let machine_name = self
+                    .catalog
+                    .as_ref()
+                    .map(|c| c.machine_name(&self.machine_id).to_string())
+                    .unwrap_or_else(|| self.machine_id.clone());
+                ui.label(
+                    RichText::new(format!("{machine_name}  |  {}", preset_label(self.preset)))
+                        .color(palette.muted_text),
+                );
+                if self.print_edits.dirty {
+                    ui.label(RichText::new("* unsaved changes").color(palette.warn_text));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Revert").clicked() {
+                        self.sync_edits_from_catalog();
+                        self.mark_settings_stale();
+                        self.set_notice(Notice::Info("Reverted print settings".to_string()));
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Save to profile")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(palette.primary_fill),
+                        )
+                        .clicked()
+                    {
+                        match save_print_edits_to_machine(
+                            &self.config_dir,
+                            &self.machine_id,
+                            &self.print_edits,
+                            self.adaptive,
+                            self.supports,
+                            &self.wall_ordering,
+                            &self.perimeter_engine,
+                            self.reverse_on_odd_overhangs,
+                            self.scarf_seams,
+                            &self.seam_position,
+                            self.scarf_length_mm,
+                            self.scarf_steps,
+                        ) {
+                            Ok(()) => {
+                                self.reload_catalog();
+                                self.sync_edits_from_catalog();
+                                self.set_notice(Notice::Info(format!(
+                                    "Saved print settings to {}.toml",
+                                    self.machine_id
+                                )));
+                            }
+                            Err(error) => self.set_notice(Notice::Error(error)),
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            ui.add_space(6.0);
+            let mut changed = false;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    section_card(ui, palette, "Layers & Perimeters", |ui| {
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.print_edits.layer_height_mm,
+                                    0.08..=0.32,
+                                )
+                                .step_by(0.01)
+                                .suffix(" mm")
+                                .text("Layer height"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(&mut self.adaptive, "Adaptive layer height")
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.print_edits.perimeters, 1..=8)
+                                    .text("Perimeters (walls)"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.print_edits.top_solid_layers, 0..=12)
+                                    .text("Top solid layers"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.print_edits.bottom_solid_layers,
+                                    0..=12,
+                                )
+                                .text("Bottom solid layers"),
+                            )
+                            .changed();
+                        let prev_wall = self.wall_ordering.clone();
+                        egui::ComboBox::from_id_salt("ps-wall-ordering")
+                            .selected_text(match self.wall_ordering.as_str() {
+                                "outer_inner" => "Outer to inner",
+                                "inner_outer_inner" => "Inner, outer, middle walls",
+                                _ => "Inner to outer",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.wall_ordering,
+                                    "inner_outer".to_string(),
+                                    "Inner to outer",
+                                );
+                                ui.selectable_value(
+                                    &mut self.wall_ordering,
+                                    "outer_inner".to_string(),
+                                    "Outer to inner",
+                                );
+                                ui.selectable_value(
+                                    &mut self.wall_ordering,
+                                    "inner_outer_inner".to_string(),
+                                    "Inner, outer, middle walls",
+                                );
+                            });
+                        if self.wall_ordering != prev_wall {
+                            changed = true;
+                        }
+                        let prev_eng = self.perimeter_engine.clone();
+                        egui::ComboBox::from_id_salt("ps-perimeter-engine")
+                            .selected_text(if self.perimeter_engine == "arachne" {
+                                "Arachne (variable thin walls)"
+                            } else {
+                                "Classic"
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.perimeter_engine,
+                                    "classic".to_string(),
+                                    "Classic",
+                                );
+                                ui.selectable_value(
+                                    &mut self.perimeter_engine,
+                                    "arachne".to_string(),
+                                    "Arachne (variable thin walls)",
+                                );
+                            });
+                        if self.perimeter_engine != prev_eng {
+                            changed = true;
+                        }
+                        changed |= ui
+                            .checkbox(
+                                &mut self.reverse_on_odd_overhangs,
+                                "Reverse odd-layer overhang walls",
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut self.print_edits.overhang_cooling,
+                                "CPAP overhang fan boost",
+                            )
+                            .changed();
+                    });
+
+                    section_card(ui, palette, "Infill", |ui| {
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.print_edits.infill_density_pct,
+                                    0.0..=100.0,
+                                )
+                                .fixed_decimals(0)
+                                .suffix("%")
+                                .text("Fill density"),
+                            )
+                            .changed();
+                        let prev_pat = self.print_edits.infill_pattern;
+                        egui::ComboBox::from_id_salt("ps-infill-pattern")
+                            .selected_text(infill_pattern_label(self.print_edits.infill_pattern))
+                            .show_ui(ui, |ui| {
+                                for pat in [
+                                    slicebear_core::InfillPattern::Auto,
+                                    slicebear_core::InfillPattern::Rectilinear,
+                                    slicebear_core::InfillPattern::Grid,
+                                    slicebear_core::InfillPattern::CrossHatch,
+                                    slicebear_core::InfillPattern::Gyroid,
+                                    slicebear_core::InfillPattern::AdaptiveCubic,
+                                    slicebear_core::InfillPattern::Lightning,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.print_edits.infill_pattern,
+                                        pat,
+                                        infill_pattern_label(pat),
+                                    );
+                                }
+                            });
+                        if self.print_edits.infill_pattern != prev_pat {
+                            changed = true;
+                        }
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.print_edits.infill_overlap_pct,
+                                    0.0..=50.0,
+                                )
+                                .fixed_decimals(0)
+                                .suffix("%")
+                                .text("Infill / perimeter overlap"),
+                            )
+                            .changed();
+                    });
+
+                    section_card(ui, palette, "Tree Supports", |ui| {
+                        changed |= ui
+                            .checkbox(&mut self.supports, "Generate organic tree supports")
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.print_edits.support_branch_spacing_mm,
+                                    2.0..=15.0,
+                                )
+                                .suffix(" mm")
+                                .text("Branch spacing"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.print_edits.support_trunk_diameter_mm,
+                                    2.0..=12.0,
+                                )
+                                .suffix(" mm")
+                                .text("Trunk diameter"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.print_edits.support_max_tip_drift_mm,
+                                    0.0..=40.0,
+                                )
+                                .suffix(" mm")
+                                .text("Max branch lean drift"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.print_edits.support_clearance_mm,
+                                    0.1..=2.0,
+                                )
+                                .suffix(" mm")
+                                .text("XY model clearance"),
+                            )
+                            .changed();
+                    });
+
+                    section_card(ui, palette, "Seams & Plate", |ui| {
+                        changed |= ui
+                            .checkbox(&mut self.scarf_seams, "Scarf seams (experimental)")
+                            .changed();
+                        let prev_seam = self.seam_position.clone();
+                        egui::ComboBox::from_id_salt("ps-seam-pos")
+                            .selected_text(match self.seam_position.as_str() {
+                                "aligned" => "Aligned between layers",
+                                "rear" => "Rear",
+                                _ => "Nearest nozzle position",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.seam_position,
+                                    "nearest".to_string(),
+                                    "Nearest nozzle position",
+                                );
+                                ui.selectable_value(
+                                    &mut self.seam_position,
+                                    "aligned".to_string(),
+                                    "Aligned between layers",
+                                );
+                                ui.selectable_value(
+                                    &mut self.seam_position,
+                                    "rear".to_string(),
+                                    "Rear",
+                                );
+                            });
+                        if self.seam_position != prev_seam {
+                            changed = true;
+                        }
+                        if self.scarf_seams {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut self.scarf_length_mm, 1.0..=30.0)
+                                        .suffix(" mm")
+                                        .text("Scarf length"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut self.scarf_steps, 4..=64)
+                                        .text("Scarf steps"),
+                                )
+                                .changed();
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.gap_mm, 0.0..=20.0)
+                                    .suffix(" mm")
+                                    .text("Auto-arrange part gap"),
+                            )
+                            .changed()
+                        {
+                            self.queue_repack(false);
+                        }
+                    });
+                });
+            if changed {
+                self.print_edits.dirty = true;
+                self.mark_settings_stale();
+            }
+        });
+    }
+
+    fn filaments_page(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let palette = UiPalette::from_visuals(ui.visuals());
+            ui.horizontal(|ui| {
+                ui.heading("Filaments");
+                let mat_name = self
+                    .catalog
+                    .as_ref()
+                    .map(|c| c.material_name(&self.material_id).to_string())
+                    .unwrap_or_else(|| self.material_id.clone());
+                ui.label(
+                    RichText::new(format!("{mat_name} (on {})", self.machine_id))
+                        .color(palette.muted_text),
+                );
+                if self.filament_edits.dirty {
+                    ui.label(RichText::new("* unsaved changes").color(palette.warn_text));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Revert").clicked() {
+                        self.sync_edits_from_catalog();
+                        self.set_notice(Notice::Info("Reverted filament settings".to_string()));
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Save filament")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(palette.primary_fill),
+                        )
+                        .clicked()
+                    {
+                        match save_filament_edits(
+                            &self.config_dir,
+                            &self.material_id,
+                            &self.machine_id,
+                            &self.filament_edits,
+                        ) {
+                            Ok(()) => {
+                                self.reload_catalog();
+                                self.sync_edits_from_catalog();
+                                self.mark_settings_stale();
+                                self.set_notice(Notice::Info(format!(
+                                    "Saved {} to materials.toml",
+                                    self.material_id
+                                )));
+                            }
+                            Err(error) => self.set_notice(Notice::Error(error)),
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            ui.add_space(6.0);
+            let mut changed = false;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    section_card(ui, palette, "Temperatures & Flow", |ui| {
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.filament_edits.nozzle_temp_c,
+                                    160..=320,
+                                )
+                                .suffix(" C")
+                                .text("Nozzle temperature"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.filament_edits.first_layer_nozzle_temp_c,
+                                    160..=320,
+                                )
+                                .suffix(" C")
+                                .text("First layer nozzle"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.filament_edits.bed_temp_c, 0..=130)
+                                    .suffix(" C")
+                                    .text("Bed temperature"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.filament_edits.first_layer_bed_temp_c,
+                                    0..=130,
+                                )
+                                .suffix(" C")
+                                .text("First layer bed"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.filament_edits.max_volumetric_flow_mm3_s,
+                                    2.0..=45.0,
+                                )
+                                .suffix(" mm3/s")
+                                .text("Max volumetric flow"),
+                            )
+                            .changed();
+                    });
+
+                    section_card(ui, palette, "Cooling", |ui| {
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.filament_edits.fan_min_pct, 0..=100)
+                                    .suffix("%")
+                                    .text("Min fan speed"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.filament_edits.fan_max_pct, 0..=100)
+                                    .suffix("%")
+                                    .text("Max fan speed"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.filament_edits.bridge_fan_pct, 0..=100)
+                                    .suffix("%")
+                                    .text("Bridge fan speed"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.filament_edits.disable_fan_first_layers,
+                                    0..=10,
+                                )
+                                .text("Disable fan for first N layers"),
+                            )
+                            .changed();
+                    });
+
+                    section_card(
+                        ui,
+                        palette,
+                        "Adhesion, Retraction & Support Interface",
+                        |ui| {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.filament_edits.retract_multiplier,
+                                        0.2..=3.0,
+                                    )
+                                    .text("Retraction multiplier"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.filament_edits.avoid_crossing_perimeters,
+                                    "Avoid crossing perimeters",
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.filament_edits.auto_brim_mm,
+                                        0.0..=15.0,
+                                    )
+                                    .suffix(" mm")
+                                    .text("Auto model brim"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.filament_edits.support_z_gap_mm,
+                                        0.05..=0.60,
+                                    )
+                                    .suffix(" mm")
+                                    .text("Support Z contact gap"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.filament_edits.support_interface_layers,
+                                        0..=6,
+                                    )
+                                    .text("Support interface layers"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.filament_edits.support_interface_spacing_mm,
+                                        0.2..=2.0,
+                                    )
+                                    .suffix(" mm")
+                                    .text("Support interface spacing"),
+                                )
+                                .changed();
+                        },
+                    );
+                });
+            if changed {
+                self.filament_edits.dirty = true;
+            }
+        });
+    }
+
+    fn printers_page(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let palette = UiPalette::from_visuals(ui.visuals());
+            ui.horizontal(|ui| {
+                ui.heading("Printers");
+                ui.label(
+                    RichText::new(format!(
+                        "{} ({} / {})",
+                        self.machine_id, self.printer_edits.kinematics, self.printer_edits.firmware
+                    ))
+                    .color(palette.muted_text),
+                );
+                if self.printer_edits.dirty {
+                    ui.label(RichText::new("* unsaved changes").color(palette.warn_text));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Revert").clicked() {
+                        self.sync_edits_from_catalog();
+                        self.set_notice(Notice::Info("Reverted printer profile".to_string()));
+                    }
+                    if ui.button("Save as new...").clicked() {
+                        self.printer_edits.save_as_open = !self.printer_edits.save_as_open;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Save printer").strong().color(Color32::WHITE),
+                            )
+                            .fill(palette.primary_fill),
+                        )
+                        .clicked()
+                    {
+                        match save_printer_edits(
+                            &self.config_dir,
+                            &self.machine_id,
+                            &self.machine_id,
+                            &self.printer_edits,
+                        ) {
+                            Ok(()) => {
+                                self.reload_catalog();
+                                self.sync_edits_from_catalog();
+                                self.mark_settings_stale();
+                                self.set_notice(Notice::Info(format!(
+                                    "Saved {}.toml",
+                                    self.machine_id
+                                )));
+                            }
+                            Err(error) => self.set_notice(Notice::Error(error)),
+                        }
+                    }
+                });
+            });
+            if self.printer_edits.save_as_open {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("New printer name:");
+                    ui.text_edit_singleline(&mut self.printer_edits.save_as_name);
+                    if ui.button("Create profile").clicked() {
+                        let new_id = sanitize_profile_id(&self.printer_edits.save_as_name);
+                        if new_id.is_empty() {
+                            self.set_notice(Notice::Error(
+                                "Enter a valid name for the new printer profile".to_string(),
+                            ));
+                        } else {
+                            let mut copy = self.printer_edits.clone();
+                            copy.name = self.printer_edits.save_as_name.trim().to_string();
+                            match save_printer_edits(
+                                &self.config_dir,
+                                &self.machine_id,
+                                &new_id,
+                                &copy,
+                            ) {
+                                Ok(()) => {
+                                    self.machine_id = new_id.clone();
+                                    self.reload_catalog();
+                                    self.sync_edits_from_catalog();
+                                    self.printer_edits.save_as_open = false;
+                                    self.set_notice(Notice::Info(format!(
+                                        "Created new printer profile {new_id}.toml"
+                                    )));
+                                }
+                                Err(error) => self.set_notice(Notice::Error(error)),
+                            }
+                        }
+                    }
+                });
+            }
+            ui.separator();
+            ui.add_space(6.0);
+            let mut changed = false;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    section_card(ui, palette, "Extruder & Nozzle", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Display name");
+                            changed |= ui
+                                .text_edit_singleline(&mut self.printer_edits.name)
+                                .changed();
+                        });
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.printer_edits.nozzle_diameter_mm,
+                                    0.2..=1.2,
+                                )
+                                .suffix(" mm")
+                                .text("Nozzle diameter"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.printer_edits.extrusion_width_mm,
+                                    0.2..=1.5,
+                                )
+                                .suffix(" mm")
+                                .text("Extrusion width"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.printer_edits.first_layer_height_mm,
+                                    0.10..=0.40,
+                                )
+                                .suffix(" mm")
+                                .text("First layer height"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.printer_edits.min_layer_height_mm,
+                                    0.04..=0.20,
+                                )
+                                .suffix(" mm")
+                                .text("Min adaptive layer height"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.printer_edits.max_layer_height_mm,
+                                    0.16..=0.60,
+                                )
+                                .suffix(" mm")
+                                .text("Max adaptive layer height"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.printer_edits.max_volumetric_flow_mm3_s,
+                                    4.0..=50.0,
+                                )
+                                .suffix(" mm3/s")
+                                .text("Hotend max flow"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.printer_edits.base_retract_mm,
+                                    0.0..=8.0,
+                                )
+                                .suffix(" mm")
+                                .text("Base retraction"),
+                            )
+                            .changed();
+                    });
+
+                    section_card(ui, palette, "Motion, Arc Fitting & Z-Hop", |ui| {
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.printer_edits.max_print_speed_mm_s,
+                                    20.0..=400.0,
+                                )
+                                .suffix(" mm/s")
+                                .text("Max print speed"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.printer_edits.travel_speed_mm_s,
+                                    40.0..=500.0,
+                                )
+                                .suffix(" mm/s")
+                                .text("Travel speed"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.printer_edits.max_speed_xy_mm_s,
+                                    40.0..=600.0,
+                                )
+                                .suffix(" mm/s")
+                                .text("Max XY velocity"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.printer_edits.max_speed_z_mm_s,
+                                    2.0..=300.0,
+                                )
+                                .suffix(" mm/s")
+                                .text("Max Z velocity"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.printer_edits.max_accel_mm_s2,
+                                    200.0..=15000.0,
+                                )
+                                .suffix(" mm/s2")
+                                .text("Max acceleration"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut self.printer_edits.arc_fitting_enabled,
+                                "Enable G2/G3 arc fitting",
+                            )
+                            .changed();
+                        if self.printer_edits.arc_fitting_enabled {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.printer_edits.arc_chordal_tolerance_mm,
+                                        0.002..=0.05,
+                                    )
+                                    .suffix(" mm")
+                                    .text("Arc chordal tolerance"),
+                                )
+                                .changed();
+                        }
+                        let prev_zhop = self.printer_edits.zhop_type.clone();
+                        egui::ComboBox::from_id_salt("pr-zhop-type")
+                            .selected_text(&self.printer_edits.zhop_type)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.printer_edits.zhop_type,
+                                    "normal".to_string(),
+                                    "normal",
+                                );
+                                ui.selectable_value(
+                                    &mut self.printer_edits.zhop_type,
+                                    "slope".to_string(),
+                                    "slope",
+                                );
+                                ui.selectable_value(
+                                    &mut self.printer_edits.zhop_type,
+                                    "spiral".to_string(),
+                                    "spiral",
+                                );
+                            });
+                        if self.printer_edits.zhop_type != prev_zhop {
+                            changed = true;
+                        }
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.printer_edits.zhop_height_mm,
+                                    0.0..=2.0,
+                                )
+                                .suffix(" mm")
+                                .text("Z-hop height"),
+                            )
+                            .changed();
+                    });
+
+                    if self.printer_edits.has_network {
+                        section_card(ui, palette, "Network & Dispatch", |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Protocol: {}",
+                                    self.printer_edits.network_protocol
+                                ))
+                                .small()
+                                .color(palette.muted_text),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label("Host");
+                                changed |= ui
+                                    .text_edit_singleline(&mut self.printer_edits.network_host)
+                                    .changed();
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Port");
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.printer_edits.network_port)
+                                            .range(1..=65535),
+                                    )
+                                    .changed();
+                            });
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.printer_edits.wake_on_upload,
+                                    "Wake printer on upload",
+                                )
+                                .changed();
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.printer_edits.auto_start_print,
+                                    "Auto-start print after upload",
+                                )
+                                .changed();
+                        });
+                    }
+                });
+            if changed {
+                self.printer_edits.dirty = true;
+            }
+        });
+    }
+
     fn draw_drop_overlay(&self, ctx: &egui::Context) {
         if ctx.input(|input| input.raw.hovered_files.is_empty()) {
             return;
@@ -4055,15 +5160,32 @@ impl eframe::App for SliceBearApp {
         self.poll_status(ctx);
         self.handle_drop(ctx);
         self.process_shortcuts(ctx);
-        let (repack, slice, _, _) = self.side_panel(ctx);
-        if repack {
-            self.queue_repack(false);
+        self.top_tab_bar(ctx);
+        match self.active_tab {
+            WorkspaceTab::Plater => {
+                let (repack, slice, _, _) = self.side_panel(ctx);
+                if repack {
+                    self.queue_repack(false);
+                }
+                if slice {
+                    self.request_slice(ctx, false);
+                }
+                self.start_due_pack();
+                self.central_panel(ctx);
+            }
+            WorkspaceTab::PrintSettings => {
+                self.start_due_pack();
+                self.print_settings_page(ctx);
+            }
+            WorkspaceTab::Filaments => {
+                self.start_due_pack();
+                self.filaments_page(ctx);
+            }
+            WorkspaceTab::Printers => {
+                self.start_due_pack();
+                self.printers_page(ctx);
+            }
         }
-        if slice {
-            self.request_slice(ctx, false);
-        }
-        self.start_due_pack();
-        self.central_panel(ctx);
         self.draw_output_browser(ctx);
         self.draw_save_window(ctx);
         self.draw_drop_overlay(ctx);
@@ -4072,6 +5194,12 @@ impl eframe::App for SliceBearApp {
         }
         if let Some(due) = self.pack_due {
             ctx.request_repaint_after(due.saturating_duration_since(std::time::Instant::now()));
+        }
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let (Some(renderer), Some(gl)) = (&self.gl_renderer, gl) {
+            renderer.destroy(gl);
         }
     }
 }

@@ -366,8 +366,8 @@ struct Emitter<'a> {
     layer_index: usize,
     /// Object whose block is open, for `EXCLUDE_OBJECT_START` and `M486 S`.
     current_object: Option<usize>,
-    /// True while the open path is support, so `; TYPE:` is written only on a change.
-    in_support: bool,
+    /// Feature type last written via `; TYPE:...`, emitted only when the role changes.
+    current_type: Option<&'static str>,
     stats: Stats,
 }
 
@@ -392,7 +392,7 @@ impl<'a> Emitter<'a> {
             retract_mm,
             layer_index: 0,
             current_object: None,
-            in_support: false,
+            current_type: None,
             stats: Stats::default(),
         }
     }
@@ -471,17 +471,22 @@ impl<'a> Emitter<'a> {
             let commands = plan_fan_commands(&steps, lead_s);
             self.stats.overhang_paths += boosted_runs;
             for (run, fan) in runs.iter().zip(commands.iter()) {
-                // Mark the support paths so a preview can colour them apart from the part.
-                // The comment is written only where the kind changes, so a layer of solid
-                // support costs one line, not one per path.
-                let support = matches!(run.role, Role::Support | Role::SupportInterface);
-                if support != self.in_support {
-                    self.comment(if support {
-                        "TYPE:support"
-                    } else {
-                        "TYPE:model"
-                    });
-                    self.in_support = support;
+                // Mark feature roles so the preview can colour outer walls, inner walls,
+                // solid/sparse infill, overhangs, bridges, brim, and tree supports apart.
+                let feature_type = match run.role {
+                    Role::Support => "support",
+                    Role::SupportInterface => "support_interface",
+                    Role::Brim => "brim",
+                    _ if run.bridge => "bridge",
+                    Role::OuterPerimeter if run.overhang => "overhang",
+                    Role::OuterPerimeter => "outer_wall",
+                    Role::InnerPerimeter => "inner_wall",
+                    Role::SolidInfill => "solid_fill",
+                    Role::SparseInfill => "sparse_fill",
+                };
+                if self.current_type != Some(feature_type) {
+                    self.comment(format!("TYPE:{feature_type}"));
+                    self.current_type = Some(feature_type);
                 }
                 self.select_object(run.object);
                 if (*fan - f64::from(self.fan)).abs() > 0.5 {

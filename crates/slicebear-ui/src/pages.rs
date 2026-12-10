@@ -1,0 +1,844 @@
+//! Dedicated PrusaSlicer-style settings pages (`Print Settings`, `Filaments`, `Printers`)
+//! with dirty tracking, in-place TOML saving (preserving comments), Save As, and Revert.
+
+use std::path::Path;
+
+use eframe::egui::{self, RichText};
+use slicebear_core::{config, InfillPattern, MachineProfile, Material, Preset};
+
+use crate::theme::UiPalette;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkspaceTab {
+    #[default]
+    Plater,
+    PrintSettings,
+    Filaments,
+    Printers,
+}
+
+impl WorkspaceTab {
+    pub const ALL: [WorkspaceTab; 4] = [
+        WorkspaceTab::Plater,
+        WorkspaceTab::PrintSettings,
+        WorkspaceTab::Filaments,
+        WorkspaceTab::Printers,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WorkspaceTab::Plater => "Plater",
+            WorkspaceTab::PrintSettings => "Print Settings",
+            WorkspaceTab::Filaments => "Filaments",
+            WorkspaceTab::Printers => "Printers",
+        }
+    }
+}
+
+/// Editable Print Settings state (overrides + profile-saved print parameters).
+#[derive(Debug, Clone)]
+pub struct PrintEdits {
+    pub layer_height_mm: f64,
+    pub perimeters: u32,
+    pub infill_density_pct: f64,
+    pub infill_pattern: InfillPattern,
+    pub top_solid_layers: u32,
+    pub bottom_solid_layers: u32,
+    pub infill_overlap_pct: f64,
+    pub overhang_cooling: bool,
+    pub support_branch_spacing_mm: f64,
+    pub support_trunk_diameter_mm: f64,
+    pub support_max_tip_drift_mm: f64,
+    pub support_clearance_mm: f64,
+    pub dirty: bool,
+}
+
+impl Default for PrintEdits {
+    fn default() -> Self {
+        Self {
+            layer_height_mm: 0.2,
+            perimeters: 3,
+            infill_density_pct: 20.0,
+            infill_pattern: InfillPattern::Auto,
+            top_solid_layers: 5,
+            bottom_solid_layers: 4,
+            infill_overlap_pct: 25.0,
+            overhang_cooling: false,
+            support_branch_spacing_mm: 6.0,
+            support_trunk_diameter_mm: 4.5,
+            support_max_tip_drift_mm: 12.0,
+            support_clearance_mm: 0.4,
+            dirty: false,
+        }
+    }
+}
+
+impl PrintEdits {
+    pub fn from_profile(profile: &MachineProfile, preset: Preset, material_id: &str) -> Self {
+        let resolved = config::resolve_for_print(profile, preset.label(), material_id)
+            .unwrap_or_else(|_| profile.clone());
+        let preset_defaults = preset.params();
+        let infill_pattern = resolved
+            .print
+            .infill_pattern
+            .as_deref()
+            .and_then(|s| InfillPattern::parse(s).ok())
+            .unwrap_or(InfillPattern::Auto);
+        Self {
+            layer_height_mm: resolved
+                .print
+                .layer_height_mm
+                .unwrap_or(preset_defaults.layer_height_mm),
+            perimeters: resolved
+                .print
+                .perimeters
+                .unwrap_or(preset_defaults.perimeters),
+            infill_density_pct: resolved
+                .print
+                .infill_density_pct
+                .unwrap_or(preset_defaults.infill_density * 100.0)
+                .clamp(0.0, 100.0),
+            infill_pattern,
+            top_solid_layers: resolved.print.top_solid_layers,
+            bottom_solid_layers: resolved.print.bottom_solid_layers,
+            infill_overlap_pct: resolved.print.infill_overlap_pct,
+            overhang_cooling: resolved.cooling.overhang_boost_enabled,
+            support_branch_spacing_mm: resolved.print.tree_branch_spacing_mm,
+            support_trunk_diameter_mm: resolved.print.tree_trunk_diameter_mm,
+            support_max_tip_drift_mm: resolved.print.tree_max_tip_drift_mm,
+            support_clearance_mm: resolved.print.tree_clearance_mm,
+            dirty: false,
+        }
+    }
+}
+
+/// Editable Filament profile state (backed by `configs/materials.toml`).
+#[derive(Debug, Clone)]
+pub struct FilamentEdits {
+    pub nozzle_temp_c: u32,
+    pub first_layer_nozzle_temp_c: u32,
+    pub bed_temp_c: u32,
+    pub first_layer_bed_temp_c: u32,
+    pub max_volumetric_flow_mm3_s: f64,
+    pub fan_min_pct: u32,
+    pub fan_max_pct: u32,
+    pub bridge_fan_pct: u32,
+    pub disable_fan_first_layers: u32,
+    pub retract_multiplier: f64,
+    pub avoid_crossing_perimeters: bool,
+    pub auto_brim_mm: f64,
+    pub support_z_gap_mm: f64,
+    pub support_interface_layers: u32,
+    pub support_interface_spacing_mm: f64,
+    pub dirty: bool,
+}
+
+impl Default for FilamentEdits {
+    fn default() -> Self {
+        Self {
+            nozzle_temp_c: 210,
+            first_layer_nozzle_temp_c: 215,
+            bed_temp_c: 60,
+            first_layer_bed_temp_c: 60,
+            max_volumetric_flow_mm3_s: 15.0,
+            fan_min_pct: 35,
+            fan_max_pct: 100,
+            bridge_fan_pct: 100,
+            disable_fan_first_layers: 3,
+            retract_multiplier: 1.0,
+            avoid_crossing_perimeters: false,
+            auto_brim_mm: 0.0,
+            support_z_gap_mm: 0.2,
+            support_interface_layers: 3,
+            support_interface_spacing_mm: 0.45,
+            dirty: false,
+        }
+    }
+}
+
+impl FilamentEdits {
+    pub fn from_material(material: &Material, machine_id: &str) -> Self {
+        let r = material.resolved(machine_id);
+        Self {
+            nozzle_temp_c: r.nozzle_temp_c.round() as u32,
+            first_layer_nozzle_temp_c: r.first_layer_nozzle_temp_c.round() as u32,
+            bed_temp_c: r.bed_temp_c.round() as u32,
+            first_layer_bed_temp_c: r.first_layer_bed_temp_c.round() as u32,
+            max_volumetric_flow_mm3_s: r.max_volumetric_flow_mm3_s,
+            fan_min_pct: r.fan_min_pct.round() as u32,
+            fan_max_pct: r.fan_max_pct.round() as u32,
+            bridge_fan_pct: r.bridge_fan_pct.round() as u32,
+            disable_fan_first_layers: r.disable_fan_first_layers,
+            retract_multiplier: r.retract_multiplier,
+            avoid_crossing_perimeters: r.avoid_crossing_perimeters,
+            auto_brim_mm: r.auto_brim_mm,
+            support_z_gap_mm: r.support_z_gap_mm,
+            support_interface_layers: r.support_interface_layers,
+            support_interface_spacing_mm: r.support_interface_spacing_mm,
+            dirty: false,
+        }
+    }
+}
+
+/// Editable Machine/Printer profile state (backed by `configs/<machine>.toml`).
+#[derive(Debug, Clone)]
+pub struct PrinterEdits {
+    pub name: String,
+    pub kinematics: String,
+    pub firmware: String,
+    pub nozzle_diameter_mm: f64,
+    pub extrusion_width_mm: f64,
+    pub first_layer_height_mm: f64,
+    pub min_layer_height_mm: f64,
+    pub max_layer_height_mm: f64,
+    pub max_speed_xy_mm_s: f64,
+    pub max_speed_z_mm_s: f64,
+    pub max_print_speed_mm_s: f64,
+    pub travel_speed_mm_s: f64,
+    pub max_accel_mm_s2: f64,
+    pub arc_fitting_enabled: bool,
+    pub arc_chordal_tolerance_mm: f64,
+    pub zhop_type: String,
+    pub zhop_height_mm: f64,
+    pub max_volumetric_flow_mm3_s: f64,
+    pub base_retract_mm: f64,
+    pub has_network: bool,
+    pub network_protocol: String,
+    pub network_host: String,
+    pub network_port: u16,
+    pub wake_on_upload: bool,
+    pub auto_start_print: bool,
+    pub save_as_name: String,
+    pub save_as_open: bool,
+    pub dirty: bool,
+}
+
+impl Default for PrinterEdits {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            kinematics: "cartesian".to_string(),
+            firmware: "klipper".to_string(),
+            nozzle_diameter_mm: 0.4,
+            extrusion_width_mm: 0.45,
+            first_layer_height_mm: 0.25,
+            min_layer_height_mm: 0.08,
+            max_layer_height_mm: 0.32,
+            max_speed_xy_mm_s: 200.0,
+            max_speed_z_mm_s: 20.0,
+            max_print_speed_mm_s: 150.0,
+            travel_speed_mm_s: 200.0,
+            max_accel_mm_s2: 3000.0,
+            arc_fitting_enabled: false,
+            arc_chordal_tolerance_mm: 0.008,
+            zhop_type: "normal".to_string(),
+            zhop_height_mm: 0.3,
+            max_volumetric_flow_mm3_s: 15.0,
+            base_retract_mm: 0.8,
+            has_network: false,
+            network_protocol: String::new(),
+            network_host: String::new(),
+            network_port: 7125,
+            wake_on_upload: false,
+            auto_start_print: false,
+            save_as_name: String::new(),
+            save_as_open: false,
+            dirty: false,
+        }
+    }
+}
+
+impl PrinterEdits {
+    pub fn from_profile(profile: &MachineProfile) -> Self {
+        let (zhop_type, zhop_height_mm) = profile
+            .motion
+            .zhop
+            .as_ref()
+            .map(|z| (z.hop_type.clone(), z.height_mm))
+            .unwrap_or_else(|| ("normal".to_string(), profile.motion.z_hop_mm));
+        let (
+            has_network,
+            network_protocol,
+            network_host,
+            network_port,
+            wake_on_upload,
+            auto_start_print,
+        ) = profile
+            .network
+            .as_ref()
+            .map(|n| {
+                (
+                    true,
+                    n.protocol.clone(),
+                    n.host.clone().unwrap_or_default(),
+                    n.port.unwrap_or(7125),
+                    n.wake_on_upload,
+                    n.auto_start_print,
+                )
+            })
+            .unwrap_or_else(|| (false, String::new(), String::new(), 7125, false, false));
+        Self {
+            name: profile.machine.name.clone(),
+            kinematics: format!("{:?}", profile.machine.kinematics),
+            firmware: format!("{:?}", profile.machine.firmware),
+            nozzle_diameter_mm: profile.machine.nozzle_diameter_mm,
+            extrusion_width_mm: profile.machine.extrusion_width_mm,
+            first_layer_height_mm: profile.machine.first_layer_height_mm,
+            min_layer_height_mm: profile.machine.min_layer_height_mm,
+            max_layer_height_mm: profile.machine.max_layer_height_mm,
+            max_speed_xy_mm_s: profile.motion.max_speed_xy_mm_s,
+            max_speed_z_mm_s: profile.motion.max_speed_z_mm_s,
+            max_print_speed_mm_s: profile.motion.max_print_speed_mm_s,
+            travel_speed_mm_s: profile.motion.travel_speed_mm_s,
+            max_accel_mm_s2: profile.motion.max_accel_mm_s2,
+            arc_fitting_enabled: profile.motion.arc_fitting.enabled,
+            arc_chordal_tolerance_mm: profile.motion.arc_fitting.chordal_tolerance_mm,
+            zhop_type,
+            zhop_height_mm,
+            max_volumetric_flow_mm3_s: profile.extruder.max_volumetric_flow_mm3_s,
+            base_retract_mm: profile.extruder.base_retract_mm,
+            has_network,
+            network_protocol,
+            network_host,
+            network_port,
+            wake_on_upload,
+            auto_start_print,
+            save_as_name: format!("{} Custom", profile.machine.name),
+            save_as_open: false,
+            dirty: false,
+        }
+    }
+}
+
+/// Update or insert `key = value` inside `[section]` of a TOML document while preserving
+/// comments and all other keys.
+pub fn upsert_toml_key(text: &str, section: &str, key: &str, value: &str) -> String {
+    let header = format!("[{section}]");
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut in_section = false;
+    let mut section_end = None;
+    let mut found_section = false;
+
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_section {
+                section_end = Some(index);
+                break;
+            }
+            if trimmed == header {
+                in_section = true;
+                found_section = true;
+            }
+            continue;
+        }
+        if !in_section || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((existing_key, _)) = trimmed.split_once('=') {
+            if existing_key.trim() == key {
+                let comment = line
+                    .find('#')
+                    .map(|pos| format!("  {}", &line[pos..]))
+                    .unwrap_or_default();
+                lines[index] = format!("{key} = {value}{comment}");
+                let mut out = lines.join("\n");
+                if text.ends_with('\n') {
+                    out.push('\n');
+                }
+                return out;
+            }
+        }
+    }
+
+    if found_section {
+        let insert_at = section_end.unwrap_or(lines.len());
+        lines.insert(insert_at, format!("{key} = {value}"));
+    } else {
+        if !lines.is_empty() && !lines.last().unwrap().is_empty() {
+            lines.push(String::new());
+        }
+        lines.push(header);
+        lines.push(format!("{key} = {value}"));
+    }
+    let mut out = lines.join("\n");
+    if text.ends_with('\n') || !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+pub fn save_print_edits_to_machine(
+    config_dir: &Path,
+    machine_id: &str,
+    edits: &PrintEdits,
+    adaptive: bool,
+    supports: bool,
+    wall_ordering: &str,
+    perimeter_engine: &str,
+    reverse_on_odd_overhangs: bool,
+    scarf_seams: bool,
+    seam_position: &str,
+    scarf_length_mm: f64,
+    scarf_steps: u32,
+) -> Result<(), String> {
+    let path = config_dir.join(format!("{machine_id}.toml"));
+    let mut text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "layer_height_mm",
+        &format!("{:.3}", edits.layer_height_mm),
+    );
+    text = upsert_toml_key(&text, "print", "perimeters", &edits.perimeters.to_string());
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "infill_density_pct",
+        &format!("{:.1}", edits.infill_density_pct.clamp(0.0, 100.0)),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "infill_pattern",
+        &format!("\"{}\"", infill_pattern_key(edits.infill_pattern)),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "top_solid_layers",
+        &edits.top_solid_layers.to_string(),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "bottom_solid_layers",
+        &edits.bottom_solid_layers.to_string(),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "infill_overlap_pct",
+        &format!("{:.1}", edits.infill_overlap_pct),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "adaptive_layer_height",
+        if adaptive { "true" } else { "false" },
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "wall_ordering",
+        &format!("\"{wall_ordering}\""),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "perimeter_engine",
+        &format!("\"{perimeter_engine}\""),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "reverse_on_odd_overhangs",
+        if reverse_on_odd_overhangs {
+            "true"
+        } else {
+            "false"
+        },
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "tree_supports",
+        if supports { "true" } else { "false" },
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "tree_branch_spacing_mm",
+        &format!("{:.2}", edits.support_branch_spacing_mm),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "tree_trunk_diameter_mm",
+        &format!("{:.2}", edits.support_trunk_diameter_mm),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "tree_max_tip_drift_mm",
+        &format!("{:.2}", edits.support_max_tip_drift_mm),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "tree_clearance_mm",
+        &format!("{:.2}", edits.support_clearance_mm),
+    );
+
+    text = upsert_toml_key(
+        &text,
+        "cooling",
+        "overhang_boost_enabled",
+        if edits.overhang_cooling {
+            "true"
+        } else {
+            "false"
+        },
+    );
+
+    text = upsert_toml_key(
+        &text,
+        "seam",
+        "enabled",
+        if scarf_seams { "true" } else { "false" },
+    );
+    text = upsert_toml_key(&text, "seam", "position", &format!("\"{seam_position}\""));
+    text = upsert_toml_key(
+        &text,
+        "seam",
+        "scarf_length_mm",
+        &format!("{:.1}", scarf_length_mm),
+    );
+    text = upsert_toml_key(&text, "seam", "scarf_steps", &scarf_steps.to_string());
+
+    std::fs::write(&path, text).map_err(|e| format!("Cannot write {}: {e}", path.display()))
+}
+
+pub fn save_filament_edits(
+    config_dir: &Path,
+    material_id: &str,
+    machine_id: &str,
+    edits: &FilamentEdits,
+) -> Result<(), String> {
+    let path = config_dir.join("materials.toml");
+    let mut text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let override_section = format!("materials.{material_id}.overrides.{machine_id}");
+    let base_section = format!("materials.{material_id}");
+    let section = if text.contains(&format!("[{override_section}]")) {
+        override_section
+    } else {
+        base_section
+    };
+
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "nozzle_temp_c",
+        &edits.nozzle_temp_c.to_string(),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "first_layer_nozzle_temp_c",
+        &edits.first_layer_nozzle_temp_c.to_string(),
+    );
+    text = upsert_toml_key(&text, &section, "bed_temp_c", &edits.bed_temp_c.to_string());
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "first_layer_bed_temp_c",
+        &edits.first_layer_bed_temp_c.to_string(),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "max_volumetric_flow_mm3_s",
+        &format!("{:.1}", edits.max_volumetric_flow_mm3_s),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "fan_min_pct",
+        &edits.fan_min_pct.to_string(),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "fan_max_pct",
+        &edits.fan_max_pct.to_string(),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "bridge_fan_pct",
+        &edits.bridge_fan_pct.to_string(),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "disable_fan_first_layers",
+        &edits.disable_fan_first_layers.to_string(),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "retract_multiplier",
+        &format!("{:.2}", edits.retract_multiplier),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "avoid_crossing_perimeters",
+        if edits.avoid_crossing_perimeters {
+            "true"
+        } else {
+            "false"
+        },
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "auto_brim_mm",
+        &format!("{:.1}", edits.auto_brim_mm),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "support_z_gap_mm",
+        &format!("{:.2}", edits.support_z_gap_mm),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "support_interface_layers",
+        &edits.support_interface_layers.to_string(),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "support_interface_spacing_mm",
+        &format!("{:.2}", edits.support_interface_spacing_mm),
+    );
+
+    std::fs::write(&path, text).map_err(|e| format!("Cannot write {}: {e}", path.display()))
+}
+
+pub fn save_printer_edits(
+    config_dir: &Path,
+    source_machine_id: &str,
+    target_machine_id: &str,
+    edits: &PrinterEdits,
+) -> Result<(), String> {
+    let source_path = config_dir.join(format!("{source_machine_id}.toml"));
+    let target_path = config_dir.join(format!("{target_machine_id}.toml"));
+    let mut text = std::fs::read_to_string(&source_path)
+        .map_err(|e| format!("Cannot read {}: {e}", source_path.display()))?;
+
+    text = upsert_toml_key(&text, "machine", "id", &format!("\"{target_machine_id}\""));
+    text = upsert_toml_key(
+        &text,
+        "machine",
+        "name",
+        &format!("\"{}\"", edits.name.trim()),
+    );
+    text = upsert_toml_key(
+        &text,
+        "machine",
+        "nozzle_diameter_mm",
+        &format!("{:.2}", edits.nozzle_diameter_mm),
+    );
+    text = upsert_toml_key(
+        &text,
+        "machine",
+        "extrusion_width_mm",
+        &format!("{:.2}", edits.extrusion_width_mm),
+    );
+    text = upsert_toml_key(
+        &text,
+        "machine",
+        "first_layer_height_mm",
+        &format!("{:.2}", edits.first_layer_height_mm),
+    );
+    text = upsert_toml_key(
+        &text,
+        "machine",
+        "min_layer_height_mm",
+        &format!("{:.2}", edits.min_layer_height_mm),
+    );
+    text = upsert_toml_key(
+        &text,
+        "machine",
+        "max_layer_height_mm",
+        &format!("{:.2}", edits.max_layer_height_mm),
+    );
+
+    text = upsert_toml_key(
+        &text,
+        "motion",
+        "max_speed_xy_mm_s",
+        &format!("{:.1}", edits.max_speed_xy_mm_s),
+    );
+    text = upsert_toml_key(
+        &text,
+        "motion",
+        "max_speed_z_mm_s",
+        &format!("{:.1}", edits.max_speed_z_mm_s),
+    );
+    text = upsert_toml_key(
+        &text,
+        "motion",
+        "max_print_speed_mm_s",
+        &format!("{:.1}", edits.max_print_speed_mm_s),
+    );
+    text = upsert_toml_key(
+        &text,
+        "motion",
+        "travel_speed_mm_s",
+        &format!("{:.1}", edits.travel_speed_mm_s),
+    );
+    text = upsert_toml_key(
+        &text,
+        "motion",
+        "max_accel_mm_s2",
+        &format!("{:.1}", edits.max_accel_mm_s2),
+    );
+
+    text = upsert_toml_key(
+        &text,
+        "motion.arc_fitting",
+        "enabled",
+        if edits.arc_fitting_enabled {
+            "true"
+        } else {
+            "false"
+        },
+    );
+    text = upsert_toml_key(
+        &text,
+        "motion.arc_fitting",
+        "chordal_tolerance_mm",
+        &format!("{:.4}", edits.arc_chordal_tolerance_mm),
+    );
+
+    if text.contains("[motion.zhop]") {
+        text = upsert_toml_key(
+            &text,
+            "motion.zhop",
+            "type",
+            &format!("\"{}\"", edits.zhop_type),
+        );
+        text = upsert_toml_key(
+            &text,
+            "motion.zhop",
+            "height_mm",
+            &format!("{:.2}", edits.zhop_height_mm),
+        );
+    }
+
+    text = upsert_toml_key(
+        &text,
+        "extruder",
+        "max_volumetric_flow_mm3_s",
+        &format!("{:.1}", edits.max_volumetric_flow_mm3_s),
+    );
+    text = upsert_toml_key(
+        &text,
+        "extruder",
+        "base_retract_mm",
+        &format!("{:.2}", edits.base_retract_mm),
+    );
+
+    if edits.has_network {
+        if !edits.network_host.trim().is_empty() {
+            text = upsert_toml_key(
+                &text,
+                "network",
+                "host",
+                &format!("\"{}\"", edits.network_host.trim()),
+            );
+            text = upsert_toml_key(&text, "network", "port", &edits.network_port.to_string());
+        }
+        text = upsert_toml_key(
+            &text,
+            "network",
+            "wake_on_upload",
+            if edits.wake_on_upload {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        text = upsert_toml_key(
+            &text,
+            "network",
+            "auto_start_print",
+            if edits.auto_start_print {
+                "true"
+            } else {
+                "false"
+            },
+        );
+    }
+
+    // Validate before writing so a bad value never corrupts a machine profile.
+    toml::from_str::<MachineProfile>(&text).map_err(|e| format!("Invalid machine profile: {e}"))?;
+    std::fs::write(&target_path, text)
+        .map_err(|e| format!("Cannot write {}: {e}", target_path.display()))
+}
+
+pub fn sanitize_profile_id(name: &str) -> String {
+    let mut id = String::new();
+    let mut last_dash = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            id.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !id.is_empty() {
+            id.push('-');
+            last_dash = true;
+        }
+    }
+    id.trim_matches('-').to_string()
+}
+
+pub fn infill_pattern_label(pattern: InfillPattern) -> &'static str {
+    match pattern {
+        InfillPattern::Auto => "Auto (material default)",
+        InfillPattern::Rectilinear => "Rectilinear",
+        InfillPattern::Grid => "Grid",
+        InfillPattern::CrossHatch => "Cross-hatch",
+        InfillPattern::Gyroid => "Gyroid",
+        InfillPattern::AdaptiveCubic => "Adaptive cubic",
+        InfillPattern::Lightning => "Lightning",
+    }
+}
+
+pub fn infill_pattern_key(pattern: InfillPattern) -> &'static str {
+    match pattern {
+        InfillPattern::Auto => "auto",
+        InfillPattern::Rectilinear => "rectilinear",
+        InfillPattern::Grid => "grid",
+        InfillPattern::CrossHatch => "cross-hatch",
+        InfillPattern::Gyroid => "gyroid",
+        InfillPattern::AdaptiveCubic => "adaptive-cubic",
+        InfillPattern::Lightning => "lightning",
+    }
+}
+
+pub fn section_card(
+    ui: &mut egui::Ui,
+    palette: UiPalette,
+    title: &str,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::NONE
+        .fill(palette.card_fill)
+        .stroke(egui::Stroke::new(1.0_f32, palette.card_stroke))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width().min(720.0));
+            ui.label(RichText::new(title).size(15.0).strong());
+            ui.add_space(6.0);
+            body(ui);
+        });
+    ui.add_space(10.0);
+}

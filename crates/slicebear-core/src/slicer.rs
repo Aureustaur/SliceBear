@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::geom::{clean_contour, normalize, Contour, Point, Shape, SNAP};
+use crate::geom::{clean_contour, distance, normalize, Contour, Point, Shape, SNAP};
 use crate::mesh::{Mesh, Tri};
 
 /// One sliced layer, already normalized into outer rings plus holes.
@@ -88,7 +88,7 @@ fn chain_segments(segments: &[(Point, Point)]) -> (Vec<Contour>, usize) {
     }
     let mut used = vec![false; segments.len()];
     let mut contours = Vec::new();
-    let mut open = 0usize;
+    let mut open_chains: Vec<Contour> = Vec::new();
 
     for start in 0..segments.len() {
         if used[start] {
@@ -132,11 +132,104 @@ fn chain_segments(segments: &[(Point, Point)]) -> (Vec<Contour>, usize) {
                 contours.push(cleaned);
             }
         } else {
-            open += 1;
+            open_chains.push(contour);
         }
     }
 
-    (contours, open)
+    let remaining_open = heal_open_chains(open_chains, &mut contours);
+    (contours, remaining_open)
+}
+
+/// Stitch and close open contour chains caused by non-manifold STL seams, T-junctions,
+/// or microscopic vertex gaps so hollow bores and walls are not dropped on affected layers.
+fn heal_open_chains(mut chains: Vec<Contour>, contours: &mut Vec<Contour>) -> usize {
+    if chains.is_empty() {
+        return 0;
+    }
+    const TOLERANCES: [f64; 3] = [0.02, 0.15, 0.75];
+    for &tol in &TOLERANCES {
+        loop {
+            // First close any single chain whose own endpoints already meet within `tol`.
+            let mut i = 0;
+            while i < chains.len() {
+                if chains[i].len() >= 3 && distance(chains[i][0], *chains[i].last().unwrap()) <= tol
+                {
+                    let chain = chains.remove(i);
+                    let cleaned = clean_contour(&chain);
+                    if cleaned.len() >= 3 {
+                        contours.push(cleaned);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if chains.len() < 2 {
+                break;
+            }
+            // Find the closest pair of open chain endpoints within `tol`.
+            let mut best: Option<(f64, usize, usize, u8)> = None;
+            for a in 0..chains.len() {
+                let a_start = chains[a][0];
+                let a_end = *chains[a].last().unwrap();
+                for (b, chain_b) in chains.iter().enumerate().skip(a + 1) {
+                    let b_start = chain_b[0];
+                    let b_end = *chain_b.last().unwrap();
+                    // 0: a_end -> b_start, 1: a_end -> b_end, 2: a_start -> b_end, 3: a_start -> b_start
+                    let modes = [
+                        (0u8, distance(a_end, b_start)),
+                        (1u8, distance(a_end, b_end)),
+                        (2u8, distance(a_start, b_end)),
+                        (3u8, distance(a_start, b_start)),
+                    ];
+                    for (mode, d) in modes {
+                        if d <= tol && best.is_none_or(|(bd, _, _, _)| d < bd - 1e-12) {
+                            best = Some((d, a, b, mode));
+                        }
+                    }
+                }
+            }
+            let Some((_, a, b, mode)) = best else {
+                break;
+            };
+            let mut other = chains.remove(b);
+            let target = &mut chains[a];
+            match mode {
+                0 => target.extend(other),
+                1 => {
+                    other.reverse();
+                    target.extend(other);
+                }
+                2 => {
+                    other.extend(target.iter().copied());
+                    *target = other;
+                }
+                _ => {
+                    other.reverse();
+                    other.extend(target.iter().copied());
+                    *target = other;
+                }
+            }
+        }
+    }
+    // Any remaining chain that has >= 3 vertices and spans a real loop can still be
+    // closed if its gap is small relative to its perimeter, preventing dropped holes.
+    let mut unhealed = 0usize;
+    for chain in chains {
+        let gap = if chain.len() >= 3 {
+            distance(chain[0], *chain.last().unwrap())
+        } else {
+            f64::INFINITY
+        };
+        if gap <= 1.5 {
+            let cleaned = clean_contour(&chain);
+            if cleaned.len() >= 3 {
+                contours.push(cleaned);
+                continue;
+            }
+        }
+        unhealed += 1;
+    }
+    unhealed
 }
 
 #[cfg(test)]
@@ -194,6 +287,22 @@ mod tests {
             assert_eq!(layer.open_chains, 0);
             assert!((crate::geom::area(&layer.shapes) - 400.0).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn heals_a_gapped_inner_bore_contour() {
+        // A square ring with a 0.05 mm crack (wider than SNAP) must stitch and close
+        // rather than being dropped and plugging a hollow pipe.
+        let segments = vec![
+            ([0.0, 0.0], [10.0, 0.0]),
+            ([10.0, 0.0], [10.0, 10.0]),
+            ([10.0, 10.0], [0.0, 10.0]),
+            ([0.0, 10.0], [0.0, 0.05]),
+        ];
+        let (contours, open) = chain_segments(&segments);
+        assert_eq!(open, 0);
+        assert_eq!(contours.len(), 1);
+        assert!(contours[0].len() >= 4);
     }
 
     #[test]
