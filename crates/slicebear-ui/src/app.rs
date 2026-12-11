@@ -5040,6 +5040,38 @@ impl SliceBearApp {
                                 .text("Z-hop height"),
                             )
                             .changed();
+                        if self.printer_edits.zhop_type == "spiral" {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.printer_edits.zhop_spiral_radius_mm,
+                                        0.1..=5.0,
+                                    )
+                                    .fixed_decimals(2)
+                                    .suffix(" mm")
+                                    .text("Spiral hop radius"),
+                                )
+                                .changed();
+                        }
+                        changed |= ui
+                            .checkbox(
+                                &mut self.printer_edits.quantize_to_leadscrew,
+                                "Quantize Z to leadscrew step",
+                            )
+                            .changed();
+                        if self.printer_edits.quantize_to_leadscrew {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.printer_edits.leadscrew_step_mm,
+                                        0.005..=0.5,
+                                    )
+                                    .fixed_decimals(3)
+                                    .suffix(" mm")
+                                    .text("Leadscrew step"),
+                                )
+                                .changed();
+                        }
                     });
                     section_card(ui, palette, "Part Cooling & CPAP", |ui| {
                         ui.horizontal(|ui| {
@@ -5103,6 +5135,59 @@ impl SliceBearApp {
                             )
                             .changed();
                     });
+                    section_card(ui, palette, "Bed Probe & Mesh", |ui| {
+                        let prev_probe = self.printer_edits.probe_type.clone();
+                        egui::ComboBox::from_id_salt("pr-probe-type")
+                            .selected_text(&self.printer_edits.probe_type)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.printer_edits.probe_type,
+                                    "none".to_string(),
+                                    "none",
+                                );
+                                ui.selectable_value(
+                                    &mut self.printer_edits.probe_type,
+                                    "bltouch".to_string(),
+                                    "bltouch",
+                                );
+                                ui.selectable_value(
+                                    &mut self.printer_edits.probe_type,
+                                    "eddy".to_string(),
+                                    "eddy",
+                                );
+                            });
+                        if self.printer_edits.probe_type != prev_probe {
+                            if self.printer_edits.probe_type == "none" {
+                                self.printer_edits.mesh_in_gcode = false;
+                            }
+                            changed = true;
+                        }
+                        if self.printer_edits.probe_type != "none" {
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.printer_edits.adaptive_mesh,
+                                    "Adaptive bed mesh",
+                                )
+                                .changed();
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.printer_edits.mesh_in_gcode,
+                                    "Emit mesh command in G-code",
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.printer_edits.adaptive_margin_mm,
+                                        0.0..=50.0,
+                                    )
+                                    .fixed_decimals(1)
+                                    .suffix(" mm")
+                                    .text("Adaptive mesh margin"),
+                                )
+                                .changed();
+                        }
+                    });
 
                     if self.printer_edits.has_network {
                         section_card(ui, palette, "Network & Dispatch", |ui| {
@@ -5135,6 +5220,14 @@ impl SliceBearApp {
                                     "Wake printer on upload",
                                 )
                                 .changed();
+                            if self.printer_edits.wake_on_upload {
+                                ui.horizontal(|ui| {
+                                    ui.label("Power device");
+                                    changed |= ui
+                                        .text_edit_singleline(&mut self.printer_edits.power_device)
+                                        .changed();
+                                });
+                            }
                             changed |= ui
                                 .checkbox(
                                     &mut self.printer_edits.auto_start_print,

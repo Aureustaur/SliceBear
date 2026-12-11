@@ -240,6 +240,14 @@ pub struct PrinterEdits {
     pub arc_chordal_tolerance_mm: f64,
     pub zhop_type: String,
     pub zhop_height_mm: f64,
+    pub zhop_spiral_radius_mm: f64,
+    pub quantize_to_leadscrew: bool,
+    pub leadscrew_step_mm: f64,
+    pub probe_type: String,
+    pub adaptive_mesh: bool,
+    pub mesh_in_gcode: bool,
+    pub adaptive_margin_mm: f64,
+    pub power_device: String,
     pub max_volumetric_flow_mm3_s: f64,
     pub base_retract_mm: f64,
     pub cooling_type: String,
@@ -278,6 +286,14 @@ impl Default for PrinterEdits {
             arc_chordal_tolerance_mm: 0.008,
             zhop_type: "normal".to_string(),
             zhop_height_mm: 0.3,
+            zhop_spiral_radius_mm: 0.5,
+            quantize_to_leadscrew: false,
+            leadscrew_step_mm: 0.04,
+            probe_type: "none".to_string(),
+            adaptive_mesh: false,
+            mesh_in_gcode: false,
+            adaptive_margin_mm: 5.0,
+            power_device: String::new(),
             max_volumetric_flow_mm3_s: 15.0,
             base_retract_mm: 0.8,
             cooling_type: "radial".to_string(),
@@ -300,12 +316,34 @@ impl Default for PrinterEdits {
 
 impl PrinterEdits {
     pub fn from_profile(profile: &MachineProfile) -> Self {
-        let (zhop_type, zhop_height_mm) = profile
+        let (
+            zhop_type,
+            zhop_height_mm,
+            zhop_spiral_radius_mm,
+            quantize_to_leadscrew,
+            leadscrew_step_mm,
+        ) = profile
             .motion
             .zhop
             .as_ref()
-            .map(|z| (z.hop_type.clone(), z.height_mm))
-            .unwrap_or_else(|| ("normal".to_string(), profile.motion.z_hop_mm));
+            .map(|z| {
+                (
+                    z.hop_type.clone(),
+                    z.height_mm,
+                    z.spiral_radius_mm,
+                    z.quantize_to_leadscrew,
+                    z.leadscrew_step_mm,
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    "normal".to_string(),
+                    profile.motion.z_hop_mm,
+                    0.5,
+                    false,
+                    0.04,
+                )
+            });
         let (
             has_network,
             network_protocol,
@@ -345,6 +383,18 @@ impl PrinterEdits {
             arc_chordal_tolerance_mm: profile.motion.arc_fitting.chordal_tolerance_mm,
             zhop_type,
             zhop_height_mm,
+            zhop_spiral_radius_mm,
+            quantize_to_leadscrew,
+            leadscrew_step_mm,
+            probe_type: profile.probe.probe_type.clone(),
+            adaptive_mesh: profile.probe.adaptive_mesh,
+            mesh_in_gcode: profile.probe.mesh_in_gcode,
+            adaptive_margin_mm: profile.probe.adaptive_margin_mm,
+            power_device: profile
+                .network
+                .as_ref()
+                .and_then(|n| n.power_device.clone())
+                .unwrap_or_default(),
             max_volumetric_flow_mm3_s: profile.extruder.max_volumetric_flow_mm3_s,
             base_retract_mm: profile.extruder.base_retract_mm,
             cooling_type: profile.cooling.cooling_type.clone(),
@@ -851,6 +901,28 @@ pub fn save_printer_edits(
             "height_mm",
             &format!("{:.2}", edits.zhop_height_mm),
         );
+        text = upsert_toml_key(
+            &text,
+            "motion.zhop",
+            "spiral_radius_mm",
+            &format!("{:.2}", edits.zhop_spiral_radius_mm.clamp(0.1, 5.0)),
+        );
+        text = upsert_toml_key(
+            &text,
+            "motion.zhop",
+            "quantize_to_leadscrew",
+            if edits.quantize_to_leadscrew {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        text = upsert_toml_key(
+            &text,
+            "motion.zhop",
+            "leadscrew_step_mm",
+            &format!("{:.3}", edits.leadscrew_step_mm.clamp(0.001, 1.0)),
+        );
     }
 
     text = upsert_toml_key(
@@ -899,8 +971,40 @@ pub fn save_printer_edits(
         "fan_lead_time_ms",
         &format!("{:.0}", edits.fan_lead_time_ms.clamp(0.0, 2000.0)),
     );
+    let probe_type = match edits.probe_type.as_str() {
+        "bltouch" | "eddy" => edits.probe_type.as_str(),
+        _ => "none",
+    };
+    let mesh_in_gcode = edits.mesh_in_gcode && probe_type != "none";
+    text = upsert_toml_key(&text, "probe", "type", &format!("\"{probe_type}\""));
+    text = upsert_toml_key(
+        &text,
+        "probe",
+        "adaptive_mesh",
+        if edits.adaptive_mesh { "true" } else { "false" },
+    );
+    text = upsert_toml_key(
+        &text,
+        "probe",
+        "mesh_in_gcode",
+        if mesh_in_gcode { "true" } else { "false" },
+    );
+    text = upsert_toml_key(
+        &text,
+        "probe",
+        "adaptive_margin_mm",
+        &format!("{:.1}", edits.adaptive_margin_mm.clamp(0.0, 50.0)),
+    );
 
     if edits.has_network {
+        if !edits.power_device.trim().is_empty() {
+            text = upsert_toml_key(
+                &text,
+                "network",
+                "power_device",
+                &format!("\"{}\"", edits.power_device.trim()),
+            );
+        }
         if !edits.network_host.trim().is_empty() {
             text = upsert_toml_key(
                 &text,
