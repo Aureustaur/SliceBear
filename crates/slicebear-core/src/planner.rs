@@ -55,6 +55,10 @@ pub struct PlanSettings {
     pub min_feature_size_ratio: f64,
     pub max_line_width_ratio: f64,
     pub reverse_on_odd_overhangs: bool,
+    /// First-layer XY inward inset in millimetres. Zero disables compensation.
+    pub elephant_foot_compensation_mm: f64,
+    /// Add an extra backing inner perimeter on layers with overhangs.
+    pub extra_perimeters_on_overhangs: bool,
     pub scarf_seams: bool,
     pub seam_position: SeamPosition,
     pub scarf_length_mm: f64,
@@ -261,10 +265,23 @@ pub fn plan(
             }
         }
 
+        let base_shapes = if is_first && settings.elephant_foot_compensation_mm > 0.0 {
+            let shrunk = inset(
+                &layer.shapes,
+                settings.elephant_foot_compensation_mm.min(1.0),
+            );
+            if shrunk.is_empty() {
+                layer.shapes.clone()
+            } else {
+                shrunk
+            }
+        } else {
+            layer.shapes.clone()
+        };
         let mut thin_wall_paths = Vec::new();
         let perimeter_shapes = if settings.arachne {
             let mut eligible = Vec::new();
-            for shape in &layer.shapes {
+            for shape in &base_shapes {
                 if let Some(paths) = narrow_wall_centerlines(
                     shape,
                     settings.nozzle_diameter_mm,
@@ -292,7 +309,7 @@ pub fn plan(
             }
             eligible
         } else {
-            layer.shapes.clone()
+            base_shapes
         };
 
         let mut perimeter_groups = Vec::new();
@@ -334,6 +351,37 @@ pub fn plan(
         } else {
             difference(&layer.shapes, &layers[index - 1].shapes)
         };
+        if settings.extra_perimeters_on_overhangs && !overhang.is_empty() && settings.perimeters > 0
+        {
+            let extra_ring = settings.perimeters;
+            let distance = width * 0.5 + extra_ring as f64 * width;
+            let mut extra_group = Vec::new();
+            for shape in inset(&perimeter_shapes, distance) {
+                for contour in shape {
+                    let points = geom::clean_contour(&contour);
+                    if points.len() < 3 || geom::signed_area(&points).abs() < 1e-4 {
+                        continue;
+                    }
+                    extra_group.push(PlannedPath {
+                        role: Role::InnerPerimeter,
+                        points,
+                        closed: true,
+                        width_mm: width,
+                        crosses_boundary: false,
+                        overhang: false,
+                        bridge: false,
+                        scarf_seam: false,
+                        object: None,
+                        overhang_ratio: 0.0,
+                        point_overhang: Vec::new(),
+                        point_widths_mm: Vec::new(),
+                    });
+                }
+            }
+            if !extra_group.is_empty() {
+                perimeter_groups.push((extra_ring, extra_group));
+            }
+        }
 
         let distance =
             settings.perimeters as f64 * width - width * (settings.infill_overlap_pct / 100.0);
@@ -1310,6 +1358,8 @@ mod tests {
             min_feature_size_ratio: 0.65,
             max_line_width_ratio: 1.35,
             reverse_on_odd_overhangs: false,
+            elephant_foot_compensation_mm: 0.0,
+            extra_perimeters_on_overhangs: false,
             scarf_seams: false,
             seam_position: SeamPosition::Nearest,
             scarf_length_mm: 12.0,
@@ -2315,6 +2365,76 @@ mod tests {
                 .iter()
                 .all(|path| (path.width_mm - 0.6).abs() < 1e-9),
             "the first printed layer must use the first-layer width"
+        );
+    }
+
+    #[test]
+    fn elephant_foot_compensation_insets_first_layer_only() {
+        let layers = vec![square_layer(0.2), square_layer(0.4)];
+        let mut s = settings();
+        s.perimeters = 1;
+        s.infill_density = 0.0;
+        s.top_solid_layers = 0;
+        s.bottom_solid_layers = 0;
+        let baseline = plan(&layers, &s, None);
+
+        s.elephant_foot_compensation_mm = 0.2;
+        let compensated = plan(&layers, &s, None);
+
+        let max_x = |layer: &PlannedLayer| -> f64 {
+            layer
+                .paths
+                .iter()
+                .filter(|p| p.role == Role::OuterPerimeter)
+                .flat_map(|p| p.points.iter().map(|pt| pt[0]))
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        assert!((max_x(&baseline[0]) - max_x(&compensated[0]) - 0.2).abs() < 1e-3);
+        assert!((max_x(&baseline[1]) - max_x(&compensated[1])).abs() < 1e-6);
+    }
+
+    #[test]
+    fn extra_perimeters_on_overhangs_adds_backing_ring() {
+        let sized_square = |z: f64, half: f64| RawLayer {
+            z,
+            shapes: geom::normalize(&[vec![
+                [-half, -half],
+                [half, -half],
+                [half, half],
+                [-half, half],
+            ]]),
+            open_chains: 0,
+        };
+        let layers = vec![
+            sized_square(0.2, 5.0),
+            sized_square(0.4, 10.0),
+            sized_square(0.6, 10.0),
+        ];
+        let mut s = settings();
+        s.perimeters = 2;
+        s.infill_density = 0.0;
+        s.top_solid_layers = 0;
+        s.bottom_solid_layers = 0;
+        s.extra_perimeters_on_overhangs = true;
+
+        let planned = plan(&layers, &s, None);
+        let inner_count = |layer: &PlannedLayer| {
+            layer
+                .paths
+                .iter()
+                .filter(|p| p.role == Role::InnerPerimeter)
+                .count()
+        };
+        assert_eq!(inner_count(&planned[0]), 1, "layer 0 has no overhang");
+        assert_eq!(
+            inner_count(&planned[1]),
+            2,
+            "overhanging layer gets +1 inner ring"
+        );
+        assert_eq!(
+            inner_count(&planned[2]),
+            1,
+            "matching layer above has no overhang"
         );
     }
 }

@@ -302,6 +302,8 @@ fn slice_impl(
             .overrides
             .reverse_on_odd_overhangs
             .unwrap_or(machine.profile.print.reverse_on_odd_overhangs),
+        elephant_foot_compensation_mm: machine.profile.print.elephant_foot_compensation_mm,
+        extra_perimeters_on_overhangs: machine.profile.print.extra_perimeters_on_overhangs,
         scarf_seams: request
             .overrides
             .scarf_seams

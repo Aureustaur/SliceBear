@@ -361,6 +361,12 @@ pub struct PrintConfig {
     pub max_line_width_ratio: f64,
     #[serde(default)]
     pub reverse_on_odd_overhangs: bool,
+    /// First-layer XY inward inset (mm) to counter elephant-foot squish. 0 disables it.
+    #[serde(default)]
+    pub elephant_foot_compensation_mm: f64,
+    /// Add an extra backing inner perimeter on layers with overhangs.
+    #[serde(default)]
+    pub extra_perimeters_on_overhangs: bool,
     /// Generate organic (tree) supports under unsupported overhangs. Off by default so
     /// fixed slices keep their existing toolpaths; enable it here or with `--supports`.
     #[serde(default)]
