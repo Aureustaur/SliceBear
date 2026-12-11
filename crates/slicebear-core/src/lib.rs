@@ -18,6 +18,7 @@ pub mod objects;
 pub mod placement;
 pub mod planner;
 pub mod preset;
+mod roof;
 pub mod slicer;
 pub mod support;
 pub mod thermal;

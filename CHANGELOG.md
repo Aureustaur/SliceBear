@@ -8,13 +8,24 @@ checksums.
 
 ### Support
 
+- The contact-roof code sat inline in `plan()`, beside the brim and the tree body, so a
+  roof change had to be made inside a long function. It now lives in its own module,
+  `roof.rs`, behind one entry point, `roof_paths`, with the strip-line helpers and their
+  tests. The G-code is unchanged byte for byte and the 180 core tests still pass.
+- A strip line's bead is wider than its strip, so the bead reached into the model wall
+  under the overhang. Each strip line is now cut where its bead would come within 0.05 mm
+  of the model at the roof plane, and a piece shorter than one bead is dropped. On
+  `Lion Effector OG rods - 75mm.STL` the covered rim of the overhang (first 0.15 mm) falls
+  from 72.7 % to 59.5 %, and the overhang with no bead within 0.75 mm rises from 8.6 % to
+  16.0 %. The strips under 0.15 mm cannot hold a clear line at all, so they go from 16.0 %
+  to 42.4 % bare; strips 0.15-0.25 mm go from 4.3 % to 7.8 % and strips 0.25 mm and wider
+  keep their cover. The contact line falls from 107.7 m to 105.6 m.
 - A strip too thin for a scanline got one straight chord down its middle, so a long or
   bent strip was covered at one point only. The strip is now cut across that chord and
   each piece gets a chord of its own, five cuts deep; a piece too narrow to hold a chord
   keeps its parent's chord, and every chord lies inside its own piece, so no line leaves
-  the overhang. A bead is wider than these strips, so its edge lies against the model wall
-  below the overhang: the line stays inside the strip, the bead does not. That contact is
-  the same as the old single chord had, now along more of the strip. On
+  the overhang. A bead is wider than these strips, so its edge reaches the model wall
+  below the overhang; the entry above cuts each line where that would happen. On
   `Lion Effector OG rods - 75mm.STL` the overhang with no bead within
   0.75 mm falls from 11.1 % to 8.6 %, the strips under 0.15 mm from 24.9 % to 16.0 %, the
   covered rim of the overhang (first 0.15 mm) rises from 68.4 % to 72.7 %, and the contact
