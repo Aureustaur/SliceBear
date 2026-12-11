@@ -282,6 +282,13 @@ pub struct PrinterEdits {
     pub max_print_speed_mm_s: f64,
     pub travel_speed_mm_s: f64,
     pub max_accel_mm_s2: f64,
+    pub use_adaptive_pa: bool,
+    pub pa_outer_wall: f64,
+    pub pa_inner_wall: f64,
+    pub pa_infill: f64,
+    pub pa_overhang: f64,
+    pub pa_first_layer: f64,
+    pub pa_smooth_time_s: f64,
     pub use_per_feature_accel: bool,
     pub accel_outer_wall_mm_s2: f64,
     pub accel_inner_wall_mm_s2: f64,
@@ -337,6 +344,13 @@ impl Default for PrinterEdits {
             max_print_speed_mm_s: 150.0,
             travel_speed_mm_s: 200.0,
             max_accel_mm_s2: 3000.0,
+            use_adaptive_pa: false,
+            pa_outer_wall: 0.035,
+            pa_inner_wall: 0.045,
+            pa_infill: 0.055,
+            pa_overhang: 0.025,
+            pa_first_layer: 0.030,
+            pa_smooth_time_s: 0.040,
             use_per_feature_accel: false,
             accel_outer_wall_mm_s2: 2000.0,
             accel_inner_wall_mm_s2: 3000.0,
@@ -443,6 +457,29 @@ impl PrinterEdits {
             max_print_speed_mm_s: profile.motion.max_print_speed_mm_s,
             travel_speed_mm_s: profile.motion.travel_speed_mm_s,
             max_accel_mm_s2: profile.motion.max_accel_mm_s2,
+            use_adaptive_pa: profile.extruder.pressure_advance.is_enabled(),
+            pa_outer_wall: profile
+                .extruder
+                .pressure_advance
+                .outer_wall
+                .unwrap_or(0.035),
+            pa_inner_wall: profile
+                .extruder
+                .pressure_advance
+                .inner_wall
+                .unwrap_or(0.045),
+            pa_infill: profile.extruder.pressure_advance.infill.unwrap_or(0.055),
+            pa_overhang: profile.extruder.pressure_advance.overhang.unwrap_or(0.025),
+            pa_first_layer: profile
+                .extruder
+                .pressure_advance
+                .first_layer
+                .unwrap_or(0.030),
+            pa_smooth_time_s: profile
+                .extruder
+                .pressure_advance
+                .smooth_time_s
+                .unwrap_or(0.040),
             use_per_feature_accel: profile.motion.accel.outer_wall_mm_s2.is_some()
                 || profile.motion.accel.inner_wall_mm_s2.is_some()
                 || profile.motion.accel.infill_mm_s2.is_some()
@@ -1046,6 +1083,28 @@ pub fn save_printer_edits(
         "max_accel_mm_s2",
         &format!("{:.1}", edits.max_accel_mm_s2),
     );
+    if edits.use_adaptive_pa {
+        for (key, val) in [
+            ("outer_wall", edits.pa_outer_wall),
+            ("inner_wall", edits.pa_inner_wall),
+            ("infill", edits.pa_infill),
+            ("overhang", edits.pa_overhang),
+            ("first_layer", edits.pa_first_layer),
+        ] {
+            text = upsert_toml_key(
+                &text,
+                "extruder.pressure_advance",
+                key,
+                &format!("{:.4}", val.clamp(0.0, 2.0)),
+            );
+        }
+        text = upsert_toml_key(
+            &text,
+            "extruder.pressure_advance",
+            "smooth_time_s",
+            &format!("{:.3}", edits.pa_smooth_time_s.clamp(0.005, 0.2)),
+        );
+    }
     if edits.use_per_feature_accel {
         let cap = edits.max_accel_mm_s2.max(50.0);
         for (key, val) in [

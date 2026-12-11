@@ -5134,6 +5134,40 @@ impl SliceBearApp {
                             .changed();
                         changed |= ui
                             .checkbox(
+                                &mut self.printer_edits.use_adaptive_pa,
+                                "Adaptive Pressure Advance (SET_PRESSURE_ADVANCE / M900)",
+                            )
+                            .changed();
+                        if self.printer_edits.use_adaptive_pa {
+                            for (label, val) in [
+                                ("Outer wall PA", &mut self.printer_edits.pa_outer_wall),
+                                ("Inner wall PA", &mut self.printer_edits.pa_inner_wall),
+                                ("Infill PA", &mut self.printer_edits.pa_infill),
+                                ("Overhang PA", &mut self.printer_edits.pa_overhang),
+                                ("First layer PA", &mut self.printer_edits.pa_first_layer),
+                            ] {
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(val, 0.0..=0.20)
+                                            .fixed_decimals(3)
+                                            .text(label),
+                                    )
+                                    .changed();
+                            }
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.printer_edits.pa_smooth_time_s,
+                                        0.010..=0.100,
+                                    )
+                                    .fixed_decimals(3)
+                                    .suffix(" s")
+                                    .text("PA smooth time (Klipper)"),
+                                )
+                                .changed();
+                        }
+                        changed |= ui
+                            .checkbox(
                                 &mut self.printer_edits.use_per_feature_accel,
                                 "Per-feature acceleration (SET_VELOCITY_LIMIT / M204)",
                             )
