@@ -4535,6 +4535,23 @@ impl SliceBearApp {
                                     .changed();
                             }
                         }
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.print_edits.elephant_foot_compensation_mm,
+                                    0.0..=1.0,
+                                )
+                                .fixed_decimals(2)
+                                .suffix(" mm")
+                                .text("Elephant-foot compensation"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut self.print_edits.extra_perimeters_on_overhangs,
+                                "Extra perimeters on overhangs",
+                            )
+                            .changed();
                     });
                     section_card(ui, palette, "Retraction", |ui| {
                         changed |= ui

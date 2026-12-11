@@ -65,6 +65,8 @@ pub struct PrintEdits {
     pub overhang_25_pct_mm_s: f64,
     pub overhang_50_pct_mm_s: f64,
     pub overhang_75_pct_mm_s: f64,
+    pub elephant_foot_compensation_mm: f64,
+    pub extra_perimeters_on_overhangs: bool,
     pub retract_speed_mm_s: f64,
     pub retract_min_travel_mm: f64,
     pub retract_on_crossing_only: bool,
@@ -101,6 +103,8 @@ impl Default for PrintEdits {
             overhang_25_pct_mm_s: 45.0,
             overhang_50_pct_mm_s: 30.0,
             overhang_75_pct_mm_s: 20.0,
+            elephant_foot_compensation_mm: 0.0,
+            extra_perimeters_on_overhangs: false,
             retract_speed_mm_s: 40.0,
             retract_min_travel_mm: 2.0,
             retract_on_crossing_only: false,
@@ -158,6 +162,8 @@ impl PrintEdits {
             overhang_25_pct_mm_s: resolved.speeds.overhang_25_pct_mm_s,
             overhang_50_pct_mm_s: resolved.speeds.overhang_50_pct_mm_s,
             overhang_75_pct_mm_s: resolved.speeds.overhang_75_pct_mm_s,
+            elephant_foot_compensation_mm: resolved.print.elephant_foot_compensation_mm,
+            extra_perimeters_on_overhangs: resolved.print.extra_perimeters_on_overhangs,
             retract_speed_mm_s: resolved.extruder.retract_speed_mm_s,
             retract_min_travel_mm: resolved.extruder.retract_min_travel_mm,
             retract_on_crossing_only: resolved.extruder.retract_on_crossing_only,
@@ -798,6 +804,22 @@ pub fn save_print_edits_to_machine(
             &format!("{:.1}", val.clamp(1.0, 200.0)),
         );
     }
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "elephant_foot_compensation_mm",
+        &format!("{:.2}", edits.elephant_foot_compensation_mm.clamp(0.0, 1.0)),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "extra_perimeters_on_overhangs",
+        if edits.extra_perimeters_on_overhangs {
+            "true"
+        } else {
+            "false"
+        },
+    );
     text = upsert_toml_key(
         &text,
         "extruder",
