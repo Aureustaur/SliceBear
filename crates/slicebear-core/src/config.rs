@@ -167,6 +167,18 @@ pub struct Motion {
     pub arc_fitting: ArcFittingConfig,
     #[serde(default)]
     pub zhop: Option<ZHopConfig>,
+    #[serde(default)]
+    pub accel: AccelConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AccelConfig {
+    pub outer_wall_mm_s2: Option<f64>,
+    pub inner_wall_mm_s2: Option<f64>,
+    pub infill_mm_s2: Option<f64>,
+    pub first_layer_mm_s2: Option<f64>,
+    pub overhang_mm_s2: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1077,6 +1089,20 @@ impl Motion {
         positive(self.max_print_speed_mm_s, "motion.max_print_speed_mm_s")?;
         positive(self.travel_speed_mm_s, "motion.travel_speed_mm_s")?;
         positive(self.max_accel_mm_s2, "motion.max_accel_mm_s2")?;
+        for (name, value) in [
+            ("motion.accel.outer_wall_mm_s2", self.accel.outer_wall_mm_s2),
+            ("motion.accel.inner_wall_mm_s2", self.accel.inner_wall_mm_s2),
+            ("motion.accel.infill_mm_s2", self.accel.infill_mm_s2),
+            (
+                "motion.accel.first_layer_mm_s2",
+                self.accel.first_layer_mm_s2,
+            ),
+            ("motion.accel.overhang_mm_s2", self.accel.overhang_mm_s2),
+        ] {
+            if let Some(v) = value {
+                in_range(v, 50.0, self.max_accel_mm_s2, name)?;
+            }
+        }
         require(
             self.travel_speed_mm_s <= self.max_speed_xy_mm_s,
             format!(

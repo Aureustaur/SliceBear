@@ -368,6 +368,7 @@ struct Emitter<'a> {
     current_object: Option<usize>,
     /// Feature type last written via `; TYPE:...`, emitted only when the role changes.
     current_type: Option<&'static str>,
+    current_accel: Option<f64>,
     stats: Stats,
 }
 
@@ -393,6 +394,7 @@ impl<'a> Emitter<'a> {
             layer_index: 0,
             current_object: None,
             current_type: None,
+            current_accel: None,
             stats: Stats::default(),
         }
     }
@@ -494,6 +496,29 @@ impl<'a> Emitter<'a> {
                     if *fan > base_fan + 0.5 {
                         self.stats.fan_boosts += 1;
                     }
+                }
+                let accel_cfg = &self.input.machine.profile.motion.accel;
+                let feature_accel = if index == 0 && accel_cfg.first_layer_mm_s2.is_some() {
+                    accel_cfg.first_layer_mm_s2
+                } else {
+                    match run.role {
+                        Role::OuterPerimeter if run.overhang => {
+                            accel_cfg.overhang_mm_s2.or(accel_cfg.outer_wall_mm_s2)
+                        }
+                        Role::OuterPerimeter | Role::Brim => accel_cfg.outer_wall_mm_s2,
+                        Role::InnerPerimeter => accel_cfg.inner_wall_mm_s2,
+                        Role::SolidInfill
+                        | Role::SparseInfill
+                        | Role::Support
+                        | Role::SupportInterface => accel_cfg.infill_mm_s2,
+                    }
+                };
+                let target_accel = feature_accel.or_else(|| {
+                    self.current_accel
+                        .map(|_| self.input.machine.profile.motion.max_accel_mm_s2)
+                });
+                if let Some(accel) = target_accel {
+                    self.set_accel(accel);
                 }
                 self.emit_path(run, layer.thickness_mm)?;
             }
@@ -1279,6 +1304,23 @@ impl<'a> Emitter<'a> {
             self.input.flow.effective,
         );
         throttle.limited_mm_s.max(0.5)
+    }
+
+    fn set_accel(&mut self, accel_mm_s2: f64) {
+        let clamped = accel_mm_s2
+            .clamp(50.0, self.input.machine.profile.motion.max_accel_mm_s2)
+            .round();
+        if self
+            .current_accel
+            .is_some_and(|c| (c - clamped).abs() < 0.5)
+        {
+            return;
+        }
+        match self.input.machine.profile.machine.firmware {
+            Firmware::Klipper => self.line(format!("SET_VELOCITY_LIMIT ACCEL={clamped:.0}")),
+            Firmware::Marlin => self.line(format!("M204 P{clamped:.0}")),
+        }
+        self.current_accel = Some(clamped);
     }
 
     fn emit_path(&mut self, path: &crate::planner::PlannedPath, height: f64) -> Result<()> {
