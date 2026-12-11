@@ -50,6 +50,8 @@ pub struct PrintEdits {
     pub support_trunk_diameter_mm: f64,
     pub support_max_tip_drift_mm: f64,
     pub support_clearance_mm: f64,
+    pub support_build_plate_only: bool,
+    pub support_min_overhang_area_mm2: f64,
     pub critical_overhang_deg: f64,
     pub perimeter_mm_s: f64,
     pub external_perimeter_mm_s: f64,
@@ -77,6 +79,8 @@ impl Default for PrintEdits {
             support_trunk_diameter_mm: 4.5,
             support_max_tip_drift_mm: 12.0,
             support_clearance_mm: 0.4,
+            support_build_plate_only: false,
+            support_min_overhang_area_mm2: 0.0,
             critical_overhang_deg: 50.0,
             perimeter_mm_s: 120.0,
             external_perimeter_mm_s: 80.0,
@@ -125,6 +129,8 @@ impl PrintEdits {
             support_trunk_diameter_mm: resolved.print.tree_trunk_diameter_mm,
             support_max_tip_drift_mm: resolved.print.tree_max_tip_drift_mm,
             support_clearance_mm: resolved.print.tree_clearance_mm,
+            support_build_plate_only: resolved.print.tree_build_plate_only,
+            support_min_overhang_area_mm2: resolved.print.tree_min_overhang_area_mm2,
             critical_overhang_deg: resolved.print.critical_overhang_deg,
             perimeter_mm_s: resolved.speeds.perimeter_mm_s,
             external_perimeter_mm_s: resolved.speeds.external_perimeter_mm_s,
@@ -640,6 +646,25 @@ pub fn save_print_edits_to_machine(
         "print",
         "tree_clearance_mm",
         &format!("{:.2}", edits.support_clearance_mm),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "tree_build_plate_only",
+        if edits.support_build_plate_only {
+            "true"
+        } else {
+            "false"
+        },
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "tree_min_overhang_area_mm2",
+        &format!(
+            "{:.1}",
+            edits.support_min_overhang_area_mm2.clamp(0.0, 500.0)
+        ),
     );
     text = upsert_toml_key(
         &text,

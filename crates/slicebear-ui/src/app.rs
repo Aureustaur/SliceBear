@@ -4385,6 +4385,23 @@ impl SliceBearApp {
                             )
                             .changed();
                         changed |= ui
+                            .checkbox(
+                                &mut self.print_edits.support_build_plate_only,
+                                "Build plate only",
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.print_edits.support_min_overhang_area_mm2,
+                                    0.0..=50.0,
+                                )
+                                .fixed_decimals(1)
+                                .suffix(" mm2")
+                                .text("Min overhang area (0 = all)"),
+                            )
+                            .changed();
+                        changed |= ui
                             .add(
                                 egui::Slider::new(
                                     &mut self.print_edits.critical_overhang_deg,
