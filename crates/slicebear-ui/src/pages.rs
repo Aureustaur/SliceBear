@@ -255,6 +255,12 @@ pub struct PrinterEdits {
     pub max_print_speed_mm_s: f64,
     pub travel_speed_mm_s: f64,
     pub max_accel_mm_s2: f64,
+    pub use_per_feature_accel: bool,
+    pub accel_outer_wall_mm_s2: f64,
+    pub accel_inner_wall_mm_s2: f64,
+    pub accel_infill_mm_s2: f64,
+    pub accel_first_layer_mm_s2: f64,
+    pub accel_overhang_mm_s2: f64,
     pub arc_fitting_enabled: bool,
     pub arc_chordal_tolerance_mm: f64,
     pub zhop_type: String,
@@ -274,6 +280,8 @@ pub struct PrinterEdits {
     pub max_power_cap_pct: f64,
     pub overhang_boost_pct: f64,
     pub fan_lead_time_ms: f64,
+    pub min_layer_time_s: f64,
+    pub min_print_speed_mm_s: f64,
     pub has_network: bool,
     pub network_protocol: String,
     pub network_host: String,
@@ -302,6 +310,12 @@ impl Default for PrinterEdits {
             max_print_speed_mm_s: 150.0,
             travel_speed_mm_s: 200.0,
             max_accel_mm_s2: 3000.0,
+            use_per_feature_accel: false,
+            accel_outer_wall_mm_s2: 2000.0,
+            accel_inner_wall_mm_s2: 3000.0,
+            accel_infill_mm_s2: 3000.0,
+            accel_first_layer_mm_s2: 1000.0,
+            accel_overhang_mm_s2: 1500.0,
             arc_fitting_enabled: false,
             arc_chordal_tolerance_mm: 0.008,
             zhop_type: "normal".to_string(),
@@ -321,6 +335,8 @@ impl Default for PrinterEdits {
             max_power_cap_pct: 100.0,
             overhang_boost_pct: 100.0,
             fan_lead_time_ms: 0.0,
+            min_layer_time_s: 0.0,
+            min_print_speed_mm_s: 15.0,
             has_network: false,
             network_protocol: String::new(),
             network_host: String::new(),
@@ -400,6 +416,28 @@ impl PrinterEdits {
             max_print_speed_mm_s: profile.motion.max_print_speed_mm_s,
             travel_speed_mm_s: profile.motion.travel_speed_mm_s,
             max_accel_mm_s2: profile.motion.max_accel_mm_s2,
+            use_per_feature_accel: profile.motion.accel.outer_wall_mm_s2.is_some()
+                || profile.motion.accel.inner_wall_mm_s2.is_some()
+                || profile.motion.accel.infill_mm_s2.is_some()
+                || profile.motion.accel.first_layer_mm_s2.is_some()
+                || profile.motion.accel.overhang_mm_s2.is_some(),
+            accel_outer_wall_mm_s2: profile.motion.accel.outer_wall_mm_s2.unwrap_or(
+                (profile.motion.max_accel_mm_s2 * 0.5).clamp(50.0, profile.motion.max_accel_mm_s2),
+            ),
+            accel_inner_wall_mm_s2: profile.motion.accel.inner_wall_mm_s2.unwrap_or(
+                (profile.motion.max_accel_mm_s2 * 0.75).clamp(50.0, profile.motion.max_accel_mm_s2),
+            ),
+            accel_infill_mm_s2: profile
+                .motion
+                .accel
+                .infill_mm_s2
+                .unwrap_or(profile.motion.max_accel_mm_s2),
+            accel_first_layer_mm_s2: profile.motion.accel.first_layer_mm_s2.unwrap_or(
+                (profile.motion.max_accel_mm_s2 * 0.35).clamp(50.0, profile.motion.max_accel_mm_s2),
+            ),
+            accel_overhang_mm_s2: profile.motion.accel.overhang_mm_s2.unwrap_or(
+                (profile.motion.max_accel_mm_s2 * 0.4).clamp(50.0, profile.motion.max_accel_mm_s2),
+            ),
             arc_fitting_enabled: profile.motion.arc_fitting.enabled,
             arc_chordal_tolerance_mm: profile.motion.arc_fitting.chordal_tolerance_mm,
             zhop_type,
@@ -423,6 +461,8 @@ impl PrinterEdits {
             max_power_cap_pct: profile.cooling.max_power_cap_pct,
             overhang_boost_pct: profile.cooling.overhang_boost_pct,
             fan_lead_time_ms: profile.cooling.fan_lead_time_ms,
+            min_layer_time_s: profile.cooling.min_layer_time_s,
+            min_print_speed_mm_s: profile.cooling.min_print_speed_mm_s,
             has_network,
             network_protocol,
             network_host,
@@ -925,6 +965,23 @@ pub fn save_printer_edits(
         "max_accel_mm_s2",
         &format!("{:.1}", edits.max_accel_mm_s2),
     );
+    if edits.use_per_feature_accel {
+        let cap = edits.max_accel_mm_s2.max(50.0);
+        for (key, val) in [
+            ("outer_wall_mm_s2", edits.accel_outer_wall_mm_s2),
+            ("inner_wall_mm_s2", edits.accel_inner_wall_mm_s2),
+            ("infill_mm_s2", edits.accel_infill_mm_s2),
+            ("first_layer_mm_s2", edits.accel_first_layer_mm_s2),
+            ("overhang_mm_s2", edits.accel_overhang_mm_s2),
+        ] {
+            text = upsert_toml_key(
+                &text,
+                "motion.accel",
+                key,
+                &format!("{:.0}", val.clamp(50.0, cap)),
+            );
+        }
+    }
 
     text = upsert_toml_key(
         &text,
@@ -1025,6 +1082,18 @@ pub fn save_printer_edits(
         "cooling",
         "fan_lead_time_ms",
         &format!("{:.0}", edits.fan_lead_time_ms.clamp(0.0, 2000.0)),
+    );
+    text = upsert_toml_key(
+        &text,
+        "cooling",
+        "min_layer_time_s",
+        &format!("{:.1}", edits.min_layer_time_s.clamp(0.0, 120.0)),
+    );
+    text = upsert_toml_key(
+        &text,
+        "cooling",
+        "min_print_speed_mm_s",
+        &format!("{:.1}", edits.min_print_speed_mm_s.clamp(1.0, 100.0)),
     );
     let probe_type = match edits.probe_type.as_str() {
         "bltouch" | "eddy" => edits.probe_type.as_str(),

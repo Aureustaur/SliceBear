@@ -5058,6 +5058,70 @@ impl SliceBearApp {
                             .changed();
                         changed |= ui
                             .checkbox(
+                                &mut self.printer_edits.use_per_feature_accel,
+                                "Per-feature acceleration (SET_VELOCITY_LIMIT / M204)",
+                            )
+                            .changed();
+                        if self.printer_edits.use_per_feature_accel {
+                            let cap = self.printer_edits.max_accel_mm_s2.max(50.0);
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.printer_edits.accel_outer_wall_mm_s2,
+                                        50.0..=cap,
+                                    )
+                                    .fixed_decimals(0)
+                                    .suffix(" mm/s2")
+                                    .text("Outer wall accel"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.printer_edits.accel_inner_wall_mm_s2,
+                                        50.0..=cap,
+                                    )
+                                    .fixed_decimals(0)
+                                    .suffix(" mm/s2")
+                                    .text("Inner wall accel"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.printer_edits.accel_infill_mm_s2,
+                                        50.0..=cap,
+                                    )
+                                    .fixed_decimals(0)
+                                    .suffix(" mm/s2")
+                                    .text("Infill accel"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.printer_edits.accel_first_layer_mm_s2,
+                                        50.0..=cap,
+                                    )
+                                    .fixed_decimals(0)
+                                    .suffix(" mm/s2")
+                                    .text("First layer accel"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.printer_edits.accel_overhang_mm_s2,
+                                        50.0..=cap,
+                                    )
+                                    .fixed_decimals(0)
+                                    .suffix(" mm/s2")
+                                    .text("Overhang accel"),
+                                )
+                                .changed();
+                        }
+                        changed |= ui
+                            .checkbox(
                                 &mut self.printer_edits.arc_fitting_enabled,
                                 "Enable G2/G3 arc fitting",
                             )
@@ -5201,6 +5265,30 @@ impl SliceBearApp {
                                 .text("Fan lead time"),
                             )
                             .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.printer_edits.min_layer_time_s,
+                                    0.0..=60.0,
+                                )
+                                .fixed_decimals(1)
+                                .suffix(" s")
+                                .text("Min layer time (0 = off)"),
+                            )
+                            .changed();
+                        if self.printer_edits.min_layer_time_s > 0.0 {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.printer_edits.min_print_speed_mm_s,
+                                        1.0..=100.0,
+                                    )
+                                    .fixed_decimals(1)
+                                    .suffix(" mm/s")
+                                    .text("Min slowdown speed"),
+                                )
+                                .changed();
+                        }
                     });
                     section_card(ui, palette, "Bed Probe & Mesh", |ui| {
                         let prev_probe = self.printer_edits.probe_type.clone();
