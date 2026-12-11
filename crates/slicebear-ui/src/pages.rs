@@ -58,6 +58,8 @@ pub struct PrintEdits {
     pub infill_mm_s: f64,
     pub solid_infill_mm_s: f64,
     pub first_layer_mm_s: f64,
+    pub small_perimeter_radius_mm: f64,
+    pub small_perimeter_mm_s: f64,
     pub retract_speed_mm_s: f64,
     pub retract_min_travel_mm: f64,
     pub retract_on_crossing_only: bool,
@@ -87,6 +89,8 @@ impl Default for PrintEdits {
             infill_mm_s: 150.0,
             solid_infill_mm_s: 120.0,
             first_layer_mm_s: 30.0,
+            small_perimeter_radius_mm: 0.0,
+            small_perimeter_mm_s: 25.0,
             retract_speed_mm_s: 40.0,
             retract_min_travel_mm: 2.0,
             retract_on_crossing_only: false,
@@ -137,6 +141,8 @@ impl PrintEdits {
             infill_mm_s: resolved.speeds.infill_mm_s,
             solid_infill_mm_s: resolved.speeds.solid_infill_mm_s,
             first_layer_mm_s: resolved.speeds.first_layer_mm_s,
+            small_perimeter_radius_mm: resolved.speeds.small_perimeter_radius_mm,
+            small_perimeter_mm_s: resolved.speeds.small_perimeter_mm_s,
             retract_speed_mm_s: resolved.extruder.retract_speed_mm_s,
             retract_min_travel_mm: resolved.extruder.retract_min_travel_mm,
             retract_on_crossing_only: resolved.extruder.retract_on_crossing_only,
@@ -704,6 +710,18 @@ pub fn save_print_edits_to_machine(
         "speeds",
         "first_layer_mm_s",
         &format!("{:.1}", edits.first_layer_mm_s),
+    );
+    text = upsert_toml_key(
+        &text,
+        "speeds",
+        "small_perimeter_radius_mm",
+        &format!("{:.1}", edits.small_perimeter_radius_mm.clamp(0.0, 50.0)),
+    );
+    text = upsert_toml_key(
+        &text,
+        "speeds",
+        "small_perimeter_mm_s",
+        &format!("{:.1}", edits.small_perimeter_mm_s.clamp(1.0, 200.0)),
     );
     text = upsert_toml_key(
         &text,

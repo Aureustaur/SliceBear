@@ -4476,6 +4476,30 @@ impl SliceBearApp {
                                 .text("First layer"),
                             )
                             .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.print_edits.small_perimeter_radius_mm,
+                                    0.0..=20.0,
+                                )
+                                .fixed_decimals(1)
+                                .suffix(" mm")
+                                .text("Small perimeter radius (0 = off)"),
+                            )
+                            .changed();
+                        if self.print_edits.small_perimeter_radius_mm > 0.0 {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.print_edits.small_perimeter_mm_s,
+                                        5.0..=120.0,
+                                    )
+                                    .fixed_decimals(0)
+                                    .suffix(" mm/s")
+                                    .text("Small perimeter speed"),
+                                )
+                                .changed();
+                        }
                     });
                     section_card(ui, palette, "Retraction", |ui| {
                         changed |= ui
