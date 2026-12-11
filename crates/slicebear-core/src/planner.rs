@@ -2437,4 +2437,81 @@ mod tests {
             "matching layer above has no overhang"
         );
     }
+
+    #[test]
+    fn arachne_variable_width_populates_point_widths_on_thin_wall() {
+        // Tapered rectangular/trapezoidal thin bar along X (18mm long, ~1.2mm to 0.5mm wide)
+        let tapered = RawLayer {
+            z: 0.2,
+            shapes: geom::normalize(&[vec![[0.0, -0.6], [18.0, -0.25], [18.0, 0.25], [0.0, 0.6]]]),
+            open_chains: 0,
+        };
+        let mut s = settings();
+        s.arachne = true;
+        s.nozzle_diameter_mm = 0.4;
+        s.min_feature_size_ratio = 0.5;
+        s.max_line_width_ratio = 1.6;
+        s.infill_density = 0.0;
+        s.top_solid_layers = 0;
+        s.bottom_solid_layers = 0;
+
+        let planned = plan(&[tapered], &s, None);
+        let var_paths: Vec<&PlannedPath> = planned[0]
+            .paths
+            .iter()
+            .filter(|p| !p.point_widths_mm.is_empty())
+            .collect();
+        assert!(
+            !var_paths.is_empty(),
+            "expected variable-width perimeter paths"
+        );
+        for p in var_paths {
+            assert_eq!(p.point_widths_mm.len(), p.points.len());
+            for &w in &p.point_widths_mm {
+                assert!((0.19..=0.75).contains(&w), "unexpected width {w}");
+            }
+        }
+    }
+
+    #[test]
+    fn arachne_thin_wall_varies_bead_width_along_taper() {
+        let wall = RawLayer {
+            z: 0.2,
+            shapes: geom::normalize(&[vec![[0.0, -0.7], [20.0, -0.22], [20.0, 0.22], [0.0, 0.7]]]),
+            open_chains: 0,
+        };
+        let mut s = settings();
+        s.arachne = true;
+        s.nozzle_diameter_mm = 0.4;
+        s.min_feature_size_ratio = 0.5;
+        s.max_line_width_ratio = 1.6;
+        s.infill_density = 0.0;
+        s.top_solid_layers = 0;
+        s.bottom_solid_layers = 0;
+
+        let planned = plan(&[wall], &s, None);
+        let var_paths: Vec<&PlannedPath> = planned[0]
+            .paths
+            .iter()
+            .filter(|p| !p.point_widths_mm.is_empty())
+            .collect();
+        assert!(!var_paths.is_empty(), "expected variable-width paths");
+        for p in var_paths {
+            assert_eq!(p.point_widths_mm.len(), p.points.len());
+            let min_w = p
+                .point_widths_mm
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            let max_w = p
+                .point_widths_mm
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert!(
+                max_w - min_w > 0.01,
+                "expected varying width along taper, got {min_w}..{max_w}"
+            );
+        }
+    }
 }
