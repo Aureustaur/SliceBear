@@ -260,6 +260,16 @@ pub struct Cooling {
     /// this much before an overhang starts, when the path before it is long enough.
     #[serde(default)]
     pub fan_lead_time_ms: f64,
+    /// Minimum time a layer should take to print, in seconds. 0 disables slowdown.
+    #[serde(default)]
+    pub min_layer_time_s: f64,
+    /// Speed floor when slowing a layer down to meet `min_layer_time_s`, in mm/s.
+    #[serde(default = "default_min_print_speed_mm_s")]
+    pub min_print_speed_mm_s: f64,
+}
+
+fn default_min_print_speed_mm_s() -> f64 {
+    15.0
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1271,6 +1281,18 @@ impl Cooling {
             0.0,
             100.0,
             "cooling.max_power_cap_pct",
+        )?;
+        in_range(
+            self.min_layer_time_s,
+            0.0,
+            120.0,
+            "cooling.min_layer_time_s",
+        )?;
+        in_range(
+            self.min_print_speed_mm_s,
+            1.0,
+            100.0,
+            "cooling.min_print_speed_mm_s",
         )?;
         require(
             self.min_spin_floor_pct < self.max_power_cap_pct,

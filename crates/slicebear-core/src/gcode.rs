@@ -369,6 +369,7 @@ struct Emitter<'a> {
     /// Feature type last written via `; TYPE:...`, emitted only when the role changes.
     current_type: Option<&'static str>,
     current_accel: Option<f64>,
+    layer_speed_scale: f64,
     stats: Stats,
 }
 
@@ -395,6 +396,7 @@ impl<'a> Emitter<'a> {
             current_object: None,
             current_type: None,
             current_accel: None,
+            layer_speed_scale: 1.0,
             stats: Stats::default(),
         }
     }
@@ -470,6 +472,21 @@ impl<'a> Emitter<'a> {
                     duration_s: self.path_duration_s(run, layer.thickness_mm),
                 });
             }
+            let min_layer_time_s = self.input.machine.profile.cooling.min_layer_time_s;
+            let raw_layer_time_s: f64 = steps.iter().map(|s| s.duration_s).sum();
+            self.layer_speed_scale = if index > 0
+                && min_layer_time_s > 0.0
+                && raw_layer_time_s > 1e-6
+                && raw_layer_time_s < min_layer_time_s
+            {
+                let scale = (raw_layer_time_s / min_layer_time_s).clamp(0.05, 1.0);
+                for step in &mut steps {
+                    step.duration_s /= scale;
+                }
+                scale
+            } else {
+                1.0
+            };
             let commands = plan_fan_commands(&steps, lead_s);
             self.stats.overhang_paths += boosted_runs;
             for (run, fan) in runs.iter().zip(commands.iter()) {
@@ -528,6 +545,7 @@ impl<'a> Emitter<'a> {
             if index == 0 {
                 self.first_layer_temperature_drop();
             }
+            self.layer_speed_scale = 1.0;
             self.stats.layers += 1;
             self.stats.max_z_mm = self.stats.max_z_mm.max(layer.z);
         }
@@ -1303,7 +1321,19 @@ impl<'a> Emitter<'a> {
             height,
             self.input.flow.effective,
         );
-        throttle.limited_mm_s.max(0.5)
+        let base = throttle.limited_mm_s.max(0.5);
+        if self.layer_speed_scale < 0.999 {
+            let floor = self
+                .input
+                .machine
+                .profile
+                .cooling
+                .min_print_speed_mm_s
+                .min(base);
+            (base * self.layer_speed_scale).max(floor)
+        } else {
+            base
+        }
     }
 
     fn set_accel(&mut self, accel_mm_s2: f64) {
