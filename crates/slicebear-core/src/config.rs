@@ -318,6 +318,12 @@ pub struct PrintConfig {
     /// Layout margin kept between a support structure and the model in millimetres.
     #[serde(default = "default_tree_clearance")]
     pub tree_clearance_mm: f64,
+    /// Only keep tree supports that reach the build plate (layer 0).
+    #[serde(default)]
+    pub tree_build_plate_only: bool,
+    /// Skip overhang islands smaller than this area (mm^2) to avoid tiny support wisps.
+    #[serde(default)]
+    pub tree_min_overhang_area_mm2: f64,
     /// Fill on this machine when neither the material nor the caller picks one.
     #[serde(default)]
     pub infill_density_pct: Option<f64>,
@@ -1329,6 +1335,12 @@ impl PrintConfig {
             0.0,
             90.0,
             "print.infill_overlap_pct",
+        )?;
+        in_range(
+            self.tree_min_overhang_area_mm2,
+            0.0,
+            500.0,
+            "print.tree_min_overhang_area_mm2",
         )?;
         in_range(
             self.critical_overhang_deg,

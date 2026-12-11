@@ -82,6 +82,8 @@ pub struct SupportSettings {
     pub clearance_mm: f64,
     /// One printed line width, so a branch tip is never thinner than a bead.
     pub extrusion_width_mm: f64,
+    pub build_plate_only: bool,
+    pub min_overhang_area_mm2: f64,
 }
 
 impl SupportSettings {
@@ -93,6 +95,8 @@ impl SupportSettings {
         let print = &profile.print;
         SupportSettings {
             enabled: print.tree_supports,
+            build_plate_only: print.tree_build_plate_only,
+            min_overhang_area_mm2: print.tree_min_overhang_area_mm2,
             bridge_span_mm: BRIDGE_SPAN_MM,
             z_gap_mm: material.support_z_gap_mm.clamp(0.0, 1.0),
             interface_layers: material.support_interface_layers.clamp(1, 20),
@@ -366,7 +370,21 @@ pub fn grow_trees(
         if over.shapes.is_empty() || over.index == 0 {
             continue;
         }
-        let Some((min, max)) = bounds(&over.shapes) else {
+        let kept_shapes: Shapes = if settings.min_overhang_area_mm2 > 0.0 {
+            over.shapes
+                .iter()
+                .filter(|s| {
+                    crate::geom::area(std::slice::from_ref(*s)) >= settings.min_overhang_area_mm2
+                })
+                .cloned()
+                .collect()
+        } else {
+            over.shapes.clone()
+        };
+        if kept_shapes.is_empty() {
+            continue;
+        }
+        let Some((min, max)) = bounds(&kept_shapes) else {
             continue;
         };
         // Seeds are the classifier's own probe points, thinned to one per `spacing` cell.
@@ -375,6 +393,11 @@ pub fn grow_trees(
         // rim of `shapes`, where the tree stood beside the ledge instead of under it.
         let mut seeds: Vec<Point> = Vec::new();
         for probe in &over.probes {
+            if settings.min_overhang_area_mm2 > 0.0
+                && !crate::geom::point_in_shapes(*probe, &kept_shapes)
+            {
+                continue;
+            }
             if seeds
                 .iter()
                 .any(|seed| (seed[0] - probe[0]).hypot(seed[1] - probe[1]) < spacing)
@@ -585,7 +608,11 @@ fn grow_one(
     // nothing: drop it rather than print a floating column.
     let rests = match stack.last() {
         Some(&(plane, radius, centre)) => {
-            plane == 0 || layers[plane - 1].intersects_disc(centre, radius)
+            if settings.build_plate_only {
+                plane == 0
+            } else {
+                plane == 0 || layers[plane - 1].intersects_disc(centre, radius)
+            }
         }
         None => false,
     };
@@ -680,9 +707,20 @@ pub fn support_regions_per_layer(
         if over.shapes.is_empty() || over.index == 0 {
             continue;
         }
+        if settings.build_plate_only && !trees.iter().any(|t| t.top_layer == over.index) {
+            continue;
+        }
         let plane = over.index.saturating_sub(1 + gap_planes);
         if plane < interface.len() {
-            interface[plane].extend(over.shapes.iter().cloned());
+            for shape in &over.shapes {
+                if settings.min_overhang_area_mm2 > 0.0
+                    && crate::geom::area(std::slice::from_ref(shape))
+                        < settings.min_overhang_area_mm2
+                {
+                    continue;
+                }
+                interface[plane].push(shape.clone());
+            }
         }
     }
     let finish = |discs: &Shapes, layer: &RawLayer| -> Shapes {
@@ -732,6 +770,8 @@ mod tests {
     fn settings(spacing: f64) -> SupportSettings {
         SupportSettings {
             enabled: true,
+            build_plate_only: false,
+            min_overhang_area_mm2: 0.0,
             bridge_span_mm: BRIDGE_SPAN_MM,
             z_gap_mm: 0.25,
             interface_layers: 3,
