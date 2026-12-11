@@ -60,6 +60,11 @@ pub struct PrintEdits {
     pub first_layer_mm_s: f64,
     pub small_perimeter_radius_mm: f64,
     pub small_perimeter_mm_s: f64,
+    pub overhang_slowdown_enabled: bool,
+    pub overhang_10_pct_mm_s: f64,
+    pub overhang_25_pct_mm_s: f64,
+    pub overhang_50_pct_mm_s: f64,
+    pub overhang_75_pct_mm_s: f64,
     pub retract_speed_mm_s: f64,
     pub retract_min_travel_mm: f64,
     pub retract_on_crossing_only: bool,
@@ -91,6 +96,11 @@ impl Default for PrintEdits {
             first_layer_mm_s: 30.0,
             small_perimeter_radius_mm: 0.0,
             small_perimeter_mm_s: 25.0,
+            overhang_slowdown_enabled: false,
+            overhang_10_pct_mm_s: 60.0,
+            overhang_25_pct_mm_s: 45.0,
+            overhang_50_pct_mm_s: 30.0,
+            overhang_75_pct_mm_s: 20.0,
             retract_speed_mm_s: 40.0,
             retract_min_travel_mm: 2.0,
             retract_on_crossing_only: false,
@@ -143,6 +153,11 @@ impl PrintEdits {
             first_layer_mm_s: resolved.speeds.first_layer_mm_s,
             small_perimeter_radius_mm: resolved.speeds.small_perimeter_radius_mm,
             small_perimeter_mm_s: resolved.speeds.small_perimeter_mm_s,
+            overhang_slowdown_enabled: resolved.speeds.overhang_slowdown_enabled,
+            overhang_10_pct_mm_s: resolved.speeds.overhang_10_pct_mm_s,
+            overhang_25_pct_mm_s: resolved.speeds.overhang_25_pct_mm_s,
+            overhang_50_pct_mm_s: resolved.speeds.overhang_50_pct_mm_s,
+            overhang_75_pct_mm_s: resolved.speeds.overhang_75_pct_mm_s,
             retract_speed_mm_s: resolved.extruder.retract_speed_mm_s,
             retract_min_travel_mm: resolved.extruder.retract_min_travel_mm,
             retract_on_crossing_only: resolved.extruder.retract_on_crossing_only,
@@ -723,6 +738,29 @@ pub fn save_print_edits_to_machine(
         "small_perimeter_mm_s",
         &format!("{:.1}", edits.small_perimeter_mm_s.clamp(1.0, 200.0)),
     );
+    text = upsert_toml_key(
+        &text,
+        "speeds",
+        "overhang_slowdown_enabled",
+        if edits.overhang_slowdown_enabled {
+            "true"
+        } else {
+            "false"
+        },
+    );
+    for (key, val) in [
+        ("overhang_10_pct_mm_s", edits.overhang_10_pct_mm_s),
+        ("overhang_25_pct_mm_s", edits.overhang_25_pct_mm_s),
+        ("overhang_50_pct_mm_s", edits.overhang_50_pct_mm_s),
+        ("overhang_75_pct_mm_s", edits.overhang_75_pct_mm_s),
+    ] {
+        text = upsert_toml_key(
+            &text,
+            "speeds",
+            key,
+            &format!("{:.1}", val.clamp(1.0, 200.0)),
+        );
+    }
     text = upsert_toml_key(
         &text,
         "extruder",

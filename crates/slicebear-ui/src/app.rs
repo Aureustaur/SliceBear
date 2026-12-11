@@ -4500,6 +4500,41 @@ impl SliceBearApp {
                                 )
                                 .changed();
                         }
+                        changed |= ui
+                            .checkbox(
+                                &mut self.print_edits.overhang_slowdown_enabled,
+                                "Graduated overhang slowdown",
+                            )
+                            .changed();
+                        if self.print_edits.overhang_slowdown_enabled {
+                            for (label, val) in [
+                                (
+                                    "Overhang 10-25% speed",
+                                    &mut self.print_edits.overhang_10_pct_mm_s,
+                                ),
+                                (
+                                    "Overhang 25-50% speed",
+                                    &mut self.print_edits.overhang_25_pct_mm_s,
+                                ),
+                                (
+                                    "Overhang 50-75% speed",
+                                    &mut self.print_edits.overhang_50_pct_mm_s,
+                                ),
+                                (
+                                    "Overhang 75%+ speed",
+                                    &mut self.print_edits.overhang_75_pct_mm_s,
+                                ),
+                            ] {
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(val, 5.0..=150.0)
+                                            .fixed_decimals(0)
+                                            .suffix(" mm/s")
+                                            .text(label),
+                                    )
+                                    .changed();
+                            }
+                        }
                     });
                     section_card(ui, palette, "Retraction", |ui| {
                         changed |= ui
