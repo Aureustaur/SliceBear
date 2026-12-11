@@ -370,6 +370,7 @@ struct Emitter<'a> {
     /// Feature type last written via `; TYPE:...`, emitted only when the role changes.
     current_type: Option<&'static str>,
     current_accel: Option<f64>,
+    current_pa: Option<f64>,
     layer_speed_scale: f64,
     path_speed_cap: Option<f64>,
     stats: Stats,
@@ -398,6 +399,7 @@ impl<'a> Emitter<'a> {
             current_object: None,
             current_type: None,
             current_accel: None,
+            current_pa: None,
             layer_speed_scale: 1.0,
             path_speed_cap: None,
             stats: Stats::default(),
@@ -539,6 +541,14 @@ impl<'a> Emitter<'a> {
                 });
                 if let Some(accel) = target_accel {
                     self.set_accel(accel);
+                }
+                if let Some(pa) = feature_pressure_advance(
+                    index,
+                    run.role,
+                    run.overhang,
+                    &self.input.machine.profile.extruder.pressure_advance,
+                ) {
+                    self.set_pressure_advance(pa);
                 }
                 self.path_speed_cap = if index > 0 {
                     path_speed_cap_for(run, &self.input.machine.profile.speeds)
@@ -1369,6 +1379,34 @@ impl<'a> Emitter<'a> {
         self.current_accel = Some(clamped);
     }
 
+    fn set_pressure_advance(&mut self, pa: f64) {
+        let clamped = pa.clamp(0.0, 2.0);
+        if self
+            .current_pa
+            .is_some_and(|prev| (prev - clamped).abs() < 1e-4)
+        {
+            return;
+        }
+        let smooth = self
+            .input
+            .machine
+            .profile
+            .extruder
+            .pressure_advance
+            .smooth_time_s
+            .map(|s| s.clamp(0.005, 0.2));
+        match self.input.machine.profile.machine.firmware {
+            Firmware::Klipper => match smooth {
+                Some(st) => self.line(format!(
+                    "SET_PRESSURE_ADVANCE ADVANCE={clamped:.4} SMOOTH_TIME={st:.3}"
+                )),
+                None => self.line(format!("SET_PRESSURE_ADVANCE ADVANCE={clamped:.4}")),
+            },
+            Firmware::Marlin => self.line(format!("M900 K{clamped:.4}")),
+        }
+        self.current_pa = Some(clamped);
+    }
+
     fn emit_path(&mut self, path: &crate::planner::PlannedPath, height: f64) -> Result<()> {
         if path.points.is_empty() {
             return Ok(());
@@ -1893,6 +1931,28 @@ fn path_speed_cap_for(
     }
 }
 
+fn feature_pressure_advance(
+    layer_index: usize,
+    role: Role,
+    overhang: bool,
+    pa: &crate::config::PressureAdvanceConfig,
+) -> Option<f64> {
+    if !pa.is_enabled() {
+        return None;
+    }
+    if layer_index == 0 && pa.first_layer.is_some() {
+        return pa.first_layer;
+    }
+    match role {
+        Role::OuterPerimeter if overhang => pa.overhang.or(pa.outer_wall),
+        Role::OuterPerimeter | Role::Brim => pa.outer_wall,
+        Role::InnerPerimeter => pa.inner_wall.or(pa.outer_wall),
+        Role::SolidInfill | Role::SparseInfill | Role::Support | Role::SupportInterface => {
+            pa.infill.or(pa.inner_wall).or(pa.outer_wall)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2243,6 +2303,42 @@ mod tests {
         assert_eq!(
             overhang_speed_cap(Role::SparseInfill, 0.85, false, &speeds),
             None
+        );
+    }
+
+    #[test]
+    fn feature_pressure_advance_selects_role_and_falls_back() {
+        let mut pa = crate::config::PressureAdvanceConfig::default();
+        assert_eq!(
+            feature_pressure_advance(1, Role::OuterPerimeter, false, &pa),
+            None
+        );
+
+        pa.outer_wall = Some(0.035);
+        pa.inner_wall = Some(0.045);
+        pa.infill = Some(0.055);
+        pa.overhang = Some(0.025);
+        pa.first_layer = Some(0.030);
+
+        assert_eq!(
+            feature_pressure_advance(0, Role::OuterPerimeter, false, &pa),
+            Some(0.030)
+        );
+        assert_eq!(
+            feature_pressure_advance(1, Role::OuterPerimeter, false, &pa),
+            Some(0.035)
+        );
+        assert_eq!(
+            feature_pressure_advance(1, Role::OuterPerimeter, true, &pa),
+            Some(0.025)
+        );
+        assert_eq!(
+            feature_pressure_advance(1, Role::InnerPerimeter, false, &pa),
+            Some(0.045)
+        );
+        assert_eq!(
+            feature_pressure_advance(1, Role::SparseInfill, false, &pa),
+            Some(0.055)
         );
     }
 }

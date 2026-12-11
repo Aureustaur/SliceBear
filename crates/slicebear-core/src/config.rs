@@ -278,6 +278,30 @@ pub struct Extruder {
     pub retract_min_travel_mm: f64,
     /// PrusaSlicer `only_retract_when_crossing_perimeters`.
     pub retract_on_crossing_only: bool,
+    /// Optional per-feature Pressure Advance (Klipper SET_PRESSURE_ADVANCE / Marlin M900).
+    #[serde(default)]
+    pub pressure_advance: PressureAdvanceConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PressureAdvanceConfig {
+    pub outer_wall: Option<f64>,
+    pub inner_wall: Option<f64>,
+    pub infill: Option<f64>,
+    pub overhang: Option<f64>,
+    pub first_layer: Option<f64>,
+    pub smooth_time_s: Option<f64>,
+}
+
+impl PressureAdvanceConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.outer_wall.is_some()
+            || self.inner_wall.is_some()
+            || self.infill.is_some()
+            || self.overhang.is_some()
+            || self.first_layer.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
