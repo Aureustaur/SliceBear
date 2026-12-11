@@ -713,6 +713,16 @@ pub fn support_regions_per_layer(
         }
         let plane = over.index.saturating_sub(1 + gap_planes);
         if plane < interface.len() {
+            let below = plane.saturating_sub(1);
+            let mut support_anchors: Shapes = Vec::new();
+            support_anchors.extend_from_slice(&body[plane]);
+            if below != plane {
+                support_anchors.extend_from_slice(&body[below]);
+            }
+            support_anchors.extend_from_slice(&interface[plane]);
+            if support_anchors.is_empty() {
+                continue;
+            }
             for shape in &over.shapes {
                 if settings.min_overhang_area_mm2 > 0.0
                     && crate::geom::area(std::slice::from_ref(shape))
@@ -720,7 +730,10 @@ pub fn support_regions_per_layer(
                 {
                     continue;
                 }
-                interface[plane].push(shape.clone());
+                let one_shape: Shapes = vec![shape.clone()];
+                if !crate::geom::intersection(&one_shape, &support_anchors).is_empty() {
+                    interface[plane].push(shape.clone());
+                }
             }
         }
     }
