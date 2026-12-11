@@ -6,6 +6,7 @@
 //! infill planning with `i_overlay` -> envelope-checked G-code -> audit.
 
 pub mod arc_fitting;
+pub mod calibration;
 pub mod config;
 pub mod dispatch;
 pub mod error;
