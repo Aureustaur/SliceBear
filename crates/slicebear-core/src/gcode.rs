@@ -370,6 +370,7 @@ struct Emitter<'a> {
     current_type: Option<&'static str>,
     current_accel: Option<f64>,
     layer_speed_scale: f64,
+    path_speed_cap: Option<f64>,
     stats: Stats,
 }
 
@@ -397,6 +398,7 @@ impl<'a> Emitter<'a> {
             current_type: None,
             current_accel: None,
             layer_speed_scale: 1.0,
+            path_speed_cap: None,
             stats: Stats::default(),
         }
     }
@@ -537,7 +539,25 @@ impl<'a> Emitter<'a> {
                 if let Some(accel) = target_accel {
                     self.set_accel(accel);
                 }
+                let speeds = &self.input.machine.profile.speeds;
+                self.path_speed_cap = if index > 0
+                    && run.closed
+                    && matches!(run.role, Role::OuterPerimeter | Role::InnerPerimeter)
+                    && speeds.small_perimeter_radius_mm > 0.0
+                {
+                    let len: f64 = (0..run.points.len())
+                        .map(|i| distance2(run.points[i], run.points[(i + 1) % run.points.len()]))
+                        .sum();
+                    if len <= std::f64::consts::TAU * speeds.small_perimeter_radius_mm {
+                        Some(speeds.small_perimeter_mm_s)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 self.emit_path(run, layer.thickness_mm)?;
+                self.path_speed_cap = None;
             }
             if (f64::from(self.fan) - base_fan).abs() > 0.5 {
                 self.set_fan(base_fan)?;
@@ -1275,7 +1295,7 @@ impl<'a> Emitter<'a> {
     /// Time the nozzle spends on one path at its own print speed. The fan lead time is
     /// compared against this, so a short path cannot pre-raise the blower in time.
     fn path_duration_s(&self, path: &crate::planner::PlannedPath, height: f64) -> f64 {
-        let feed = self.feed_for(path.role, path.width_mm, height).max(0.5);
+        let mut feed = self.feed_for(path.role, path.width_mm, height).max(0.5);
         let length: f64 = if path.closed {
             (0..path.points.len())
                 .map(|i| distance2(path.points[i], path.points[(i + 1) % path.points.len()]))
@@ -1286,6 +1306,14 @@ impl<'a> Emitter<'a> {
                 .map(|pair| distance2(pair[0], pair[1]))
                 .sum()
         };
+        let speeds = &self.input.machine.profile.speeds;
+        if path.closed
+            && matches!(path.role, Role::OuterPerimeter | Role::InnerPerimeter)
+            && speeds.small_perimeter_radius_mm > 0.0
+            && length <= std::f64::consts::TAU * speeds.small_perimeter_radius_mm
+        {
+            feed = feed.min(speeds.small_perimeter_mm_s.max(0.5));
+        }
         length / feed
     }
 
@@ -1321,7 +1349,10 @@ impl<'a> Emitter<'a> {
             height,
             self.input.flow.effective,
         );
-        let base = throttle.limited_mm_s.max(0.5);
+        let mut base = throttle.limited_mm_s.max(0.5);
+        if let Some(cap) = self.path_speed_cap {
+            base = base.min(cap.max(0.5));
+        }
         if self.layer_speed_scale < 0.999 {
             let floor = self
                 .input

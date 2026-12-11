@@ -227,6 +227,17 @@ pub struct Speeds {
     pub infill_mm_s: f64,
     pub solid_infill_mm_s: f64,
     pub first_layer_mm_s: f64,
+    /// Closed perimeters with effective radius <= this value (mm) slow down to
+    /// `small_perimeter_mm_s`. 0 disables small-perimeter slowdown.
+    #[serde(default)]
+    pub small_perimeter_radius_mm: f64,
+    /// Speed cap for small closed perimeters (bolt holes, bosses), in mm/s.
+    #[serde(default = "default_small_perimeter_mm_s")]
+    pub small_perimeter_mm_s: f64,
+}
+
+fn default_small_perimeter_mm_s() -> f64 {
+    25.0
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1222,6 +1233,18 @@ impl Speeds {
             (self.first_layer_mm_s, "speeds.first_layer_mm_s"),
         ] {
             positive(value, name)?;
+            in_range(
+                self.small_perimeter_radius_mm,
+                0.0,
+                50.0,
+                "speeds.small_perimeter_radius_mm",
+            )?;
+            in_range(
+                self.small_perimeter_mm_s,
+                1.0,
+                200.0,
+                "speeds.small_perimeter_mm_s",
+            )?;
             require(
                 value <= motion.max_speed_xy_mm_s,
                 format!("{name} ({value}) exceeds motion.max_speed_xy_mm_s"),

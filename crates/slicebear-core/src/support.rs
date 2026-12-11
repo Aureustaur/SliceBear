@@ -532,7 +532,8 @@ fn grow_one(
 
             // Smooth step toward the shared trunk gather point, strictly limited per layer
             // to <= ~42° overhang so trunks never stair-step or teleport sideways.
-            let lean = t * t * (3.0 - 2.0 * t);
+            let u = t.powf(0.65);
+            let lean = u * u * (3.0 - 2.0 * u);
             let desired = clamp_drift(
                 tip_center,
                 [
