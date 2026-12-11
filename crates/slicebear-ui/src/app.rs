@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use eframe::egui::{self, Align2, Color32, FontId, Id, LayerId, Order, RichText, Sense};
+use slicebear_core::calibration::{self, CalibrationKind, CalibrationParams};
+use slicebear_core::config::Firmware;
 use slicebear_core::machine::Envelope;
 use slicebear_core::mesh::Mesh;
 use slicebear_core::placement::{
@@ -264,6 +266,49 @@ enum Notice {
     Error(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CalibrationUiKind {
+    Temp,
+    Pa,
+    Flow,
+}
+
+#[derive(Debug, Clone)]
+struct CalibrationState {
+    kind: CalibrationUiKind,
+    marlin: bool,
+    start: f64,
+    end: f64,
+    step: f64,
+    step_height_mm: f64,
+    nozzle_temp_c: f64,
+    bed_temp_c: f64,
+    layer_height_mm: f64,
+    line_width_mm: f64,
+    output_path: String,
+    status: Option<String>,
+}
+
+impl Default for CalibrationState {
+    fn default() -> Self {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        Self {
+            kind: CalibrationUiKind::Temp,
+            marlin: false,
+            start: 220.0,
+            end: 190.0,
+            step: 5.0,
+            step_height_mm: 5.0,
+            nozzle_temp_c: 210.0,
+            bed_temp_c: 60.0,
+            layer_height_mm: 0.2,
+            line_width_mm: 0.45,
+            output_path: format!("{home}/slicebear-calibration.gcode"),
+            status: None,
+        }
+    }
+}
+
 pub struct SliceBearApp {
     config_dir: PathBuf,
     catalog: Option<Catalog>,
@@ -333,6 +378,8 @@ pub struct SliceBearApp {
     slice_output: Option<PathBuf>,
     send_after_slice: bool,
     slice_seq: u64,
+    calibration_open: bool,
+    calibration: CalibrationState,
     save_prompt: Option<SavePrompt>,
     dispatch_rx: Option<Receiver<DispatchMessage>>,
     dispatch_saved: Option<PathBuf>,
@@ -550,6 +597,8 @@ impl SliceBearApp {
             slice_output: None,
             send_after_slice: false,
             slice_seq: 0,
+            calibration_open: false,
+            calibration: CalibrationState::default(),
             save_prompt: None,
             dispatch_rx: None,
             dispatch_saved: None,
@@ -3931,6 +3980,172 @@ impl SliceBearApp {
         });
     }
 
+    fn draw_calibration_window(&mut self, ctx: &egui::Context) {
+        if !self.calibration_open {
+            return;
+        }
+        let mut open = self.calibration_open;
+        egui::Window::new("Calibration Tower Generator")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(self.calibration.kind == CalibrationUiKind::Temp, "Temp")
+                        .clicked()
+                    {
+                        self.calibration.kind = CalibrationUiKind::Temp;
+                        self.calibration.start = 220.0;
+                        self.calibration.end = 190.0;
+                        self.calibration.step = 5.0;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.calibration.kind == CalibrationUiKind::Pa,
+                            "Pressure Advance",
+                        )
+                        .clicked()
+                    {
+                        self.calibration.kind = CalibrationUiKind::Pa;
+                        self.calibration.start = 0.0;
+                        self.calibration.end = 0.08;
+                        self.calibration.step = 0.01;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.calibration.kind == CalibrationUiKind::Flow,
+                            "Max Flow",
+                        )
+                        .clicked()
+                    {
+                        self.calibration.kind = CalibrationUiKind::Flow;
+                        self.calibration.start = 10.0;
+                        self.calibration.end = 25.0;
+                        self.calibration.step = 2.5;
+                    }
+                });
+                ui.separator();
+                ui.checkbox(
+                    &mut self.calibration.marlin,
+                    "Marlin firmware (M900 instead of Klipper)",
+                );
+
+                let (unit, range, step_range, decimals) = match self.calibration.kind {
+                    CalibrationUiKind::Temp => (" C", 160.0..=300.0, 1.0..=20.0, 0),
+                    CalibrationUiKind::Pa => ("", 0.0..=0.25, 0.002..=0.05, 3),
+                    CalibrationUiKind::Flow => (" mm3/s", 5.0..=50.0, 0.5..=10.0, 1),
+                };
+                ui.add(
+                    egui::Slider::new(&mut self.calibration.start, range.clone())
+                        .fixed_decimals(decimals)
+                        .suffix(unit)
+                        .text("Start"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.calibration.end, range)
+                        .fixed_decimals(decimals)
+                        .suffix(unit)
+                        .text("End"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.calibration.step, step_range)
+                        .fixed_decimals(decimals)
+                        .suffix(unit)
+                        .text("Step"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.calibration.step_height_mm, 2.0..=15.0)
+                        .fixed_decimals(1)
+                        .suffix(" mm")
+                        .text("Band height"),
+                );
+                if self.calibration.kind != CalibrationUiKind::Temp {
+                    ui.add(
+                        egui::Slider::new(&mut self.calibration.nozzle_temp_c, 160.0..=300.0)
+                            .fixed_decimals(0)
+                            .suffix(" C")
+                            .text("Nozzle temp"),
+                    );
+                }
+                ui.add(
+                    egui::Slider::new(&mut self.calibration.bed_temp_c, 0.0..=120.0)
+                        .fixed_decimals(0)
+                        .suffix(" C")
+                        .text("Bed temp"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.calibration.layer_height_mm, 0.08..=0.40)
+                        .fixed_decimals(2)
+                        .suffix(" mm")
+                        .text("Layer height"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.calibration.line_width_mm, 0.25..=0.90)
+                        .fixed_decimals(2)
+                        .suffix(" mm")
+                        .text("Line width"),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Output:");
+                    ui.text_edit_singleline(&mut self.calibration.output_path);
+                });
+                ui.add_space(6.0);
+                if ui.button("Generate G-code").clicked() {
+                    let kind = match self.calibration.kind {
+                        CalibrationUiKind::Temp => CalibrationKind::TempTower {
+                            start_c: self.calibration.start,
+                            end_c: self.calibration.end,
+                            step_c: self.calibration.step,
+                            step_height_mm: self.calibration.step_height_mm,
+                        },
+                        CalibrationUiKind::Pa => CalibrationKind::PressureAdvanceTower {
+                            start_pa: self.calibration.start,
+                            end_pa: self.calibration.end,
+                            step_pa: self.calibration.step,
+                            step_height_mm: self.calibration.step_height_mm,
+                            smooth_time_s: None,
+                        },
+                        CalibrationUiKind::Flow => CalibrationKind::MaxFlowTower {
+                            start_mm3_s: self.calibration.start,
+                            end_mm3_s: self.calibration.end,
+                            step_mm3_s: self.calibration.step,
+                            step_height_mm: self.calibration.step_height_mm,
+                        },
+                    };
+                    let params = CalibrationParams {
+                        firmware: if self.calibration.marlin {
+                            Firmware::Marlin
+                        } else {
+                            Firmware::Klipper
+                        },
+                        layer_height_mm: self.calibration.layer_height_mm,
+                        line_width_mm: self.calibration.line_width_mm,
+                        bed_temp_c: self.calibration.bed_temp_c,
+                        nozzle_temp_c: self.calibration.nozzle_temp_c,
+                        ..CalibrationParams::default()
+                    };
+                    let out = calibration::generate(&kind, &params);
+                    match std::fs::write(&self.calibration.output_path, &out.gcode) {
+                        Ok(()) => {
+                            self.calibration.status = Some(format!(
+                                "Saved {} bands ({} layers, {:.1} mm)",
+                                out.steps, out.layers, out.total_height_mm
+                            ));
+                        }
+                        Err(err) => {
+                            self.calibration.status = Some(format!("Write failed: {err}"));
+                        }
+                    }
+                }
+                if let Some(msg) = &self.calibration.status {
+                    ui.label(msg);
+                }
+            });
+        self.calibration_open = open;
+    }
+
     fn draw_save_window(&mut self, ctx: &egui::Context) {
         let Some(mut prompt) = self.save_prompt.take() else {
             return;
@@ -4105,6 +4320,9 @@ impl SliceBearApp {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Calibrate").clicked() {
+                            self.calibration_open = !self.calibration_open;
+                        }
                         let previous = self.theme_mode;
                         egui::ComboBox::from_id_salt("theme-select")
                             .width(82.0)
@@ -5587,6 +5805,7 @@ impl eframe::App for SliceBearApp {
         }
         self.draw_output_browser(ctx);
         self.draw_save_window(ctx);
+        self.draw_calibration_window(ctx);
         self.draw_drop_overlay(ctx);
         if self.pending_loads > 0 || self.packing || self.slicing {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
