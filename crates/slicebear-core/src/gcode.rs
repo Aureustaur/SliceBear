@@ -539,20 +539,13 @@ impl<'a> Emitter<'a> {
                 if let Some(accel) = target_accel {
                     self.set_accel(accel);
                 }
-                let speeds = &self.input.machine.profile.speeds;
-                self.path_speed_cap = if index > 0
-                    && run.closed
-                    && matches!(run.role, Role::OuterPerimeter | Role::InnerPerimeter)
-                    && speeds.small_perimeter_radius_mm > 0.0
-                {
-                    let len: f64 = (0..run.points.len())
-                        .map(|i| distance2(run.points[i], run.points[(i + 1) % run.points.len()]))
-                        .sum();
-                    if len <= std::f64::consts::TAU * speeds.small_perimeter_radius_mm {
-                        Some(speeds.small_perimeter_mm_s)
-                    } else {
-                        None
-                    }
+                self.path_speed_cap = if index > 0 {
+                    small_perimeter_cap(
+                        run.closed,
+                        run.role,
+                        &run.points,
+                        &self.input.machine.profile.speeds,
+                    )
                 } else {
                     None
                 };
@@ -1306,13 +1299,13 @@ impl<'a> Emitter<'a> {
                 .map(|pair| distance2(pair[0], pair[1]))
                 .sum()
         };
-        let speeds = &self.input.machine.profile.speeds;
-        if path.closed
-            && matches!(path.role, Role::OuterPerimeter | Role::InnerPerimeter)
-            && speeds.small_perimeter_radius_mm > 0.0
-            && length <= std::f64::consts::TAU * speeds.small_perimeter_radius_mm
-        {
-            feed = feed.min(speeds.small_perimeter_mm_s.max(0.5));
+        if let Some(cap) = small_perimeter_cap(
+            path.closed,
+            path.role,
+            &path.points,
+            &self.input.machine.profile.speeds,
+        ) {
+            feed = feed.min(cap.max(0.5));
         }
         length / feed
     }
@@ -1849,6 +1842,29 @@ pub fn audit(gcode: &str, machine: &Machine) -> Result<Audit> {
     Ok(audit)
 }
 
+fn small_perimeter_cap(
+    closed: bool,
+    role: Role,
+    points: &[Point],
+    speeds: &crate::config::Speeds,
+) -> Option<f64> {
+    if !closed
+        || !matches!(role, Role::OuterPerimeter | Role::InnerPerimeter)
+        || speeds.small_perimeter_radius_mm <= 0.0
+        || points.len() < 2
+    {
+        return None;
+    }
+    let len: f64 = (0..points.len())
+        .map(|i| distance2(points[i], points[(i + 1) % points.len()]))
+        .sum();
+    if len <= std::f64::consts::TAU * speeds.small_perimeter_radius_mm {
+        Some(speeds.small_perimeter_mm_s)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2110,5 +2126,45 @@ mod tests {
         .unwrap();
         let audit = audit("G90\nG1 Z20 F720\n", &machine).unwrap();
         assert!((audit.max_z_feed_mm_s - 12.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn small_perimeter_cap_slows_only_small_closed_perimeters() {
+        let mut speeds = crate::config::load_machine(&crate::paths::config_file("3dls.toml"))
+            .unwrap()
+            .speeds;
+        let small_loop = vec![[0.0, 0.0], [3.0, 0.0], [3.0, 3.0], [0.0, 3.0]];
+        let large_loop = vec![[0.0, 0.0], [30.0, 0.0], [30.0, 30.0], [0.0, 30.0]];
+
+        // Disabled by default (radius == 0).
+        speeds.small_perimeter_radius_mm = 0.0;
+        assert_eq!(
+            small_perimeter_cap(true, Role::OuterPerimeter, &small_loop, &speeds),
+            None
+        );
+
+        // Enabled for radius <= 4 mm: slows small closed perimeters, ignores large/open/infill.
+        speeds.small_perimeter_radius_mm = 4.0;
+        speeds.small_perimeter_mm_s = 22.0;
+        assert_eq!(
+            small_perimeter_cap(true, Role::OuterPerimeter, &small_loop, &speeds),
+            Some(22.0)
+        );
+        assert_eq!(
+            small_perimeter_cap(true, Role::InnerPerimeter, &small_loop, &speeds),
+            Some(22.0)
+        );
+        assert_eq!(
+            small_perimeter_cap(true, Role::OuterPerimeter, &large_loop, &speeds),
+            None
+        );
+        assert_eq!(
+            small_perimeter_cap(false, Role::OuterPerimeter, &small_loop, &speeds),
+            None
+        );
+        assert_eq!(
+            small_perimeter_cap(true, Role::SparseInfill, &small_loop, &speeds),
+            None
+        );
     }
 }

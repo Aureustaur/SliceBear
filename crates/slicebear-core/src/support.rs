@@ -1375,4 +1375,92 @@ mod tests {
         let overhangs = classify_overhangs(&layers, &settings(6.0));
         assert!(overhangs.iter().all(|o| o.shapes.is_empty()));
     }
+
+    #[test]
+    fn build_plate_only_drops_trees_resting_on_model() {
+        let machine = Machine::new(
+            crate::config::load_machine(&crate::paths::config_file("3dls.toml")).unwrap(),
+        )
+        .unwrap();
+        let plate = normalize(&[vec![
+            [-20.0, -20.0],
+            [20.0, -20.0],
+            [20.0, 20.0],
+            [-20.0, 20.0],
+        ]]);
+        let pillar = normalize(&[vec![
+            [-20.0, -20.0],
+            [-15.0, -20.0],
+            [-15.0, 20.0],
+            [-20.0, 20.0],
+        ]]);
+        let mut layers = Vec::new();
+        for i in 0..6 {
+            let shapes = if i < 3 || i == 5 {
+                plate.clone()
+            } else {
+                pillar.clone()
+            };
+            layers.push(RawLayer {
+                z: i as f64 * 0.2 + 0.2,
+                shapes,
+                open_chains: 0,
+            });
+        }
+        let mut s = settings(6.0);
+        s.bridge_span_mm = 2.0;
+        s.max_tip_drift_mm = 0.0;
+        let overhangs = classify_overhangs(&layers, &s);
+        assert!(!grow_trees(&layers, &overhangs, &machine, &s).is_empty());
+
+        s.build_plate_only = true;
+        let trees = grow_trees(&layers, &overhangs, &machine, &s);
+        assert!(
+            trees.is_empty(),
+            "expected no trees when build_plate_only is set"
+        );
+        let regions = support_regions_per_layer(&trees, &overhangs, &layers, &s);
+        assert!(regions.interface.iter().all(|shapes| shapes.is_empty()));
+    }
+
+    #[test]
+    fn min_overhang_area_filters_small_islands() {
+        let machine = Machine::new(
+            crate::config::load_machine(&crate::paths::config_file("3dls.toml")).unwrap(),
+        )
+        .unwrap();
+        let plate = normalize(&[vec![
+            [-20.0, -20.0],
+            [20.0, -20.0],
+            [20.0, 20.0],
+            [-20.0, 20.0],
+        ]]);
+        let ledge = normalize(&[vec![[20.0, -3.0], [26.0, -3.0], [26.0, 3.0], [20.0, 3.0]]]);
+        let mut layers = Vec::new();
+        for i in 0..6 {
+            let shapes = if i >= 3 {
+                union(&plate, &ledge)
+            } else {
+                plate.clone()
+            };
+            layers.push(RawLayer {
+                z: i as f64 * 0.2 + 0.2,
+                shapes,
+                open_chains: 0,
+            });
+        }
+        let mut s = settings(6.0);
+        s.bridge_span_mm = 2.0;
+        let overhangs = classify_overhangs(&layers, &s);
+        assert!(!grow_trees(&layers, &overhangs, &machine, &s).is_empty());
+
+        s.min_overhang_area_mm2 = 50.0;
+        let trees = grow_trees(&layers, &overhangs, &machine, &s);
+        assert!(
+            trees.is_empty(),
+            "expected small overhang island to be filtered"
+        );
+        let regions = support_regions_per_layer(&trees, &overhangs, &layers, &s);
+        assert!(regions.interface.iter().all(|shapes| shapes.is_empty()));
+    }
 }
