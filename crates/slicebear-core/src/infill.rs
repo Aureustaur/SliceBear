@@ -361,6 +361,86 @@ fn chain_open_segments(segments: Vec<(Point, Point)>) -> Vec<Vec<Point>> {
     paths
 }
 
+/// Join consecutive scanlines into one path whenever the turn-around stays inside the
+/// infill region. Without this every line is its own path, so the emitter travels and
+/// (on profiles that retract on every travel) retracts once per line.
+///
+/// A turn-around steps off the region edge before crossing to the next line and steps back
+/// onto it afterwards, so the connector bead clears the innermost perimeter instead of
+/// being printed on top of it. The scanlines themselves keep their full length and
+/// therefore their configured infill overlap with the wall.
+pub(crate) fn chain_segments(
+    segments: Vec<(Point, Point)>,
+    region: &[crate::geom::Shape],
+    width: f64,
+    spacing: f64,
+) -> Vec<Vec<Point>> {
+    // Half a bead plus the infill overlap is 0.27 mm perpendicular to the edge; diagonal
+    // infill needs the 1/cos(45 deg) factor along the line to get that far in.
+    let trim = width * 0.85;
+    // Consecutive lines are one spacing apart (sqrt(2) * spacing for the chained diagonal);
+    // anything longer is a jump across a hole or a concavity, not a turn-around.
+    let max_jump = spacing * 1.75;
+    let mut paths: Vec<Vec<Point>> = Vec::new();
+    let mut current: Vec<Point> = Vec::new();
+    let mut previous: Option<(Point, Point)> = None;
+
+    for (a, b) in segments {
+        let join = match (previous, current.last().copied()) {
+            (Some(_), Some(last)) => {
+                let dx = a[0] - last[0];
+                let dy = a[1] - last[1];
+                (dx * dx + dy * dy).sqrt() <= max_jump
+                    && !geom::segment_crosses_shapes(last, a, region)
+            }
+            _ => false,
+        };
+        // A detour needs room on both lines; on a sliver thinner than the step it would
+        // double-extrude the sliver, so the turn-around stays on the edge there.
+        let fits = |(start, end): (Point, Point)| {
+            let dx = end[0] - start[0];
+            let dy = end[1] - start[1];
+            (dx * dx + dy * dy).sqrt() >= 3.0 * trim
+        };
+        let detour = previous.is_some_and(fits) && fits((a, b));
+        if join {
+            if detour {
+                if let Some((start, end)) = previous {
+                    current.push(pull_back(end, start, trim));
+                }
+                current.push(pull_back(a, b, trim));
+            }
+            current.push(a);
+            current.push(b);
+        } else {
+            if !current.is_empty() {
+                paths.push(std::mem::take(&mut current));
+            }
+            current.push(a);
+            current.push(b);
+        }
+        previous = Some((a, b));
+    }
+    if !current.is_empty() {
+        paths.push(current);
+    }
+    paths
+}
+
+/// Move `point` `distance` towards `toward`, i.e. back along its own scanline.
+fn pull_back(point: Point, toward: Point, distance: f64) -> Point {
+    let dx = toward[0] - point[0];
+    let dy = toward[1] - point[1];
+    let length = (dx * dx + dy * dy).sqrt();
+    if length <= distance || length < 1e-12 {
+        return point;
+    }
+    [
+        point[0] + dx / length * distance,
+        point[1] + dy / length * distance,
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

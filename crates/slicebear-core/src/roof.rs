@@ -3,7 +3,7 @@
 
 use crate::geom::{self, area, difference, inset, intersection, outset, Point, Shapes};
 use crate::infill;
-use crate::planner::{chain_segments, infill_path, PlannedPath, Role};
+use crate::planner::{PlannedPath, Role};
 
 /// Clearance kept between a strip line's bead and the model wall beside it, in millimetres.
 const ROOF_WALL_CLEARANCE_MM: f64 = 0.05;
@@ -42,31 +42,60 @@ pub(crate) fn roof_paths(
                 .any(|(start, _)| geom::point_in_shapes(*start, one))
         })
         .collect();
-    let mut paths: Vec<PlannedPath> = chain_segments(segments, &roof, width, spacing)
+    let mut paths: Vec<PlannedPath> = infill::chain_segments(segments, &roof, width, spacing)
         .into_iter()
-        .map(|points| infill_path(points, Role::SupportInterface, width))
+        .map(|points| PlannedPath::infill(points, Role::SupportInterface, width))
         .collect();
-    // The bead of a strip line is wider than the strip, so keep the model at this plane
-    // half a bead plus a small clearance away and cut the line where it would reach into
-    // a wall.
-    let wall_zone =
-        (!model.is_empty()).then(|| outset(model, width * 0.5 + ROOF_WALL_CLEARANCE_MM));
     for island in strips {
-        for points in spine_paths(island, width, wall_zone.as_deref()) {
-            paths.push(infill_path(points, Role::SupportInterface, width));
+        for (points, widths) in spine_paths(island, width, model) {
+            let mut path = PlannedPath::infill(points, Role::SupportInterface, width);
+            path.point_widths_mm = widths;
+            paths.push(path);
         }
     }
     paths
 }
 
-/// The parts of a straight chord whose bead keeps clear of `zone` (the model at the roof
-/// plane, grown by half a bead and a small clearance). A run shorter than one bead is
-/// dropped: it would print a stub.
-fn clip_chord(chord: &[Point], zone: &[crate::geom::Shape], width: f64) -> Vec<Vec<Point>> {
+fn point_to_segment_dist(p: Point, a: Point, b: Point) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= 1e-12 {
+        return geom::distance(p, a);
+    }
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len_sq).clamp(0.0, 1.0);
+    let proj = [a[0] + dx * t, a[1] + dy * t];
+    geom::distance(p, proj)
+}
+
+fn min_dist_to_shapes(p: Point, shapes: &[crate::geom::Shape]) -> f64 {
+    let mut best = f64::MAX;
+    for shape in shapes {
+        for contour in shape {
+            if contour.len() < 2 {
+                continue;
+            }
+            for (i, &a) in contour.iter().enumerate() {
+                let b = contour[(i + 1) % contour.len()];
+                best = best.min(point_to_segment_dist(p, a, b));
+            }
+        }
+    }
+    best
+}
+
+/// The parts of a straight chord whose bead can narrow to stay clear of `model`
+/// by `ROOF_WALL_CLEARANCE_MM`. Returns `(points, point_widths_mm)` pairs.
+fn clip_chord(
+    chord: &[Point],
+    model: &[crate::geom::Shape],
+    width: f64,
+) -> Vec<(Vec<Point>, Vec<f64>)> {
     let length = geom::distance(chord[0], chord[1]);
     if length <= 0.0 {
         return Vec::new();
     }
+    let min_w = (width * 0.25).max(0.12);
     let steps = (length / 0.05).ceil() as usize;
     let at = |index: usize| {
         let t = index as f64 / steps as f64;
@@ -75,24 +104,47 @@ fn clip_chord(chord: &[Point], zone: &[crate::geom::Shape], width: f64) -> Vec<V
             chord[0][1] + (chord[1][1] - chord[0][1]) * t,
         ]
     };
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    let mut start: Option<usize> = None;
+    let mut runs: Vec<Vec<(Point, f64)>> = Vec::new();
+    let mut current: Vec<(Point, f64)> = Vec::new();
     for index in 0..=steps {
-        if geom::point_in_shapes(at(index), zone) {
-            if let Some(first) = start.take() {
-                runs.push((first, index));
-            }
-        } else if start.is_none() {
-            start = Some(index);
+        let pt = at(index);
+        let w = if geom::point_in_shapes(pt, model) {
+            0.0
+        } else {
+            let d = min_dist_to_shapes(pt, model);
+            (2.0 * (d - ROOF_WALL_CLEARANCE_MM)).min(width)
+        };
+        if w >= min_w {
+            current.push((pt, w));
+        } else if !current.is_empty() {
+            runs.push(std::mem::take(&mut current));
         }
     }
-    if let Some(first) = start {
-        runs.push((first, steps));
+    if !current.is_empty() {
+        runs.push(current);
     }
     runs.into_iter()
-        .filter_map(|(first, last)| {
-            let span = length * (last - first) as f64 / steps as f64;
-            (span >= width).then(|| vec![at(first), at(last)])
+        .filter_map(|run| {
+            if run.len() < 2 {
+                return None;
+            }
+            let span = geom::distance(run[0].0, run[run.len() - 1].0);
+            if span < min_w {
+                return None;
+            }
+            let mut pts = Vec::with_capacity(run.len());
+            let mut widths = Vec::with_capacity(run.len());
+            for (i, &(pt, w)) in run.iter().enumerate() {
+                let keep = i == 0
+                    || i == run.len() - 1
+                    || (w - run[i - 1].1).abs() > 0.02
+                    || (run[i + 1].1 - w).abs() > 0.02;
+                if keep {
+                    pts.push(pt);
+                    widths.push(w);
+                }
+            }
+            Some((pts, widths))
         })
         .collect()
 }
@@ -102,30 +154,31 @@ fn clip_chord(chord: &[Point], zone: &[crate::geom::Shape], width: f64) -> Vec<V
 /// half gets its own line, five cuts deep. A piece with no straight chord inside it (a
 /// bend) is cut across its longer side instead. Every line is a chord of its own piece, so
 /// no line leaves the overhang. A bead is wider than these strips, so its edge would reach
-/// into the model wall under the overhang; the caller passes `wall_zone` and every line is
+/// into the model wall under the overhang; the caller passes `model` and every line is
 /// cut where that would happen.
 fn spine_paths(
     island: &crate::geom::Shape,
     width: f64,
-    wall_zone: Option<&[crate::geom::Shape]>,
-) -> Vec<Vec<Point>> {
+    model: &[crate::geom::Shape],
+) -> Vec<(Vec<Point>, Vec<f64>)> {
     fn emit(
         line: &[Point],
-        wall_zone: Option<&[crate::geom::Shape]>,
+        model: &[crate::geom::Shape],
         width: f64,
-        out: &mut Vec<Vec<Point>>,
+        out: &mut Vec<(Vec<Point>, Vec<f64>)>,
     ) {
-        match wall_zone {
-            Some(zone) => out.extend(clip_chord(line, zone, width)),
-            None => out.push(line.to_vec()),
+        if model.is_empty() {
+            out.push((line.to_vec(), Vec::new()));
+        } else {
+            out.extend(clip_chord(line, model, width));
         }
     }
     fn walk(
         piece: &crate::geom::Shape,
         width: f64,
         depth: u32,
-        wall_zone: Option<&[crate::geom::Shape]>,
-        out: &mut Vec<Vec<Point>>,
+        model: &[crate::geom::Shape],
+        out: &mut Vec<(Vec<Point>, Vec<f64>)>,
     ) {
         let chord = centre_line(piece, width);
         let cut: Option<([f64; 2], [f64; 2])> = match &chord {
@@ -151,7 +204,7 @@ fn spine_paths(
                     || reach < width * 2.0
                     || thickness < width * 0.4
                 {
-                    emit(line, wall_zone, width, out);
+                    emit(line, model, width, out);
                     return;
                 }
                 let (ux, uy) = (
@@ -206,26 +259,26 @@ fn spine_paths(
         let back = difference(std::slice::from_ref(piece), &half);
         if front.is_empty() || back.is_empty() {
             if let Some(line) = chord {
-                emit(&line, wall_zone, width, out);
+                emit(&line, model, width, out);
             }
             return;
         }
         let before = out.len();
         for shape in &front {
-            walk(shape, width, depth - 1, wall_zone, out);
+            walk(shape, width, depth - 1, model, out);
         }
         for shape in &back {
-            walk(shape, width, depth - 1, wall_zone, out);
+            walk(shape, width, depth - 1, model, out);
         }
         if out.len() == before {
             // Both halves were too thin to hold a chord of their own: keep the parent line.
             if let Some(line) = chord {
-                emit(&line, wall_zone, width, out);
+                emit(&line, model, width, out);
             }
         }
     }
     let mut out = Vec::new();
-    walk(island, width, 5, wall_zone, &mut out);
+    walk(island, width, 5, model, &mut out);
     out
 }
 
@@ -324,10 +377,10 @@ mod tests {
             [-0.2, 0.2],
             [-8.0, 0.2],
         ]]);
-        let lines = spine_paths(&strip[0], 0.45, None);
+        let lines = spine_paths(&strip[0], 0.45, &[]);
         assert!(lines.len() > 1, "one chord is not enough: {lines:?}");
         let mut total = 0.0;
-        for line in &lines {
+        for (line, _) in &lines {
             assert_eq!(line.len(), 2);
             total += geom::distance(line[0], line[1]);
             for point in line {
@@ -366,15 +419,18 @@ mod tests {
         // A wall stands at x >= 0. A line 0.1 mm from it would print its bead into the
         // wall, so it is dropped; a line 0.35 mm from it is far enough and stays whole.
         let wall = normalize(&[vec![[0.0, -50.0], [10.0, -50.0], [10.0, 50.0], [0.0, 50.0]]]);
-        let zone = crate::geom::outset(&wall, 0.45 * 0.5 + 0.05 - 1e-6);
         let close = vec![[-0.1, 0.0], [-0.1, 4.0]];
         assert!(
-            clip_chord(&close, &zone, 0.45).is_empty(),
+            clip_chord(&close, &wall, 0.45).is_empty(),
             "a line against the wall must be dropped"
         );
+        let narrow = vec![[-0.15, 0.0], [-0.15, 4.0]];
+        let narrowed = clip_chord(&narrow, &wall, 0.45);
+        assert_eq!(narrowed.len(), 1);
+        assert!(narrowed[0].1.iter().all(|&w| (w - 0.20).abs() < 1e-3));
         let clear = vec![[-0.35, 0.0], [-0.35, 4.0]];
-        let kept = clip_chord(&clear, &zone, 0.45);
+        let kept = clip_chord(&clear, &wall, 0.45);
         assert_eq!(kept.len(), 1);
-        assert!(geom::distance(kept[0][0], kept[0][1]) > 3.9);
+        assert!(geom::distance(kept[0].0[0], kept[0].0[1]) > 3.9);
     }
 }

@@ -3,7 +3,7 @@
 use crate::geom::{
     self, area, difference, inset, intersection, outset, union, PlateBoundary, Point, Shapes,
 };
-use crate::infill;
+use crate::infill::{self, chain_segments};
 use crate::roof::roof_paths;
 use crate::slicer::RawLayer;
 use crate::support::SupportRegions;
@@ -130,6 +130,24 @@ pub struct PlannedPath {
     pub point_overhang: Vec<bool>,
     /// Per-vertex line widths; empty for fixed-width paths.
     pub point_widths_mm: Vec<f64>,
+}
+
+impl PlannedPath {
+    pub(crate) fn infill(points: Vec<Point>, role: Role, width: f64) -> Self {
+        Self {
+            role,
+            points,
+            closed: false,
+            width_mm: width,
+            crosses_boundary: false,
+            overhang: false,
+            bridge: false,
+            scarf_seam: false,
+            object: None,
+            point_overhang: Vec::new(),
+            point_widths_mm: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1060,72 +1078,6 @@ fn distance_to_contour(point: Point, contour: &[Point]) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
-/// Join consecutive scanlines into one path whenever the turn-around stays inside the
-/// infill region. Without this every line is its own path, so the emitter travels and
-/// (on profiles that retract on every travel) retracts once per line.
-///
-/// A turn-around steps off the region edge before crossing to the next line and steps back
-/// onto it afterwards, so the connector bead clears the innermost perimeter instead of
-/// being printed on top of it. The scanlines themselves keep their full length and
-/// therefore their configured infill overlap with the wall.
-pub(crate) fn chain_segments(
-    segments: Vec<(Point, Point)>,
-    region: &[crate::geom::Shape],
-    width: f64,
-    spacing: f64,
-) -> Vec<Vec<Point>> {
-    // Half a bead plus the infill overlap is 0.27 mm perpendicular to the edge; diagonal
-    // infill needs the 1/cos(45 deg) factor along the line to get that far in.
-    let trim = width * 0.85;
-    // Consecutive lines are one spacing apart (sqrt(2) * spacing for the chained diagonal);
-    // anything longer is a jump across a hole or a concavity, not a turn-around.
-    let max_jump = spacing * 1.75;
-    let mut paths: Vec<Vec<Point>> = Vec::new();
-    let mut current: Vec<Point> = Vec::new();
-    let mut previous: Option<(Point, Point)> = None;
-
-    for (a, b) in segments {
-        let join = match (previous, current.last().copied()) {
-            (Some(_), Some(last)) => {
-                let dx = a[0] - last[0];
-                let dy = a[1] - last[1];
-                (dx * dx + dy * dy).sqrt() <= max_jump
-                    && !geom::segment_crosses_shapes(last, a, region)
-            }
-            _ => false,
-        };
-        // A detour needs room on both lines; on a sliver thinner than the step it would
-        // double-extrude the sliver, so the turn-around stays on the edge there.
-        let fits = |(start, end): (Point, Point)| {
-            let dx = end[0] - start[0];
-            let dy = end[1] - start[1];
-            (dx * dx + dy * dy).sqrt() >= 3.0 * trim
-        };
-        let detour = previous.is_some_and(fits) && fits((a, b));
-        if join {
-            if detour {
-                if let Some((start, end)) = previous {
-                    current.push(pull_back(end, start, trim));
-                }
-                current.push(pull_back(a, b, trim));
-            }
-            current.push(a);
-            current.push(b);
-        } else {
-            if !current.is_empty() {
-                paths.push(std::mem::take(&mut current));
-            }
-            current.push(a);
-            current.push(b);
-        }
-        previous = Some((a, b));
-    }
-    if !current.is_empty() {
-        paths.push(current);
-    }
-    paths
-}
-
 /// A closed ring path along one contour, or `None` when the contour is too small to print.
 fn ring_path(contour: &[Point], role: Role, width: f64) -> Option<PlannedPath> {
     let points = geom::clean_contour(contour);
@@ -1147,20 +1099,8 @@ fn ring_path(contour: &[Point], role: Role, width: f64) -> Option<PlannedPath> {
     })
 }
 
-pub(crate) fn infill_path(points: Vec<Point>, role: Role, width: f64) -> PlannedPath {
-    PlannedPath {
-        role,
-        points,
-        closed: false,
-        width_mm: width,
-        crosses_boundary: false,
-        overhang: false,
-        bridge: false,
-        scarf_seam: false,
-        object: None,
-        point_overhang: Vec::new(),
-        point_widths_mm: Vec::new(),
-    }
+fn infill_path(points: Vec<Point>, role: Role, width: f64) -> PlannedPath {
+    PlannedPath::infill(points, role, width)
 }
 
 /// Mark paths that are printed over air. A path is overhanging when any of its
@@ -1233,20 +1173,6 @@ fn mark_overhang_indexed(paths: &mut [PlannedPath], overhang: &geom::IndexedShap
             flags
         };
     }
-}
-
-/// Move `point` `distance` towards `toward`, i.e. back along its own scanline.
-fn pull_back(point: Point, toward: Point, distance: f64) -> Point {
-    let dx = toward[0] - point[0];
-    let dy = toward[1] - point[1];
-    let length = (dx * dx + dy * dy).sqrt();
-    if length <= distance || length < 1e-12 {
-        return point;
-    }
-    [
-        point[0] + dx / length * distance,
-        point[1] + dy / length * distance,
-    ]
 }
 
 /// Flag the paths whose travel leaves the part. The first path of a layer is left
@@ -1954,7 +1880,7 @@ mod tests {
         let thin = normalize(&[vec![[10.0, 0.0], [10.2, 0.0], [10.2, 10.0], [10.0, 10.0]]]);
         let wide = normalize(&[vec![[10.0, 0.0], [10.7, 0.0], [10.7, 10.0], [10.0, 10.0]]]);
         let settings = settings();
-        for (island, want_line) in [(thin, false), (wide, true)] {
+        for (island, is_wide) in [(thin, false), (wide, true)] {
             let support = SupportRegions {
                 body: vec![Vec::new()],
                 interface: vec![island],
@@ -1965,17 +1891,28 @@ mod tests {
                 open_chains: 0,
             };
             let planned = plan(&[layer], &settings, Some(&support));
-            let paths = planned[0]
+            let iface: Vec<&PlannedPath> = planned[0]
                 .paths
                 .iter()
                 .filter(|path| path.role == Role::SupportInterface)
-                .count();
-            assert_eq!(
-                paths > 0,
-                want_line,
-                "a strip {} a line that keeps the clearance: {paths} paths",
-                if want_line { "needs" } else { "cannot hold" }
-            );
+                .collect();
+            if is_wide {
+                assert!(!iface.is_empty(), "a wide strip needs interface paths");
+            } else {
+                for path in &iface {
+                    for (i, pt) in path.points.iter().enumerate() {
+                        let w = path
+                            .point_widths_mm
+                            .get(i)
+                            .copied()
+                            .unwrap_or(path.width_mm);
+                        assert!(
+                            pt[0] - w * 0.5 >= 10.0 + 0.049,
+                            "strip bead at {pt:?} (w={w}) encroached on wall at x=10.0"
+                        );
+                    }
+                }
+            }
         }
     }
 
