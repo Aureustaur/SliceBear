@@ -167,6 +167,12 @@ pub struct FilamentEdits {
     pub retract_multiplier: f64,
     pub avoid_crossing_perimeters: bool,
     pub auto_brim_mm: f64,
+    pub full_fan_speed_layer: u32,
+    pub use_retract_override: bool,
+    pub retract_override_mm: f64,
+    pub use_linear_advance: bool,
+    pub linear_advance_k: f64,
+    pub first_layer_z_offset_mm: f64,
     pub support_z_gap_mm: f64,
     pub support_interface_layers: u32,
     pub support_interface_spacing_mm: f64,
@@ -188,6 +194,12 @@ impl Default for FilamentEdits {
             retract_multiplier: 1.0,
             avoid_crossing_perimeters: false,
             auto_brim_mm: 0.0,
+            full_fan_speed_layer: 4,
+            use_retract_override: false,
+            retract_override_mm: 0.8,
+            use_linear_advance: false,
+            linear_advance_k: 0.0,
+            first_layer_z_offset_mm: 0.0,
             support_z_gap_mm: 0.2,
             support_interface_layers: 3,
             support_interface_spacing_mm: 0.45,
@@ -212,6 +224,12 @@ impl FilamentEdits {
             retract_multiplier: r.retract_multiplier,
             avoid_crossing_perimeters: r.avoid_crossing_perimeters,
             auto_brim_mm: r.auto_brim_mm,
+            full_fan_speed_layer: r.full_fan_speed_layer,
+            use_retract_override: r.retract_override_mm.is_some(),
+            retract_override_mm: r.retract_override_mm.unwrap_or(0.8),
+            use_linear_advance: r.linear_advance_k.is_some(),
+            linear_advance_k: r.linear_advance_k.unwrap_or(0.0),
+            first_layer_z_offset_mm: r.first_layer_z_offset_mm,
             support_z_gap_mm: r.support_z_gap_mm,
             support_interface_layers: r.support_interface_layers,
             support_interface_spacing_mm: r.support_interface_spacing_mm,
@@ -228,6 +246,7 @@ pub struct PrinterEdits {
     pub firmware: String,
     pub nozzle_diameter_mm: f64,
     pub extrusion_width_mm: f64,
+    pub first_layer_extrusion_width_mm: f64,
     pub first_layer_height_mm: f64,
     pub min_layer_height_mm: f64,
     pub max_layer_height_mm: f64,
@@ -274,6 +293,7 @@ impl Default for PrinterEdits {
             firmware: "klipper".to_string(),
             nozzle_diameter_mm: 0.4,
             extrusion_width_mm: 0.45,
+            first_layer_extrusion_width_mm: 0.50,
             first_layer_height_mm: 0.25,
             min_layer_height_mm: 0.08,
             max_layer_height_mm: 0.32,
@@ -371,6 +391,7 @@ impl PrinterEdits {
             firmware: format!("{:?}", profile.machine.firmware),
             nozzle_diameter_mm: profile.machine.nozzle_diameter_mm,
             extrusion_width_mm: profile.machine.extrusion_width_mm,
+            first_layer_extrusion_width_mm: profile.machine.first_layer_extrusion_width_mm,
             first_layer_height_mm: profile.machine.first_layer_height_mm,
             min_layer_height_mm: profile.machine.min_layer_height_mm,
             max_layer_height_mm: profile.machine.max_layer_height_mm,
@@ -750,6 +771,12 @@ pub fn save_filament_edits(
     text = upsert_toml_key(
         &text,
         &section,
+        "full_fan_speed_layer",
+        &edits.full_fan_speed_layer.to_string(),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
         "retract_multiplier",
         &format!("{:.2}", edits.retract_multiplier),
     );
@@ -769,6 +796,28 @@ pub fn save_filament_edits(
         "auto_brim_mm",
         &format!("{:.1}", edits.auto_brim_mm),
     );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "first_layer_z_offset_mm",
+        &format!("{:.3}", edits.first_layer_z_offset_mm.clamp(-0.2, 0.2)),
+    );
+    if edits.use_retract_override {
+        text = upsert_toml_key(
+            &text,
+            &section,
+            "retract_override_mm",
+            &format!("{:.2}", edits.retract_override_mm.clamp(0.0, 5.0)),
+        );
+    }
+    if edits.use_linear_advance {
+        text = upsert_toml_key(
+            &text,
+            &section,
+            "linear_advance_k",
+            &format!("{:.3}", edits.linear_advance_k.clamp(0.0, 2.0)),
+        );
+    }
     text = upsert_toml_key(
         &text,
         &section,
@@ -820,6 +869,12 @@ pub fn save_printer_edits(
         "machine",
         "extrusion_width_mm",
         &format!("{:.2}", edits.extrusion_width_mm),
+    );
+    text = upsert_toml_key(
+        &text,
+        "machine",
+        "first_layer_extrusion_width_mm",
+        &format!("{:.3}", edits.first_layer_extrusion_width_mm),
     );
     text = upsert_toml_key(
         &text,

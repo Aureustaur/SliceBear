@@ -4696,6 +4696,15 @@ impl SliceBearApp {
                                 .text("Disable fan for first N layers"),
                             )
                             .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.filament_edits.full_fan_speed_layer,
+                                    0..=20,
+                                )
+                                .text("Full fan speed at layer"),
+                            )
+                            .changed();
                     });
 
                     section_card(
@@ -4728,6 +4737,54 @@ impl SliceBearApp {
                                     .text("Auto model brim"),
                                 )
                                 .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.filament_edits.first_layer_z_offset_mm,
+                                        -0.2..=0.2,
+                                    )
+                                    .fixed_decimals(3)
+                                    .suffix(" mm")
+                                    .text("First layer Z offset"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.filament_edits.use_retract_override,
+                                    "Override retraction distance",
+                                )
+                                .changed();
+                            if self.filament_edits.use_retract_override {
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.filament_edits.retract_override_mm,
+                                            0.0..=5.0,
+                                        )
+                                        .fixed_decimals(2)
+                                        .suffix(" mm")
+                                        .text("Retraction override"),
+                                    )
+                                    .changed();
+                            }
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.filament_edits.use_linear_advance,
+                                    "Emit Marlin Linear Advance (M900)",
+                                )
+                                .changed();
+                            if self.filament_edits.use_linear_advance {
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.filament_edits.linear_advance_k,
+                                            0.0..=2.0,
+                                        )
+                                        .fixed_decimals(3)
+                                        .text("Linear Advance K"),
+                                    )
+                                    .changed();
+                            }
                             changed |= ui
                                 .add(
                                     egui::Slider::new(
@@ -4884,6 +4941,16 @@ impl SliceBearApp {
                                 )
                                 .suffix(" mm")
                                 .text("Extrusion width"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.printer_edits.first_layer_extrusion_width_mm,
+                                    0.2..=1.5,
+                                )
+                                .suffix(" mm")
+                                .text("First layer extrusion width"),
                             )
                             .changed();
                         changed |= ui
