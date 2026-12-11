@@ -120,6 +120,8 @@ pub struct PlannedPath {
     /// True when the path lies over material that is absent on the layer below. The fan
     /// boost uses this, per run, to raise part cooling while the overhang is printed.
     pub overhang: bool,
+    /// Fraction of path vertices lying over unsupported air (0.0..=1.0).
+    pub overhang_ratio: f64,
     /// True when the path spans open air between two supported ends.
     pub bridge: bool,
     pub scarf_seam: bool,
@@ -144,6 +146,7 @@ impl PlannedPath {
             bridge: false,
             scarf_seam: false,
             object: None,
+            overhang_ratio: 0.0,
             point_overhang: Vec::new(),
             point_widths_mm: Vec::new(),
         }
@@ -247,6 +250,7 @@ pub fn plan(
                             bridge: false,
                             scarf_seam: false,
                             object: None,
+                            overhang_ratio: 0.0,
                             point_overhang: Vec::new(),
                             point_widths_mm: Vec::new(),
                         });
@@ -315,6 +319,7 @@ pub fn plan(
                         bridge: false,
                         scarf_seam: settings.scarf_seams && ring == 0,
                         object: None,
+                        overhang_ratio: 0.0,
                         point_overhang: Vec::new(),
                         point_widths_mm: Vec::new(),
                     });
@@ -494,6 +499,7 @@ pub fn plan(
                             bridge: false,
                             scarf_seam: false,
                             object: None,
+                            overhang_ratio: 0.0,
                             point_overhang: Vec::new(),
                             point_widths_mm: Vec::new(),
                         });
@@ -949,6 +955,7 @@ fn narrow_wall_centerlines(
                 bridge: false,
                 scarf_seam: false,
                 object: None,
+                overhang_ratio: 0.0,
                 point_overhang: Vec::new(),
                 point_widths_mm,
             })
@@ -1046,6 +1053,7 @@ fn narrow_ring_centerlines(
             bridge: false,
             scarf_seam: false,
             object: None,
+            overhang_ratio: 0.0,
             point_overhang: Vec::new(),
             point_widths_mm: widths,
         });
@@ -1094,6 +1102,7 @@ fn ring_path(contour: &[Point], role: Role, width: f64) -> Option<PlannedPath> {
         bridge: false,
         scarf_seam: false,
         object: None,
+        overhang_ratio: 0.0,
         point_overhang: Vec::new(),
         point_widths_mm: Vec::new(),
     })
@@ -1158,6 +1167,11 @@ fn mark_overhang_indexed(paths: &mut [PlannedPath], overhang: &geom::IndexedShap
             .map(|point| overhang.contains(*point))
             .collect();
         let hit_count = flags.iter().filter(|flag| **flag).count();
+        path.overhang_ratio = if flags.is_empty() {
+            0.0
+        } else {
+            hit_count as f64 / flags.len() as f64
+        };
         // On a long closed perimeter loop, require a meaningful overhanging run rather
         // than a single chamfer vertex so mostly-vertical walls do not stripe blue.
         path.overhang = if path.closed && flags.len() >= 12 {
@@ -1469,6 +1483,7 @@ mod tests {
             bridge: false,
             scarf_seam: true,
             object: None,
+            overhang_ratio: 0.0,
             point_overhang: Vec::new(),
             point_widths_mm: Vec::new(),
         };

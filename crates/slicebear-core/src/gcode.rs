@@ -138,6 +138,7 @@ pub fn overhang_runs(path: &crate::planner::PlannedPath) -> Vec<crate::planner::
         };
         run.point_overhang = vec![flag; run.points.len()];
         run.overhang = flag;
+        run.overhang_ratio = if flag { 1.0 } else { 0.0 };
         run.closed = false;
         run.scarf_seam = false;
         // A bridge needs both of its anchors, so only keep the mark when the run is the
@@ -540,12 +541,7 @@ impl<'a> Emitter<'a> {
                     self.set_accel(accel);
                 }
                 self.path_speed_cap = if index > 0 {
-                    small_perimeter_cap(
-                        run.closed,
-                        run.role,
-                        &run.points,
-                        &self.input.machine.profile.speeds,
-                    )
+                    path_speed_cap_for(run, &self.input.machine.profile.speeds)
                 } else {
                     None
                 };
@@ -1299,12 +1295,8 @@ impl<'a> Emitter<'a> {
                 .map(|pair| distance2(pair[0], pair[1]))
                 .sum()
         };
-        if let Some(cap) = small_perimeter_cap(
-            path.closed,
-            path.role,
-            &path.points,
-            &self.input.machine.profile.speeds,
-        ) {
+        let speeds = &self.input.machine.profile.speeds;
+        if let Some(cap) = path_speed_cap_for(path, speeds) {
             feed = feed.min(cap.max(0.5));
         }
         length / feed
@@ -1865,6 +1857,42 @@ fn small_perimeter_cap(
     }
 }
 
+fn overhang_speed_cap(
+    role: Role,
+    overhang_ratio: f64,
+    bridge: bool,
+    speeds: &crate::config::Speeds,
+) -> Option<f64> {
+    if !speeds.overhang_slowdown_enabled
+        || bridge
+        || !matches!(role, Role::OuterPerimeter | Role::InnerPerimeter)
+        || overhang_ratio < 0.10
+    {
+        return None;
+    }
+    if overhang_ratio >= 0.75 {
+        Some(speeds.overhang_75_pct_mm_s)
+    } else if overhang_ratio >= 0.50 {
+        Some(speeds.overhang_50_pct_mm_s)
+    } else if overhang_ratio >= 0.25 {
+        Some(speeds.overhang_25_pct_mm_s)
+    } else {
+        Some(speeds.overhang_10_pct_mm_s)
+    }
+}
+
+fn path_speed_cap_for(
+    path: &crate::planner::PlannedPath,
+    speeds: &crate::config::Speeds,
+) -> Option<f64> {
+    let small = small_perimeter_cap(path.closed, path.role, &path.points, speeds);
+    let overhang = overhang_speed_cap(path.role, path.overhang_ratio, path.bridge, speeds);
+    match (small, overhang) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1944,6 +1972,7 @@ mod tests {
             width_mm: 0.45,
             crosses_boundary: false,
             overhang: true,
+            overhang_ratio: 0.0,
             bridge: false,
             scarf_seam: false,
             object: None,
@@ -1979,6 +2008,7 @@ mod tests {
             width_mm: 0.45,
             crosses_boundary: false,
             overhang: true,
+            overhang_ratio: 0.0,
             bridge: false,
             scarf_seam: false,
             object: None,
@@ -2164,6 +2194,54 @@ mod tests {
         );
         assert_eq!(
             small_perimeter_cap(true, Role::SparseInfill, &small_loop, &speeds),
+            None
+        );
+    }
+
+    #[test]
+    fn overhang_speed_cap_steps_down_by_tier() {
+        let mut speeds = crate::config::load_machine(&crate::paths::config_file("3dls.toml"))
+            .unwrap()
+            .speeds;
+        // Off by default.
+        assert_eq!(
+            overhang_speed_cap(Role::OuterPerimeter, 0.80, false, &speeds),
+            None
+        );
+
+        speeds.overhang_slowdown_enabled = true;
+        speeds.overhang_10_pct_mm_s = 60.0;
+        speeds.overhang_25_pct_mm_s = 45.0;
+        speeds.overhang_50_pct_mm_s = 30.0;
+        speeds.overhang_75_pct_mm_s = 20.0;
+
+        assert_eq!(
+            overhang_speed_cap(Role::OuterPerimeter, 0.05, false, &speeds),
+            None
+        );
+        assert_eq!(
+            overhang_speed_cap(Role::OuterPerimeter, 0.15, false, &speeds),
+            Some(60.0)
+        );
+        assert_eq!(
+            overhang_speed_cap(Role::InnerPerimeter, 0.30, false, &speeds),
+            Some(45.0)
+        );
+        assert_eq!(
+            overhang_speed_cap(Role::OuterPerimeter, 0.55, false, &speeds),
+            Some(30.0)
+        );
+        assert_eq!(
+            overhang_speed_cap(Role::OuterPerimeter, 0.85, false, &speeds),
+            Some(20.0)
+        );
+        // Bridges and infill are not capped by overhang tiers.
+        assert_eq!(
+            overhang_speed_cap(Role::OuterPerimeter, 0.85, true, &speeds),
+            None
+        );
+        assert_eq!(
+            overhang_speed_cap(Role::SparseInfill, 0.85, false, &speeds),
             None
         );
     }

@@ -234,10 +234,37 @@ pub struct Speeds {
     /// Speed cap for small closed perimeters (bolt holes, bosses), in mm/s.
     #[serde(default = "default_small_perimeter_mm_s")]
     pub small_perimeter_mm_s: f64,
+    /// Enable graduated speed caps for overhanging perimeters (10/25/50/75% tiers).
+    #[serde(default)]
+    pub overhang_slowdown_enabled: bool,
+    #[serde(default = "default_overhang_10_pct_mm_s")]
+    pub overhang_10_pct_mm_s: f64,
+    #[serde(default = "default_overhang_25_pct_mm_s")]
+    pub overhang_25_pct_mm_s: f64,
+    #[serde(default = "default_overhang_50_pct_mm_s")]
+    pub overhang_50_pct_mm_s: f64,
+    #[serde(default = "default_overhang_75_pct_mm_s")]
+    pub overhang_75_pct_mm_s: f64,
 }
 
 fn default_small_perimeter_mm_s() -> f64 {
     25.0
+}
+
+fn default_overhang_10_pct_mm_s() -> f64 {
+    60.0
+}
+
+fn default_overhang_25_pct_mm_s() -> f64 {
+    45.0
+}
+
+fn default_overhang_50_pct_mm_s() -> f64 {
+    30.0
+}
+
+fn default_overhang_75_pct_mm_s() -> f64 {
+    20.0
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1244,6 +1271,30 @@ impl Speeds {
                 1.0,
                 200.0,
                 "speeds.small_perimeter_mm_s",
+            )?;
+            in_range(
+                self.overhang_10_pct_mm_s,
+                1.0,
+                200.0,
+                "speeds.overhang_10_pct_mm_s",
+            )?;
+            in_range(
+                self.overhang_25_pct_mm_s,
+                1.0,
+                200.0,
+                "speeds.overhang_25_pct_mm_s",
+            )?;
+            in_range(
+                self.overhang_50_pct_mm_s,
+                1.0,
+                200.0,
+                "speeds.overhang_50_pct_mm_s",
+            )?;
+            in_range(
+                self.overhang_75_pct_mm_s,
+                1.0,
+                200.0,
+                "speeds.overhang_75_pct_mm_s",
             )?;
             require(
                 value <= motion.max_speed_xy_mm_s,
