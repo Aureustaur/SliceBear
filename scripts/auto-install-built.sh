@@ -8,8 +8,7 @@ state="${XDG_STATE_HOME:-${HOME}/.local/state}/slicebear"
 pause_file="${state}/auto-install.paused"
 log_file="${state}/auto-install.log"
 lock_file="${state}/auto-install.lock"
-source_binary="${root}/target/release/slicebear-ui"
-destination="${SLICEBEAR_INSTALL_DIR:-${HOME}/.local/bin}/slicebear-ui"
+install_dir="${SLICEBEAR_INSTALL_DIR:-${HOME}/.local/bin}"
 
 mkdir -p "${state}"
 exec >>"${log_file}" 2>&1
@@ -18,15 +17,11 @@ if [ -e "${pause_file}" ]; then
     echo "[$(date -Is)] release build changed; install paused"
     exit 0
 fi
-if [ ! -x "${source_binary}" ]; then
-    echo "[$(date -Is)] release build missing; nothing to install"
-    exit 0
-fi
 
-# Wait until the linker has stopped writing the binary.
+# Wait until the linker has stopped writing either binary.
 previous=""
 for _ in 1 2 3; do
-    current="$(stat -c '%s:%Y' "${source_binary}")"
+    current="$(stat -c '%s:%Y' "${root}/target/release/slicebear-ui" "${root}/target/release/slicebear" 2>/dev/null || true)"
     if [ "${current}" = "${previous}" ]; then
         break
     fi
@@ -37,18 +32,7 @@ done
 exec 8>"${lock_file}"
 flock -w 120 8
 
-if cmp -s "${source_binary}" "${destination}"; then
-    echo "[$(date -Is)] release build copied; local install already current"
-    exit 0
-fi
-if [ -e "${destination}" ] && [ "${destination}" -nt "${source_binary}" ]; then
-    echo "[$(date -Is)] local install is newer than the release build; skip"
-    exit 0
-fi
+source "$(dirname "${BASH_SOURCE[0]}")/install-lib.sh"
 
-mkdir -p "$(dirname "${destination}")"
-temporary="${destination}.new.$$"
-trap 'rm -f "${temporary}"' EXIT
-install -m755 "${source_binary}" "${temporary}"
-mv -f "${temporary}" "${destination}"
-echo "[$(date -Is)] installed ${destination} from release build"
+install_binary --skip-newer "${root}/target/release/slicebear-ui" "${install_dir}/slicebear-ui"
+install_binary --skip-newer "${root}/target/release/slicebear" "${install_dir}/slicebear"

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Build the desktop app and replace the copy used by the local launcher.
+# Build the desktop app and the command line binary, then replace the local copies.
 #
 #   scripts/install-local.sh          build and install now
 #   scripts/install-local.sh --auto   build and install for an automatic trigger
 #
 # --auto does nothing while automatic installs are paused. The destination
-# defaults to ~/.local/bin. Set SLICEBEAR_INSTALL_DIR to use another directory.
+# defaults to ~/.local/bin for slicebear-ui and slicebear. Set SLICEBEAR_INSTALL_DIR
+# to use another directory.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -13,7 +14,10 @@ state="${XDG_STATE_HOME:-${HOME}/.local/state}/slicebear"
 pause_file="${state}/auto-install.paused"
 log_file="${state}/auto-install.log"
 lock_file="${state}/auto-install.lock"
-destination="${SLICEBEAR_INSTALL_DIR:-${HOME}/.local/bin}/slicebear-ui"
+install_dir="${SLICEBEAR_INSTALL_DIR:-${HOME}/.local/bin}"
+destination="${install_dir}/slicebear-ui"
+cli_destination="${install_dir}/slicebear"
+source "$(dirname "${BASH_SOURCE[0]}")/install-lib.sh"
 auto=false
 
 # Write the launcher entry and the icon the entry names. The launcher is owned by
@@ -87,18 +91,10 @@ exec 8>"${lock_file}"
 flock -w 120 8
 
 echo "[$(date -Is)] building ${root}"
-cargo build --release --locked --manifest-path "${root}/Cargo.toml" -p slicebear-ui
+cargo build --release --locked --manifest-path "${root}/Cargo.toml" -p slicebear-ui -p slicebear-cli
 
-mkdir -p "$(dirname "${destination}")"
+mkdir -p "${install_dir}"
 install_launcher
 
-if cmp -s "${root}/target/release/slicebear-ui" "${destination}"; then
-    echo "[$(date -Is)] local install is already current"
-    exit 0
-fi
-
-temporary="${destination}.new.$$"
-trap 'rm -f "${temporary}"' EXIT
-install -m755 "${root}/target/release/slicebear-ui" "${temporary}"
-mv -f "${temporary}" "${destination}"
-echo "[$(date -Is)] installed ${destination}"
+install_binary "${root}/target/release/slicebear-ui" "${destination}"
+install_binary "${root}/target/release/slicebear" "${cli_destination}"
