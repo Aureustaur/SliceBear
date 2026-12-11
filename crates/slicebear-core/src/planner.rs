@@ -524,7 +524,15 @@ pub fn plan(
         // Contact interface stays dense rectilinear scanlines directly below overhangs.
         if !support_interface.is_empty() {
             let spacing = settings.support_interface_spacing_mm.max(width * 0.5);
-            let interface_region = inset(&support_interface, width * 0.35);
+            // A bead is half a width wide, so the lines may run almost to the overhang's
+            // free edge: the rim then gets cover instead of stopping a third of a width
+            // short of it. The model that stands on this plane keeps a half bead clear,
+            // so no bead is printed into a wall.
+            let mut interface_region = inset(&support_interface, width * 0.1);
+            if !layer.shapes.is_empty() {
+                interface_region =
+                    difference(&interface_region, &outset(&layer.shapes, width * 0.5));
+            }
             let segments = infill::scanlines(
                 &interface_region,
                 std::f64::consts::FRAC_PI_4,
@@ -546,7 +554,7 @@ pub fn plan(
                     .map(|points| infill_path(points, Role::SupportInterface, width))
                     .collect();
             for island in unprinted {
-                if let Some(points) = centre_line(island, width) {
+                for points in spine_paths(island, width) {
                     interface_paths.push(infill_path(points, Role::SupportInterface, width));
                 }
             }
@@ -1167,6 +1175,118 @@ fn ring_path(contour: &[Point], role: Role, width: f64) -> Option<PlannedPath> {
         point_overhang: Vec::new(),
         point_widths_mm: Vec::new(),
     })
+}
+
+/// Lines down the middle of a strip too thin to hold a scanline. One chord only covers
+/// the widest part of a long or bent strip, so a strip is cut across its middle and each
+/// half gets its own line, five cuts deep. A piece with no straight chord inside it (a
+/// bend) is cut across its longer side instead. Every line is a chord of its own piece, so
+/// no line leaves the overhang. A bead is wider than these strips, so its edge reaches
+/// into the model wall under the overhang: the line stays inside the strip, the bead does
+/// not. This is the same contact the single centre line always had, now along more of the
+/// strip.
+fn spine_paths(island: &crate::geom::Shape, width: f64) -> Vec<Vec<Point>> {
+    fn walk(piece: &crate::geom::Shape, width: f64, depth: u32, out: &mut Vec<Vec<Point>>) {
+        let chord = centre_line(piece, width);
+        let cut: Option<([f64; 2], [f64; 2])> = match &chord {
+            Some(line) => {
+                let reach = geom::distance(line[0], line[1]);
+                let mut perimeter = 0.0;
+                for contour in piece {
+                    for pair in contour.windows(2) {
+                        perimeter += geom::distance(pair[0], pair[1]);
+                    }
+                }
+                let piece_area = area(std::slice::from_ref(piece));
+                let thickness = if perimeter > 0.0 {
+                    2.0 * piece_area / perimeter
+                } else {
+                    0.0
+                };
+                // Stop when the piece is fat, or when a cut would leave pieces too short
+                // or too narrow to hold a chord of their own: those would be lost, not
+                // covered. A strip under two fifths of a bead keeps one chord.
+                if depth == 0
+                    || reach < 2.0 * thickness
+                    || reach < width * 2.0
+                    || thickness < width * 0.4
+                {
+                    out.push(line.clone());
+                    return;
+                }
+                let (ux, uy) = (
+                    (line[1][0] - line[0][0]) / reach,
+                    (line[1][1] - line[0][1]) / reach,
+                );
+                let mid = [
+                    (line[0][0] + line[1][0]) * 0.5,
+                    (line[0][1] + line[1][1]) * 0.5,
+                ];
+                Some((mid, [ux, uy]))
+            }
+            None => {
+                if depth == 0 {
+                    return;
+                }
+                let (mut min_x, mut min_y) = (f64::MAX, f64::MAX);
+                let (mut max_x, mut max_y) = (f64::MIN, f64::MIN);
+                for contour in piece {
+                    for point in contour {
+                        min_x = min_x.min(point[0]);
+                        min_y = min_y.min(point[1]);
+                        max_x = max_x.max(point[0]);
+                        max_y = max_y.max(point[1]);
+                    }
+                }
+                let mid = [(min_x + max_x) * 0.5, (min_y + max_y) * 0.5];
+                if max_x - min_x >= max_y - min_y {
+                    Some((mid, [1.0, 0.0]))
+                } else if max_y - min_y > 0.0 {
+                    Some((mid, [0.0, 1.0]))
+                } else {
+                    return;
+                }
+            }
+        };
+        let Some((mid, along)) = cut else {
+            return;
+        };
+        // A rectangle on one side of the line through `mid` and `along`.
+        let across = [-along[1], along[0]];
+        let big = 1000.0;
+        let near = [mid[0] - along[0] * big, mid[1] - along[1] * big];
+        let far = [mid[0] + along[0] * big, mid[1] + along[1] * big];
+        let half: Shapes = vec![vec![vec![
+            near,
+            far,
+            [far[0] + across[0] * big, far[1] + across[1] * big],
+            [near[0] + across[0] * big, near[1] + across[1] * big],
+        ]]];
+        let front = intersection(std::slice::from_ref(piece), &half);
+        let back = difference(std::slice::from_ref(piece), &half);
+        if front.is_empty() || back.is_empty() {
+            if let Some(line) = chord {
+                out.push(line);
+            }
+            return;
+        }
+        let before = out.len();
+        for shape in &front {
+            walk(shape, width, depth - 1, out);
+        }
+        for shape in &back {
+            walk(shape, width, depth - 1, out);
+        }
+        if out.len() == before {
+            // Both halves were too thin to hold a chord of their own: keep the parent line.
+            if let Some(line) = chord {
+                out.push(line);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(island, width, 5, &mut out);
+    out
 }
 
 /// One line down the middle of a strip too thin to hold a scanline: the longest chord
@@ -1977,8 +2097,9 @@ mod tests {
 
     #[test]
     fn a_strip_too_thin_for_a_scanline_gets_one_centre_line() {
-        // A 0.22 x 4 mm strip: the 0.35 line-width inset erases it, so a scanline never
-        // reaches it. It must still get one line, and that line must stay in the strip.
+        // A strip narrower than the old shrink falls through the scanline test and gets
+        // one chord. This strip is narrow enough that the chord is the only line it can
+        // hold, and the chord must stay in the strip.
         let strip =
             crate::geom::normalize(&[vec![[-2.0, -0.11], [2.0, -0.11], [2.0, 0.11], [-2.0, 0.11]]]);
         let line = centre_line(&strip[0], 0.42).expect("the strip needs a line");
@@ -2002,11 +2123,119 @@ mod tests {
     }
 
     #[test]
+    fn the_roof_keeps_half_a_bead_clear_of_the_model() {
+        // A wall stands on the roof plane beside a free overhang edge. The roof may reach
+        // the free edge, but its beads must not be printed into the wall.
+        let wall = normalize(&[vec![[0.0, 0.0], [4.0, 0.0], [4.0, 10.0], [0.0, 10.0]]]);
+        let overhang = normalize(&[vec![[-3.0, 0.0], [0.0, 0.0], [0.0, 10.0], [-3.0, 10.0]]]);
+        let support = SupportRegions {
+            body: vec![Vec::new()],
+            interface: vec![overhang],
+        };
+        let layer = RawLayer {
+            z: 0.2,
+            shapes: wall.clone(),
+            open_chains: 0,
+        };
+        let settings = settings();
+        let width = settings.width_mm;
+        let planned = plan(&[layer], &settings, Some(&support));
+        let paths: Vec<&PlannedPath> = planned[0]
+            .paths
+            .iter()
+            .filter(|path| path.role == Role::SupportInterface)
+            .collect();
+        assert!(!paths.is_empty(), "the overhang needs a roof");
+        let clear = crate::geom::outset(&wall, width * 0.5 - 0.01);
+        let mut reaches_free_edge = false;
+        for path in &paths {
+            for point in &path.points {
+                assert!(
+                    !crate::geom::point_in_shapes(*point, &clear),
+                    "a bead would touch the wall at {point:?}"
+                );
+                if point[0] < -3.0 + width * 0.1 + 1e-3 {
+                    reaches_free_edge = true;
+                }
+            }
+        }
+        assert!(
+            reaches_free_edge,
+            "the roof must reach the overhang's free edge"
+        );
+    }
+
+    #[test]
+    fn a_long_thin_strip_gets_lines_along_its_whole_length() {
+        // An L-shaped strip 0.2 mm wide and 8 mm per arm. One chord would cross a single
+        // arm at one point; the strip needs a line along each arm.
+        let strip = normalize(&[vec![
+            [-8.0, 0.0],
+            [0.0, 0.0],
+            [0.0, 8.0],
+            [-0.2, 8.0],
+            [-0.2, 0.2],
+            [-8.0, 0.2],
+        ]]);
+        let lines = spine_paths(&strip[0], 0.45);
+        assert!(lines.len() > 1, "one chord is not enough: {lines:?}");
+        let mut total = 0.0;
+        for line in &lines {
+            assert_eq!(line.len(), 2);
+            total += geom::distance(line[0], line[1]);
+            for point in line {
+                assert!(
+                    crate::geom::point_in_shapes(*point, &strip),
+                    "a line left the strip at {point:?}"
+                );
+            }
+        }
+        assert!(total > 6.0, "the lines only cover {total} mm of the strip");
+    }
+
+    #[test]
+    fn a_strip_just_under_two_beads_gets_covered() {
+        // A 0.2 x 4 mm strip used to lose 0.16 mm on each side and print nothing. It now
+        // keeps a thin band, and the scanlines that cross it must cover a good part of its
+        // length, not one stray stub.
+        let strip = normalize(&[vec![[-2.0, -0.1], [2.0, -0.1], [2.0, 0.1], [-2.0, 0.1]]]);
+        let support = SupportRegions {
+            body: vec![Vec::new()],
+            interface: vec![strip.clone()],
+        };
+        let layer = RawLayer {
+            z: 0.2,
+            shapes: Vec::new(),
+            open_chains: 0,
+        };
+        let planned = plan(&[layer], &settings(), Some(&support));
+        let paths: Vec<&PlannedPath> = planned[0]
+            .paths
+            .iter()
+            .filter(|path| path.role == Role::SupportInterface)
+            .collect();
+        assert!(!paths.is_empty(), "the strip needs a bead");
+        let inside = |point: &Point| crate::geom::point_in_shapes(*point, &strip);
+        let mut length = 0.0;
+        for path in &paths {
+            for pair in path.points.windows(2) {
+                if inside(&pair[0]) && inside(&pair[1]) {
+                    length += geom::distance(pair[0], pair[1]);
+                }
+            }
+        }
+        assert!(
+            length > 1.5,
+            "the strip is mostly bare, only {length} mm of bead in it"
+        );
+    }
+
+    #[test]
     fn the_interface_fill_checks_each_island_against_its_scanlines() {
-        // The 0.35 line-width inset leaves a 0.015 mm sliver of this 0.33 x 10 mm strip.
-        // No scanline fits in that sliver, so the strip gets no fill, but the old test only
-        // asked whether the inset left area of it (0.145 mm2 here) and skipped the line.
-        let strip = normalize(&[vec![[-2.33, 0.0], [-2.0, 0.0], [-2.0, 10.0], [-2.33, 10.0]]]);
+        // The 0.1 line-width inset erases this 0.09 x 10 mm strip, so no scanline fits in
+        // it and the strip gets one chord. The old test only asked whether the inset left
+        // area of the island and skipped it when it did not.
+        let strip = normalize(&[vec![[-2.09, 0.0], [-2.0, 0.0], [-2.0, 10.0], [-2.09, 10.0]]]);
         // A 10 x 10 square beside it is wide enough for scanlines, and must keep only them.
         let square = normalize(&[vec![[2.0, 0.0], [12.0, 0.0], [12.0, 10.0], [2.0, 10.0]]]);
         let interface: Shapes = strip.into_iter().chain(square).collect();
@@ -2028,19 +2257,23 @@ mod tests {
         let (strip_paths, square_paths): (Vec<&PlannedPath>, Vec<&PlannedPath>) = paths
             .into_iter()
             .partition(|path| path.points.iter().all(|point| point[0] < 0.0));
-        assert_eq!(strip_paths.len(), 1, "the strip needs one line");
-        let line = &strip_paths[0].points;
-        assert_eq!(line.len(), 2, "the line is one chord: {line:?}");
-        assert!(
-            (line[0][1] - line[1][1]).abs() > 9.0,
-            "the line must run the strip: {line:?}"
-        );
-        for point in line {
-            assert!(
-                (-2.33..=-2.0).contains(&point[0]),
-                "the line left the strip at {point:?}"
-            );
+        assert!(!strip_paths.is_empty(), "the strip needs a line");
+        let mut strip_length = 0.0;
+        for path in &strip_paths {
+            for pair in path.points.windows(2) {
+                strip_length += (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
+            }
+            for point in &path.points {
+                assert!(
+                    (-2.09..=-2.0).contains(&point[0]),
+                    "the line left the strip at {point:?}"
+                );
+            }
         }
+        assert!(
+            strip_length > 8.0,
+            "the lines must run the strip, got {strip_length} mm"
+        );
         let square_length: f64 = square_paths
             .iter()
             .flat_map(|path| path.points.windows(2))

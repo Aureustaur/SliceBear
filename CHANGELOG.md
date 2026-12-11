@@ -8,6 +8,28 @@ checksums.
 
 ### Support
 
+- A strip too thin for a scanline got one straight chord down its middle, so a long or
+  bent strip was covered at one point only. The strip is now cut across that chord and
+  each piece gets a chord of its own, five cuts deep; a piece too narrow to hold a chord
+  keeps its parent's chord, and every chord lies inside its own piece, so no line leaves
+  the overhang. A bead is wider than these strips, so its edge lies against the model wall
+  below the overhang: the line stays inside the strip, the bead does not. That contact is
+  the same as the old single chord had, now along more of the strip. On
+  `Lion Effector OG rods - 75mm.STL` the overhang with no bead within
+  0.75 mm falls from 11.1 % to 8.6 %, the strips under 0.15 mm from 24.9 % to 16.0 %, the
+  covered rim of the overhang (first 0.15 mm) rises from 68.4 % to 72.7 %, and the contact
+  line grows from 106.8 m to 107.7 m with the support body unchanged at 641.2 m. Slice
+  time stays at 16 s and the G-code has no zero-length moves.
+- The contact roof shrank every overhang island by 0.35 line widths before it drew its
+  scanlines, so the outermost line could stand 0.38 mm inside the rim (the shrink plus half
+  a line spacing) and a strip narrower than twice the shrink could lose its scanlines and
+  fall back to one centre line. The shrink is now 0.1 line widths, so the first line can
+  sit 0.045 mm inside the free edge, and the region keeps half a bead clear of the model
+  that stands on the roof plane, so no bead is printed into a wall. On
+  `Lion Effector OG rods - 75mm.STL` the covered rim of the overhang (the first 0.15 mm)
+  rises from 47.1 % to 68.4 %, the overhang with no bead within 0.75 mm falls from 26.4 %
+  to 11.1 %, and the contact line grows from 103.4 m to 106.8 m while the support body
+  stays unchanged at 641.2 m.
 - The overhang classifier no longer flags a probe point that already has model on the plane
   where its support would stand: a shallow slit, or the sliver an adaptive layer leaves on
   a nearly flat surface, carries itself. On the app's own slice of
