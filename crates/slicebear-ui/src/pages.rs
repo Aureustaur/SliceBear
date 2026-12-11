@@ -50,6 +50,15 @@ pub struct PrintEdits {
     pub support_trunk_diameter_mm: f64,
     pub support_max_tip_drift_mm: f64,
     pub support_clearance_mm: f64,
+    pub critical_overhang_deg: f64,
+    pub perimeter_mm_s: f64,
+    pub external_perimeter_mm_s: f64,
+    pub infill_mm_s: f64,
+    pub solid_infill_mm_s: f64,
+    pub first_layer_mm_s: f64,
+    pub retract_speed_mm_s: f64,
+    pub retract_min_travel_mm: f64,
+    pub retract_on_crossing_only: bool,
     pub dirty: bool,
 }
 
@@ -68,6 +77,15 @@ impl Default for PrintEdits {
             support_trunk_diameter_mm: 4.5,
             support_max_tip_drift_mm: 12.0,
             support_clearance_mm: 0.4,
+            critical_overhang_deg: 50.0,
+            perimeter_mm_s: 120.0,
+            external_perimeter_mm_s: 80.0,
+            infill_mm_s: 150.0,
+            solid_infill_mm_s: 120.0,
+            first_layer_mm_s: 30.0,
+            retract_speed_mm_s: 40.0,
+            retract_min_travel_mm: 2.0,
+            retract_on_crossing_only: false,
             dirty: false,
         }
     }
@@ -107,6 +125,15 @@ impl PrintEdits {
             support_trunk_diameter_mm: resolved.print.tree_trunk_diameter_mm,
             support_max_tip_drift_mm: resolved.print.tree_max_tip_drift_mm,
             support_clearance_mm: resolved.print.tree_clearance_mm,
+            critical_overhang_deg: resolved.print.critical_overhang_deg,
+            perimeter_mm_s: resolved.speeds.perimeter_mm_s,
+            external_perimeter_mm_s: resolved.speeds.external_perimeter_mm_s,
+            infill_mm_s: resolved.speeds.infill_mm_s,
+            solid_infill_mm_s: resolved.speeds.solid_infill_mm_s,
+            first_layer_mm_s: resolved.speeds.first_layer_mm_s,
+            retract_speed_mm_s: resolved.extruder.retract_speed_mm_s,
+            retract_min_travel_mm: resolved.extruder.retract_min_travel_mm,
+            retract_on_crossing_only: resolved.extruder.retract_on_crossing_only,
             dirty: false,
         }
     }
@@ -215,6 +242,11 @@ pub struct PrinterEdits {
     pub zhop_height_mm: f64,
     pub max_volumetric_flow_mm3_s: f64,
     pub base_retract_mm: f64,
+    pub cooling_type: String,
+    pub min_spin_floor_pct: f64,
+    pub max_power_cap_pct: f64,
+    pub overhang_boost_pct: f64,
+    pub fan_lead_time_ms: f64,
     pub has_network: bool,
     pub network_protocol: String,
     pub network_host: String,
@@ -248,6 +280,11 @@ impl Default for PrinterEdits {
             zhop_height_mm: 0.3,
             max_volumetric_flow_mm3_s: 15.0,
             base_retract_mm: 0.8,
+            cooling_type: "radial".to_string(),
+            min_spin_floor_pct: 0.0,
+            max_power_cap_pct: 100.0,
+            overhang_boost_pct: 100.0,
+            fan_lead_time_ms: 0.0,
             has_network: false,
             network_protocol: String::new(),
             network_host: String::new(),
@@ -310,6 +347,11 @@ impl PrinterEdits {
             zhop_height_mm,
             max_volumetric_flow_mm3_s: profile.extruder.max_volumetric_flow_mm3_s,
             base_retract_mm: profile.extruder.base_retract_mm,
+            cooling_type: profile.cooling.cooling_type.clone(),
+            min_spin_floor_pct: profile.cooling.min_spin_floor_pct,
+            max_power_cap_pct: profile.cooling.max_power_cap_pct,
+            overhang_boost_pct: profile.cooling.overhang_boost_pct,
+            fan_lead_time_ms: profile.cooling.fan_lead_time_ms,
             has_network,
             network_protocol,
             network_host,
@@ -487,6 +529,67 @@ pub fn save_print_edits_to_machine(
         "print",
         "tree_clearance_mm",
         &format!("{:.2}", edits.support_clearance_mm),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "critical_overhang_deg",
+        &format!("{:.1}", edits.critical_overhang_deg),
+    );
+    text = upsert_toml_key(
+        &text,
+        "speeds",
+        "perimeter_mm_s",
+        &format!("{:.1}", edits.perimeter_mm_s),
+    );
+    text = upsert_toml_key(
+        &text,
+        "speeds",
+        "external_perimeter_mm_s",
+        &format!(
+            "{:.1}",
+            edits.external_perimeter_mm_s.min(edits.perimeter_mm_s)
+        ),
+    );
+    text = upsert_toml_key(
+        &text,
+        "speeds",
+        "infill_mm_s",
+        &format!("{:.1}", edits.infill_mm_s),
+    );
+    text = upsert_toml_key(
+        &text,
+        "speeds",
+        "solid_infill_mm_s",
+        &format!("{:.1}", edits.solid_infill_mm_s),
+    );
+    text = upsert_toml_key(
+        &text,
+        "speeds",
+        "first_layer_mm_s",
+        &format!("{:.1}", edits.first_layer_mm_s),
+    );
+    text = upsert_toml_key(
+        &text,
+        "extruder",
+        "retract_speed_mm_s",
+        &format!("{:.1}", edits.retract_speed_mm_s),
+    );
+    text = upsert_toml_key(
+        &text,
+        "extruder",
+        "retract_min_travel_mm",
+        &format!("{:.2}", edits.retract_min_travel_mm),
+    );
+    text = upsert_toml_key(
+        &text,
+        "extruder",
+        "retract_on_crossing_only",
+        if edits.retract_on_crossing_only {
+            "true"
+        } else {
+            "false"
+        },
     );
 
     text = upsert_toml_key(
@@ -761,6 +864,40 @@ pub fn save_printer_edits(
         "extruder",
         "base_retract_mm",
         &format!("{:.2}", edits.base_retract_mm),
+    );
+    let cooling_type = if edits.cooling_type.trim().is_empty() {
+        "radial"
+    } else {
+        edits.cooling_type.trim()
+    };
+    let max_cap = edits.max_power_cap_pct.clamp(1.0, 100.0);
+    let min_floor = edits
+        .min_spin_floor_pct
+        .clamp(0.0, (max_cap - 1.0).max(0.0));
+    text = upsert_toml_key(&text, "cooling", "type", &format!("\"{cooling_type}\""));
+    text = upsert_toml_key(
+        &text,
+        "cooling",
+        "min_spin_floor_pct",
+        &format!("{:.1}", min_floor),
+    );
+    text = upsert_toml_key(
+        &text,
+        "cooling",
+        "max_power_cap_pct",
+        &format!("{:.1}", max_cap),
+    );
+    text = upsert_toml_key(
+        &text,
+        "cooling",
+        "overhang_boost_pct",
+        &format!("{:.1}", edits.overhang_boost_pct.clamp(0.0, 100.0)),
+    );
+    text = upsert_toml_key(
+        &text,
+        "cooling",
+        "fan_lead_time_ms",
+        &format!("{:.0}", edits.fan_lead_time_ms.clamp(0.0, 2000.0)),
     );
 
     if edits.has_network {

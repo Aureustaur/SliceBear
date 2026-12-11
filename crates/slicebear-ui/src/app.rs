@@ -4384,6 +4384,111 @@ impl SliceBearApp {
                                 .text("XY model clearance"),
                             )
                             .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.print_edits.critical_overhang_deg,
+                                    10.0..=80.0,
+                                )
+                                .fixed_decimals(0)
+                                .suffix(" deg")
+                                .text("Overhang angle threshold"),
+                            )
+                            .changed();
+                    });
+                    section_card(ui, palette, "Speeds", |ui| {
+                        if ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.print_edits.perimeter_mm_s,
+                                    10.0..=400.0,
+                                )
+                                .fixed_decimals(0)
+                                .suffix(" mm/s")
+                                .text("Perimeters"),
+                            )
+                            .changed()
+                        {
+                            if self.print_edits.external_perimeter_mm_s
+                                > self.print_edits.perimeter_mm_s
+                            {
+                                self.print_edits.external_perimeter_mm_s =
+                                    self.print_edits.perimeter_mm_s;
+                            }
+                            changed = true;
+                        }
+                        let max_ext = self.print_edits.perimeter_mm_s.max(10.0);
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.print_edits.external_perimeter_mm_s,
+                                    10.0..=max_ext,
+                                )
+                                .fixed_decimals(0)
+                                .suffix(" mm/s")
+                                .text("External perimeters"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.print_edits.infill_mm_s, 10.0..=500.0)
+                                    .fixed_decimals(0)
+                                    .suffix(" mm/s")
+                                    .text("Sparse infill"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.print_edits.solid_infill_mm_s,
+                                    10.0..=400.0,
+                                )
+                                .fixed_decimals(0)
+                                .suffix(" mm/s")
+                                .text("Solid infill"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.print_edits.first_layer_mm_s,
+                                    5.0..=150.0,
+                                )
+                                .fixed_decimals(0)
+                                .suffix(" mm/s")
+                                .text("First layer"),
+                            )
+                            .changed();
+                    });
+                    section_card(ui, palette, "Retraction", |ui| {
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.print_edits.retract_speed_mm_s,
+                                    5.0..=150.0,
+                                )
+                                .fixed_decimals(0)
+                                .suffix(" mm/s")
+                                .text("Retract speed"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.print_edits.retract_min_travel_mm,
+                                    0.0..=10.0,
+                                )
+                                .fixed_decimals(1)
+                                .suffix(" mm")
+                                .text("Minimum travel for retract"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut self.print_edits.retract_on_crossing_only,
+                                "Only retract when crossing perimeters",
+                            )
+                            .changed();
                     });
 
                     section_card(ui, palette, "Seams & Plate", |ui| {
@@ -4933,6 +5038,68 @@ impl SliceBearApp {
                                 )
                                 .suffix(" mm")
                                 .text("Z-hop height"),
+                            )
+                            .changed();
+                    });
+                    section_card(ui, palette, "Part Cooling & CPAP", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Blower type");
+                            changed |= ui
+                                .text_edit_singleline(&mut self.printer_edits.cooling_type)
+                                .changed();
+                        });
+                        if ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.printer_edits.max_power_cap_pct,
+                                    1.0..=100.0,
+                                )
+                                .fixed_decimals(0)
+                                .suffix("%")
+                                .text("Max power cap"),
+                            )
+                            .changed()
+                        {
+                            if self.printer_edits.min_spin_floor_pct
+                                >= self.printer_edits.max_power_cap_pct
+                            {
+                                self.printer_edits.min_spin_floor_pct =
+                                    (self.printer_edits.max_power_cap_pct - 1.0).max(0.0);
+                            }
+                            changed = true;
+                        }
+                        let max_floor = (self.printer_edits.max_power_cap_pct - 1.0).max(0.0);
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.printer_edits.min_spin_floor_pct,
+                                    0.0..=max_floor,
+                                )
+                                .fixed_decimals(0)
+                                .suffix("%")
+                                .text("Min spin floor"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.printer_edits.overhang_boost_pct,
+                                    0.0..=100.0,
+                                )
+                                .fixed_decimals(0)
+                                .suffix("%")
+                                .text("Overhang boost"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.printer_edits.fan_lead_time_ms,
+                                    0.0..=2000.0,
+                                )
+                                .fixed_decimals(0)
+                                .suffix(" ms")
+                                .text("Fan lead time"),
                             )
                             .changed();
                     });
