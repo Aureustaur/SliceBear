@@ -3,8 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use slicebear_core::calibration::{self, CalibrationKind, CalibrationParams};
+use slicebear_core::config::Firmware;
 use slicebear_core::planner::InfillPattern;
 use slicebear_core::preset::Preset;
 use slicebear_core::{slice, Overrides, SliceReport, SliceRequest};
@@ -24,6 +26,54 @@ struct Cli {
 enum Command {
     /// Slice an STL, OBJ or 3MF mesh into machine-specific G-code.
     Slice(SliceArgs),
+    /// Generate a standalone calibration tower (temp, pa, or flow).
+    Calibrate(CalibrateArgs),
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CalibrateMode {
+    Temp,
+    Pa,
+    Flow,
+}
+
+#[derive(Args)]
+struct CalibrateArgs {
+    /// Tower type: temp, pa, or flow.
+    mode: CalibrateMode,
+    /// Output G-code path.
+    #[arg(short, long)]
+    output: PathBuf,
+    /// Firmware flavor: klipper or marlin.
+    #[arg(long, default_value = "klipper")]
+    firmware: String,
+    /// Starting value (temp C, PA factor, or flow mm3/s).
+    #[arg(long)]
+    start: Option<f64>,
+    /// Ending value (temp C, PA factor, or flow mm3/s).
+    #[arg(long)]
+    end: Option<f64>,
+    /// Step size per band.
+    #[arg(long)]
+    step: Option<f64>,
+    /// Band height in millimetres.
+    #[arg(long, default_value_t = 5.0)]
+    step_height: f64,
+    /// Nozzle temperature in C (used for PA and flow towers).
+    #[arg(long, default_value_t = 210.0)]
+    nozzle_temp: f64,
+    /// Bed temperature in C.
+    #[arg(long, default_value_t = 60.0)]
+    bed_temp: f64,
+    /// Layer height in millimetres.
+    #[arg(long, default_value_t = 0.2)]
+    layer_height: f64,
+    /// Line width in millimetres.
+    #[arg(long, default_value_t = 0.45)]
+    line_width: f64,
+    /// Optional Klipper PA smooth time in seconds.
+    #[arg(long)]
+    smooth_time: Option<f64>,
 }
 
 #[derive(Args)]
@@ -126,6 +176,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Slice(args) => run(args),
+        Command::Calibrate(args) => run_calibrate(args),
     }
 }
 
@@ -354,6 +405,53 @@ fn print_report(report: &SliceReport) {
             dispatch.protocol, dispatch.target, dispatch.started, dispatch.woke
         );
     }
+}
+
+fn run_calibrate(args: CalibrateArgs) -> Result<()> {
+    let firmware = match args.firmware.to_ascii_lowercase().as_str() {
+        "marlin" => Firmware::Marlin,
+        _ => Firmware::Klipper,
+    };
+    let kind = match args.mode {
+        CalibrateMode::Temp => CalibrationKind::TempTower {
+            start_c: args.start.unwrap_or(220.0),
+            end_c: args.end.unwrap_or(190.0),
+            step_c: args.step.unwrap_or(5.0),
+            step_height_mm: args.step_height,
+        },
+        CalibrateMode::Pa => CalibrationKind::PressureAdvanceTower {
+            start_pa: args.start.unwrap_or(0.0),
+            end_pa: args.end.unwrap_or(0.08),
+            step_pa: args.step.unwrap_or(0.01),
+            step_height_mm: args.step_height,
+            smooth_time_s: args.smooth_time,
+        },
+        CalibrateMode::Flow => CalibrationKind::MaxFlowTower {
+            start_mm3_s: args.start.unwrap_or(10.0),
+            end_mm3_s: args.end.unwrap_or(25.0),
+            step_mm3_s: args.step.unwrap_or(2.5),
+            step_height_mm: args.step_height,
+        },
+    };
+    let params = CalibrationParams {
+        firmware,
+        layer_height_mm: args.layer_height,
+        line_width_mm: args.line_width,
+        bed_temp_c: args.bed_temp,
+        nozzle_temp_c: args.nozzle_temp,
+        ..CalibrationParams::default()
+    };
+    let out = calibration::generate(&kind, &params);
+    std::fs::write(&args.output, &out.gcode)
+        .with_context(|| format!("failed to write {}", args.output.display()))?;
+    println!(
+        "Wrote {} ({} bands, {} layers, {:.1} mm tall)",
+        args.output.display(),
+        out.steps,
+        out.layers,
+        out.total_height_mm
+    );
+    Ok(())
 }
 
 #[cfg(test)]
