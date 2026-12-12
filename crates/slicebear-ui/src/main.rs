@@ -7,6 +7,7 @@ mod app;
 mod branding;
 mod gl_view;
 mod pages;
+mod views;
 mod prefs;
 mod preview;
 mod theme;

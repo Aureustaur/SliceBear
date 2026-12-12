@@ -1433,6 +1433,23 @@ impl SliceBearApp {
                                 .changed();
                         });
                     }
+                    let mut fw_updated = false;
+                    if let Some(machine) = self.catalog.as_ref().and_then(|c| c.machine(&self.machine_id)) {
+                        let toml_path = self.config_dir.join(format!("{}.toml", self.machine_id));
+                        let profile = machine.profile.clone();
+                        section_card(ui, palette, "Firmware Sync & Drift Guard", |ui| {
+                            fw_updated = self.firmware_sync.show(ui, &profile, &toml_path);
+                        });
+                    }
+                    if fw_updated {
+                        self.reload_catalog();
+                        self.sync_edits_from_catalog();
+                        self.mark_settings_stale();
+                        self.set_notice(Notice::Info(format!(
+                            "Synced firmware values into {}.toml",
+                            self.machine_id
+                        )));
+                    }
                 });
             if changed {
                 self.printer_edits.dirty = true;
