@@ -358,7 +358,7 @@ fn free_run(p: Point, region: &crate::geom::IndexedShapes, dir: Point, limit: f6
 }
 
 fn circle_contour(center: Point, radius: f64) -> Contour {
-    const N: usize = 24;
+    const N: usize = 12;
     (0..N)
         .map(|i| {
             let theta = std::f64::consts::TAU * i as f64 / N as f64;
@@ -903,6 +903,9 @@ pub fn support_regions_per_layer(
         }
         let merged = union(discs, &[]);
         difference(&merged, &layer.shapes)
+            .into_iter()
+            .filter(|shape| crate::geom::area(std::slice::from_ref(shape)) >= 0.20)
+            .collect()
     };
     let indices: Vec<usize> = (0..layers.len()).collect();
     let results = crate::geom::par_map(&indices, |_, &i| {

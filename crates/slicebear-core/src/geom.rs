@@ -697,3 +697,79 @@ mod tests {
         assert!((area(&d) - 50.0).abs() < 1e-6);
     }
 }
+
+
+/// Squared perpendicular distance from point `p` to segment `a`..`b`.
+#[inline]
+fn rdp_point_segment_dist_sq(p: Point, a: Point, b: Point) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= 1e-18 {
+        let px = p[0] - a[0];
+        let py = p[1] - a[1];
+        return px * px + py * py;
+    }
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len_sq).clamp(0.0, 1.0);
+    let px = p[0] - (a[0] + t * dx);
+    let py = p[1] - (a[1] + t * dy);
+    px * px + py * py
+}
+
+/// Returns indices to keep after iterative Ramer-Douglas-Peucker simplification.
+pub fn simplify_rdp_indices(points: &[Point], epsilon: f64) -> Vec<usize> {
+    if points.len() <= 2 || epsilon <= 0.0 {
+        return (0..points.len()).collect();
+    }
+    let eps_sq = epsilon * epsilon;
+    let mut keep = vec![false; points.len()];
+    keep[0] = true;
+    keep[points.len() - 1] = true;
+    let mut stack = vec![(0usize, points.len() - 1)];
+
+    while let Some((start, end)) = stack.pop() {
+        if end <= start + 1 {
+            continue;
+        }
+        let a = points[start];
+        let b = points[end];
+        let mut max_d = -1.0;
+        let mut split = start;
+        for (i, &pt) in points.iter().enumerate().take(end).skip(start + 1) {
+            let d = rdp_point_segment_dist_sq(pt, a, b);
+            if d > max_d {
+                max_d = d;
+                split = i;
+            }
+        }
+        if max_d > eps_sq {
+            keep[split] = true;
+            stack.push((start, split));
+            stack.push((split, end));
+        }
+    }
+
+    keep.iter()
+        .enumerate()
+        .filter_map(|(i, &k)| if k { Some(i) } else { None })
+        .collect()
+}
+
+/// RDP indices for a closed loop (preserves at least 3 vertices).
+pub fn simplify_rdp_closed_indices(ring: &[Point], epsilon: f64) -> Vec<usize> {
+    if ring.len() <= 3 || epsilon <= 0.0 {
+        return (0..ring.len()).collect();
+    }
+    let mut closed = Vec::with_capacity(ring.len() + 1);
+    closed.extend_from_slice(ring);
+    closed.push(ring[0]);
+    let mut idxs = simplify_rdp_indices(&closed, epsilon);
+    if idxs.last() == Some(&ring.len()) {
+        idxs.pop();
+    }
+    if idxs.len() < 3 {
+        (0..ring.len()).collect()
+    } else {
+        idxs
+    }
+}

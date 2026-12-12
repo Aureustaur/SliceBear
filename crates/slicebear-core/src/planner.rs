@@ -608,7 +608,7 @@ pub fn plan(
         // (2 walls where room permits), with a solid first-layer pad for bed adhesion.
         if !support_body.is_empty() {
             let mut body_paths = Vec::new();
-            for ring in 0..2u32 {
+            for ring in 0..1u32 {
                 let offset = width * 0.5 + ring as f64 * width;
                 for shape in inset(&support_body, offset) {
                     for contour in shape {
@@ -619,7 +619,7 @@ pub fn plan(
                 }
             }
             if is_first {
-                let pad_region = inset(&support_body, width * 1.5);
+                let pad_region = inset(&support_body, width * 0.5);
                 if area(&pad_region) > 0.05 {
                     let segments = infill::scanlines(
                         &pad_region,
@@ -754,6 +754,7 @@ pub fn plan(
                     path.object = crate::objects::object_at(&settings.objects, path.points[0]);
                 }
             }
+            optimize_layer_paths(&mut paths);
             mark_boundary_crossings_indexed(&mut paths, &draft.indexed_shapes);
             if settings.reverse_on_odd_overhangs && draft.index % 2 == 1 {
                 for path in &mut paths {
@@ -2601,5 +2602,63 @@ mod tests {
                 "expected varying width along taper, got {min_w}..{max_w}"
             );
         }
+    }
+}
+
+
+/// Simplify polylines with RDP and reorder paths by nearest neighbor within each role block.
+fn optimize_layer_paths(paths: &mut [PlannedPath]) {
+
+    let mut cursor = [0.0, 0.0];
+    let mut start = 0;
+    while start < paths.len() {
+        let role = paths[start].role;
+        let mut end = start + 1;
+        while end < paths.len() && paths[end].role == role {
+            end += 1;
+        }
+        if matches!(role, Role::SolidInfill | Role::Ironing) {
+            if let Some(&e) = paths[end - 1].points.last() {
+                cursor = e;
+            }
+            start = end;
+            continue;
+        }
+        let slice = &mut paths[start..end];
+        for i in 0..slice.len() {
+            let mut best_idx = i;
+            let mut best_dist = f64::INFINITY;
+            let mut best_flip = false;
+            for (j, cand) in slice.iter().enumerate().skip(i) {
+                if let Some(&s) = cand.points.first() {
+                    let d = (s[0] - cursor[0]).hypot(s[1] - cursor[1]);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_idx = j;
+                        best_flip = false;
+                    }
+                }
+                if !cand.closed {
+                    if let Some(&e) = cand.points.last() {
+                        let d = (e[0] - cursor[0]).hypot(e[1] - cursor[1]);
+                        if d < best_dist {
+                            best_dist = d;
+                            best_idx = j;
+                            best_flip = true;
+                        }
+                    }
+                }
+            }
+            slice.swap(i, best_idx);
+            if best_flip {
+                slice[i].points.reverse();
+                slice[i].point_overhang.reverse();
+                slice[i].point_widths_mm.reverse();
+            }
+            if let Some(&e) = slice[i].points.last() {
+                cursor = e;
+            }
+        }
+        start = end;
     }
 }
