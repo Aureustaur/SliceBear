@@ -36,7 +36,12 @@ pub fn parse_prusaslicer_ini(text: &str, source_label: &str, out: &mut ParsedInp
         let print = print_from_map(source_label, &doc.root, SourceFormat::PrusaSlicer);
         out.prints.push(print);
 
-        let material = material_from_map(source_label, &doc.root, SourceFormat::PrusaSlicer);
+        let material = material_from_map(
+            source_label,
+            &doc.root,
+            SourceFormat::PrusaSlicer,
+            &mut out.warnings,
+        );
         out.materials.push(material);
         return;
     }
@@ -116,6 +121,7 @@ pub fn parse_prusaslicer_ini(text: &str, source_label: &str, out: &mut ParsedInp
                 name.trim(),
                 &merged,
                 SourceFormat::PrusaSlicer,
+                &mut out.warnings,
             ));
         }
     }
@@ -384,6 +390,7 @@ fn material_from_map(
     name: &str,
     map: &BTreeMap<String, String>,
     format: SourceFormat,
+    warnings: &mut Vec<ImportWarning>,
 ) -> RawMaterial {
     let filament_type = map.get("filament_type").cloned().filter(|s| !s.is_empty());
     let (canonical_id, display_name) = classify_material_id(name, filament_type.as_deref());
@@ -404,6 +411,28 @@ fn material_from_map(
     // read it either way. A section with no band at all falls back to the import defaults.
     let fan_min = map.get("min_fan_speed").and_then(|v| parse_first_number(v));
     let fan_max = map.get("max_fan_speed").and_then(|v| parse_first_number(v));
+    // The band is kept even when cooling is off, and it can differ from the shipped
+    // material (Lion PETG says 30-100 %, the shipped PETG profile 10-30 %). Say so, so the
+    // user can check the value before printing.
+    let cooling_off = map.get("cooling").and_then(|v| parse_bool_flag(v)) == Some(false);
+    if cooling_off {
+        let band = match (fan_min, fan_max) {
+            (Some(min), Some(max)) if (min - max).abs() < 1e-9 => Some(format!("{min} %")),
+            (Some(min), Some(max)) => Some(format!("{min}-{max} %")),
+            (Some(min), None) => Some(format!("{min} % minimum")),
+            (None, Some(max)) => Some(format!("{max} % maximum")),
+            (None, None) => None,
+        };
+        if let Some(band) = band {
+            warnings.push(ImportWarning::caution(
+                name,
+                format!(
+                    "cooling is off in the vendor profile, but its fan band {band} was kept; \
+                     check it before printing"
+                ),
+            ));
+        }
+    }
 
     RawMaterial {
         source_name: name.to_string(),

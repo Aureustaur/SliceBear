@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use slicebear_core::config::{Firmware, Kinematics};
 use slicebear_core::preset::Preset;
-use slicebear_import::{import_paths, inspect_paths, ImportOptions, SourceFormat, WriteOptions};
+use slicebear_import::{
+    import_paths, inspect_paths, ImportOptions, SourceFormat, WarningLevel, WriteOptions,
+};
 
 fn temp_dir(name: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -373,6 +375,55 @@ bridge_fan_speed = 0
     assert_eq!(
         petg.material.bridge_fan_pct, 100.0,
         "a bridge still needs air"
+    );
+    // Auto cooling is off, so the user must know that the kept band is not the vendor's
+    // automatic policy and can differ from the shipped material.
+    let note = bundle
+        .warnings
+        .iter()
+        .find(|w| w.scope == "Lion PETG" && w.message.contains("cooling is off"))
+        .expect("a note about the cooling flag");
+    assert_eq!(note.level, WarningLevel::Caution);
+    assert!(
+        note.message.contains("30-100 %"),
+        "the note must state the kept band: {}",
+        note.message
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prusaslicer_cooling_on_has_no_fan_band_note() {
+    let dir = temp_dir("fan_note_on");
+    let ini_path = dir.join("cooling.ini");
+    let ini = r#"
+[printer:Warm]
+bed_shape = 0x0,220x0,220x220,0x220
+max_print_height = 250
+nozzle_diameter = 0.4
+
+[print:Warm]
+compatible_printers = Warm
+layer_height = 0.2
+
+[filament:Lion PLA]
+filament_type = PLA
+cooling = 1
+min_fan_speed = 35
+max_fan_speed = 100
+"#;
+    fs::write(&ini_path, ini).unwrap();
+
+    let bundle = inspect_paths(&[ini_path], &ImportOptions::default()).unwrap();
+    assert_eq!(bundle.materials.len(), 1);
+    assert_eq!(bundle.materials[0].material.fan_min_pct, 35.0);
+    assert!(
+        !bundle
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("cooling is off")),
+        "cooling on must not warn about the band"
     );
 
     let _ = fs::remove_dir_all(&dir);
