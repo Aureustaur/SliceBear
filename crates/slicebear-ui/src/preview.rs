@@ -401,7 +401,9 @@ pub struct ToolpathPreview {
     /// header comment, so the flow overlay is scaled by the same number the emitter used.
     pub flow_limit_mm3_s: f64,
     /// Total extruded path length per `FeatureRole`, in mm (for the Legend breakdown).
-    pub role_path_mm: [f64; 9],
+    /// The length follows `FeatureRole::ALL` so a new role cannot leave the Legend out of
+    /// bounds.
+    pub role_path_mm: [f64; FeatureRole::ALL.len()],
     /// Min and max layer thicknesses (mm) observed across layers.
     pub layer_height_range_mm: (f32, f32),
 }
@@ -1568,6 +1570,32 @@ G1 X10 Y0 E0.5 F1800
             travel.colour(PreviewColor::Cooling, 15.0),
             travel.colour(PreviewColor::Role, 15.0)
         );
+    }
+
+    #[test]
+    fn every_feature_role_has_its_own_path_bucket() {
+        let mut seen = [false; FeatureRole::ALL.len()];
+        for role in FeatureRole::ALL {
+            let index = role.index();
+            assert!(index < seen.len(), "{role:?} indexes past role_path_mm");
+            assert!(!seen[index], "{role:?} shares a path bucket");
+            seen[index] = true;
+        }
+    }
+
+    #[test]
+    fn ironing_paths_are_counted_in_the_legend() {
+        let gcode = "\
+; LAYER:0
+; Z:0.2
+G90
+G0 X0 Y0
+G1 X10 Y0 E1 F1800
+; TYPE:ironing
+G1 X20 Y0 E1.2
+";
+        let preview = ToolpathPreview::parse(gcode);
+        assert!(preview.role_path_mm[FeatureRole::Ironing.index()] > 0.0);
     }
 
     #[test]

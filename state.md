@@ -66,8 +66,8 @@ cargo test --locked --workspace
 bash scripts/check-release-metadata.sh
 ```
 
-Last run on this tree: fmt clean, clippy clean, 352 tests pass in 7 suites
-(226 core library, 53 pipeline, 48 UI, 8 CLI, 11 config reconciliation, 4 examples,
+Last run on this tree: fmt clean, clippy clean, 354 tests pass in 7 suites
+(226 core library, 53 pipeline, 50 UI, 8 CLI, 11 config reconciliation, 4 examples,
 2 repository; no doc tests). The release metadata check agrees on v1.11.0.
 
 Earlier support work measured the Lion part at 71.0 % rim cover in the first
