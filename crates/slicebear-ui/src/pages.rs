@@ -1716,4 +1716,35 @@ nozzle_temp_c = 245
             "the comment on an unrelated key must survive: {saved}"
         );
     }
+
+    #[test]
+    fn saving_print_edits_reloads_through_core() {
+        let dir = std::env::temp_dir()
+            .join(format!("slicebear-pages-{}-print-roundtrip", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../configs/bearpole.toml");
+        let dst = dir.join("bearpole.toml");
+        std::fs::copy(&src, &dst).unwrap();
+
+        let mut edits = PrintEdits::default();
+        edits.layer_height_mm = 0.16;
+        edits.perimeters = 4;
+        let stage5 = Stage5Settings {
+            wall_ordering: "inner_outer_inner",
+            perimeter_engine: "arachne",
+            reverse_on_odd_overhangs: true,
+            scarf_seams: true,
+            seam_position: "rear",
+            scarf_length_mm: 16.0,
+            scarf_steps: 20,
+        };
+        save_print_edits_to_machine(&dir, "bearpole", &edits, true, true, &stage5).unwrap();
+
+        let loaded = slicebear_core::config::load_machine(&dst)
+            .expect("saved machine profile must parse back cleanly");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!((loaded.print.layer_height_mm.unwrap() - 0.16).abs() < 1e-6);
+        assert_eq!(loaded.print.perimeters, Some(4));
+    }
 }
