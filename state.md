@@ -53,7 +53,8 @@ enforcers and blockers. Physical print validation remains.
   over exposed top skins.
 - **Kept settings.** The app writes the machine, material, preset, Quick settings,
   preview options and modified Print Settings to `$XDG_CONFIG_HOME/slicebear/ui.toml`,
-  and restores them on the next start. A removed profile falls back to the default.
+  and restores them on the next start. A removed profile falls back to the default; a
+  failed catalog load keeps the saved choice.
 - **App and infrastructure.** The desktop app is split into `app/settings.rs` and
   `app/calibration.rs`. CI checks release metadata and the workspace on macOS and
   Windows. The release workflow keeps the tag checks.
@@ -69,8 +70,8 @@ cargo test --locked --workspace
 bash scripts/check-release-metadata.sh
 ```
 
-Last run on this tree: fmt clean, clippy clean, 360 tests pass in 7 suites
-(226 core library, 53 pipeline, 56 UI, 8 CLI, 11 config reconciliation, 4 examples,
+Last run on this tree: fmt clean, clippy clean, 365 tests pass in 7 suites
+(226 core library, 53 pipeline, 61 UI, 8 CLI, 11 config reconciliation, 4 examples,
 2 repository; no doc tests). The release metadata check agrees on v1.11.0.
 
 Earlier support work measured the Lion part at 71.0 % rim cover in the first

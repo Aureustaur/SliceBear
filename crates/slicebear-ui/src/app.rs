@@ -138,6 +138,67 @@ impl Catalog {
     }
 }
 
+/// The saved machine when the catalog holds it; otherwise Bearpole or the first
+/// profile. When the catalog did not load, keep the saved id: a broken profile must
+/// not overwrite the user's choice.
+fn resolve_machine(catalog: Option<&Catalog>, saved: &str) -> String {
+    let Some(catalog) = catalog else {
+        return if saved.is_empty() {
+            "bearpole".to_string()
+        } else {
+            saved.to_string()
+        };
+    };
+    catalog
+        .machines
+        .iter()
+        .find(|choice| choice.id == saved)
+        .or_else(|| {
+            catalog
+                .machines
+                .iter()
+                .find(|choice| choice.id == "bearpole")
+        })
+        .or_else(|| catalog.machines.first())
+        .map(|choice| choice.id.clone())
+        .unwrap_or_else(|| "bearpole".to_string())
+}
+
+/// The saved material when the catalog holds it; otherwise PLA or the first one.
+/// Keep the saved id when the catalog did not load, as for the machine.
+fn resolve_material(catalog: Option<&Catalog>, saved: &str) -> String {
+    let Some(catalog) = catalog else {
+        return if saved.is_empty() {
+            "pla".to_string()
+        } else {
+            saved.to_string()
+        };
+    };
+    catalog
+        .materials
+        .iter()
+        .find(|choice| choice.id == saved)
+        .or_else(|| catalog.materials.iter().find(|choice| choice.id == "pla"))
+        .or_else(|| catalog.materials.first())
+        .map(|choice| choice.id.clone())
+        .unwrap_or_else(|| "pla".to_string())
+}
+
+/// Print Settings belong to one machine, material and preset. Restoring them on a
+/// different profile would apply speeds and supports the user did not choose there.
+fn saved_print_settings(
+    prefs: &UiPrefs,
+    machine_id: &str,
+    material_id: &str,
+    preset: Preset,
+) -> Option<PrintEdits> {
+    prefs.print.clone().filter(|_| {
+        prefs.machine == machine_id
+            && prefs.material == material_id
+            && Preset::parse(&prefs.preset).ok() == Some(preset)
+    })
+}
+
 struct LoadedModel {
     path: PathBuf,
     mesh: Mesh,
@@ -425,41 +486,9 @@ impl SliceBearApp {
             Err(error) => (None, Some(error)),
         };
         let prefs = load_prefs();
-        // Start from the last choice, but only when that profile still exists.
-        let machine_id = catalog
-            .as_ref()
-            .and_then(|catalog| {
-                prefs
-                    .machine
-                    .as_ref()
-                    .and_then(|id| catalog.machines.iter().find(|choice| &choice.id == id))
-                    .or_else(|| {
-                        catalog
-                            .machines
-                            .iter()
-                            .find(|choice| choice.id == "bearpole")
-                    })
-                    .or_else(|| catalog.machines.first())
-            })
-            .map(|choice| choice.id.clone())
-            .unwrap_or_else(|| "bearpole".to_string());
-        let material_id = catalog
-            .as_ref()
-            .and_then(|catalog| {
-                prefs
-                    .material
-                    .as_ref()
-                    .and_then(|id| catalog.materials.iter().find(|choice| &choice.id == id))
-                    .or_else(|| catalog.materials.iter().find(|choice| choice.id == "pla"))
-                    .or_else(|| catalog.materials.first())
-            })
-            .map(|choice| choice.id.clone())
-            .unwrap_or_else(|| "pla".to_string());
-        let preset = prefs
-            .preset
-            .as_deref()
-            .and_then(|key| Preset::parse(key).ok())
-            .unwrap_or(Preset::Functional);
+        let machine_id = resolve_machine(catalog.as_ref(), &prefs.machine);
+        let material_id = resolve_material(catalog.as_ref(), &prefs.material);
+        let preset = Preset::parse(&prefs.preset).unwrap_or(Preset::Functional);
         let (
             wall_ordering,
             perimeter_engine,
@@ -507,17 +536,8 @@ impl SliceBearApp {
             .and_then(|cat| cat.machine(&machine_id))
             .map(|m| PrintEdits::from_profile(&m.profile, preset, &material_id))
             .unwrap_or_default();
-        // Restore the print settings only for the profile pair they were saved with.
-        let saved_print = prefs.print.clone().filter(|_| {
-            prefs.machine.as_deref() == Some(machine_id.as_str())
-                && prefs.material.as_deref() == Some(material_id.as_str())
-                && prefs
-                    .preset
-                    .as_deref()
-                    .and_then(|key| Preset::parse(key).ok())
-                    == Some(preset)
-        });
-        let print_edits = saved_print.unwrap_or(print_edits);
+        let print_edits =
+            saved_print_settings(&prefs, &machine_id, &material_id, preset).unwrap_or(print_edits);
         let filament_edits = catalog
             .as_ref()
             .and_then(|cat| cat.material(&material_id))
@@ -535,9 +555,9 @@ impl SliceBearApp {
             machine_id,
             material_id,
             preset,
-            auto_prepare: prefs.auto_prepare.unwrap_or(true),
-            adaptive: prefs.adaptive.unwrap_or(false),
-            supports: prefs.supports.unwrap_or(false),
+            auto_prepare: prefs.auto_prepare,
+            adaptive: prefs.adaptive,
+            supports: prefs.supports,
             wall_ordering,
             perimeter_engine,
             reverse_on_odd_overhangs,
@@ -615,19 +635,11 @@ impl SliceBearApp {
             settings_version: 0,
             slice_settings_version: 0,
             show_layers: false,
-            layers_3d: prefs.layers_3d.unwrap_or(true),
-            show_travel: prefs.show_travel.unwrap_or(true),
-            preview_color: prefs
-                .preview_color
-                .as_deref()
-                .map(PreviewColor::from_key)
-                .unwrap_or_default(),
-            legend_open: prefs.legend_open.unwrap_or(true),
-            active_tab: prefs
-                .active_tab
-                .as_deref()
-                .map(WorkspaceTab::from_key)
-                .unwrap_or_default(),
+            layers_3d: prefs.layers_3d,
+            show_travel: prefs.show_travel,
+            preview_color: PreviewColor::from_key(&prefs.preview_color),
+            legend_open: prefs.legend_open,
+            active_tab: WorkspaceTab::from_key(&prefs.active_tab),
             theme_mode,
             print_edits,
             filament_edits,
@@ -1679,30 +1691,18 @@ impl SliceBearApp {
     fn reload_catalog(&mut self) {
         match Catalog::load(&self.config_dir) {
             Ok(catalog) => {
-                if !catalog
-                    .machines
-                    .iter()
-                    .any(|choice| choice.id == self.machine_id)
-                {
-                    self.machine_id = catalog
-                        .machines
-                        .first()
-                        .map(|choice| choice.id.clone())
-                        .unwrap_or_default();
-                }
-                if !catalog
-                    .materials
-                    .iter()
-                    .any(|choice| choice.id == self.material_id)
-                {
-                    self.material_id = catalog
-                        .materials
-                        .first()
-                        .map(|choice| choice.id.clone())
-                        .unwrap_or_default();
-                }
+                let machine_id = resolve_machine(Some(&catalog), &self.machine_id);
+                let material_id = resolve_material(Some(&catalog), &self.material_id);
+                let choices_changed =
+                    machine_id != self.machine_id || material_id != self.material_id;
+                self.machine_id = machine_id;
+                self.material_id = material_id;
                 self.catalog = Some(catalog);
                 self.catalog_error = None;
+                if choices_changed {
+                    // The old edits belong to the removed profile; never carry them over.
+                    self.sync_edits_from_catalog();
+                }
                 self.set_notice(Notice::Info(format!(
                     "Reloaded profiles from {}",
                     self.config_dir.display()
@@ -4416,17 +4416,17 @@ impl SliceBearApp {
     fn snapshot_prefs(&self) -> UiPrefs {
         UiPrefs {
             theme: self.theme_mode,
-            machine: Some(self.machine_id.clone()),
-            material: Some(self.material_id.clone()),
-            preset: Some(self.preset.label().to_string()),
-            auto_prepare: Some(self.auto_prepare),
-            adaptive: Some(self.adaptive),
-            supports: Some(self.supports),
-            show_travel: Some(self.show_travel),
-            layers_3d: Some(self.layers_3d),
-            legend_open: Some(self.legend_open),
-            preview_color: Some(self.preview_color.as_key().to_string()),
-            active_tab: Some(self.active_tab.as_key().to_string()),
+            machine: self.machine_id.clone(),
+            material: self.material_id.clone(),
+            preset: self.preset.label().to_string(),
+            auto_prepare: self.auto_prepare,
+            adaptive: self.adaptive,
+            supports: self.supports,
+            show_travel: self.show_travel,
+            layers_3d: self.layers_3d,
+            legend_open: self.legend_open,
+            preview_color: self.preview_color.as_key().to_string(),
+            active_tab: self.active_tab.as_key().to_string(),
             // Unmodified settings come from the profile again, so an external profile
             // edit stays visible. Only overrides need to survive the restart.
             print: self.print_edits.dirty.then(|| self.print_edits.clone()),
@@ -4852,13 +4852,47 @@ mod tests {
     use super::{
         camera_screen_offset, fit_transform, format_bytes, format_filament, format_slice_time,
         format_travel, network_destination, orbit_focus_from_pan, orbit_pan_for_focus,
-        orientation_lines, prepare_saved_target, resolve_save_target, status_text,
-        view_preset_for_key, SavePrompt, ViewPreset, BOTTOM_PITCH, FRONT_PITCH, PITCH_MAX,
+        orientation_lines, prepare_saved_target, resolve_machine, resolve_material,
+        resolve_save_target, saved_print_settings, status_text, view_preset_for_key, Catalog,
+        Preset, PrintEdits, SavePrompt, UiPrefs, ViewPreset, BOTTOM_PITCH, FRONT_PITCH, PITCH_MAX,
         PITCH_MIN, SIDE_YAW, TOP_PITCH,
     };
     use eframe::egui;
     use slicebear_core::dispatch::PrinterStatus;
     use slicebear_core::placement::Orientation;
+
+    #[test]
+    fn a_missing_catalog_keeps_the_saved_choices() {
+        assert_eq!(resolve_machine(None, "3dls"), "3dls");
+        assert_eq!(resolve_material(None, "petg"), "petg");
+        assert_eq!(resolve_machine(None, ""), "bearpole");
+        assert_eq!(resolve_material(None, ""), "pla");
+    }
+
+    #[test]
+    fn a_removed_profile_falls_back_to_the_default() {
+        let configs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+        let catalog = Catalog::load(&configs).expect("load the reference profiles");
+        assert_eq!(resolve_machine(Some(&catalog), "3dls"), "3dls");
+        assert_eq!(resolve_material(Some(&catalog), "petg"), "petg");
+        assert_eq!(resolve_machine(Some(&catalog), "gone"), "bearpole");
+        assert_eq!(resolve_material(Some(&catalog), "gone"), "pla");
+    }
+
+    #[test]
+    fn saved_print_settings_only_apply_to_their_own_profile() {
+        let prefs = UiPrefs {
+            machine: "3dls".to_string(),
+            material: "petg".to_string(),
+            preset: "draft".to_string(),
+            print: Some(PrintEdits::default()),
+            ..UiPrefs::default()
+        };
+        assert!(saved_print_settings(&prefs, "3dls", "petg", Preset::Draft).is_some());
+        assert!(saved_print_settings(&prefs, "bearpole", "petg", Preset::Draft).is_none());
+        assert!(saved_print_settings(&prefs, "3dls", "pla", Preset::Draft).is_none());
+        assert!(saved_print_settings(&prefs, "3dls", "petg", Preset::Functional).is_none());
+    }
 
     #[test]
     fn orientation_lines_name_the_support_estimate() {

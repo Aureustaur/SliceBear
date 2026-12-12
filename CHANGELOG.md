@@ -77,7 +77,9 @@ checksums.
 - The desktop app now keeps its settings between launches in
   `$XDG_CONFIG_HOME/slicebear/ui.toml`: the last machine, material and preset, the Quick
   settings, the preview options and any modified Print Settings. It restores them on
-  start. A profile that no longer exists falls back to the default.
+  start. A profile that no longer exists falls back to the default. If the catalog
+  cannot load at all, the saved choices stay, so a broken profile does not overwrite
+  them.
 
 ### Fixes
 

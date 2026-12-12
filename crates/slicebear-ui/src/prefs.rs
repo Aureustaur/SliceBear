@@ -4,41 +4,53 @@
 //! The file keeps the last machine, material and preset, the Quick settings and every
 //! Print Settings value, so the app opens where the user left it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::pages::PrintEdits;
+use crate::pages::{PrintEdits, WorkspaceTab};
+use crate::preview::PreviewColor;
 use crate::theme::ThemeMode;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPrefs {
     pub theme: ThemeMode,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub machine: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub material: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub preset: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auto_prepare: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub adaptive: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub show_travel: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub layers_3d: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub legend_open: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub preview_color: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub active_tab: Option<String>,
+    /// Empty means no saved choice; a missing profile is handled on restore.
+    pub machine: String,
+    pub material: String,
+    pub preset: String,
+    pub auto_prepare: bool,
+    pub adaptive: bool,
+    pub supports: bool,
+    pub show_travel: bool,
+    pub layers_3d: bool,
+    pub legend_open: bool,
+    pub preview_color: String,
+    pub active_tab: String,
+    /// Only set when the Print Settings differ from the profile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub print: Option<PrintEdits>,
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::System,
+            machine: String::new(),
+            material: String::new(),
+            preset: String::new(),
+            auto_prepare: true,
+            adaptive: false,
+            supports: false,
+            show_travel: true,
+            layers_3d: true,
+            legend_open: true,
+            preview_color: PreviewColor::Role.as_key().to_string(),
+            active_tab: WorkspaceTab::Plater.as_key().to_string(),
+            print: None,
+        }
+    }
 }
 
 fn prefs_path() -> Option<PathBuf> {
@@ -59,13 +71,14 @@ fn prefs_path() -> Option<PathBuf> {
 }
 
 pub fn load_prefs() -> UiPrefs {
-    let Some(path) = prefs_path() else {
-        return UiPrefs::default();
-    };
-    match std::fs::read_to_string(path) {
-        Ok(text) => parse_prefs(&text),
-        Err(_) => UiPrefs::default(),
-    }
+    prefs_path()
+        .and_then(|path| load_from(&path))
+        .unwrap_or_default()
+}
+
+fn load_from(path: &Path) -> Option<UiPrefs> {
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(parse_prefs(&text))
 }
 
 fn parse_prefs(text: &str) -> UiPrefs {
@@ -73,60 +86,60 @@ fn parse_prefs(text: &str) -> UiPrefs {
 }
 
 pub fn save_prefs(prefs: &UiPrefs) {
-    let Some(path) = prefs_path() else {
-        return;
-    };
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
+    if let Some(path) = prefs_path() {
+        let _ = save_to(&path, prefs);
     }
-    let Ok(text) = toml::to_string_pretty(prefs) else {
-        return;
-    };
+}
+
+fn save_to(path: &Path, prefs: &UiPrefs) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = toml::to_string_pretty(prefs).map_err(std::io::Error::other)?;
     // Write beside the target and rename, so a crash cannot leave a half-written file.
-    let temporary = path.with_extension("toml.tmp");
-    if std::fs::write(&temporary, text).is_ok() {
-        let _ = std::fs::rename(&temporary, &path);
-    }
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, text)?;
+    std::fs::rename(&temporary, path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pages::WorkspaceTab;
-    use crate::preview::PreviewColor;
 
-    #[test]
-    fn a_theme_only_file_keeps_the_other_defaults() {
-        let prefs = parse_prefs("theme = \"dark\"\n");
-        assert_eq!(prefs.theme, ThemeMode::Dark);
-        assert!(prefs.machine.is_none());
-        assert!(prefs.print.is_none());
-    }
-
-    #[test]
-    fn session_prefs_round_trip_through_toml() {
-        let prefs = UiPrefs {
+    fn sample_prefs() -> UiPrefs {
+        UiPrefs {
             theme: ThemeMode::Light,
-            machine: Some("bearpole".to_string()),
-            material: Some("pla".to_string()),
-            preset: Some("draft".to_string()),
-            auto_prepare: Some(false),
-            adaptive: Some(true),
-            supports: Some(true),
-            show_travel: Some(false),
-            layers_3d: Some(false),
-            legend_open: Some(false),
-            preview_color: Some("flow".to_string()),
-            active_tab: Some("print-settings".to_string()),
+            machine: "bearpole".to_string(),
+            material: "pla".to_string(),
+            preset: "draft".to_string(),
+            auto_prepare: false,
+            adaptive: true,
+            supports: true,
+            show_travel: false,
+            layers_3d: false,
+            legend_open: false,
+            preview_color: "flow".to_string(),
+            active_tab: "print-settings".to_string(),
             print: Some(PrintEdits {
                 infill_density_pct: 42.0,
                 dirty: true,
                 ..PrintEdits::default()
             }),
-        };
+        }
+    }
+
+    #[test]
+    fn a_theme_only_file_keeps_the_other_defaults() {
+        let prefs = parse_prefs("theme = \"dark\"\n");
+        assert_eq!(prefs.theme, ThemeMode::Dark);
+        assert_eq!(prefs.machine, "");
+        assert!(prefs.auto_prepare, "the Quick setting default is on");
+        assert!(prefs.print.is_none());
+    }
+
+    #[test]
+    fn session_prefs_round_trip_through_toml() {
+        let prefs = sample_prefs();
         let text = toml::to_string_pretty(&prefs).expect("serialize the prefs");
         assert_eq!(parse_prefs(&text), prefs);
     }
@@ -136,7 +149,26 @@ mod tests {
         let prefs = UiPrefs::default();
         let text = toml::to_string_pretty(&prefs).expect("serialize the default prefs");
         assert_eq!(parse_prefs(&text), prefs);
-        assert!(!text.contains("machine"), "defaults stay out of the file");
+    }
+
+    #[test]
+    fn a_saved_file_loads_back_without_leaving_a_temp_file() {
+        let dir = std::env::temp_dir().join(format!("slicebear-prefs-{}", std::process::id()));
+        let path = dir.join("ui.toml");
+        let prefs = sample_prefs();
+        save_to(&path, &prefs).expect("save the prefs");
+        assert_eq!(load_from(&path), Some(prefs));
+        assert!(
+            !path.with_extension("tmp").exists(),
+            "the temp file is gone"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_missing_file_has_no_prefs() {
+        let path = std::env::temp_dir().join("slicebear-prefs-missing/ui.toml");
+        assert_eq!(load_from(&path), None);
     }
 
     #[test]
