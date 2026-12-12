@@ -222,6 +222,9 @@ pub struct Stage5Settings<'a> {
 /// Editable Filament profile state (backed by `configs/materials.toml`).
 #[derive(Debug, Clone)]
 pub struct FilamentEdits {
+    /// Polymer family as written in the file (`pla`, `petg`, `abs_asa`, `tpu`). It selects
+    /// the melt model's thermal constants, so the editor offers it for correction.
+    pub polymer: String,
     pub nozzle_temp_c: u32,
     pub first_layer_nozzle_temp_c: u32,
     pub bed_temp_c: u32,
@@ -249,6 +252,7 @@ pub struct FilamentEdits {
 impl Default for FilamentEdits {
     fn default() -> Self {
         Self {
+            polymer: "pla".to_string(),
             nozzle_temp_c: 210,
             first_layer_nozzle_temp_c: 215,
             bed_temp_c: 60,
@@ -279,6 +283,7 @@ impl FilamentEdits {
     pub fn from_material(material: &Material, machine_id: &str) -> Self {
         let r = material.resolved(machine_id);
         Self {
+            polymer: r.polymer.as_str().to_string(),
             nozzle_temp_c: r.nozzle_temp_c.round() as u32,
             first_layer_nozzle_temp_c: r.first_layer_nozzle_temp_c.round() as u32,
             bed_temp_c: r.bed_temp_c.round() as u32,
@@ -887,6 +892,15 @@ pub fn save_filament_edits(
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     let override_section = format!("materials.{material_id}.overrides.{machine_id}");
     let base_section = format!("materials.{material_id}");
+    // The polymer belongs to the filament, not to one machine. It always goes into the base
+    // table: an override does not accept a polymer key, so a file with one there would fail
+    // to load.
+    text = upsert_toml_key(
+        &text,
+        &base_section,
+        "polymer",
+        &format!("\"{}\"", edits.polymer),
+    );
     let section = if text.contains(&format!("[{override_section}]")) {
         override_section
     } else {
@@ -1601,6 +1615,60 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("test.toml"), text).unwrap();
         dir
+    }
+
+    #[test]
+    fn saving_filament_edits_keeps_the_polymer() {
+        let dir =
+            std::env::temp_dir().join(format!("slicebear-pages-polymer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("materials.toml");
+        std::fs::write(
+            &path,
+            r#"[materials.petg]
+name = "PETG"
+polymer = "petg"
+nozzle_temp_c = 240
+first_layer_nozzle_temp_c = 245
+bed_temp_c = 75
+first_layer_bed_temp_c = 75
+max_volumetric_flow_mm3_s = 15.0
+fan_min_pct = 10
+fan_max_pct = 30
+bridge_fan_pct = 60
+disable_fan_first_layers = 2
+full_fan_speed_layer = 0
+retract_multiplier = 1.15
+avoid_crossing_perimeters = true
+preferred_infill = "gyroid"
+support_z_gap_mm = 0.25
+support_interface_layers = 3
+support_interface_spacing_mm = 0.50
+auto_brim_mm = 0.0
+first_layer_z_offset_mm = 0.04
+
+[materials.petg.overrides.bearpole]
+nozzle_temp_c = 245
+"#,
+        )
+        .unwrap();
+
+        let library = slicebear_core::config::load_materials(&path).unwrap();
+        let mut edits = FilamentEdits::from_material(library.get("petg").unwrap(), "bearpole");
+        assert_eq!(edits.polymer, "petg", "the editor starts from the file");
+
+        // The user corrects the polymer; the save must keep it.
+        edits.polymer = "abs_asa".to_string();
+        save_filament_edits(&dir, "petg", "bearpole", &edits).unwrap();
+
+        // The reload also proves the placement: an override rejects unknown keys, so a
+        // polymer written into `[materials.petg.overrides.bearpole]` would fail here.
+        let library = slicebear_core::config::load_materials(&path).unwrap();
+        assert_eq!(
+            library.get("petg").unwrap().polymer,
+            slicebear_core::config::Polymer::AbsAsa
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

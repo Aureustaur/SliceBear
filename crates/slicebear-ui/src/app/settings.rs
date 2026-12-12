@@ -967,6 +967,7 @@ impl SliceBearApp {
                         palette,
                         "Temperatures & Flow",
                         &[
+                            "Polymer",
                             "Nozzle temperature",
                             "Bed temperature",
                             "First layer nozzle",
@@ -976,6 +977,25 @@ impl SliceBearApp {
                         &search,
                         &mut reset,
                         |ui, advanced| {
+                            // The polymer picks the melt model's thermal constants, so it is a
+                            // basic row: a wrong value changes the flow and temperature model.
+                            changed |= row!(search, "Polymer", {
+                                ui.horizontal(|ui| {
+                                    ui.label("Polymer");
+                                    choice(
+                                        ui,
+                                        "fl-polymer",
+                                        &mut self.filament_edits.polymer,
+                                        &[
+                                            ("pla", "PLA"),
+                                            ("petg", "PETG"),
+                                            ("abs_asa", "ABS / ASA"),
+                                            ("tpu", "TPU"),
+                                        ],
+                                    )
+                                })
+                                .inner
+                            });
                             changed |= row!(
                                 search,
                                 "Nozzle temperature",
@@ -1034,6 +1054,7 @@ impl SliceBearApp {
                     );
                     if reset {
                         if let Some(base) = &base_material {
+                            self.filament_edits.polymer = base.polymer.as_str().to_string();
                             self.filament_edits.nozzle_temp_c = base.nozzle_temp_c;
                             self.filament_edits.first_layer_nozzle_temp_c =
                                 base.first_layer_nozzle_temp_c;

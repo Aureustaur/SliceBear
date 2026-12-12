@@ -4,6 +4,12 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## Unreleased
+
+### Desktop app
+
+- **Polymer picker in the filament editor.** The Filaments page has a Polymer row (PLA, PETG, ABS / ASA, TPU) above the temperatures, because the melt model constants come from it. A save writes the value into the base table `[materials.<id>]`, never into a machine override, and a card reset restores the value from the file.
+
 ## v1.15.0 — 2026-12-12
 
 The importer reaches every install: `slicebear-import` ships in the release
