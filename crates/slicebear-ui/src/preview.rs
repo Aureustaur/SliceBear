@@ -263,15 +263,21 @@ pub enum PreviewColor {
     Cooling,
     /// Highlight G2/G3 fitted arcs vs linear G1 moves.
     Arcs,
+    /// Local path curvature / tight-corner damping intensity.
+    Curvature,
+    /// Hotend thermal reservoir load relative to steady-state melt ceiling.
+    ThermalLoad,
 }
 
 impl PreviewColor {
-    pub const ALL: [PreviewColor; 5] = [
+    pub const ALL: [PreviewColor; 7] = [
         PreviewColor::Role,
         PreviewColor::LayerHeight,
         PreviewColor::Flow,
         PreviewColor::Cooling,
         PreviewColor::Arcs,
+        PreviewColor::Curvature,
+        PreviewColor::ThermalLoad,
     ];
 
     pub fn label(&self) -> &'static str {
@@ -281,6 +287,8 @@ impl PreviewColor {
             PreviewColor::Flow => "Flow",
             PreviewColor::Cooling => "Cooling",
             PreviewColor::Arcs => "Arcs",
+            PreviewColor::Curvature => "Curvature",
+            PreviewColor::ThermalLoad => "Thermal load",
         }
     }
 
@@ -291,6 +299,8 @@ impl PreviewColor {
             PreviewColor::Flow => "flow",
             PreviewColor::Cooling => "cooling",
             PreviewColor::Arcs => "arcs",
+            PreviewColor::Curvature => "curvature",
+            PreviewColor::ThermalLoad => "thermal-load",
         }
     }
 
@@ -300,6 +310,8 @@ impl PreviewColor {
             "flow" => PreviewColor::Flow,
             "cooling" => PreviewColor::Cooling,
             "arcs" => PreviewColor::Arcs,
+            "curvature" => PreviewColor::Curvature,
+            "thermal-load" | "thermalload" => PreviewColor::ThermalLoad,
             _ => PreviewColor::Role,
         }
     }
@@ -379,6 +391,32 @@ pub struct Segment {
     pub role: FeatureRole,
 }
 
+/// Curvature intensity colour ramp: straight (teal) -> medium curve (amber) -> tight corner (red).
+pub fn curvature_colour(seg_len_mm: f32, is_arc: bool) -> Color32 {
+    if is_arc {
+        return Color32::from_rgb(245, 165, 55);
+    }
+    if seg_len_mm < 0.6 {
+        Color32::from_rgb(235, 75, 75)
+    } else if seg_len_mm < 2.0 {
+        Color32::from_rgb(245, 185, 65)
+    } else {
+        Color32::from_rgb(65, 185, 200)
+    }
+}
+
+/// Thermal reservoir load ramp: steady (green) -> high load (amber) -> burst/droop risk (red).
+pub fn thermal_load_colour(flow_mm3_s: f32, ceiling_mm3_s: f32) -> Color32 {
+    let ratio = (flow_mm3_s / ceiling_mm3_s.max(0.1)).clamp(0.0, 1.5);
+    if ratio >= 0.95 {
+        Color32::from_rgb(235, 70, 70)
+    } else if ratio >= 0.70 {
+        Color32::from_rgb(245, 180, 60)
+    } else {
+        Color32::from_rgb(80, 200, 120)
+    }
+}
+
 impl Segment {
     /// Colour and line width for one move under the chosen overlay.
     pub fn colour(&self, mode: PreviewColor, ceiling_mm3_s: f32) -> (Color32, f32) {
@@ -396,6 +434,16 @@ impl Segment {
                 PreviewColor::Cooling => (cooling_colour(self.fan_pct), 1.2_f32),
                 PreviewColor::Arcs if self.arc => (ARC_COLOR, 1.3_f32),
                 PreviewColor::Arcs => (Color32::from_rgb(122, 134, 150), 1.0_f32),
+                PreviewColor::Curvature => {
+                    let dx = self.b[0] - self.a[0];
+                    let dy = self.b[1] - self.a[1];
+                    let len = (dx * dx + dy * dy).sqrt();
+                    (curvature_colour(len as f32, self.arc), 1.25_f32)
+                }
+                PreviewColor::ThermalLoad => (
+                    thermal_load_colour(self.flow_mm3_s, ceiling_mm3_s),
+                    1.25_f32,
+                ),
             };
         }
         (Color32::from_rgb(55, 82, 110), 0.7_f32)

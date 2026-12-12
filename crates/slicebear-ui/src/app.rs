@@ -3778,6 +3778,12 @@ impl SliceBearApp {
                                                         ui.label(RichText::new("G1 line").small());
                                                     });
                                                 }
+                                                PreviewColor::Curvature => {
+                                                    ui.label("Teal: straight | Amber: curve/arc | Red: tight corner");
+                                                }
+                                                PreviewColor::ThermalLoad => {
+                                                    ui.label("Green: steady | Amber: >70% | Red: burst/droop zone");
+                                                }
                                             }
                                             ui.add_space(4.0);
                                             ui.horizontal(|ui| {
