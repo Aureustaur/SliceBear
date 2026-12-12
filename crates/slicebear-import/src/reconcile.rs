@@ -684,6 +684,9 @@ fn build_machine_profile(
             .and_then(|p| p.infill_density_pct)
             .map(|v| v.clamp(0.0, 100.0)),
         infill_pattern: base_pattern,
+        ironing: false,
+        ironing_spacing_mm: 0.1,
+        ironing_flow_pct: 10.0,
         layer_height_mm: None,
         perimeters: None,
         presets: preset_prints,

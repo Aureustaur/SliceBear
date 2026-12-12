@@ -163,6 +163,10 @@ pub struct Motion {
     pub max_accel_mm_s2: f64,
     pub allow_z_hop: bool,
     pub z_hop_mm: f64,
+    /// Height under the X gantry when the nozzle is at the bed, in millimetres.
+    /// Sequential printing rejects a part that the gantry cannot pass over.
+    #[serde(default)]
+    pub gantry_clearance_mm: f64,
     #[serde(default)]
     pub arc_fitting: ArcFittingConfig,
     #[serde(default)]
@@ -367,6 +371,20 @@ pub struct PrintConfig {
     /// Add an extra backing inner perimeter on layers with overhangs.
     #[serde(default)]
     pub extra_perimeters_on_overhangs: bool,
+    /// Run a low-flow ironing pass over exposed top skins. Off by default so existing
+    /// slices keep their toolpaths.
+    #[serde(default)]
+    pub ironing: bool,
+    /// Print one part at a time instead of one layer across the whole plate. Off by
+    /// default; requires one object per part and no supports.
+    #[serde(default)]
+    pub sequential: bool,
+    /// Distance between ironing lines in millimetres.
+    #[serde(default = "default_ironing_spacing")]
+    pub ironing_spacing_mm: f64,
+    /// Extrusion percentage for the ironing pass.
+    #[serde(default = "default_ironing_flow_pct")]
+    pub ironing_flow_pct: f64,
     /// Generate organic (tree) supports under unsupported overhangs. Off by default so
     /// fixed slices keep their existing toolpaths; enable it here or with `--supports`.
     #[serde(default)]
@@ -418,6 +436,14 @@ fn default_overhang_angle() -> f64 {
     45.0
 }
 
+fn default_ironing_spacing() -> f64 {
+    0.1
+}
+
+fn default_ironing_flow_pct() -> f64 {
+    10.0
+}
+
 fn default_tree_branch_spacing() -> f64 {
     6.0
 }
@@ -436,6 +462,10 @@ fn default_tree_clearance() -> f64 {
 
 fn default_support_interface_layers() -> u32 {
     3
+}
+
+fn default_material_density() -> f64 {
+    1.24
 }
 
 fn default_support_interface_spacing_mm() -> f64 {
@@ -458,6 +488,64 @@ fn default_max_line_ratio() -> f64 {
 /// Canonical material id: case-insensitive, with the common PLA+ spellings folded onto
 /// `pla_plus`. Any other id is kept as written (lower-cased), so a library can define names
 /// such as `pa-cf` or `petg-hf` and still be reached with `--material`.
+/// Update or insert `key = value` inside `[section]` of a TOML document while preserving
+/// comments and all other keys. A missing section is added at the end.
+pub fn upsert_toml_key(text: &str, section: &str, key: &str, value: &str) -> String {
+    let header = format!("[{section}]");
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut in_section = false;
+    let mut section_end = None;
+    let mut found_section = false;
+
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_section {
+                section_end = Some(index);
+                break;
+            }
+            if trimmed == header {
+                in_section = true;
+                found_section = true;
+            }
+            continue;
+        }
+        if !in_section || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((existing_key, _)) = trimmed.split_once('=') {
+            if existing_key.trim() == key {
+                let comment = line
+                    .find('#')
+                    .map(|pos| format!("  {}", &line[pos..]))
+                    .unwrap_or_default();
+                lines[index] = format!("{key} = {value}{comment}");
+                let mut out = lines.join("\n");
+                if text.ends_with('\n') {
+                    out.push('\n');
+                }
+                return out;
+            }
+        }
+    }
+
+    if found_section {
+        let insert_at = section_end.unwrap_or(lines.len());
+        lines.insert(insert_at, format!("{key} = {value}"));
+    } else {
+        if !lines.is_empty() && !lines.last().unwrap().is_empty() {
+            lines.push(String::new());
+        }
+        lines.push(header);
+        lines.push(format!("{key} = {value}"));
+    }
+    let mut out = lines.join("\n");
+    if text.ends_with('\n') || !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
 pub fn normalize_material_id(id: &str) -> String {
     let key = id.trim().to_ascii_lowercase();
     match key.as_str() {
@@ -767,6 +855,16 @@ pub struct Material {
     pub support_interface_spacing_mm: f64,
     pub auto_brim_mm: f64,
     pub first_layer_z_offset_mm: f64,
+    /// Filament density in g/cm3, used for the grams and cost estimate.
+    #[serde(default = "default_material_density")]
+    pub density_g_cm3: f64,
+    /// Filament price in the owner's currency, used for the rough material cost.
+    /// 0 hides the cost line.
+    #[serde(default)]
+    pub cost_per_kg: f64,
+    /// Currency label for the cost line, for example "EUR". Empty shows the number alone.
+    #[serde(default)]
+    pub currency: String,
     #[serde(default)]
     pub overrides: BTreeMap<String, MaterialOverride>,
 }
@@ -1055,6 +1153,18 @@ impl MachineProfile {
 }
 
 impl BoundsConfig {
+    /// Centre of the printable bed. A delta is centred on the origin; a box bed runs
+    /// from `0,0` to `bed_x_mm,bed_y_mm`.
+    pub fn center(&self) -> (f64, f64) {
+        match self.shape {
+            BoundShape::DeltaCone => (0.0, 0.0),
+            BoundShape::Box => (
+                self.bed_x_mm.unwrap_or(0.0) * 0.5,
+                self.bed_y_mm.unwrap_or(0.0) * 0.5,
+            ),
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         positive(self.max_z_mm, "bounds.max_z_mm")?;
         match self.shape {
@@ -1213,6 +1323,12 @@ impl Motion {
                 "motion.max_speed_z_mm_s ({}) exceeds the credible ceiling ({z_ceiling})",
                 self.max_speed_z_mm_s
             ),
+        )?;
+        in_range(
+            self.gantry_clearance_mm,
+            0.0,
+            1000.0,
+            "motion.gantry_clearance_mm",
         )?;
         in_range(self.z_hop_mm, 0.0, 5.0, "motion.z_hop_mm")?;
         if !self.allow_z_hop {
@@ -1440,6 +1556,13 @@ impl PrintConfig {
             90.0,
             "print.infill_overlap_pct",
         )?;
+        in_range(
+            self.ironing_spacing_mm,
+            0.05,
+            2.0,
+            "print.ironing_spacing_mm",
+        )?;
+        in_range(self.ironing_flow_pct, 1.0, 100.0, "print.ironing_flow_pct")?;
         in_range(
             self.tree_min_overhang_area_mm2,
             0.0,
@@ -1750,6 +1873,19 @@ impl Material {
             -0.2,
             0.2,
             "first_layer_z_offset_mm",
+        )?;
+        in_range(self.density_g_cm3, 0.5, 3.0, "density_g_cm3")?;
+        require(
+            self.cost_per_kg.is_finite() && self.cost_per_kg >= 0.0,
+            "cost_per_kg must be a finite number >= 0",
+        )?;
+        require(
+            self.currency.chars().count() <= 8,
+            "currency must be at most 8 characters",
+        )?;
+        require(
+            !self.currency.chars().any(char::is_control),
+            "currency must not contain control characters",
         )?;
         for (machine, over) in &self.overrides {
             require(!machine.is_empty(), "override keys must name a machine id")?;
@@ -2328,6 +2464,32 @@ first_layer_z_offset_mm = 0.0
     }
 
     #[test]
+    fn toml_upsert_preserves_comments_and_creates_sections() {
+        let text = "[materials.pla]\nname = \"PLA\" # keep\n\n[materials.pla.overrides.bearpole]\nnozzle_temp_c = 210  # tuned\n";
+        let out = upsert_toml_key(
+            text,
+            "materials.pla.overrides.bearpole",
+            "nozzle_temp_c",
+            "205",
+        );
+        assert!(out.contains("nozzle_temp_c = 205  # tuned"), "{out}");
+        assert!(out.contains("# keep"), "{out}");
+        let added = upsert_toml_key(&out, "extruder.pressure_advance", "outer_wall", "0.0400");
+        assert!(
+            added.contains("[extruder.pressure_advance]\nouter_wall = 0.0400"),
+            "{added}"
+        );
+    }
+
+    #[test]
+    fn a_currency_with_a_line_break_is_rejected() {
+        let mut library = load_materials(&crate::paths::config_file("materials.toml")).unwrap();
+        library.materials.get_mut("pla").unwrap().currency = "EUR\nG28".to_string();
+        let error = library.validate().unwrap_err().to_string();
+        assert!(error.contains("currency"), "{error}");
+    }
+
+    #[test]
     fn a_material_block_must_name_a_real_material() {
         let library = load_materials(&crate::paths::config_file("materials.toml")).unwrap();
         let mut profile = load_machine(&crate::paths::config_file("3dls.toml")).unwrap();
@@ -2385,6 +2547,47 @@ first_layer_z_offset_mm = 0.0
             error.contains("octoprint"),
             "expected an octoprint error: {error}"
         );
+    }
+
+    #[test]
+    fn documented_printer_toml_matches_the_config_schema() {
+        let docs = include_str!("../../../docs/PRINTERS.md");
+        let mut blocks = Vec::new();
+        let mut lines = docs.lines();
+        while let Some(line) = lines.next() {
+            if line.trim() != "```toml" {
+                continue;
+            }
+            let mut block = String::new();
+            for line in lines.by_ref() {
+                if line.trim() == "```" {
+                    break;
+                }
+                block.push_str(line);
+                block.push('\n');
+            }
+            blocks.push(block);
+        }
+        assert!(
+            blocks.len() >= 5,
+            "docs/PRINTERS.md should keep the full example and the optional sections"
+        );
+
+        // The first block is a complete profile. The rest are fragments that document
+        // optional tables; append them to the full profile so deny_unknown_fields checks
+        // every documented key against the real config types.
+        let full: MachineProfile = toml::from_str(&blocks[0]).expect("documented profile parses");
+        full.validate().expect("documented profile validates");
+        let mut combined = blocks[0].clone();
+        for block in &blocks[1..] {
+            combined.push('\n');
+            combined.push_str(block);
+        }
+        let profile: MachineProfile =
+            toml::from_str(&combined).expect("documented optional sections parse");
+        profile
+            .validate()
+            .expect("documented optional sections validate");
     }
 
     #[test]

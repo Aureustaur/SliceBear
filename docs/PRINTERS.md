@@ -74,6 +74,7 @@ max_speed_z_mm_s = 10.0
 max_print_speed_mm_s = 120.0
 travel_speed_mm_s = 180.0
 max_accel_mm_s2 = 2000.0
+gantry_clearance_mm = 40.0       # measured space under the gantry
 allow_z_hop = false
 z_hop_mm = 0.0
 
@@ -199,6 +200,7 @@ from `DELTA_CALIBRATE` + `SAVE_CONFIG`; on Marlin, `DELTA_DIAGONAL_ROD` and
 | `max_speed_z_mm_s` | positive; at most `max_speed_xy_mm_s` for a delta, at most `60` for a Cartesian |
 | `max_print_speed_mm_s`, `travel_speed_mm_s` | positive, at most `max_speed_xy_mm_s` |
 | `max_accel_mm_s2` | positive |
+| `gantry_clearance_mm` | `0 .. 1000`; measured space under the gantry at bed height. Sequential printing needs a nonzero value and rejects a part taller than it |
 | `allow_z_hop`, `z_hop_mm` | Legacy vertical hop: `z_hop_mm` must be `0` when `allow_z_hop = false`, at most `5 mm`, and at most `1 mm` on a Cartesian |
 
 A `[motion.zhop]` block replaces the legacy scalar hop:
@@ -294,6 +296,21 @@ sets `350` (dual 4010 radial fans). A drop in speed is never early.
 the material's `preferred_infill` and the selected preset before planning.
 Adaptive layers are opt-in because they change the output of an existing
 profile; `--adaptive` enables them for one run.
+
+Ironing is off by default. Set `ironing = true` in `[print]` or pass `--ironing` to
+run a low-flow pass over each exposed top skin. The pass uses 0.1 mm lines at 10 %
+flow; `ironing_spacing_mm` and `ironing_flow_pct` change those values. It prints only
+the topmost layer of each local top, not every solid top shell layer.
+
+Sequential printing is off by default. Set `sequential = true` in `[print]`, pass
+`--sequential`, or tick **Print one object at a time** in the app to print each packed
+part to full height before the next one starts.
+Parts are ordered from shortest to tallest. Every part except the tallest must fit
+under the machine's `motion.gantry_clearance_mm` with one millimetre to spare; the
+slicer rejects the plate when a part does not fit. The mode needs one object per part
+(the `slice_plate`/packed-plate path) and does not support tree supports. Between parts
+the nozzle lifts to the machine's gantry clearance, travels at that Z, then descends
+at the next part.
 
 Perimeter path order can be selected with `wall_ordering = "inner_outer"` (the
 compatibility default), `"outer_inner"` or `"inner_outer_inner"`. The latter prints the
@@ -402,6 +419,15 @@ straight line would cross a printed wall; and `bridge_fan_pct` sets the
 part-cooling fan while a bridge prints. The three support values can also
 appear in a per-machine override.
 
+`density_g_cm3` (`0.5 .. 3.0`, default `1.24`) sets the filament density used
+for the grams estimate. Optional `cost_per_kg` (`>= 0`) and `currency` (at most 8
+characters, no control characters) enable the rough material cost; with no price
+the cost line stays hidden. The G-code header, the CLI summary and the desktop app
+report the estimated print time (moves only, acceleration aware), the filament mass
+and the cost. Each separate move gets one acceleration ramp at each end. The
+segments of a sloped or spiral hop run at cruise; the Z moves at the hop ends carry
+the ramps.
+
 ## `[network]` (optional)
 
 Slicing never opens a socket; dispatch runs only with `slicebear slice --dispatch` (alias `--upload`) after the G-code has passed its audit. `protocol`
@@ -424,6 +450,91 @@ works.
 brace expression is a configuration error. The templates are audited like
 generated code, so a `G1 Z…` in a start macro must respect the machine's Z
 ceiling (see `[motion]`).
+
+## Thumbnails
+
+The G-code header holds three PNG thumbnails: 32x32 for file lists, 48x48 for
+Fluidd and 300x300 for the print preview. They use the PrusaSlicer block that
+Mainsail, Fluidd and KlipperScreen read through Moonraker:
+
+```text
+; thumbnail begin 32x32 1234
+; iVBORw0KGgo...
+; thumbnail end
+```
+
+The number after `WxH` is the base64 length, not the PNG size. The picture is an
+isometric render of the planned toolpaths with the feature colours of the
+desktop preview. It includes the brim and any support. Calibration towers use
+the same block. No setting is needed.
+
+## Calibration towers
+
+`slicebear calibrate` writes a standalone tower from the selected profile. It does
+not slice a model. Choose the mode, machine, material and preset:
+
+```bash
+cargo run --release -- calibrate temp \
+  --config-dir configs --machine bearpole --material pla --preset functional \
+  -o tower.gcode
+```
+
+The modes are `temp`, `pa` and `flow` (maximum flow). The tower uses the profile's
+bed centre from `[bounds]`, nozzle and bed temperatures, first-layer height and
+width, layer height, fan curve, pressure advance, speed limits, flow limit and
+start/end macros. The desktop app opens the same generator from its **Calibrate**
+control for the selected profile.
+
+The temperature tower emits `M104` and `M109` at every band, then waits before it
+prints the band. The pressure-advance and max-flow towers print layer 0 at the
+first-layer temperature and wait at layer 1 for the steady temperature. Each band
+has a comment with its value. The fan follows `fan_min_pct`, `fan_max_pct`,
+`disable_fan_first_layers` and `full_fan_speed_layer` from the resolved material.
+
+The max-flow tower prints its first layer at the profile's first-layer speed.
+The other layers use a wider test bead, up to 2.5x the nozzle, so the sweep can
+reach the flow limit at the machine's maximum print speed; the header prints the
+test width. The sweep ends 15% above the limit when the machine can reach it.
+The header warns when the maximum print speed cannot reach the limit. A band
+that still exceeds the print ceiling is clipped, and its comment shows the
+actual flow.
+
+The start macro receives `{bed_temp}` and `{nozzle_temp}` for the tower's initial
+temperatures; `{machine}`, `{material}` and `{safe_z}` also resolve. The end macro
+runs after the tower. The firmware chooses the pressure-advance command: Klipper
+uses `SET_PRESSURE_ADVANCE ADVANCE=…`, Marlin uses `M900 K…`. The app and CLI use
+the profile firmware by default. `--firmware marlin|klipper` overrides only the
+generated commands.
+
+### Write the result to the profile
+
+Set the measured value and write it back:
+
+```bash
+cargo run --release -- calibrate temp --config-dir configs --machine bearpole \
+  --material pla --preset functional --result 215 -o tower.gcode
+```
+
+`--result` accepts °C for `temp`, the K factor for `pa`, and mm³/s for `flow`. The
+app has the same value slider and a **Write result to profile** button.
+
+| Mode | Target |
+| :--- | :--- |
+| `temp` | `[materials.<id>.overrides.<machine>].nozzle_temp_c` |
+| `flow` | `[materials.<id>.overrides.<machine>].max_volumetric_flow_mm3_s` |
+| `pa`, Klipper machine | `[extruder.pressure_advance].outer_wall` in the machine profile |
+| `pa`, Marlin machine | `[materials.<id>.overrides.<machine>].linear_advance_k` |
+
+The writer changes only that key. It keeps comments and other keys, adds the
+machine override when it is missing, and validates the new file. If validation
+fails, it restores the old file and prints the error. The app reloads the profile
+after a successful write. `--firmware` does not change the target: the selected
+machine's firmware decides whether the Klipper or Marlin location is used.
+
+A temperature result changes the steady `nozzle_temp_c`, not the first-layer
+temperature. A max-flow result does not raise the machine's
+`[extruder].max_volumetric_flow_mm3_s`; the effective ceiling stays
+`min(machine, material)`.
 
 ## Common errors
 

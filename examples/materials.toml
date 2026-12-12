@@ -12,6 +12,8 @@
 #
 # The effective flow ceiling is min(machine.extruder.max_volumetric_flow_mm3_s,
 # material.max_volumetric_flow_mm3_s), clamped at slice time.
+# density_g_cm3 feeds the grams estimate; optional cost_per_kg and currency feed the
+# rough material cost.
 
 [materials.pla]
 name = "PLA"
@@ -33,6 +35,7 @@ support_interface_layers = 3
 support_interface_spacing_mm = 0.45
 auto_brim_mm = 0.0
 first_layer_z_offset_mm = 0.0
+density_g_cm3 = 1.24
 
 [materials.petg]
 name = "PETG"
@@ -54,3 +57,4 @@ support_interface_layers = 3
 support_interface_spacing_mm = 0.50
 auto_brim_mm = 4.0
 first_layer_z_offset_mm = 0.04
+density_g_cm3 = 1.27

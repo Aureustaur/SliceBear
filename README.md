@@ -6,7 +6,7 @@
 
   **Fast, deterministic, zero-bloat 3D slicing in Rust. Drop, Pick, Print — no account, no AI, no nonsense.**
 
-  [![Version: v1.3.0](https://img.shields.io/badge/Version-v1.3.0-success.svg)](https://github.com/Aureustaur/SliceBear/releases)
+  [![Version: v1.11.0](https://img.shields.io/badge/Version-v1.11.0-success.svg)](https://github.com/Aureustaur/SliceBear/releases)
   [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](#license--acknowledgements)
   [![Platform: Linux | macOS | Windows](https://img.shields.io/badge/Platform-Linux_%7C_macOS_%7C_Windows-orange.svg)](#build-from-source)
   [![Stack: Rust | i_overlay](https://img.shields.io/badge/Stack-Rust_%7C_i__overlay-red.svg)](#architecture)
@@ -21,9 +21,9 @@
 
 ---
 
-SliceBear (`v1.3.0`) is a fast, deterministic 3D slicer written in Rust for **any printer you can describe in TOML**: delta or Cartesian, Klipper or Marlin. Every kinematic limit, thermal curve, retraction setting, and start/end G-code macro lives in a machine profile rather than a buried UI dialogue, so adding a printer is a new file, not a new build. Two fully reconciled profiles ship as worked examples: **Bearpole** (a modified FLSUN Super Racer delta running Klipper) and **3DLS** (a leadscrew Cartesian machine running Marlin).
+SliceBear (`v1.11.0`) is a fast, deterministic 3D slicer written in Rust for **any printer you can describe in TOML**: delta or Cartesian, Klipper or Marlin. Every kinematic limit, thermal curve, retraction setting, and start/end G-code macro lives in a machine profile rather than a buried UI dialogue, so adding a printer is a new file, not a new build. Two fully reconciled profiles ship as worked examples: **Bearpole** (a modified FLSUN Super Racer delta running Klipper) and **3DLS** (a leadscrew Cartesian machine running Marlin).
 
-SliceBear is completely local by default: no account, no cloud slicer, no AI/ML inference in the shipped software, and no telemetry. **Phase 1 (Headless Core MVP & CLI)**, **Phase 2 (Adaptive Slicing & Dispatch)** and **Phase 3 (Native Desktop UI & Smart Placement)** are implemented and test-verified. Phase 3 adds `slicebear-ui`, a native `eframe`/`egui` desktop application with drag-and-drop STL/OBJ/3MF import, asynchronous slicing, a layer-by-layer audited toolpath preview, auto-orientation scoring and circular/rectangular plate packing. Phase 4 adds organic tree supports, material-tuned contact gaps and dense support interfaces; it is in progress. See the [Goals and Features Specification](docs/SPEC.md) and [Agent Build Instructions](INSTRUCTIONS.md) for the full design.
+SliceBear is completely local by default: no account, no cloud slicer, no AI/ML inference in the shipped software, and no telemetry. **Phase 1 (Headless Core MVP & CLI)**, **Phase 2 (Adaptive Slicing & Dispatch)** and **Phase 3 (Native Desktop UI & Smart Placement)** are implemented and test-verified. Phase 3 adds `slicebear-ui`, a native `eframe`/`egui` desktop application with drag-and-drop STL/OBJ/3MF import, asynchronous slicing, a layer-by-layer audited toolpath preview, auto-orientation scoring and circular/rectangular plate packing. Phase 4 adds organic tree supports, paint support enforcers and blockers, material-tuned contact gaps and dense support interfaces; its core is implemented, with physical print validation still in progress. Recent work adds G-code thumbnails, calibration towers with profile write-back, estimated time, mass and cost, and sequential printing. See the [Goals and Features Specification](docs/SPEC.md) and [Agent Build Instructions](INSTRUCTIONS.md) for the full design.
 
 ## Bear Built Ecosystem
 
@@ -107,6 +107,11 @@ flowchart TD
 * `machine.rs` — Klipper delta cone verification (`limit_z` and tower geometry cross-check), Cartesian box bounds, chord sampling, Z feedrate caps, and CPAP ESC mapping.
 * `arc_fitting.rs` — Polyline-to-G2/G3 fitting with chordal tolerance, radius limits, and a line fallback; also provides arc sampling for the audit and preview.
 * `gcode.rs` — Volumetric `E` math, firmware/linear retraction, start/end macro rendering, G2/G3 arcs, sloped/spiral Z-hop, leadscrew Z quantization, overhang fan boosts, statistics, and post-emit G-code auditing.
+* `support.rs` — Overhang classification, collision-aware tree regions, contact pads and roofs, and painted enforcers/blockers.
+* `paint.rs` — Painted support faces in model space, including the force and blocker tags.
+* `calibration.rs` — Temperature, pressure-advance and maximum-flow towers, plus validated profile write-back.
+* `thumbnail.rs` — PNG thumbnails for the G-code header.
+* `roof.rs` — Contact-roof paths for the support interface.
 * `dispatch.rs` — Opt-in local-folder copy, Moonraker upload/wake/start, and OctoPrint upload; API keys come from the environment only.
 * `error.rs` — Typed `Error` variants (`Config`, `Bounds`, `Io`, etc.) via `thiserror`.
 
@@ -247,7 +252,7 @@ It runs the tests with `--locked` on stable and on the Rust 1.88 MSRV, builds
 Linux x86_64, macOS Apple Silicon and Windows x86_64 archives, writes
 `SHA256SUMS.txt`, and publishes a GitHub release whose notes are taken from
 `CHANGELOG.md`. The tag must match the version in `Cargo.toml` and have a
-matching changelog section; otherwise the workflow stops before building.
+matching changelog section; otherwise the workflow stops before building. The same check runs on every push through `scripts/check-release-metadata.sh`, so a version bump without a changelog section fails before a tag. A separate CI workflow also checks the workspace on macOS and Windows.
 
 ---
 
@@ -260,6 +265,8 @@ cargo run --release -p slicebear-ui -- part.stl other.obj
 ```
 
 The application reads machine profiles from `configs/` (or `SLICEBEAR_CONFIG_DIR`), accepts STL, OBJ and 3MF files by drag-and-drop or command-line path, and packs and slices in background workers. The output path, its file browser, and **Slice plate** stay in a fixed footer. **Slice plate** uses the first part name by default and replaces an existing file without a warning. After the slice, a **Save slice** window can save under another name or folder, open the folder, or copy the path. Clicking **Keep this name** keeps the part-name file. A slice shows its elapsed time and can be canceled; the old output stays in place.
+
+A **Paint** row adds **Support**, **Blocker** and **Erase** brushes. Painted faces are tinted green or red; a support mark forces a tree under the face and a blocker removes support below it. Painting support turns the support pass on. **Calibrate** opens the tower generator for the selected profile, and **Write result to profile** saves the measured value. The footer reports the estimated print time, filament mass and cost; a price appears when the material sets `cost_per_kg`. The print settings also include **Print one object at a time** for sequential printing.
 
 Use **Model** and **Layers** to switch between the packed plate and the last toolpath. **Fit** shows the whole plate or toolpath, while **Fit selected** zooms and centres the model selected in the Models list. **Iso**, **Top** and **Front** set the camera. Drag to orbit, use the wheel to zoom around the pointer, shift-drag, right-drag or middle-drag to pan, or double-click to reset the camera and fit the view. **Iso**, **Top** and **Front** also work in the 3D layer view. **Layers** opens a 3D stack of the sliced model by default; the current layer is orange while the other layers are dim. Drag to orbit the stack, or click **3D** to switch to one flat layer that pans with a drag. The layer view has a colour legend, a travel switch, a layer counter, and Left/Right arrow keys. A warning shows when slice settings have changed. Errors stay in the status bar until dismissed, and removing a model or clearing the plate can be undone.
 
@@ -314,7 +321,10 @@ cargo run --release -- slice tests/100mm_test_cube.stl \
 | `--layer-height <MM>` | *(from preset)* | Override preset layer height in millimetres |
 | `--perimeters <COUNT>` | *(from preset)* | Override perimeter count (`1..=16`) |
 | `--infill <PCT>` | *(from preset)* | Override fill density as a percentage (`0..=100`; `0` = walls and skin only) |
-| `--infill-pattern <PATTERN>` | *(from preset)* | Override infill pattern: `rectilinear`, `grid`, `gyroid`, `adaptive-cubic`, `lightning`, or `auto` |
+| `--infill-pattern <PATTERN>` | *(from preset)* | Override infill pattern: `rectilinear`, `grid`, `cross-hatch`, `gyroid`, `adaptive-cubic`, `lightning`, or `auto` |
+| `--supports` | `false` | Generate organic tree supports for overhangs |
+| `--ironing` | `false` | Run a low-flow ironing pass over exposed top surfaces |
+| `--sequential` | `false` | Print each packed part to full height before the next one |
 | `--adaptive` | `false` | Enable surface-slope adaptive layer heights (also `[print].adaptive_layer_height`) |
 | `--overhang-cooling` | `false` | Enable CPAP fan boosts on overhang paths (also `[cooling].overhang_boost_enabled`) |
 | `--wall-ordering <ORDER>` | *(from profile)* | Perimeter sequence: `inner-outer`, `outer-inner`, or `inner-outer-inner` |
@@ -329,6 +339,25 @@ cargo run --release -- slice tests/100mm_test_cube.stl \
 
 </details>
 
+### Calibration towers
+
+`slicebear calibrate temp|pa|flow` writes a standalone tower for the selected
+machine, material and preset. `--result <value>` writes the measured value back
+to the profile: a temperature to the material, a Klipper pressure advance to
+`[extruder.pressure_advance].outer_wall`, a Marlin linear advance to
+`[materials.<id>.overrides.<machine>].linear_advance_k`, and a maximum flow to
+the material's `max_volumetric_flow_mm3_s`.
+
+```bash
+cargo run --release -- calibrate temp \
+  --machine bearpole --material pla --preset functional --result 215 \
+  -o tower.gcode
+```
+
+Every slice also writes 32x32, 48x48 and 300x300 PNG thumbnails in the G-code
+header, and the CLI summary and desktop app report the estimated print time,
+filament mass and material cost.
+
 <div align="right"><a href="#readme-top">↑ Back to top</a></div>
 
 ---
@@ -340,9 +369,9 @@ cargo run --release -- slice tests/100mm_test_cube.stl \
 | **Phase 1: Headless Core MVP** | TOML config reconciliation, STL import/placement, fixed-layer slicing, `i_overlay` perimeters & infill, delta cone & leadscrew guards, Klipper/Marlin G-code emitter, `slicebear` CLI | **Implemented** |
 | **Phase 2: Adaptive Slicing & Dispatch** | Surface-slope adaptive layer height, auto-selected Gyroid / Adaptive Cubic / Lightning infill, opt-in CPAP overhang boost, opt-in local / Moonraker / OctoPrint dispatch | **Implemented** |
 | **Phase 3: Native Desktop UI** | Native `eframe`/`egui` app (`slicebear-ui`), drag-and-drop STL/3MF/OBJ import, depth-buffered 3D mesh view, auto-orientation & radial/box plate packing | **Implemented** |
-| **Phase 4: Organic Supports** | Overhang & bridge analysis, collision-aware organic tree supports, material Z-gap and dense interface controls | In progress |
+| **Phase 4: Organic Supports** | Overhang & bridge analysis, collision-aware organic tree supports, paint enforcers and blockers, material Z-gap and dense interface controls | **Implemented** (print validation pending) |
 
-See [docs/SPEC.md](docs/SPEC.md) for detailed architecture notes across all four phases.
+Calibration towers, G-code thumbnails, print estimates and sequential printing are also implemented; they sit outside the four phases. See [docs/SPEC.md](docs/SPEC.md) for detailed architecture notes across all four phases.
 
 ---
 

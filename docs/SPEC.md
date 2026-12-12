@@ -74,7 +74,7 @@ Users can drag single or multiple mesh files (STL, 3MF, OBJ) directly into the n
 
 ## **Streamlined Controls**
 
-The primary control panel avoids tabs, sub-windows, and hidden settings. It exposes only four mission-critical selectors alongside one global automation switch:
+The primary control panel avoids deep menus. It keeps four mission-critical selectors and one global automation switch visible, and adds a Paint row and a Calibrate dialog for targeted work:
 
 * Machine Selector: any machine profile in the config directory (the reference fleet ships Bearpole, Klipper delta, and 3DLS, Marlin Cartesian).  
 * Material Selector: PLA, PLA+, PETG, ASA, or TPU.  
@@ -126,6 +126,8 @@ SliceBear evaluates the local surface slope (delta Z / delta XY) across the enti
 * Overhang Evaluation: Geometric scan detecting unsupportable downward-facing polygons, cross-referenced with material bridging capabilities. Self-supporting arches and linear bridges are excluded from support generation.  
 * Collision-Free Tree Branching: Generates organic tree structures that route cleanly around model perimeters, anchoring exclusively to the build plate wherever mathematically feasible.  
 * Contact Interface Optimization: Uses material-dependent interface separation gaps (e.g., larger air gaps for PETG, dense flat interfaces for PLA) to provide effortless breakaway performance and immaculate surface finishes.
+* Contact Pad Rule: A tree with no room for a trunk is dropped unless it stands on the bed or a painted mark forces it, so a small ledge cannot print a dense pad on the part.
+* Painted Enforcers and Blockers: The viewport paints support faces green or red. A support mark forces a tree under the face and turns the support pass on; a blocker removes support from the column below the face.
 
 # **6\. Technical Architecture & Development Roadmap**
 
@@ -142,7 +144,7 @@ The application is strictly divided into two discrete components:
 2. Geometry Automation: Auto-orientation analysis and circular/rectangular build plate nesting.  
 3. Adaptive Z-Slicer: Ray-plane intersection producing raw polygonal layer slices with adaptive Z-spacing.  
 4. 2D Boolean & Offset Engine: Perimeter generation, gap filling, and inset operations using `i_overlay` and `clipper2`.  
-5. Support Routing: Voxel-based clearance verification generating collision-free organic tree trunks and interface nodes.  
+5. Support Routing: Collision-aware 2D tree regions generating organic trunks, contact pads and interface nodes.
 6. Infill & Path Synthesis: Domain-specific infill generation, travel path optimization, and seam placement.  
 7. Machine-Aware Emitter: Dynamic velocity, acceleration, CPAP cooling, extrusion formatting, and a Klipper/Marlin-labelled header for any profile.  
 8. Network Sender: Opt-in payload dispatch via Moonraker/OctoPrint HTTP APIs or a local-folder export. Slicing itself stays offline.
@@ -172,7 +174,7 @@ The application is strictly divided into two discrete components:
 
 Status: `slicebear-ui` provides asynchronous STL/OBJ/3MF import, placement scoring over the 24 proper axis-aligned rotations, Cartesian/delta packing, and a layer-selectable preview of the audited G-code. The preview is generated after slicing (the emitter writes one audited program), not by a second geometry pipeline. Support-volume scoring and organic tree synthesis remain Phase 4.
 
-### **Phase 4: Organic Supports (In Progress)**
+### **Phase 4: Organic Supports (Implemented; Print Validation in Progress)**
 
 * Implement overhang angle classification and bridge detection routines.  
 * Develop collision-free organic tree support generation.  
@@ -184,6 +186,24 @@ geometry, and emit support toolpaths. Support generation can be enabled in a mac
 with `slicebear slice --supports`, or from the desktop controls. The material
 `support_z_gap_mm` sets the contact clearance. `support_interface_layers` and
 `support_interface_spacing_mm` produce dense, material-tuned contact layers with their own
-`support-interface` toolpath role. Remaining calibration work is physical print validation
+`support-interface` toolpath role. A tree with no room for a trunk is dropped unless it
+stands on the bed or a painted mark forces it. The desktop viewport adds Support, Blocker
+and Erase brushes: a support mark forces a tree under the face and turns supports on, and a
+blocker removes support from the column below. Remaining work is physical print validation
 on the reference machines.
+
+### **Additional Implemented Features**
+
+* **G-code thumbnails:** every slice and calibration tower writes 32x32, 48x48 and 300x300
+  PNG thumbnails in the PrusaSlicer header block that Mainsail, Fluidd and KlipperScreen read.
+* **Calibration towers:** `slicebear calibrate temp|pa|flow` writes a standalone tower from
+  the selected profile. `--result` writes the measured value back to the material,
+  `[extruder.pressure_advance].outer_wall` (Klipper) or `linear_advance_k` (Marlin).
+* **Print estimates:** the G-code header, CLI summary and desktop app report the estimated
+  time, filament mass and rough material cost. Start and end macros and heating are excluded.
+* **Sequential printing:** `[print].sequential = true` or `--sequential` prints each packed
+  part to full height before the next one. Every part except the tallest must fit under
+  `motion.gantry_clearance_mm`; tree supports are rejected in this mode.
+* **Ironing:** `[print].ironing = true` or `--ironing` adds a low-flow pass over exposed top
+  skins.
 

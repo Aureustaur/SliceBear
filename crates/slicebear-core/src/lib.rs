@@ -16,6 +16,7 @@ pub mod infill;
 pub mod machine;
 pub mod mesh;
 pub mod objects;
+pub mod paint;
 pub mod placement;
 pub mod planner;
 pub mod preset;
@@ -23,6 +24,7 @@ mod roof;
 pub mod slicer;
 pub mod support;
 pub mod thermal;
+pub mod thumbnail;
 
 pub use config::{FlowLimit, MachineProfile, Material, MaterialLibrary};
 pub use dispatch::DispatchReport;
@@ -30,6 +32,7 @@ pub use error::{Error, Result};
 pub use gcode::{Audit, Stats};
 pub use machine::{Machine, Point3};
 pub use mesh::{Mesh, ModelInfo};
+pub use paint::{PaintKind, PaintedFace};
 pub use placement::{orient, pack_parts, PackedPart};
 pub use planner::{InfillPattern, PlanSettings, PlannedLayer};
 pub use preset::{Preset, PresetParams};
@@ -77,6 +80,10 @@ pub struct Overrides {
     pub overhang_cooling: bool,
     /// Generate tree supports even when the machine profile leaves them disabled.
     pub supports: bool,
+    /// Run or skip the low-flow ironing pass. `None` keeps the profile value.
+    pub ironing: Option<bool>,
+    /// Print one object at a time. `None` keeps the profile value.
+    pub sequential: Option<bool>,
     /// Optional runtime override for the perimeter path sequence.
     pub wall_ordering: Option<String>,
     pub perimeter_engine: Option<String>,
@@ -106,6 +113,8 @@ pub struct SliceReport {
     pub machine_name: String,
     pub machine_id: String,
     pub material_name: String,
+    /// Currency label for the rough material cost, empty when the material has none.
+    pub material_currency: String,
     pub preset: Preset,
     pub flow: FlowLimit,
     pub model: ModelInfo,
@@ -141,7 +150,7 @@ pub fn slice_mesh(
     model: mesh::Mesh,
     file_name: impl Into<String>,
 ) -> Result<SliceReport> {
-    slice_impl(request, model, file_name, true, None)
+    slice_impl(request, model, file_name, true, None, None)
 }
 
 /// Slice a mesh whose parts are already positioned on the bed. Auto-orientation and
@@ -153,7 +162,7 @@ pub fn slice_packed(
     model: mesh::Mesh,
     file_name: impl Into<String>,
 ) -> Result<SliceReport> {
-    slice_impl(request, model, file_name, false, Some(Vec::new()))
+    slice_impl(request, model, file_name, false, Some(Vec::new()), None)
 }
 
 /// Slice a packed plate and keep the identity of each part, so the firmware can cancel
@@ -170,6 +179,38 @@ pub fn slice_plate(
         file_name,
         false,
         Some(objects::from_parts(parts)),
+        None,
+    )
+}
+
+/// Slice a packed plate with face paint labels. `paint` has one label list per part,
+/// parallel to the part triangles. Painted `Support` faces force supports below them;
+/// painted `Block` faces clear supports below them.
+pub fn slice_plate_painted(
+    request: &SliceRequest,
+    parts: &[placement::PackedPart],
+    paint: &[Vec<Option<PaintKind>>],
+    file_name: impl Into<String>,
+) -> Result<SliceReport> {
+    let model = placement::merge_parts(parts)?;
+    let painted: Vec<PaintedFace> = parts
+        .iter()
+        .zip(paint.iter())
+        .flat_map(|(part, labels)| {
+            labels.iter().enumerate().filter_map(|(index, kind)| {
+                let triangle = *part.mesh.triangles.get(index)?;
+                kind.map(|kind| PaintedFace { triangle, kind })
+            })
+        })
+        .collect();
+    let painted = (!painted.is_empty()).then_some(painted.as_slice());
+    slice_impl(
+        request,
+        model,
+        file_name,
+        false,
+        Some(objects::from_parts(parts)),
+        painted,
     )
 }
 
@@ -182,6 +223,7 @@ fn slice_impl(
     file_name: impl Into<String>,
     place: bool,
     objects: Option<Vec<objects::PlateObject>>,
+    painted: Option<&[PaintedFace]>,
 ) -> Result<SliceReport> {
     let profile = config::load_machine(&config::machine_path(
         &request.config_dir,
@@ -209,6 +251,31 @@ fn slice_impl(
         model.place(machine.target_center());
     }
     let objects = objects.unwrap_or_else(|| vec![objects::from_mesh(&model)]);
+    if request
+        .overrides
+        .sequential
+        .unwrap_or(machine.profile.print.sequential)
+        && objects.is_empty()
+    {
+        return Err(Error::config(
+            "sequential printing needs one object per part; use the packed-part plate slicer",
+        ));
+    }
+    let sequential_order = if request
+        .overrides
+        .sequential
+        .unwrap_or(machine.profile.print.sequential)
+        && objects.len() > 1
+    {
+        Some(check_sequential_gantry(
+            &objects,
+            machine.profile.motion.gantry_clearance_mm,
+            machine.profile.bounds.max_z_mm,
+            &machine.profile.machine.name,
+        )?)
+    } else {
+        None
+    };
     let info = model.info(file_name);
     check_footprint(&machine, &model)?;
     if params.infill_pattern == InfillPattern::Auto {
@@ -305,6 +372,12 @@ fn slice_impl(
             .unwrap_or(machine.profile.print.reverse_on_odd_overhangs),
         elephant_foot_compensation_mm: machine.profile.print.elephant_foot_compensation_mm,
         extra_perimeters_on_overhangs: machine.profile.print.extra_perimeters_on_overhangs,
+        ironing: request
+            .overrides
+            .ironing
+            .unwrap_or(machine.profile.print.ironing),
+        ironing_spacing_mm: machine.profile.print.ironing_spacing_mm,
+        ironing_flow_pct: machine.profile.print.ironing_flow_pct,
         scarf_seams: request
             .overrides
             .scarf_seams
@@ -338,19 +411,38 @@ fn slice_impl(
     let mut support_settings =
         support::SupportSettings::from_config(&machine.profile, &material, params.layer_height_mm);
     support_settings.enabled |= request.overrides.supports;
+    // Painting support is an explicit request even when the profile has automatic
+    // supports off. A blocker alone does not need a support pass.
+    support_settings.enabled |=
+        painted.is_some_and(|faces| faces.iter().any(|face| face.kind == PaintKind::Support));
+    if sequential_order.is_some() && support_settings.enabled {
+        return Err(Error::config(
+            "sequential printing does not support tree supports; disable supports for this print",
+        ));
+    }
     let support_regions = if support_settings.enabled {
-        let overhangs = support::classify_overhangs(&raw_layers, &support_settings);
+        let mut overhangs = support::classify_overhangs(&raw_layers, &support_settings);
+        if let Some(painted) = painted {
+            support::add_painted_supports(&mut overhangs, &raw_layers, painted);
+        }
         let trees = support::grow_trees(&raw_layers, &overhangs, &machine, &support_settings);
-        Some(support::support_regions_per_layer(
-            &trees,
-            &overhangs,
-            &raw_layers,
-            &support_settings,
-        ))
+        let mut regions =
+            support::support_regions_per_layer(&trees, &overhangs, &raw_layers, &support_settings);
+        if let Some(painted) = painted {
+            let blockers = support::painted_blockers(&raw_layers, painted);
+            support::apply_painted_blockers(&mut regions, &blockers);
+        }
+        Some(regions)
     } else {
         None
     };
     let planned = planner::plan(&raw_layers, &settings, support_regions.as_ref());
+    let planned = match sequential_order {
+        Some(order) => {
+            sequential_planned_layers(planned, &order, machine.profile.motion.gantry_clearance_mm)
+        }
+        None => planned,
+    };
     let layer_height_min_mm = planned
         .iter()
         .map(|layer| layer.thickness_mm)
@@ -392,6 +484,7 @@ fn slice_impl(
         machine_name: machine.profile.machine.name.clone(),
         machine_id: machine.profile.machine.id.clone(),
         material_name: material.name.clone(),
+        material_currency: material.currency.clone(),
         preset: request.preset,
         flow,
         model: info,
@@ -415,6 +508,89 @@ fn slice_impl(
         output_bytes,
         dispatch,
     })
+}
+
+const GANTRY_CLEARANCE_MARGIN_MM: f64 = 1.0;
+
+/// Sort the parts by height so the tallest part prints last. A part that is already
+/// finished must fit under the gantry while the next part prints at low Z.
+fn sequential_order(objects: &[objects::PlateObject]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..objects.len()).collect();
+    order.sort_by(|&a, &b| {
+        objects[a]
+            .height_mm
+            .total_cmp(&objects[b].height_mm)
+            .then(a.cmp(&b))
+    });
+    order
+}
+
+fn check_sequential_gantry(
+    objects: &[objects::PlateObject],
+    clearance_mm: f64,
+    max_z_mm: f64,
+    machine_name: &str,
+) -> Result<Vec<usize>> {
+    if clearance_mm <= 0.0 {
+        return Err(Error::config(format!(
+            "sequential printing needs motion.gantry_clearance_mm for {machine_name}"
+        )));
+    }
+    if clearance_mm > max_z_mm + 1e-9 {
+        return Err(Error::config(format!(
+            "motion.gantry_clearance_mm ({clearance_mm:.2} mm) is above the build height of {machine_name} ({max_z_mm:.2} mm)"
+        )));
+    }
+    let order = sequential_order(objects);
+    for &index in order.iter().take(order.len().saturating_sub(1)) {
+        let part = &objects[index];
+        if part.height_mm + GANTRY_CLEARANCE_MARGIN_MM > clearance_mm + 1e-9 {
+            return Err(Error::config(format!(
+                "sequential printing: {} is {:.2} mm tall, above the {:.2} mm gantry clearance of {machine_name}; print it last or lower it",
+                part.name, part.height_mm, clearance_mm
+            )));
+        }
+    }
+    Ok(order)
+}
+
+/// Rebuild the planned layers object by object. Each object keeps its own layer
+/// thickness and paths. The first layer after an object lifts to the machine's gantry
+/// clearance, travels at that Z, then descends at the next part.
+fn sequential_planned_layers(
+    planned: Vec<PlannedLayer>,
+    order: &[usize],
+    clearance_mm: f64,
+) -> Vec<PlannedLayer> {
+    let mut out = Vec::with_capacity(planned.len());
+    for &object in order {
+        let mut print_index = 0;
+        for layer in &planned {
+            let paths: Vec<_> = layer
+                .paths
+                .iter()
+                .filter(|path| path.object == Some(object))
+                .cloned()
+                .collect();
+            if paths.is_empty() {
+                continue;
+            }
+            let mut layer = layer.clone();
+            layer.paths = paths;
+            layer.index = out.len();
+            layer.print_index = print_index;
+            layer.safe_travel_z_mm = if out.is_empty() {
+                None
+            } else if print_index == 0 {
+                Some(clearance_mm)
+            } else {
+                None
+            };
+            out.push(layer);
+            print_index += 1;
+        }
+    }
+    out
 }
 
 /// Quantize layer planes to physical leadscrew steps while keeping every layer between

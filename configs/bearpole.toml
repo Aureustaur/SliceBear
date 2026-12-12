@@ -75,6 +75,9 @@ max_speed_z_mm_s = 200.0                 # [printer] max_z_velocity
 max_print_speed_mm_s = 180.0             # PrusaSlicer max_print_speed
 travel_speed_mm_s = 280.0                # PrusaSlicer travel_speed
 max_accel_mm_s2 = 4000.0                 # [printer] max_accel
+# Clearance under the gantry at bed height. Set this to the measured value before
+# enabling sequential printing; parts that do not fit below it are rejected.
+gantry_clearance_mm = 40.0
 allow_z_hop = false                      # legacy scalar hop; [motion.zhop] below is the active form
 z_hop_mm = 0.0
 

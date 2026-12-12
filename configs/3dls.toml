@@ -45,6 +45,9 @@ bed_y_mm = 235.0
 max_z_mm = 210.0                         # max_print_height
 
 [motion]
+# Clearance under the gantry at bed height. Set this to the measured value before
+# enabling sequential printing; parts that do not fit below it are rejected.
+gantry_clearance_mm = 40.0
 max_speed_xy_mm_s = 300.0                # machine_max_feedrate_x / _y
 max_speed_z_mm_s = 12.0                  # machine_max_feedrate_z; hard cap for the leadscrew
 max_print_speed_mm_s = 150.0             # max_print_speed

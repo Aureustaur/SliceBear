@@ -47,7 +47,10 @@ fn main() -> eframe::Result<()> {
         Launch::Window(open_paths) => open_paths,
     };
     // Enable native file drag-and-drop explicitly; some desktop backends default this off.
+    // Forcing X11 needs the winit x11 module, which exists on Linux only, so the hook is
+    // compiled there and every other platform keeps the default event loop.
     let options = eframe::NativeOptions {
+        #[cfg(target_os = "linux")]
         event_loop_builder: Some(Box::new(|builder| {
             use winit::platform::x11::EventLoopBuilderExtX11;
             builder.with_x11();

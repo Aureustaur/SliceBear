@@ -26,18 +26,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check the tag, version and changelog agree
-        if: startsWith(github.ref, 'refs/tags/')
         shell: bash
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
-            echo "Cargo.toml version is v${version}, but the tag is ${GITHUB_REF_NAME}" >&2
-            exit 1
-          fi
-          if ! grep -q "^## v${version} " CHANGELOG.md; then
-            echo "CHANGELOG.md has no '## v${version}' section; the release would have no notes" >&2
-            exit 1
-          fi
+        run: bash scripts/check-release-metadata.sh
 
       - name: Formatting
         run: cargo fmt --all --check

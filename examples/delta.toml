@@ -50,6 +50,7 @@ max_speed_z_mm_s = 200.0               # a delta moves Z with all three carriage
 max_print_speed_mm_s = 150.0
 travel_speed_mm_s = 250.0
 max_accel_mm_s2 = 3000.0
+gantry_clearance_mm = 0.0               # set to the measured value for sequential printing
 allow_z_hop = false
 z_hop_mm = 0.0
 

@@ -18,6 +18,8 @@ pub struct PlateObject {
     pub hull: Vec<[f64; 2]>,
     pub min: [f64; 2],
     pub max: [f64; 2],
+    /// Height of the part above the bed, in millimetres.
+    pub height_mm: f64,
 }
 
 impl PlateObject {
@@ -83,6 +85,7 @@ fn object(name: String, mesh: &Mesh) -> PlateObject {
         hull,
         min: [min[0], min[1]],
         max: [max[0], max[1]],
+        height_mm: (max[2] - min[2]).max(0.0),
     }
 }
 

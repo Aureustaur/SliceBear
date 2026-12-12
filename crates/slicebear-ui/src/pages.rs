@@ -67,6 +67,8 @@ pub struct PrintEdits {
     pub overhang_75_pct_mm_s: f64,
     pub elephant_foot_compensation_mm: f64,
     pub extra_perimeters_on_overhangs: bool,
+    pub ironing: bool,
+    pub sequential: bool,
     pub retract_speed_mm_s: f64,
     pub retract_min_travel_mm: f64,
     pub retract_on_crossing_only: bool,
@@ -105,6 +107,8 @@ impl Default for PrintEdits {
             overhang_75_pct_mm_s: 20.0,
             elephant_foot_compensation_mm: 0.0,
             extra_perimeters_on_overhangs: false,
+            ironing: false,
+            sequential: false,
             retract_speed_mm_s: 40.0,
             retract_min_travel_mm: 2.0,
             retract_on_crossing_only: false,
@@ -164,6 +168,8 @@ impl PrintEdits {
             overhang_75_pct_mm_s: resolved.speeds.overhang_75_pct_mm_s,
             elephant_foot_compensation_mm: resolved.print.elephant_foot_compensation_mm,
             extra_perimeters_on_overhangs: resolved.print.extra_perimeters_on_overhangs,
+            ironing: resolved.print.ironing,
+            sequential: resolved.print.sequential,
             retract_speed_mm_s: resolved.extruder.retract_speed_mm_s,
             retract_min_travel_mm: resolved.extruder.retract_min_travel_mm,
             retract_on_crossing_only: resolved.extruder.retract_on_crossing_only,
@@ -288,6 +294,7 @@ pub struct PrinterEdits {
     pub max_print_speed_mm_s: f64,
     pub travel_speed_mm_s: f64,
     pub max_accel_mm_s2: f64,
+    pub gantry_clearance_mm: f64,
     pub use_adaptive_pa: bool,
     pub pa_outer_wall: f64,
     pub pa_inner_wall: f64,
@@ -350,6 +357,7 @@ impl Default for PrinterEdits {
             max_print_speed_mm_s: 150.0,
             travel_speed_mm_s: 200.0,
             max_accel_mm_s2: 3000.0,
+            gantry_clearance_mm: 0.0,
             use_adaptive_pa: false,
             pa_outer_wall: 0.035,
             pa_inner_wall: 0.045,
@@ -463,6 +471,7 @@ impl PrinterEdits {
             max_print_speed_mm_s: profile.motion.max_print_speed_mm_s,
             travel_speed_mm_s: profile.motion.travel_speed_mm_s,
             max_accel_mm_s2: profile.motion.max_accel_mm_s2,
+            gantry_clearance_mm: profile.motion.gantry_clearance_mm,
             use_adaptive_pa: profile.extruder.pressure_advance.is_enabled(),
             pa_outer_wall: profile
                 .extruder
@@ -652,6 +661,18 @@ pub fn save_print_edits_to_machine(
         "print",
         "infill_overlap_pct",
         &format!("{:.1}", edits.infill_overlap_pct),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "ironing",
+        if edits.ironing { "true" } else { "false" },
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "sequential",
+        if edits.sequential { "true" } else { "false" },
     );
     text = upsert_toml_key(
         &text,
@@ -1104,6 +1125,12 @@ pub fn save_printer_edits(
         "motion",
         "max_accel_mm_s2",
         &format!("{:.1}", edits.max_accel_mm_s2),
+    );
+    text = upsert_toml_key(
+        &text,
+        "motion",
+        "gantry_clearance_mm",
+        &format!("{:.2}", edits.gantry_clearance_mm.clamp(0.0, 1000.0)),
     );
     if edits.use_adaptive_pa {
         for (key, val) in [

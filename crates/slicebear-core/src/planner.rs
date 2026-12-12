@@ -16,6 +16,8 @@ pub enum Role {
     SparseInfill,
     Support,
     SupportInterface,
+    /// Low-flow smoothing pass over an exposed top skin.
+    Ironing,
     /// First-layer brim loops that hold the part down and widen the contact patch.
     Brim,
 }
@@ -29,6 +31,7 @@ impl Role {
             Role::SparseInfill => "sparse-infill",
             Role::Support => "support",
             Role::SupportInterface => "support-interface",
+            Role::Ironing => "ironing",
             Role::Brim => "brim",
         }
     }
@@ -59,6 +62,12 @@ pub struct PlanSettings {
     pub elephant_foot_compensation_mm: f64,
     /// Add an extra backing inner perimeter on layers with overhangs.
     pub extra_perimeters_on_overhangs: bool,
+    /// Run a low-flow ironing pass over exposed top skins.
+    pub ironing: bool,
+    /// Distance between ironing lines in millimetres.
+    pub ironing_spacing_mm: f64,
+    /// Extrusion percentage for the ironing pass.
+    pub ironing_flow_pct: f64,
     pub scarf_seams: bool,
     pub seam_position: SeamPosition,
     pub scarf_length_mm: f64,
@@ -168,6 +177,13 @@ pub struct PlannedLayer {
     /// Every wall of the layer (outer contours first, then holes), used to route
     /// travels around printed material.
     pub walls: Vec<Vec<Point>>,
+    /// Layer number within its object. It is the same as `index` for a normal slice and
+    /// resets to zero for each object in sequential printing.
+    pub print_index: usize,
+    /// When set, the emitter lifts to this Z and travels to the first point before it
+    /// descends to this layer. Sequential printing sets it for the first layer of each
+    /// object after the first.
+    pub safe_travel_z_mm: Option<f64>,
 }
 
 /// Build the ordered toolpaths for every sliced layer.
@@ -393,6 +409,7 @@ pub fn plan(
 
         let solid_infill_group: Vec<PlannedPath>;
         let sparse_infill_group: Vec<PlannedPath>;
+        let mut ironing_group: Vec<PlannedPath> = Vec::new();
         if area(&region) > 0.01 {
             let (solid_region, sparse_region) =
                 split_skin_and_sparse(layers, index, settings, &region);
@@ -412,6 +429,32 @@ pub fn plan(
             } else {
                 Vec::new()
             };
+            if settings.ironing && settings.top_solid_layers > 0 {
+                // Iron only the exposed skin of each local top, not every solid top
+                // shell layer. The next layer covers the rest of the top band.
+                let top_skin = match layers.get(index + 1) {
+                    Some(next) => difference(&region, &next.shapes),
+                    None => region.clone(),
+                };
+                let ironing_region = inset(&intersection(&top_skin, &solid_region), width * 0.5);
+                // Skip tiny fragments: a line or two of ironing is not worth a pass.
+                if area(&ironing_region) > 1.0 {
+                    let spacing = settings.ironing_spacing_mm.max(0.05);
+                    let segments = infill::scanlines(
+                        &ironing_region,
+                        base_angle + std::f64::consts::FRAC_PI_2,
+                        spacing,
+                        width * 0.2,
+                    );
+                    // Keep every line separate: a chained turn-around would step
+                    // outside the top skin and deposit ironing plastic on a wall.
+                    ironing_group.extend(
+                        segments
+                            .into_iter()
+                            .map(|(a, b)| infill_path(vec![a, b], Role::Ironing, width)),
+                    );
+                }
+            }
             let density = settings.infill_density.clamp(0.0, 1.0);
             sparse_infill_group = if area(&sparse_region) > 0.01 && density > 0.0 {
                 match settings.infill_pattern {
@@ -508,6 +551,7 @@ pub fn plan(
             sparse_infill_group = Vec::new();
         }
         let mut solid_infill_group = solid_infill_group;
+        solid_infill_group.extend(ironing_group);
         let mut sparse_infill_group = sparse_infill_group;
 
         let mut support_groups = Vec::new();
@@ -727,12 +771,15 @@ pub fn plan(
                 None => layer_z,
                 Some(previous) => (layer_z - previous.z).max(1e-6),
             };
+            let print_index = planned.len();
             planned.push(PlannedLayer {
                 index: draft.index,
                 z: layer_z,
                 thickness_mm,
                 paths,
                 walls: draft.walls,
+                print_index,
+                safe_travel_z_mm: None,
             });
         }
     }
@@ -1360,6 +1407,9 @@ mod tests {
             reverse_on_odd_overhangs: false,
             elephant_foot_compensation_mm: 0.0,
             extra_perimeters_on_overhangs: false,
+            ironing: false,
+            ironing_spacing_mm: 0.1,
+            ironing_flow_pct: 10.0,
             scarf_seams: false,
             seam_position: SeamPosition::Nearest,
             scarf_length_mm: 12.0,
@@ -1471,6 +1521,44 @@ mod tests {
         assert!(
             closed[0].point_overhang.is_empty(),
             "a closed loop is one run and keeps the summary"
+        );
+    }
+
+    #[test]
+    fn ironing_prints_only_on_each_exposed_top_skin() {
+        let mut layers: Vec<RawLayer> = (1..=3).map(|i| square_layer(0.2 * i as f64)).collect();
+        layers.push(square_layer_size(0.8, 5.0));
+        layers.push(square_layer_size(1.0, 5.0));
+        let mut settings = settings();
+        settings.ironing = true;
+        settings.top_solid_layers = 2;
+        settings.bottom_solid_layers = 1;
+
+        let planned = plan(&layers, &settings, None);
+        let ironing_layers: Vec<usize> = planned
+            .iter()
+            .filter(|layer| layer.paths.iter().any(|path| path.role == Role::Ironing))
+            .map(|layer| layer.index)
+            .collect();
+        assert_eq!(
+            ironing_layers,
+            vec![2, 4],
+            "the ledge and the small top are exposed; the layers below them are not"
+        );
+        let ironing = planned[4]
+            .paths
+            .iter()
+            .filter(|path| path.role == Role::Ironing)
+            .collect::<Vec<_>>();
+        assert!(
+            !ironing.is_empty(),
+            "the small top must get an ironing pass"
+        );
+        assert!(
+            ironing
+                .iter()
+                .all(|path| path.width_mm == settings.width_mm),
+            "the ironing line keeps the profile bead width"
         );
     }
 

@@ -9,7 +9,8 @@ use slicebear_core::paths;
 use slicebear_core::placement::{merge_parts, pack_parts};
 use slicebear_core::preset::Preset;
 use slicebear_core::{
-    slice, slice_file, slice_packed, slice_plate, Overrides, SliceReport, SliceRequest,
+    slice, slice_file, slice_packed, slice_plate, slice_plate_painted, Overrides, PaintKind,
+    SliceReport, SliceRequest,
 };
 
 /// A work directory that removes itself, so repeated runs leave no debris.
@@ -79,6 +80,38 @@ fn write_ascii_boxes(path: &PathBuf, boxes: &[(f64, f64, f64, f64)]) {
 
 fn write_ascii_cube(path: &PathBuf, size: f64) {
     write_ascii_box(path, size, size, size);
+}
+
+/// A watertight mesh made from axis-aligned boxes at arbitrary positions. Each tuple is
+/// the minimum X and Y, the width, depth and height, and the bottom Z. Used to build small
+/// overhang patches that the automatic bridge check ignores.
+fn offset_boxes_mesh(boxes: &[(f64, f64, f64, f64, f64, f64)]) -> Mesh {
+    let mut triangles = Vec::new();
+    for &(x0, y0, sx, sy, sz, z0) in boxes {
+        let corners = [
+            [x0, y0, z0],
+            [x0 + sx, y0, z0],
+            [x0 + sx, y0 + sy, z0],
+            [x0, y0 + sy, z0],
+            [x0, y0, z0 + sz],
+            [x0 + sx, y0, z0 + sz],
+            [x0 + sx, y0 + sy, z0 + sz],
+            [x0, y0 + sy, z0 + sz],
+        ];
+        let quads = [
+            [0usize, 3, 2, 1],
+            [4, 5, 6, 7],
+            [0, 1, 5, 4],
+            [1, 2, 6, 5],
+            [2, 3, 7, 6],
+            [3, 0, 4, 7],
+        ];
+        for quad in quads {
+            triangles.push([corners[quad[0]], corners[quad[1]], corners[quad[2]]]);
+            triangles.push([corners[quad[0]], corners[quad[2]], corners[quad[3]]]);
+        }
+    }
+    Mesh::new(triangles).expect("the test boxes form a valid mesh")
 }
 
 /// A high-resolution watertight cylinder, used to exercise G2/G3 arc fitting.
@@ -233,8 +266,13 @@ fn slice_cube(
 fn assert_clean_gcode(gcode: &str) {
     assert!(gcode.starts_with("; SliceBear"));
     assert!(gcode.contains("M83"));
-    assert!(!gcode.contains("NaN"));
-    assert!(!gcode.contains("inf"));
+    for line in gcode
+        .lines()
+        .filter(|line| !line.trim_start().starts_with(';'))
+    {
+        assert!(!line.contains("NaN"), "non-finite coordinate: {line}");
+        assert!(!line.contains("inf"), "non-finite coordinate: {line}");
+    }
     assert!(gcode.contains("; LAYER:0"));
 
     let mut extrusions = 0usize;
@@ -274,6 +312,86 @@ fn assert_clean_gcode(gcode: &str) {
 }
 
 #[test]
+fn gcode_has_client_thumbnails_before_the_first_command() {
+    let dir = work_dir("thumbnails");
+    let model = dir.join("cube20.stl");
+    write_ascii_cube(&model, 20.0);
+    let output = dir.join("thumbnails.gcode");
+    slice_file(
+        &model,
+        paths::config_dir(),
+        "3dls",
+        "pla",
+        Preset::Functional,
+        &output,
+    )
+    .unwrap();
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    let lines: Vec<&str> = gcode.lines().collect();
+    assert_eq!(gcode.matches("; thumbnail begin ").count(), 3);
+    assert!(gcode.contains("; thumbnail begin 32x32 "));
+    assert!(gcode.contains("; thumbnail begin 48x48 "));
+    assert!(gcode.contains("; thumbnail begin 300x300 "));
+    let first_command = lines
+        .iter()
+        .position(|line| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with(';')
+        })
+        .unwrap();
+    let last_end = lines
+        .iter()
+        .rposition(|line| *line == "; thumbnail end")
+        .unwrap();
+    assert!(last_end < first_command, "thumbnails must be in the header");
+}
+
+#[test]
+fn a_priced_material_reports_cost_in_the_header_and_stats() {
+    let dir = work_dir("priced-material");
+    let configs = dir.join("configs");
+    std::fs::create_dir_all(&configs).unwrap();
+    std::fs::copy(
+        paths::config_file("bearpole.toml"),
+        configs.join("bearpole.toml"),
+    )
+    .unwrap();
+    let materials = std::fs::read_to_string(paths::config_file("materials.toml")).unwrap();
+    let priced = materials.replacen(
+        "[materials.pla]",
+        "[materials.pla]\ncost_per_kg = 25.0\ncurrency = \"EUR\"",
+        1,
+    );
+    assert_ne!(priced, materials, "the PLA block moved");
+    std::fs::write(configs.join("materials.toml"), priced).unwrap();
+
+    let model = dir.join("cube20.stl");
+    write_ascii_cube(&model, 20.0);
+    let output = dir.join("priced.gcode");
+    let report = slice(&SliceRequest {
+        model,
+        config_dir: configs,
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: output.clone(),
+        overrides: Overrides::default(),
+        dispatch: false,
+    })
+    .unwrap();
+    let gcode = std::fs::read_to_string(&output).unwrap();
+
+    assert!(report.stats.filament_g > 0.0);
+    let expected = report.stats.filament_g / 1000.0 * 25.0;
+    assert!((report.stats.cost - expected).abs() < 1e-9);
+    assert_eq!(report.material_currency, "EUR");
+    assert!(
+        gcode.contains("cost about") && gcode.contains("EUR"),
+        "the header states the cost"
+    );
+}
+
+#[test]
 fn slices_the_bundled_100mm_cube_on_bearpole() {
     let (report, gcode) = slice_cube(
         "bearpole",
@@ -288,6 +406,12 @@ fn slices_the_bundled_100mm_cube_on_bearpole() {
     assert!(report.stats.extrude_moves > 10_000);
     assert!(report.stats.filament_mm > 1000.0);
     assert!(report.stats.volume_mm3 > 0.0);
+    assert!(report.stats.print_seconds > 0.0);
+    assert!(report.stats.filament_g > 0.0);
+    assert!(
+        gcode.contains("estimate:"),
+        "the header states the estimate"
+    );
 
     assert!((report.stats.max_z_mm - 100.0).abs() < 1e-4);
     assert!(report.audit.max_z_feed_mm_s <= 200.0 + 1e-6);
@@ -522,6 +646,181 @@ fn a_packed_two_part_plate_slices_through_the_ui_pipeline() {
     assert!(report.stats.max_x_mm <= 235.0);
     assert!(report.audit.max_xy_feed_mm_s <= 300.0 + 1e-6);
     assert_clean_gcode(&gcode);
+}
+
+#[test]
+fn sequential_printing_finishes_the_shorter_part_before_the_taller_one() {
+    let dir = work_dir("sequential-plate");
+    let short_model = dir.join("short.stl");
+    let tall_model = dir.join("tall.stl");
+    write_ascii_cube(&short_model, 10.0);
+    // Taller than the 40 mm gantry clearance: allowed only because it prints last.
+    write_ascii_cube(&tall_model, 50.0);
+    let machine =
+        Machine::new(load_machine(&paths::config_file("bearpole.toml")).unwrap()).unwrap();
+    let parts = pack_parts(
+        vec![
+            ("short".to_string(), Mesh::load(&short_model).unwrap()),
+            ("tall".to_string(), Mesh::load(&tall_model).unwrap()),
+        ],
+        &machine,
+        2.0,
+        true,
+    )
+    .unwrap();
+    let output = dir.join("plate.gcode");
+    let request = SliceRequest {
+        model: short_model,
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: output.clone(),
+        overrides: Overrides {
+            sequential: Some(true),
+            ..Overrides::default()
+        },
+        dispatch: false,
+    };
+    let report = slice_plate(&request, &parts, "two parts").unwrap();
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    assert_eq!(gcode.matches("; LAYER:0\n").count(), 1);
+    assert!(gcode.matches("; LAYER:").count() > 100);
+    let first_short = gcode.find("EXCLUDE_OBJECT_START NAME=part_1").unwrap();
+    let end_short = gcode.find("EXCLUDE_OBJECT_END NAME=part_1").unwrap();
+    let first_tall = gcode.find("EXCLUDE_OBJECT_START NAME=part_2").unwrap();
+    assert!(first_short < end_short && end_short < first_tall);
+    let lift = gcode.find("Z40.000").unwrap();
+    assert!(first_short < lift && lift < first_tall);
+    assert_eq!(gcode.matches("EXCLUDE_OBJECT_START NAME=").count(), 2);
+    assert!(report.stats.max_z_mm >= 50.0);
+    assert_clean_gcode(&gcode);
+}
+
+#[test]
+fn sequential_printing_rejects_a_part_above_the_gantry_clearance() {
+    let dir = work_dir("sequential-gantry");
+    let model = dir.join("cube50.stl");
+    write_ascii_cube(&model, 50.0);
+    let mesh = Mesh::load(&model).unwrap();
+    let machine = Machine::new(load_machine(&paths::config_file("3dls.toml")).unwrap()).unwrap();
+    let parts = pack_parts(
+        vec![
+            ("left".to_string(), mesh.clone()),
+            ("right".to_string(), mesh),
+        ],
+        &machine,
+        2.0,
+        true,
+    )
+    .unwrap();
+    let request = SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "3dls".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: dir.join("plate.gcode"),
+        overrides: Overrides {
+            sequential: Some(true),
+            ..Overrides::default()
+        },
+        dispatch: false,
+    };
+    let error = slice_plate(&request, &parts, "two parts").unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("gantry clearance"), "{message}");
+    assert!(message.contains("50.00 mm"), "{message}");
+}
+
+#[test]
+fn a_painted_support_face_reaches_the_plate_pipeline() {
+    let dir = work_dir("painted-support");
+    // A 4 x 4 mm ledge at the corner of a short post. It is small enough to count as a
+    // bridge, so only the painted face can ask for support.
+    let mesh = offset_boxes_mesh(&[
+        (0.0, 0.0, 20.0, 20.0, 6.0, 0.0),
+        (20.0, 20.0, 4.0, 4.0, 4.0, 4.0),
+    ]);
+    let triangle = mesh
+        .triangles
+        .iter()
+        .position(|tri| {
+            tri.iter().all(|point| (point[2] - 4.0).abs() < 1e-9)
+                && tri.iter().map(|point| point[0]).fold(0.0, f64::max) > 21.0
+        })
+        .expect("the ledge underside");
+    let mut paint = vec![None; mesh.triangles.len()];
+    paint[triangle] = Some(PaintKind::Support);
+
+    let machine = Machine::new(load_machine(&paths::config_file("3dls.toml")).unwrap()).unwrap();
+    let parts = pack_parts(vec![("painted".to_string(), mesh)], &machine, 2.0, true).unwrap();
+    let plain_output = dir.join("plain.gcode");
+    let mut request = SliceRequest {
+        model: dir.join("painted.stl"),
+        config_dir: paths::config_dir(),
+        machine_id: "3dls".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: plain_output.clone(),
+        overrides: Overrides {
+            supports: true,
+            ..Overrides::default()
+        },
+        dispatch: false,
+    };
+    slice_plate(&request, &parts, "plain").expect("plain plate must slice");
+    assert!(
+        !std::fs::read_to_string(&plain_output)
+            .unwrap()
+            .contains("TYPE:support"),
+        "the ledge should count as a bridge without paint"
+    );
+
+    let output = dir.join("painted.gcode");
+    request.output = output.clone();
+    slice_plate_painted(&request, &parts, std::slice::from_ref(&paint), "painted")
+        .expect("painted plate must slice");
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    assert!(
+        gcode.contains("TYPE:support"),
+        "the painted support face produced no support paths"
+    );
+}
+
+#[test]
+fn sequential_printing_rejects_supports() {
+    let dir = work_dir("sequential-supports");
+    let model = dir.join("cube20.stl");
+    write_ascii_cube(&model, 20.0);
+    let mesh = Mesh::load(&model).unwrap();
+    let machine = Machine::new(load_machine(&paths::config_file("3dls.toml")).unwrap()).unwrap();
+    let parts = pack_parts(
+        vec![
+            ("left".to_string(), mesh.clone()),
+            ("right".to_string(), mesh),
+        ],
+        &machine,
+        2.0,
+        true,
+    )
+    .unwrap();
+    let request = SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "3dls".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: dir.join("plate.gcode"),
+        overrides: Overrides {
+            sequential: Some(true),
+            supports: true,
+            ..Overrides::default()
+        },
+        dispatch: false,
+    };
+    let error = slice_plate(&request, &parts, "two parts").unwrap_err();
+    assert!(error.to_string().contains("tree supports"), "{error}");
 }
 
 #[test]
@@ -864,6 +1163,8 @@ fn command_line_overrides_reach_the_plan() {
             adaptive: false,
             overhang_cooling: false,
             supports: false,
+            ironing: None,
+            sequential: None,
             wall_ordering: None,
             perimeter_engine: None,
             reverse_on_odd_overhangs: None,

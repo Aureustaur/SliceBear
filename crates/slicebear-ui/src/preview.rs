@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, StrokeKind};
 use slicebear_core::arc_fitting::{sample_arc, ArcDirection};
 use slicebear_core::placement::PackedPart;
+use slicebear_core::PaintKind;
 
 // The dark canvas stays dark so the light build plate stands out from it.
 const CANVAS_FILL: Color32 = Color32::from_rgb(15, 19, 25);
@@ -156,6 +157,7 @@ pub const SPARSE_INFILL_COLOR: Color32 = Color32::from_rgb(218, 94, 80);
 pub const OVERHANG_COLOR: Color32 = Color32::from_rgb(76, 172, 250);
 pub const BRIDGE_COLOR: Color32 = Color32::from_rgb(104, 134, 255);
 pub const BRIM_COLOR: Color32 = Color32::from_rgb(94, 174, 168);
+pub const IRONING_COLOR: Color32 = Color32::from_rgb(116, 205, 232);
 
 /// Parsed `; TYPE:...` feature role for PrusaSlicer-style toolpath colouring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -170,10 +172,11 @@ pub enum FeatureRole {
     Brim,
     Support,
     SupportInterface,
+    Ironing,
 }
 
 impl FeatureRole {
-    pub const ALL: [FeatureRole; 9] = [
+    pub const ALL: [FeatureRole; 10] = [
         Self::OuterWall,
         Self::InnerWall,
         Self::SolidInfill,
@@ -183,6 +186,7 @@ impl FeatureRole {
         Self::Brim,
         Self::Support,
         Self::SupportInterface,
+        Self::Ironing,
     ];
 
     pub fn index(self) -> usize {
@@ -196,6 +200,7 @@ impl FeatureRole {
             Self::Brim => 6,
             Self::Support => 7,
             Self::SupportInterface => 8,
+            Self::Ironing => 9,
         }
     }
 
@@ -210,6 +215,7 @@ impl FeatureRole {
             Self::Brim => "Brim",
             Self::Support => "Support material",
             Self::SupportInterface => "Support interface",
+            Self::Ironing => "Ironing",
         }
     }
 
@@ -217,6 +223,7 @@ impl FeatureRole {
         match kind.trim() {
             "support_interface" => Self::SupportInterface,
             k if k.starts_with("support") => Self::Support,
+            "ironing" => Self::Ironing,
             "brim" => Self::Brim,
             "bridge" => Self::Bridge,
             "overhang" => Self::Overhang,
@@ -238,6 +245,7 @@ impl FeatureRole {
             Self::Brim => BRIM_COLOR,
             Self::Support => SUPPORT_COLOR,
             Self::SupportInterface => SUPPORT_INTERFACE_COLOR,
+            Self::Ironing => IRONING_COLOR,
         }
     }
 }
@@ -753,12 +761,14 @@ pub fn draw_bed(painter: &egui::Painter, rect: Rect, bed: BedShape, zoom: f32, p
 
 /// Isometric mesh view with an orbit camera. Bed coordinates and the imported triangle
 /// soup use the same millimetre space as slicing, so this previews the actual placed mesh.
-/// Optional Place-on-Face highlight state for `draw_meshes_3d`.
+/// Optional Place-on-Face or paint hover state for `draw_meshes_3d`.
 #[derive(Debug, Clone, Copy)]
 pub struct FaceOverlay {
     pub part_index: usize,
     /// Unit outward normal and plane distance (`dot(normal, v0)`) of the hovered face.
     pub hovered_plane: Option<([f32; 3], f32)>,
+    /// The exact triangle under the pointer while painting.
+    pub hovered_triangle: Option<usize>,
 }
 
 type PlaneBucket = (i32, i32, i32, i32);
@@ -820,6 +830,7 @@ pub fn draw_meshes_3d(
     rect: Rect,
     bed: BedShape,
     parts: &[PackedPart],
+    paint: &[&[Option<PaintKind>]],
     selected: Option<usize>,
     face_overlay: Option<FaceOverlay>,
     yaw: f32,
@@ -879,13 +890,16 @@ pub fn draw_meshes_3d(
         [light[0] / length, light[1] / length, light[2] / length]
     };
     let candidate_planes = face_overlay
+        .filter(|overlay| overlay.hovered_triangle.is_none())
         .and_then(|overlay| parts.get(overlay.part_index))
         .map(|part| candidate_face_planes(&part.mesh.triangles));
     for (part_index, part) in parts.iter().enumerate() {
-        let is_face_target = face_overlay.is_some_and(|overlay| overlay.part_index == part_index);
+        let is_face_target = face_overlay.is_some_and(|overlay| {
+            overlay.part_index == part_index && overlay.hovered_triangle.is_none()
+        });
         let (part_min, part_max) = part.mesh.bounds();
         let part_height = (part_max[2] - part_min[2]).max(1e-9) as f32;
-        for tri in &part.mesh.triangles {
+        for (triangle_index, tri) in part.mesh.triangles.iter().enumerate() {
             let projected = tri.map(project);
             // Shade each face from its normal so curved and stepped surfaces stay
             // readable when the part is small on screen.
@@ -923,28 +937,42 @@ pub fn draw_meshes_3d(
             } else {
                 0.5
             };
-            let tri_color = if is_face_target {
-                let is_hovered = face_overlay
-                    .and_then(|overlay| overlay.hovered_plane)
-                    .is_some_and(|(hover_n, hover_d)| {
-                        let dot = unit_normal[0] * hover_n[0]
-                            + unit_normal[1] * hover_n[1]
-                            + unit_normal[2] * hover_n[2];
-                        if dot < 0.994 {
-                            return false;
-                        }
-                        let dist = unit_normal[0] * tri[0][0] as f32
-                            + unit_normal[1] * tri[0][1] as f32
-                            + unit_normal[2] * tri[0][2] as f32;
-                        (dist - hover_d).abs() <= 0.25
-                    });
+            let is_hovered = face_overlay.is_some_and(|overlay| {
+                if overlay.part_index != part_index {
+                    return false;
+                }
+                if let Some(triangle) = overlay.hovered_triangle {
+                    return triangle == triangle_index;
+                }
+                overlay.hovered_plane.is_some_and(|(hover_n, hover_d)| {
+                    let dot = unit_normal[0] * hover_n[0]
+                        + unit_normal[1] * hover_n[1]
+                        + unit_normal[2] * hover_n[2];
+                    if dot < 0.994 {
+                        return false;
+                    }
+                    let dist = unit_normal[0] * tri[0][0] as f32
+                        + unit_normal[1] * tri[0][1] as f32
+                        + unit_normal[2] * tri[0][2] as f32;
+                    (dist - hover_d).abs() <= 0.25
+                })
+            });
+            let painted = paint
+                .get(part_index)
+                .and_then(|labels| labels.get(triangle_index).copied().flatten());
+            let tri_color = if is_hovered {
+                Color32::from_rgb(255, 168, 56).gamma_multiply(0.45 + 0.55 * lit.clamp(0.0, 1.0))
+            } else if let Some(kind) = painted {
+                let colour = match kind {
+                    PaintKind::Support => Color32::from_rgb(72, 208, 132),
+                    PaintKind::Block => Color32::from_rgb(236, 104, 76),
+                };
+                colour.gamma_multiply(0.35 + 0.65 * lit.clamp(0.0, 1.0))
+            } else if is_face_target {
                 let is_candidate = candidate_planes
                     .as_ref()
                     .is_some_and(|planes| planes.contains(&plane_bucket(unit_normal, tri[0])));
-                if is_hovered {
-                    Color32::from_rgb(255, 168, 56)
-                        .gamma_multiply(0.45 + 0.55 * lit.clamp(0.0, 1.0))
-                } else if is_candidate {
+                if is_candidate {
                     Color32::from_rgb(225, 240, 255)
                         .gamma_multiply(0.35 + 0.65 * lit.clamp(0.0, 1.0))
                 } else {

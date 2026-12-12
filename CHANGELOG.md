@@ -6,11 +6,128 @@ checksums.
 
 ## Unreleased
 
-### Support
+### Supports
 
 - Small ledges no longer get a dense support pad printed on the part. A tree with no
   room for a trunk is dropped unless it stands on the bed or a painted support mark asks
   for it. This removes the scattered support specks on cosmetic surfaces.
+- Paint support enforcers and blockers directly on the model. The viewport has a Paint
+  row with Support, Blocker and Erase brushes; painted faces are tinted green or red.
+  A support mark forces a tree under that face even when the automatic overhang check
+  treats it as a bridge. A blocker removes support from the column below the painted
+  face. Painting support turns the support pass on automatically. Place on face and paint
+  mode are mutually exclusive; Shift-drag and right-drag orbit while painting.
+
+### Thumbnails
+
+- Every G-code file now carries 32x32, 48x48 and 300x300 PNG thumbnails in the
+  PrusaSlicer `; thumbnail begin WxH <base64 length>` block. Mainsail, Fluidd and
+  KlipperScreen read this block through Moonraker. The picture is an isometric render of
+  the planned toolpaths with the desktop preview's feature colours. Calibration towers
+  use the same block.
+
+### Calibration
+
+- Calibration towers now use the selected machine, material and preset: the bed centre,
+  temperatures, fan curve, pressure advance, speed and flow limits, and the profile start
+  and end macros. The desktop app loads this profile when the calibration window opens
+  or the selection changes.
+- A temperature tower writes `M104` and `M109` at every band, so the nozzle waits at each
+  step. Pressure-advance and max-flow towers print layer 0 at the first-layer temperature
+  and wait at layer 1 for the steady temperature.
+- `slicebear calibrate ... --result` and **Write result to profile** in the app save the
+  measured value in the profile: temperature to the material's `nozzle_temp_c`, max flow
+  to `max_volumetric_flow_mm3_s`, and pressure advance to
+  `[extruder.pressure_advance].outer_wall` on Klipper or the material's
+  `linear_advance_k` on Marlin. The writer keeps comments and validates the file; a
+  failed write restores the old file.
+- The max-flow tower prints its first layer at the profile's first-layer speed, then
+  widens the test bead (up to 2.5x the nozzle) so the sweep can reach the flow limit at
+  the machine's maximum print speed. It ends 15% above the limit when the machine can
+  reach it; the header prints the test width and warns when it cannot. A band that still
+  exceeds the print ceiling is clipped and shows the actual flow.
+- The app follows the profile firmware; its manual Marlin option is gone. The CLI
+  `--firmware` remains a one-off override and does not change the profile write target.
+
+### Motion
+
+- Sequential printing: `[print].sequential = true` or `--sequential` prints each packed
+  part to full height before the next one. Parts are sorted shortest first. Every part
+  except the tallest must fit under the machine's measured `motion.gantry_clearance_mm`;
+  the slicer rejects the plate otherwise. The nozzle lifts to the gantry clearance and
+  travels at that Z to the next part. The mode needs per-part objects and rejects tree
+  supports.
+
+### Estimates
+
+- The G-code header, the CLI summary and the desktop app now report an estimated print
+  time, the filament mass in grams and a rough material cost. Every path gets its length
+  at the path feed plus one acceleration ramp; travel, Z and retract moves are timed with
+  the machine acceleration, while the segments of a sloped or spiral hop run at cruise.
+  Start/end macros and heating are excluded. New material keys `density_g_cm3`,
+  `cost_per_kg` and `currency` feed the mass and cost.
+
+### Packaging
+
+- CI now runs on every push and pull request: the release metadata check plus a
+  workspace check on macOS and Windows. The release workflow keeps the tag checks.
+
+## v1.11.0 — 2026-12-11
+
+Graduated overhang slowdown, Adaptive Pressure Advance, calibration towers, and the macOS
+and Windows builds again.
+
+### Motion
+
+- Graduated overhang slowdown: `[print.speeds].overhang_slowdown_enabled` caps an outer
+  wall by its share of overhang. The four tiers (10, 25, 50 and 75 percent) print at
+  `overhang_10_pct_mm_s`, `overhang_25_pct_mm_s`, `overhang_50_pct_mm_s` and
+  `overhang_75_pct_mm_s` (60, 45, 30 and 20 mm/s by default).
+- Per-feature Adaptive Pressure Advance: `[extruder.pressure_advance]` sets `outer_wall`,
+  `inner_wall`, `infill`, `overhang` and `first_layer` values, with an optional
+  `smooth_time_s`. The emitter writes the Klipper or Marlin command when the active value
+  changes.
+- Elephant-foot compensation: `[print].elephant_foot_compensation_mm` insets the first
+  layer by that distance.
+- Extra perimeters on overhang layers: `[print].extra_perimeters_on_overhangs` adds a
+  backing inner ring on layers that overhang.
+
+### Calibration
+
+- `slicebear calibrate temp|pa|flow` writes a temperature, pressure-advance or
+  maximum-flow tower, and the desktop app has the same generator in a dialog. Each band
+  is labelled in the G-code.
+
+### Support
+
+- The contact roof is printed only where a trunk or the support body below reaches the
+  interface plane, so no roof floats above nothing.
+
+### Desktop app
+
+- The print and printer pages expose the new overhang slowdown, per-feature pressure
+  advance, elephant-foot compensation and extra overhang perimeter fields.
+
+### Fixed
+
+- The desktop app forced the X11 event loop on every platform, so the macOS and Windows
+  builds failed. The hook is now Linux only; the other platforms keep the default event
+  loop.
+
+### Packaging
+
+- `scripts/check-release-metadata.sh` runs on every push and on every tag. A version bump
+  without a changelog section now fails before the release starts.
+
+### Tests
+
+- New tests cover the Arachne variable-width perimeter paths.
+
+## v1.10.0 — 2026-12-10
+
+Support strips, per-feature motion control, and more of the profile in the desktop app.
+
+### Support
 
 - The contact-roof code sat inline in `plan()`, beside the brim and the tree body, so a
   roof change had to be made inside a long function. It now lives in its own module,
@@ -94,6 +211,50 @@ checksums.
   cannot reach the bed or rest on the part is dropped instead of being printed as a
   floating column: on the same part 18 floating trees become 9 trees that reach the bed
   and 9 that are gone, and the support path rises from 549.6 m to 576.8 m.
+- Ironing: `[print].ironing = true` or `--ironing` adds a low-flow pass over each
+  exposed top solid skin after its solid infill. The pass uses 0.1 mm lines at 10 % flow;
+  `ironing_spacing_mm` and `ironing_flow_pct` change those values. It is off by default,
+  so an existing slice does not change. Only the topmost layer of each local top is
+  ironed, not every solid top shell layer. The desktop app has a matching checkbox.
+- Contact strip lines now carry a bead width at every point. A line is narrowed where its
+  bead would come within 0.05 mm of the model wall, and a piece too thin to print is
+  dropped, so a strip narrower than one bead can still hold a clear line down its middle.
+  The roof now imports only the path type from the planner, not its infill helpers. A
+  re-measure of the Lion part gives 71.0 % covered free rim (first 0.15 mm) against
+  59.9 % on the cut parent, and 7.5 % bare overhang (no bead within 0.75 mm) against
+  15.3 %. Strips under 0.15 mm fall from 37.8 % to 17.5 % bare; the 0.15 to 0.3 mm band
+  stays at 95.7 %.
+
+### Motion and print control
+
+- Per-feature acceleration: `[motion.accel]` can set `outer_wall_mm_s2`,
+  `inner_wall_mm_s2`, `infill_mm_s2`, `first_layer_mm_s2` and `overhang_mm_s2`. The
+  emitter writes `SET_VELOCITY_LIMIT ACCEL=` on Klipper and `M204 P` on Marlin only when
+  the value for the current path changes.
+- Minimum layer time: `[cooling].min_layer_time_s` slows the extrusion moves on a short
+  layer toward that duration, down to `[cooling].min_print_speed_mm_s` as the floor. The
+  fan lead-time estimates use the slowed durations, so the blower still starts early
+  enough.
+- Small-perimeter slowdown: a closed perimeter whose effective radius is at most
+  `[print.speeds].small_perimeter_radius_mm` prints at `small_perimeter_mm_s` (25 mm/s by
+  default). A radius of 0 disables the cap.
+
+### Trees
+
+- `[print].tree_build_plate_only` keeps only trees that reach the bed.
+- `[print].tree_min_overhang_area_mm2` skips overhang islands smaller than the given area,
+  so a tiny ledge gets no support wisp.
+
+### Desktop app
+
+- New fields expose the print speeds, retraction, overhang angle and CPAP cooling, the
+  probe, adaptive mesh, leadscrew quantization and power device, and the first-layer
+  offset, fan ramp, retract override and linear advance. Per-feature acceleration,
+  minimum layer time, small-perimeter slowdown and the two tree options also have fields.
+
+### Tests
+
+- New unit tests cover tree support growth and the small-perimeter speed cap.
 
 ## v1.9.0 — 2026-12-10
 

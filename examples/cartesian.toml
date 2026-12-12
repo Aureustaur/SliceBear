@@ -32,6 +32,7 @@ max_speed_z_mm_s = 10.0                # a Box envelope must stay at or below 60
 max_print_speed_mm_s = 120.0
 travel_speed_mm_s = 180.0
 max_accel_mm_s2 = 2000.0
+gantry_clearance_mm = 0.0               # set to the measured value for sequential printing
 allow_z_hop = false
 z_hop_mm = 0.0
 

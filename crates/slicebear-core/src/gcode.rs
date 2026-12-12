@@ -37,6 +37,13 @@ pub struct Stats {
     pub filament_mm: f64,
     pub travel_mm: f64,
     pub volume_mm3: f64,
+    /// Estimated print time for the emitted moves, in seconds. Start/end macros and
+    /// heating are excluded.
+    pub print_seconds: f64,
+    /// Filament mass from the emitted filament length and the material density, in grams.
+    pub filament_g: f64,
+    /// Rough material cost from the filament mass and the material price.
+    pub cost: f64,
     pub max_radius_mm: f64,
     pub max_x_mm: f64,
     pub max_y_mm: f64,
@@ -86,6 +93,77 @@ fn fmt_e(value: f64) -> String {
 
 fn fmt_feed(value: f64) -> String {
     format!("{:.0}", value.round())
+}
+
+/// A print time in hours, minutes or seconds for the reports and the G-code header.
+pub fn format_duration(seconds: f64) -> String {
+    let total = seconds.max(0.0).round() as u64;
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let rest = total % 60;
+    if hours > 0 {
+        format!("{hours} h {minutes} min")
+    } else if minutes > 0 {
+        format!("{minutes} min {rest} s")
+    } else {
+        format!("{rest} s")
+    }
+}
+
+/// A material cost with its currency label. An empty label shows the number alone.
+pub fn format_cost(cost: f64, currency: &str) -> String {
+    if currency.is_empty() {
+        format!("{cost:.2}")
+    } else {
+        format!("{cost:.2} {currency}")
+    }
+}
+
+/// Time for one move that starts and ends at rest, in seconds. A short move is
+/// acceleration limited; a long move reaches its speed, cruises and stops.
+fn move_seconds(distance_mm: f64, speed_mm_s: f64, accel_mm_s2: f64) -> f64 {
+    if distance_mm <= 1e-9 || speed_mm_s <= 0.0 || accel_mm_s2 <= 0.0 {
+        return 0.0;
+    }
+    let ramp = speed_mm_s / accel_mm_s2;
+    let ramp_distance = 0.5 * speed_mm_s * ramp;
+    if distance_mm >= 2.0 * ramp_distance {
+        distance_mm / speed_mm_s + ramp
+    } else {
+        2.0 * (distance_mm / accel_mm_s2).sqrt()
+    }
+}
+
+/// Time for a travel. A sloped or spiral hop is one continuous move split into
+/// segments, so a segment runs at cruise; a separate travel starts and stops.
+fn travel_seconds(distance_mm: f64, speed_mm_s: f64, accel_mm_s2: f64, hop: bool) -> f64 {
+    if hop {
+        if distance_mm <= 1e-9 || speed_mm_s <= 0.0 {
+            0.0
+        } else {
+            distance_mm / speed_mm_s
+        }
+    } else {
+        move_seconds(distance_mm, speed_mm_s, accel_mm_s2)
+    }
+}
+
+/// Prefix every line with a comment marker, so a profile value with a line break
+/// cannot start a G-code command.
+fn comment_text(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.split('\n') {
+        out.push_str("; ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Filament mass in grams from the extruded length, the filament cross-section and
+/// the material density.
+fn filament_grams(filament_mm: f64, filament_area_mm2: f64, density_g_cm3: f64) -> f64 {
+    filament_mm * filament_area_mm2 / 1000.0 * density_g_cm3
 }
 
 /// One path's fan need and how long it lasts, used to place the fan commands.
@@ -412,13 +490,10 @@ impl<'a> Emitter<'a> {
     }
 
     fn comment(&mut self, text: impl AsRef<str>) {
-        self.out.push_str("; ");
-        self.out.push_str(text.as_ref());
-        self.out.push('\n');
+        self.out.push_str(&comment_text(text.as_ref()));
     }
 
     fn run(&mut self, layers: &[PlannedLayer]) -> Result<()> {
-        self.header(layers.len());
         self.define_objects();
         let start = self.render(&self.input.machine.profile.gcode.start);
         let end = self.render(&self.input.machine.profile.gcode.end);
@@ -435,13 +510,29 @@ impl<'a> Emitter<'a> {
         self.declare_objects();
 
         for (index, layer) in layers.iter().enumerate() {
-            self.layer_index = index;
+            if let Some(safe_z) = layer.safe_travel_z_mm {
+                if self.had_extrusion && !self.retracted {
+                    self.retract()?;
+                }
+                let safe_z = self.quantize_z(safe_z);
+                let safe_z = self.pos.map(|point| point.z.max(safe_z)).unwrap_or(safe_z);
+                self.move_z(safe_z)?;
+                if let Some(first) = layer.paths.first().and_then(|path| path.points.first()) {
+                    self.travel_to(
+                        Point3::new(first[0], first[1], safe_z),
+                        self.travel_feed_mm_min(),
+                        false,
+                    )?;
+                }
+            }
+            let print_index = layer.print_index;
+            self.layer_index = print_index;
             self.comment(format!("LAYER:{index}"));
             let layer_z = self.quantize_z(layer.z);
             self.comment(format!("Z:{layer_z:.3}"));
             self.layer_walls = layer.walls.clone();
             self.set_layer(layer_z)?;
-            let base_fan = self.fan_pct(index);
+            let base_fan = self.fan_pct(print_index);
             self.set_fan(base_fan)?;
             let bridge_fan = self.input.material.bridge_fan_pct.clamp(0.0, 100.0);
             let boost_pct = self.input.machine.profile.cooling.overhang_boost_pct;
@@ -479,7 +570,7 @@ impl<'a> Emitter<'a> {
             }
             let min_layer_time_s = self.input.machine.profile.cooling.min_layer_time_s;
             let raw_layer_time_s: f64 = steps.iter().map(|s| s.duration_s).sum();
-            self.layer_speed_scale = if index > 0
+            self.layer_speed_scale = if print_index > 0
                 && min_layer_time_s > 0.0
                 && raw_layer_time_s > 1e-6
                 && raw_layer_time_s < min_layer_time_s
@@ -500,6 +591,7 @@ impl<'a> Emitter<'a> {
                 let feature_type = match run.role {
                     Role::Support => "support",
                     Role::SupportInterface => "support_interface",
+                    Role::Ironing => "ironing",
                     Role::Brim => "brim",
                     _ if run.bridge => "bridge",
                     Role::OuterPerimeter if run.overhang => "overhang",
@@ -520,7 +612,7 @@ impl<'a> Emitter<'a> {
                     }
                 }
                 let accel_cfg = &self.input.machine.profile.motion.accel;
-                let feature_accel = if index == 0 && accel_cfg.first_layer_mm_s2.is_some() {
+                let feature_accel = if print_index == 0 && accel_cfg.first_layer_mm_s2.is_some() {
                     accel_cfg.first_layer_mm_s2
                 } else {
                     match run.role {
@@ -532,7 +624,8 @@ impl<'a> Emitter<'a> {
                         Role::SolidInfill
                         | Role::SparseInfill
                         | Role::Support
-                        | Role::SupportInterface => accel_cfg.infill_mm_s2,
+                        | Role::SupportInterface
+                        | Role::Ironing => accel_cfg.infill_mm_s2,
                     }
                 };
                 let target_accel = feature_accel.or_else(|| {
@@ -550,7 +643,7 @@ impl<'a> Emitter<'a> {
                 ) {
                     self.set_pressure_advance(pa);
                 }
-                self.path_speed_cap = if index > 0 {
+                self.path_speed_cap = if print_index > 0 {
                     path_speed_cap_for(run, &self.input.machine.profile.speeds)
                 } else {
                     None
@@ -561,7 +654,7 @@ impl<'a> Emitter<'a> {
             if (f64::from(self.fan) - base_fan).abs() > 0.5 {
                 self.set_fan(base_fan)?;
             }
-            if index == 0 {
+            if print_index == 0 {
                 self.first_layer_temperature_drop();
             }
             self.layer_speed_scale = 1.0;
@@ -577,6 +670,12 @@ impl<'a> Emitter<'a> {
         }
         self.out.push_str(&end);
         self.out.push('\n');
+        // The header states the estimate, so the body is written first and the header is
+        // put in front of it once the time, mass and cost totals are known.
+        self.finish_estimate();
+        let body = std::mem::take(&mut self.out);
+        self.header(layers);
+        self.out.push_str(&body);
         Ok(())
     }
 
@@ -711,7 +810,8 @@ impl<'a> Emitter<'a> {
         )
     }
 
-    fn header(&mut self, layer_count: usize) {
+    fn header(&mut self, layers: &[PlannedLayer]) {
+        let layer_count = layers.len();
         let machine = &self.input.machine.profile.machine;
         let material = self.input.material;
         let kinematics = match machine.kinematics {
@@ -724,6 +824,9 @@ impl<'a> Emitter<'a> {
         };
         let settings = self.input.settings;
         self.comment(format!("SliceBear {}", env!("CARGO_PKG_VERSION")));
+        // Keep the thumbnails near the top: Mainsail, Fluidd and KlipperScreen read only
+        // the header when Moonraker builds file metadata.
+        crate::thumbnail::append_gcode(&mut self.out, layers);
         self.comment(format!(
             "machine: {} ({} / {})",
             machine.name, kinematics, firmware
@@ -898,6 +1001,20 @@ impl<'a> Emitter<'a> {
             self.input.model.size_mm[2]
         ));
         self.comment(format!("layers: {layer_count}"));
+        let cost = if self.stats.cost > 0.0 {
+            format!(
+                ", cost about {}",
+                format_cost(self.stats.cost, &material.currency)
+            )
+        } else {
+            String::new()
+        };
+        self.comment(format!(
+            "estimate: {} print, {:.2} g filament{} (moves only; start/end macros and heating excluded)",
+            format_duration(self.stats.print_seconds),
+            self.stats.filament_g,
+            cost
+        ));
     }
 
     fn first_layer_temperature_drop(&mut self) {
@@ -970,11 +1087,13 @@ impl<'a> Emitter<'a> {
     fn move_z(&mut self, z: f64) -> Result<()> {
         let z = self.quantize_z(z);
         let feed = self.input.machine.max_z_feed_mm_min();
+        let mut distance = 0.0;
         match self.pos {
             Some(from) => {
                 if (from.z - z).abs() < 1e-9 {
                     return Ok(());
                 }
+                distance = (from.z - z).abs();
                 let to = Point3::new(from.x, from.y, z);
                 self.input.machine.check_move(from, to)?;
                 self.line(format!("G0 Z{} F{}", fmt_coord(z), fmt_feed(feed)));
@@ -989,6 +1108,7 @@ impl<'a> Emitter<'a> {
             }
         }
         self.stats.moves += 1;
+        self.stats.print_seconds += move_seconds(distance, feed / 60.0, self.accel_mm_s2());
         Ok(())
     }
 
@@ -1126,6 +1246,7 @@ impl<'a> Emitter<'a> {
         }
         self.stats.travel_mm += distance2([from.x, from.y], [target.x, target.y]);
         self.stats.moves += 1;
+        self.stats.print_seconds += travel_seconds(distance, feed / 60.0, self.accel_mm_s2(), hop);
         self.stats.max_radius_mm = self.stats.max_radius_mm.max(target.radius());
         self.stats.max_x_mm = self.stats.max_x_mm.max(target.x.abs());
         self.stats.max_y_mm = self.stats.max_y_mm.max(target.y.abs());
@@ -1271,6 +1392,11 @@ impl<'a> Emitter<'a> {
                 fmt_feed(self.retract_feed_mm_min())
             ));
             self.stats.retractions += 1;
+            self.stats.print_seconds += move_seconds(
+                self.retract_mm,
+                self.retract_feed_mm_min() / 60.0,
+                self.accel_mm_s2(),
+            );
         }
         self.retracted = true;
         Ok(())
@@ -1286,6 +1412,11 @@ impl<'a> Emitter<'a> {
                 fmt_e(self.retract_mm),
                 fmt_feed(self.retract_feed_mm_min())
             ));
+            self.stats.print_seconds += move_seconds(
+                self.retract_mm,
+                self.retract_feed_mm_min() / 60.0,
+                self.accel_mm_s2(),
+            );
         }
         self.retracted = false;
         Ok(())
@@ -1312,6 +1443,50 @@ impl<'a> Emitter<'a> {
         length / feed
     }
 
+    /// The acceleration in force for the current path. The profile ceiling is used
+    /// until a per-feature value is set.
+    fn accel_mm_s2(&self) -> f64 {
+        self.current_accel
+            .unwrap_or(self.input.machine.profile.motion.max_accel_mm_s2)
+            .max(50.0)
+    }
+
+    /// Rough time for one printed path: its length at the path feed and one
+    /// acceleration ramp at each end. The path is one continuous move, so a polyline
+    /// of short segments is not charged a full stop at every point. Corners and
+    /// junction speeds are not modelled.
+    fn path_time_s(&self, path: &crate::planner::PlannedPath, height: f64) -> f64 {
+        let width = if path.point_widths_mm.is_empty() {
+            path.width_mm
+        } else {
+            path.point_widths_mm.iter().sum::<f64>() / path.point_widths_mm.len() as f64
+        };
+        let speed = self.feed_for(path.role, width, height).max(0.5);
+        let length: f64 = if path.closed {
+            (0..path.points.len())
+                .map(|i| distance2(path.points[i], path.points[(i + 1) % path.points.len()]))
+                .sum()
+        } else {
+            path.points
+                .windows(2)
+                .map(|pair| distance2(pair[0], pair[1]))
+                .sum()
+        };
+        move_seconds(length, speed, self.accel_mm_s2())
+    }
+
+    /// Fill the mass and cost from the emitted filament. The header is written after
+    /// this, so its estimate line can state them.
+    fn finish_estimate(&mut self) {
+        let material = self.input.material;
+        self.stats.filament_g = filament_grams(
+            self.stats.filament_mm,
+            self.filament_area,
+            material.density_g_cm3,
+        );
+        self.stats.cost = self.stats.filament_g / 1000.0 * material.cost_per_kg.max(0.0);
+    }
+
     /// Print speed for a role before the melt ceiling, mm/s.
     fn requested_feed_for(&self, role: Role) -> f64 {
         let profile = &self.input.machine.profile;
@@ -1322,7 +1497,9 @@ impl<'a> Emitter<'a> {
             Role::SparseInfill => profile.speeds.infill_mm_s,
             // Support structures print slowly, like solid infill, so the thin tree
             // branches do not get ripped off the plate by inertial cornering.
-            Role::Support | Role::SupportInterface => profile.speeds.solid_infill_mm_s,
+            Role::Support | Role::SupportInterface | Role::Ironing => {
+                profile.speeds.solid_infill_mm_s
+            }
             // The brim is a first-layer wall, so it prints at the external perimeter
             // speed and then drops to the first-layer ceiling like every other path.
             Role::Brim => profile.speeds.external_perimeter_mm_s,
@@ -1334,6 +1511,16 @@ impl<'a> Emitter<'a> {
             speed.min(profile.speeds.first_layer_mm_s)
         } else {
             speed
+        }
+    }
+
+    /// Ironing uses a small fraction of the normal bead cross-section. Its path keeps
+    /// the profile width, so the nozzle presses the existing top skin flat instead of
+    /// laying a full-height bead.
+    fn role_flow(&self, role: Role) -> f64 {
+        match role {
+            Role::Ironing => (self.input.settings.ironing_flow_pct / 100.0).clamp(0.0, 1.0),
+            _ => 1.0,
         }
     }
 
@@ -1411,6 +1598,7 @@ impl<'a> Emitter<'a> {
         if path.points.is_empty() {
             return Ok(());
         }
+        self.stats.print_seconds += self.path_time_s(path, height);
         let uniform_width = path.point_widths_mm.is_empty()
             || path
                 .point_widths_mm
@@ -1600,7 +1788,7 @@ impl<'a> Emitter<'a> {
             previous = point;
         }
         self.input.machine.check_move(from, target)?;
-        let volume = length_mm * bead_cross_section_mm2(width, height);
+        let volume = length_mm * bead_cross_section_mm2(width, height) * self.role_flow(role);
         let filament = volume / self.filament_area;
         let feed = self.feed_for(role, width, height);
         let code = match direction {
@@ -1655,7 +1843,10 @@ impl<'a> Emitter<'a> {
         }
         let target = Point3::new(to[0], to[1], z);
         self.input.machine.check_move(from, target)?;
-        let volume = length * bead_cross_section_mm2(width, height) * flow.clamp(0.0, 1.0);
+        let volume = length
+            * bead_cross_section_mm2(width, height)
+            * flow.clamp(0.0, 1.0)
+            * self.role_flow(role);
         let filament = volume / self.filament_area;
         let mut feed = self.feed_for(role, width, height);
         if dz.abs() > 1e-9 {
@@ -1947,9 +2138,11 @@ fn feature_pressure_advance(
         Role::OuterPerimeter if overhang => pa.overhang.or(pa.outer_wall),
         Role::OuterPerimeter | Role::Brim => pa.outer_wall,
         Role::InnerPerimeter => pa.inner_wall.or(pa.outer_wall),
-        Role::SolidInfill | Role::SparseInfill | Role::Support | Role::SupportInterface => {
-            pa.infill.or(pa.inner_wall).or(pa.outer_wall)
-        }
+        Role::SolidInfill
+        | Role::SparseInfill
+        | Role::Support
+        | Role::SupportInterface
+        | Role::Ironing => pa.infill.or(pa.inner_wall).or(pa.outer_wall),
     }
 }
 
@@ -2147,6 +2340,23 @@ mod tests {
     }
 
     #[test]
+    fn hop_segments_use_cruise_time() {
+        // 10 mm at 100 mm/s and 1000 mm/s^2: a stopped move takes 0.2 s, a hop
+        // segment of the same length 0.1 s.
+        assert!((move_seconds(10.0, 100.0, 1000.0) - 0.2).abs() < 1e-9);
+        assert!((travel_seconds(10.0, 100.0, 1000.0, true) - 0.1).abs() < 1e-9);
+        assert!((travel_seconds(10.0, 100.0, 1000.0, false) - 0.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn comment_text_keeps_every_line_a_comment() {
+        assert_eq!(comment_text("EUR\nG28"), "; EUR\n; G28\n");
+        assert!(comment_text("EUR\nG28")
+            .lines()
+            .all(|line| line.starts_with("; ")));
+    }
+
+    #[test]
     fn template_rendering_substitutes_known_keys() {
         let rendered = render_template(
             "START_PRINT BED={bed_temp} EXTRUDER={nozzle_temp}",
@@ -2340,5 +2550,28 @@ mod tests {
             feature_pressure_advance(1, Role::SparseInfill, false, &pa),
             Some(0.055)
         );
+    }
+
+    #[test]
+    fn move_time_has_an_acceleration_ramp() {
+        // 100 mm at 100 mm/s with 1000 mm/s2: 0.1 s to reach speed, 0.9 s cruise,
+        // and the same 0.1 s is the extra time the stop takes over pure cruise.
+        assert!((move_seconds(100.0, 100.0, 1000.0) - 1.1).abs() < 1e-9);
+        // A move shorter than the ramp never reaches the speed.
+        let short = move_seconds(0.5, 100.0, 1000.0);
+        assert!((short - 2.0 * (0.5f64 / 1000.0).sqrt()).abs() < 1e-9);
+        assert_eq!(move_seconds(0.0, 100.0, 1000.0), 0.0);
+    }
+
+    #[test]
+    fn duration_and_cost_read_well() {
+        assert_eq!(format_duration(0.0), "0 s");
+        assert_eq!(format_duration(95.0), "1 min 35 s");
+        assert_eq!(format_duration(3725.0), "1 h 2 min");
+        assert_eq!(format_cost(1.234, ""), "1.23");
+        assert_eq!(format_cost(1.234, "EUR"), "1.23 EUR");
+        // 1000 mm of 1.75 mm filament is 2.405 cm3; PLA at 1.24 g/cm3 is 2.98 g.
+        let grams = filament_grams(1000.0, std::f64::consts::PI * 0.875 * 0.875, 1.24);
+        assert!((grams - 2.982).abs() < 1e-3, "got {grams}");
     }
 }

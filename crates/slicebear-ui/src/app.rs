@@ -1,27 +1,25 @@
 //! Native eframe/egui application shell. All heavy work (mesh import, packing and
 //! slicing) runs off the render thread; the UI only paints the latest state.
 
+mod calibration;
+mod settings;
+
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use eframe::egui::{self, Align2, Color32, FontId, Id, LayerId, Order, RichText, Sense};
-use slicebear_core::calibration::{self, CalibrationKind, CalibrationParams};
-use slicebear_core::config::Firmware;
+use slicebear_core::gcode::{format_cost, format_duration};
 use slicebear_core::machine::Envelope;
 use slicebear_core::mesh::Mesh;
 use slicebear_core::placement::{
     merge_parts, pack_parts, Orientation, PackedPart, DEFAULT_PART_GAP_MM,
 };
 use slicebear_core::{
-    config, dispatch, slice_plate, DispatchReport, Machine, Overrides, Preset, SliceReport,
-    SliceRequest,
+    config, dispatch, slice_plate, slice_plate_painted, DispatchReport, Machine, Overrides,
+    PaintKind, Preset, SliceReport, SliceRequest,
 };
 
-use crate::pages::{
-    infill_pattern_label, sanitize_profile_id, save_filament_edits, save_print_edits_to_machine,
-    save_printer_edits, section_card, FilamentEdits, PrintEdits, PrinterEdits, Stage5Settings,
-    WorkspaceTab,
-};
+use crate::pages::{FilamentEdits, PrintEdits, PrinterEdits, WorkspaceTab};
 use crate::preview::{draw_bed, BedShape, PreviewColor, ToolpathPreview};
 use crate::theme::{color_swatch, load_theme_mode, save_theme_mode, ThemeMode, UiPalette};
 use crate::transform::{
@@ -29,6 +27,7 @@ use crate::transform::{
     ray_hits_box, ray_hits_triangle, rotation_from_to, rotation_matrix, transformed_part,
     PartTransform,
 };
+use calibration::CalibrationState;
 
 /// What a left-drag on a part does.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,6 +35,15 @@ enum TransformMode {
     Move,
     Rotate,
     Scale,
+}
+
+/// What a click or drag on the model surface paints.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaintMode {
+    Off,
+    Support,
+    Block,
+    Erase,
 }
 
 const TOP_PITCH: f32 = 0.02;
@@ -132,6 +140,8 @@ impl Catalog {
 struct LoadedModel {
     path: PathBuf,
     mesh: Mesh,
+    /// One support paint label per mesh triangle.
+    paint: Vec<Option<PaintKind>>,
 }
 
 impl LoadedModel {
@@ -266,49 +276,6 @@ enum Notice {
     Error(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CalibrationUiKind {
-    Temp,
-    Pa,
-    Flow,
-}
-
-#[derive(Debug, Clone)]
-struct CalibrationState {
-    kind: CalibrationUiKind,
-    marlin: bool,
-    start: f64,
-    end: f64,
-    step: f64,
-    step_height_mm: f64,
-    nozzle_temp_c: f64,
-    bed_temp_c: f64,
-    layer_height_mm: f64,
-    line_width_mm: f64,
-    output_path: String,
-    status: Option<String>,
-}
-
-impl Default for CalibrationState {
-    fn default() -> Self {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        Self {
-            kind: CalibrationUiKind::Temp,
-            marlin: false,
-            start: 220.0,
-            end: 190.0,
-            step: 5.0,
-            step_height_mm: 5.0,
-            nozzle_temp_c: 210.0,
-            bed_temp_c: 60.0,
-            layer_height_mm: 0.2,
-            line_width_mm: 0.45,
-            output_path: format!("{home}/slicebear-calibration.gcode"),
-            status: None,
-        }
-    }
-}
-
 pub struct SliceBearApp {
     config_dir: PathBuf,
     catalog: Option<Catalog>,
@@ -353,6 +320,9 @@ pub struct SliceBearApp {
     rotate_snap: bool,
     /// The next click in the viewport places the picked face on the bed.
     pending_face: bool,
+    paint_mode: PaintMode,
+    paint_brush_mm: f64,
+    painting: bool,
     pack_error: Option<String>,
     preview: Option<ToolpathPreview>,
     preview_generation: u64,
@@ -569,6 +539,9 @@ impl SliceBearApp {
             rotate_axis: 2,
             rotate_snap: true,
             pending_face: false,
+            paint_mode: PaintMode::Off,
+            paint_brush_mm: 4.0,
+            painting: false,
             pack_error: None,
             preview: None,
             preview_generation: 0,
@@ -1032,6 +1005,36 @@ impl SliceBearApp {
         best.map(|(index, _)| index)
     }
 
+    /// Nearest triangle under the pointer on one part: triangle index, normal and hit
+    /// point. Used by Place on face and by painting.
+    fn pick_face_hit_at(
+        &self,
+        index: usize,
+        pointer: egui::Pos2,
+        rect: egui::Rect,
+        bed: BedShape,
+    ) -> Option<(usize, [f64; 3], [f64; 3])> {
+        let part = self.packed.get(index)?;
+        let (origin, direction) = self.pick_ray(pointer, rect, bed)?;
+        let mut best: Option<(f64, usize, [f64; 3], [f64; 3])> = None;
+        for (triangle_index, triangle) in part.mesh.triangles.iter().enumerate() {
+            let Some(t) = ray_hits_triangle(origin, direction, triangle) else {
+                continue;
+            };
+            if best.is_none_or(|(nearest, _, _, _)| t > nearest) {
+                if let Some(normal) = face_normal(triangle) {
+                    let hit = [
+                        origin[0] + direction[0] * t,
+                        origin[1] + direction[1] * t,
+                        origin[2] + direction[2] * t,
+                    ];
+                    best = Some((t, triangle_index, normal, hit));
+                }
+            }
+        }
+        best.map(|(_, triangle, normal, hit)| (triangle, normal, hit))
+    }
+
     /// Normal and plane offset of the nearest face under the pointer, used by Place on face.
     fn pick_face_plane_at(
         &self,
@@ -1040,23 +1043,9 @@ impl SliceBearApp {
         rect: egui::Rect,
         bed: BedShape,
     ) -> Option<([f64; 3], f64)> {
-        let part = self.packed.get(index)?;
-        let (origin, direction) = self.pick_ray(pointer, rect, bed)?;
-        let mut best: Option<(f64, [f64; 3], f64)> = None;
-        for triangle in &part.mesh.triangles {
-            let Some(t) = ray_hits_triangle(origin, direction, triangle) else {
-                continue;
-            };
-            if best.is_none_or(|(nearest, _, _)| t > nearest) {
-                if let Some(normal) = face_normal(triangle) {
-                    let dist = normal[0] * triangle[0][0]
-                        + normal[1] * triangle[0][1]
-                        + normal[2] * triangle[0][2];
-                    best = Some((t, normal, dist));
-                }
-            }
-        }
-        best.map(|(_, normal, dist)| (normal, dist))
+        let (_, normal, hit) = self.pick_face_hit_at(index, pointer, rect, bed)?;
+        let dist = normal[0] * hit[0] + normal[1] * hit[1] + normal[2] * hit[2];
+        Some((normal, dist))
     }
 
     /// Normal of the nearest face under the pointer, used by Place on face.
@@ -1069,6 +1058,37 @@ impl SliceBearApp {
     ) -> Option<[f64; 3]> {
         self.pick_face_plane_at(index, pointer, rect, bed)
             .map(|(normal, _)| normal)
+    }
+
+    /// Nearest triangle under the pointer across every part. Paint needs the actual
+    /// triangle, not only its plane, so a stroke stays inside the surface it started on.
+    fn pick_paint_hit(
+        &self,
+        pointer: egui::Pos2,
+        rect: egui::Rect,
+        bed: BedShape,
+    ) -> Option<(usize, usize, [f64; 3], [f64; 3])> {
+        type PaintHit = (f64, usize, usize, [f64; 3], [f64; 3]);
+        let (origin, direction) = self.pick_ray(pointer, rect, bed)?;
+        let mut best: Option<PaintHit> = None;
+        for (part_index, part) in self.packed.iter().enumerate() {
+            for (triangle_index, triangle) in part.mesh.triangles.iter().enumerate() {
+                let Some(t) = ray_hits_triangle(origin, direction, triangle) else {
+                    continue;
+                };
+                if best.is_none_or(|(nearest, _, _, _, _)| t > nearest) {
+                    if let Some(normal) = face_normal(triangle) {
+                        let hit = [
+                            origin[0] + direction[0] * t,
+                            origin[1] + direction[1] * t,
+                            origin[2] + direction[2] * t,
+                        ];
+                        best = Some((t, part_index, triangle_index, normal, hit));
+                    }
+                }
+            }
+        }
+        best.map(|(_, part, triangle, normal, hit)| (part, triangle, normal, hit))
     }
 
     /// Keep a drag inside the printable area.
@@ -1133,6 +1153,110 @@ impl SliceBearApp {
         }
         self.apply_transform(index);
         self.invalidate_preview();
+    }
+
+    /// Paint one brush stamp on the nearest face. The hit triangle is always included;
+    /// nearby triangles on the same side of the surface join it inside the brush radius.
+    fn paint_at(&mut self, pointer: egui::Pos2, rect: egui::Rect, bed: BedShape) {
+        if self.paint_mode == PaintMode::Off || self.slicing || self.packing {
+            return;
+        }
+        if self.packed.len() != self.models.len() {
+            return;
+        }
+        let Some((part, hit_triangle, hit_normal, hit)) = self.pick_paint_hit(pointer, rect, bed)
+        else {
+            return;
+        };
+        let Some(mesh) = self.packed.get(part).map(|part| &part.mesh) else {
+            return;
+        };
+        let brush = self.paint_brush_mm.max(0.0);
+        let mut triangles = Vec::new();
+        for (index, triangle) in mesh.triangles.iter().enumerate() {
+            if index != hit_triangle {
+                let Some(normal) = face_normal(triangle) else {
+                    continue;
+                };
+                let facing = normal[0] * hit_normal[0]
+                    + normal[1] * hit_normal[1]
+                    + normal[2] * hit_normal[2];
+                if facing < 0.35 {
+                    continue;
+                }
+                let centroid = [
+                    (triangle[0][0] + triangle[1][0] + triangle[2][0]) / 3.0,
+                    (triangle[0][1] + triangle[1][1] + triangle[2][1]) / 3.0,
+                    (triangle[0][2] + triangle[1][2] + triangle[2][2]) / 3.0,
+                ];
+                let distance = ((centroid[0] - hit[0]).powi(2)
+                    + (centroid[1] - hit[1]).powi(2)
+                    + (centroid[2] - hit[2]).powi(2))
+                .sqrt();
+                if distance > brush {
+                    continue;
+                }
+            }
+            triangles.push(index);
+        }
+        let target = match self.paint_mode {
+            PaintMode::Support => Some(PaintKind::Support),
+            PaintMode::Block => Some(PaintKind::Block),
+            PaintMode::Erase => None,
+            PaintMode::Off => return,
+        };
+        let Some(model) = self.models.get_mut(part) else {
+            return;
+        };
+        if model.paint.len() != model.mesh.triangles.len() {
+            model.paint.resize(model.mesh.triangles.len(), None);
+        }
+        let mut changed = false;
+        for index in triangles {
+            if model.paint.get(index).copied().flatten() != target {
+                model.paint[index] = target;
+                changed = true;
+            }
+        }
+        if changed {
+            self.selected = Some(part);
+            self.mark_settings_stale();
+            self.invalidate_preview();
+        }
+    }
+
+    fn selected_paint_count(&self) -> usize {
+        self.selected
+            .and_then(|index| self.models.get(index))
+            .map_or(0, |model| model.paint.iter().flatten().count())
+    }
+
+    fn clear_selected_paint(&mut self) {
+        let Some(index) = self.selected else {
+            return;
+        };
+        let Some(model) = self.models.get_mut(index) else {
+            return;
+        };
+        if model.paint.iter().all(Option::is_none) {
+            return;
+        }
+        model.paint.fill(None);
+        self.mark_settings_stale();
+        self.invalidate_preview();
+    }
+
+    fn has_paint(&self) -> bool {
+        self.models
+            .iter()
+            .any(|model| model.paint.iter().any(Option::is_some))
+    }
+
+    fn painted_labels(&self) -> Vec<Vec<Option<PaintKind>>> {
+        self.models
+            .iter()
+            .map(|model| model.paint.clone())
+            .collect()
     }
 
     fn begin_part_drag(
@@ -1572,7 +1696,10 @@ impl SliceBearApp {
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 let result = Mesh::load(&path)
-                    .map(|mesh| LoadedModel { path, mesh })
+                    .map(|mesh| {
+                        let paint = vec![None; mesh.triangles.len()];
+                        LoadedModel { path, mesh, paint }
+                    })
                     .map_err(|error| error.to_string());
                 let _ = tx.send(result);
                 ctx.request_repaint();
@@ -1743,6 +1870,14 @@ impl SliceBearApp {
             return;
         }
         let parts = self.packed.clone();
+        let painted = self.painted_labels();
+        let has_paint = self.has_paint();
+        if has_paint && painted.len() != parts.len() {
+            self.set_notice(Notice::Error(
+                "Wait for the plate to finish repacking before slicing".to_string(),
+            ));
+            return;
+        }
         if let Some(parent) = output
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -1792,6 +1927,8 @@ impl SliceBearApp {
                 adaptive: self.adaptive,
                 overhang_cooling: self.print_edits.overhang_cooling,
                 supports: self.supports,
+                ironing: Some(self.print_edits.ironing),
+                sequential: Some(self.print_edits.sequential),
                 wall_ordering: Some(self.wall_ordering.clone()),
                 perimeter_engine: Some(self.perimeter_engine.clone()),
                 reverse_on_odd_overhangs: Some(self.reverse_on_odd_overhangs),
@@ -1826,13 +1963,17 @@ impl SliceBearApp {
         )));
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = slice_plate(&request, &parts, name)
-                .map(|report| {
-                    let gcode = std::fs::read_to_string(&report.output).unwrap_or_default();
-                    let preview = ToolpathPreview::parse(&gcode);
-                    (report, preview)
-                })
-                .map_err(|error| error.to_string());
+            let result = if has_paint {
+                slice_plate_painted(&request, &parts, &painted, name)
+            } else {
+                slice_plate(&request, &parts, name)
+            }
+            .map(|report| {
+                let gcode = std::fs::read_to_string(&report.output).unwrap_or_default();
+                let preview = ToolpathPreview::parse(&gcode);
+                (report, preview)
+            })
+            .map_err(|error| error.to_string());
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -2121,8 +2262,9 @@ impl SliceBearApp {
                             if let Some(report) = &self.report {
                                 ui.label(
                                     RichText::new(format!(
-                                        "{} layers  |  {}  |  {}",
+                                        "{} layers  |  {} print  |  {}  |  {}",
                                         report.layers,
+                                        format_duration(report.stats.print_seconds),
                                         format_filament(report.stats.filament_mm),
                                         format_bytes(report.output_bytes),
                                     ))
@@ -2515,10 +2657,23 @@ impl SliceBearApp {
                         if report.adaptive { " (adaptive)" } else { "" }
                     ));
                     ui.label(format!(
-                        "{} filament, {} travel",
+                        "{} print, {} filament ({:.1} g), {} travel",
+                        format_duration(report.stats.print_seconds),
                         format_filament(report.stats.filament_mm),
+                        report.stats.filament_g,
                         format_travel(report.stats.travel_mm)
                     ));
+                    if report.stats.cost > 0.0 {
+                        ui.label(format!(
+                            "Material cost about {}",
+                            format_cost(report.stats.cost, &report.material_currency)
+                        ));
+                    } else {
+                        ui.label(
+                            RichText::new("Set cost_per_kg in the material to show a price")
+                                .weak(),
+                        );
+                    }
                     ui.label(format!(
                         "{} moves, {} retractions",
                         report.stats.moves, report.stats.retractions
@@ -2880,6 +3035,8 @@ impl SliceBearApp {
                     "Drag or right-drag to pan  ·  Wheel to zoom  ·  Arrow keys change layer"
                 } else if self.packed.is_empty() {
                     "Drag orbit  ·  Shift/right-drag pan  ·  Wheel zoom  ·  Keys 0/1/3/4/5"
+                } else if self.paint_mode != PaintMode::Off {
+                    "Drag on the model to paint  ·  Shift/right-drag orbits  ·  Wheel zoom"
                 } else {
                     "Click a part to select  ·  Drag it to move  ·  M/R/S handles  ·  Alt/Shift-drag orbits"
                 };
@@ -2913,6 +3070,8 @@ impl SliceBearApp {
                     {
                         self.pending_face = !self.pending_face;
                         if self.pending_face {
+                            self.paint_mode = PaintMode::Off;
+                            self.painting = false;
                             if self.selected.is_none() && !self.packed.is_empty() {
                                 self.selected = Some(0);
                             }
@@ -2944,6 +3103,70 @@ impl SliceBearApp {
                         .clicked()
                     {
                         self.redo_transform();
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Paint").strong());
+                    for (mode, label, hint) in [
+                        (
+                            PaintMode::Support,
+                            "Support",
+                            "Paint a face to force support below it",
+                        ),
+                        (
+                            PaintMode::Block,
+                            "Blocker",
+                            "Paint a face to keep support out below it",
+                        ),
+                        (
+                            PaintMode::Erase,
+                            "Erase",
+                            "Paint over a support or blocker mark to erase it",
+                        ),
+                    ] {
+                        if ui
+                            .selectable_label(self.paint_mode == mode, label)
+                            .on_hover_text(hint)
+                            .clicked()
+                        {
+                            self.paint_mode = if self.paint_mode == mode {
+                                PaintMode::Off
+                            } else {
+                                mode
+                            };
+                            self.pending_face = false;
+                            self.painting = false;
+                            if self.paint_mode != PaintMode::Off {
+                                if self.paint_mode != PaintMode::Erase && !self.supports {
+                                    self.supports = true;
+                                    self.mark_settings_stale();
+                                }
+                                self.set_notice(Notice::Info(
+                                    "Drag on the model to paint. Shift-drag or right-drag orbits."
+                                        .to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    if self.paint_mode != PaintMode::Off {
+                        ui.add(
+                            egui::Slider::new(&mut self.paint_brush_mm, 0.0..=20.0)
+                                .fixed_decimals(1)
+                                .suffix(" mm")
+                                .text("Brush"),
+                        );
+                    }
+                    let painted = self.selected_paint_count();
+                    if ui
+                        .add_enabled(painted > 0, egui::Button::new("Clear paint"))
+                        .on_hover_text(format!(
+                            "Remove {} painted triangle{} from the selected part",
+                            painted,
+                            if painted == 1 { "" } else { "s" }
+                        ))
+                        .clicked()
+                    {
+                        self.clear_selected_paint();
                     }
                 });
             }
@@ -3019,9 +3242,14 @@ impl SliceBearApp {
                 if editable && !ui.ctx().wants_keyboard_input() {
                     self.apply_part_keys(ui);
                 }
+                let paint_active = self.paint_mode != PaintMode::Off && !show_layers;
+                let modifiers = ui.input(|input| input.modifiers);
+                let orbit_drag = modifiers.shift || modifiers.alt;
                 if response.clicked() {
                     if let Some(pointer) = response.interact_pointer_pos() {
-                        if self.pending_face {
+                        if paint_active {
+                            self.paint_at(pointer, rect, bed);
+                        } else if self.pending_face {
                             self.pending_face = false;
                             self.place_selected_on_face(pointer, rect, bed);
                         } else if editable {
@@ -3030,34 +3258,43 @@ impl SliceBearApp {
                     }
                 }
                 if response.drag_started_by(egui::PointerButton::Primary) {
-                    let orbit =
-                        self.pending_face || ui.input(|input| input.modifiers.shift || input.modifiers.alt);
-                    let hit = if editable && is_3d && !orbit {
-                        response
-                            .interact_pointer_pos()
-                            .and_then(|pointer| self.pick_part_at(pointer, rect, bed))
-                    } else {
-                        None
-                    };
-                    match hit {
-                        Some(index) => {
-                            self.selected = Some(index);
-                            self.begin_part_drag(
-                                index,
-                                response.interact_pointer_pos(),
-                                rect,
-                                bed,
-                            );
+                    if paint_active && !orbit_drag {
+                        self.painting = true;
+                        if let Some(pointer) = response.interact_pointer_pos() {
+                            self.paint_at(pointer, rect, bed);
                         }
-                        None => self.orbit_focus = self.orbit_point(bed, rect),
+                    } else {
+                        let orbit = self.pending_face || orbit_drag;
+                        let hit = if editable && is_3d && !orbit {
+                            response
+                                .interact_pointer_pos()
+                                .and_then(|pointer| self.pick_part_at(pointer, rect, bed))
+                        } else {
+                            None
+                        };
+                        match hit {
+                            Some(index) => {
+                                self.selected = Some(index);
+                                self.begin_part_drag(
+                                    index,
+                                    response.interact_pointer_pos(),
+                                    rect,
+                                    bed,
+                                );
+                            }
+                            None => self.orbit_focus = self.orbit_point(bed, rect),
+                        }
                     }
                 }
                 if response.dragged_by(egui::PointerButton::Primary) {
                     let delta = ui.input(|input| input.pointer.delta());
-                    let shift = ui.input(|input| input.modifiers.shift || input.modifiers.alt);
-                    if let Some(index) = self.drag_part {
+                    if self.painting && paint_active {
+                        if let Some(pointer) = response.interact_pointer_pos() {
+                            self.paint_at(pointer, rect, bed);
+                        }
+                    } else if let Some(index) = self.drag_part {
                         self.drag_transform(index, delta, rect, bed);
-                    } else if is_3d && !shift {
+                    } else if is_3d && (paint_active || !orbit_drag) {
                         if self.orbit_focus.is_none() {
                             self.orbit_focus = self.orbit_point(bed, rect);
                         }
@@ -3075,16 +3312,30 @@ impl SliceBearApp {
                 if response.dragged_by(egui::PointerButton::Middle)
                     || response.dragged_by(egui::PointerButton::Secondary)
                 {
-                    self.orbit_focus = None;
-                    self.view_pan += ui.input(|input| input.pointer.delta());
+                    if paint_active && is_3d {
+                        let delta = ui.input(|input| input.pointer.delta());
+                        if self.orbit_focus.is_none() {
+                            self.orbit_focus = self.orbit_point(bed, rect);
+                        }
+                        self.view_yaw += delta.x * 0.008;
+                        self.view_pitch =
+                            (self.view_pitch + delta.y * 0.008).clamp(PITCH_MIN, PITCH_MAX);
+                        if let Some(focus) = self.orbit_focus {
+                            self.pin_orbit_focus(focus, bed, rect);
+                        }
+                    } else {
+                        self.orbit_focus = None;
+                        self.view_pan += ui.input(|input| input.pointer.delta());
+                    }
                 }
                 if response.drag_stopped() {
+                    self.painting = false;
                     if self.drag_part.take().is_some() {
                         self.invalidate_preview();
                     }
                     self.orbit_focus = None;
                 }
-                if response.double_clicked() {
+                if response.double_clicked() && !paint_active {
                     self.reset_view(bed);
                 }
             }
@@ -3137,7 +3388,17 @@ impl SliceBearApp {
                     }
                 }
             } else if !self.packed.is_empty() {
-                let face_overlay = if self.pending_face {
+                let face_overlay = if self.paint_mode != PaintMode::Off {
+                    response.hover_pos().and_then(|pointer| {
+                        self.pick_paint_hit(pointer, rect, bed).map(
+                            |(part_index, triangle, _normal, _hit)| crate::preview::FaceOverlay {
+                                part_index,
+                                hovered_plane: None,
+                                hovered_triangle: Some(triangle),
+                            },
+                        )
+                    })
+                } else if self.pending_face {
                     let target = self
                         .selected
                         .filter(|&index| index < self.packed.len())
@@ -3150,17 +3411,21 @@ impl SliceBearApp {
                         crate::preview::FaceOverlay {
                             part_index,
                             hovered_plane,
+                            hovered_triangle: None,
                         }
                     })
                 } else {
                     None
                 };
+                let painted: Vec<&[Option<PaintKind>]> =
+                    self.models.iter().map(|model| model.paint.as_slice()).collect();
                 crate::preview::draw_meshes_3d(
                     ui.ctx(),
                     &painter,
                     rect,
                     bed,
                     &self.packed,
+                    &painted,
                     self.selected,
                     face_overlay,
                     self.view_yaw,
@@ -3168,7 +3433,7 @@ impl SliceBearApp {
                     self.view_zoom,
                     self.view_pan,
                 );
-                if !self.pending_face {
+                if !self.pending_face && self.paint_mode == PaintMode::Off {
                     self.draw_transform_gizmo(&painter, rect, bed);
                 }
             } else {
@@ -3980,172 +4245,6 @@ impl SliceBearApp {
         });
     }
 
-    fn draw_calibration_window(&mut self, ctx: &egui::Context) {
-        if !self.calibration_open {
-            return;
-        }
-        let mut open = self.calibration_open;
-        egui::Window::new("Calibration Tower Generator")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(360.0)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(self.calibration.kind == CalibrationUiKind::Temp, "Temp")
-                        .clicked()
-                    {
-                        self.calibration.kind = CalibrationUiKind::Temp;
-                        self.calibration.start = 220.0;
-                        self.calibration.end = 190.0;
-                        self.calibration.step = 5.0;
-                    }
-                    if ui
-                        .selectable_label(
-                            self.calibration.kind == CalibrationUiKind::Pa,
-                            "Pressure Advance",
-                        )
-                        .clicked()
-                    {
-                        self.calibration.kind = CalibrationUiKind::Pa;
-                        self.calibration.start = 0.0;
-                        self.calibration.end = 0.08;
-                        self.calibration.step = 0.01;
-                    }
-                    if ui
-                        .selectable_label(
-                            self.calibration.kind == CalibrationUiKind::Flow,
-                            "Max Flow",
-                        )
-                        .clicked()
-                    {
-                        self.calibration.kind = CalibrationUiKind::Flow;
-                        self.calibration.start = 10.0;
-                        self.calibration.end = 25.0;
-                        self.calibration.step = 2.5;
-                    }
-                });
-                ui.separator();
-                ui.checkbox(
-                    &mut self.calibration.marlin,
-                    "Marlin firmware (M900 instead of Klipper)",
-                );
-
-                let (unit, range, step_range, decimals) = match self.calibration.kind {
-                    CalibrationUiKind::Temp => (" C", 160.0..=300.0, 1.0..=20.0, 0),
-                    CalibrationUiKind::Pa => ("", 0.0..=0.25, 0.002..=0.05, 3),
-                    CalibrationUiKind::Flow => (" mm3/s", 5.0..=50.0, 0.5..=10.0, 1),
-                };
-                ui.add(
-                    egui::Slider::new(&mut self.calibration.start, range.clone())
-                        .fixed_decimals(decimals)
-                        .suffix(unit)
-                        .text("Start"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.calibration.end, range)
-                        .fixed_decimals(decimals)
-                        .suffix(unit)
-                        .text("End"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.calibration.step, step_range)
-                        .fixed_decimals(decimals)
-                        .suffix(unit)
-                        .text("Step"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.calibration.step_height_mm, 2.0..=15.0)
-                        .fixed_decimals(1)
-                        .suffix(" mm")
-                        .text("Band height"),
-                );
-                if self.calibration.kind != CalibrationUiKind::Temp {
-                    ui.add(
-                        egui::Slider::new(&mut self.calibration.nozzle_temp_c, 160.0..=300.0)
-                            .fixed_decimals(0)
-                            .suffix(" C")
-                            .text("Nozzle temp"),
-                    );
-                }
-                ui.add(
-                    egui::Slider::new(&mut self.calibration.bed_temp_c, 0.0..=120.0)
-                        .fixed_decimals(0)
-                        .suffix(" C")
-                        .text("Bed temp"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.calibration.layer_height_mm, 0.08..=0.40)
-                        .fixed_decimals(2)
-                        .suffix(" mm")
-                        .text("Layer height"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.calibration.line_width_mm, 0.25..=0.90)
-                        .fixed_decimals(2)
-                        .suffix(" mm")
-                        .text("Line width"),
-                );
-                ui.horizontal(|ui| {
-                    ui.label("Output:");
-                    ui.text_edit_singleline(&mut self.calibration.output_path);
-                });
-                ui.add_space(6.0);
-                if ui.button("Generate G-code").clicked() {
-                    let kind = match self.calibration.kind {
-                        CalibrationUiKind::Temp => CalibrationKind::TempTower {
-                            start_c: self.calibration.start,
-                            end_c: self.calibration.end,
-                            step_c: self.calibration.step,
-                            step_height_mm: self.calibration.step_height_mm,
-                        },
-                        CalibrationUiKind::Pa => CalibrationKind::PressureAdvanceTower {
-                            start_pa: self.calibration.start,
-                            end_pa: self.calibration.end,
-                            step_pa: self.calibration.step,
-                            step_height_mm: self.calibration.step_height_mm,
-                            smooth_time_s: None,
-                        },
-                        CalibrationUiKind::Flow => CalibrationKind::MaxFlowTower {
-                            start_mm3_s: self.calibration.start,
-                            end_mm3_s: self.calibration.end,
-                            step_mm3_s: self.calibration.step,
-                            step_height_mm: self.calibration.step_height_mm,
-                        },
-                    };
-                    let params = CalibrationParams {
-                        firmware: if self.calibration.marlin {
-                            Firmware::Marlin
-                        } else {
-                            Firmware::Klipper
-                        },
-                        layer_height_mm: self.calibration.layer_height_mm,
-                        line_width_mm: self.calibration.line_width_mm,
-                        bed_temp_c: self.calibration.bed_temp_c,
-                        nozzle_temp_c: self.calibration.nozzle_temp_c,
-                        ..CalibrationParams::default()
-                    };
-                    let out = calibration::generate(&kind, &params);
-                    match std::fs::write(&self.calibration.output_path, &out.gcode) {
-                        Ok(()) => {
-                            self.calibration.status = Some(format!(
-                                "Saved {} bands ({} layers, {:.1} mm)",
-                                out.steps, out.layers, out.total_height_mm
-                            ));
-                        }
-                        Err(err) => {
-                            self.calibration.status = Some(format!("Write failed: {err}"));
-                        }
-                    }
-                }
-                if let Some(msg) = &self.calibration.status {
-                    ui.label(msg);
-                }
-            });
-        self.calibration_open = open;
-    }
-
     fn draw_save_window(&mut self, ctx: &egui::Context) {
         let Some(mut prompt) = self.save_prompt.take() else {
             return;
@@ -4289,6 +4388,9 @@ impl SliceBearApp {
                 self.filament_edits = FilamentEdits::from_material(material, &self.machine_id);
             }
         }
+        if self.calibration_open {
+            self.load_calibration_profile();
+        }
     }
 
     fn top_tab_bar(&mut self, ctx: &egui::Context) {
@@ -4321,7 +4423,12 @@ impl SliceBearApp {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Calibrate").clicked() {
-                            self.calibration_open = !self.calibration_open;
+                            if self.calibration_open {
+                                self.calibration_open = false;
+                            } else {
+                                self.load_calibration_profile();
+                                self.calibration_open = true;
+                            }
                         }
                         let previous = self.theme_mode;
                         egui::ComboBox::from_id_salt("theme-select")
@@ -4340,1407 +4447,6 @@ impl SliceBearApp {
                     });
                 });
             });
-    }
-
-    fn print_settings_page(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let palette = UiPalette::from_visuals(ui.visuals());
-            ui.horizontal(|ui| {
-                ui.heading("Print Settings");
-                let machine_name = self
-                    .catalog
-                    .as_ref()
-                    .map(|c| c.machine_name(&self.machine_id).to_string())
-                    .unwrap_or_else(|| self.machine_id.clone());
-                ui.label(
-                    RichText::new(format!("{machine_name}  |  {}", preset_label(self.preset)))
-                        .color(palette.muted_text),
-                );
-                if self.print_edits.dirty {
-                    ui.label(RichText::new("* unsaved changes").color(palette.warn_text));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Revert").clicked() {
-                        self.sync_edits_from_catalog();
-                        self.mark_settings_stale();
-                        self.set_notice(Notice::Info("Reverted print settings".to_string()));
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Save to profile")
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(palette.primary_fill),
-                        )
-                        .clicked()
-                    {
-                        match save_print_edits_to_machine(
-                            &self.config_dir,
-                            &self.machine_id,
-                            &self.print_edits,
-                            self.adaptive,
-                            self.supports,
-                            &Stage5Settings {
-                                wall_ordering: &self.wall_ordering,
-                                perimeter_engine: &self.perimeter_engine,
-                                reverse_on_odd_overhangs: self.reverse_on_odd_overhangs,
-                                scarf_seams: self.scarf_seams,
-                                seam_position: &self.seam_position,
-                                scarf_length_mm: self.scarf_length_mm,
-                                scarf_steps: self.scarf_steps,
-                            },
-                        ) {
-                            Ok(()) => {
-                                self.reload_catalog();
-                                self.sync_edits_from_catalog();
-                                self.set_notice(Notice::Info(format!(
-                                    "Saved print settings to {}.toml",
-                                    self.machine_id
-                                )));
-                            }
-                            Err(error) => self.set_notice(Notice::Error(error)),
-                        }
-                    }
-                });
-            });
-            ui.separator();
-            ui.add_space(6.0);
-            let mut changed = false;
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    section_card(ui, palette, "Layers & Perimeters", |ui| {
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.print_edits.layer_height_mm,
-                                    0.08..=0.32,
-                                )
-                                .step_by(0.01)
-                                .suffix(" mm")
-                                .text("Layer height"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .checkbox(&mut self.adaptive, "Adaptive layer height")
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut self.print_edits.perimeters, 1..=8)
-                                    .text("Perimeters (walls)"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut self.print_edits.top_solid_layers, 0..=12)
-                                    .text("Top solid layers"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.print_edits.bottom_solid_layers,
-                                    0..=12,
-                                )
-                                .text("Bottom solid layers"),
-                            )
-                            .changed();
-                        let prev_wall = self.wall_ordering.clone();
-                        egui::ComboBox::from_id_salt("ps-wall-ordering")
-                            .selected_text(match self.wall_ordering.as_str() {
-                                "outer_inner" => "Outer to inner",
-                                "inner_outer_inner" => "Inner, outer, middle walls",
-                                _ => "Inner to outer",
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.wall_ordering,
-                                    "inner_outer".to_string(),
-                                    "Inner to outer",
-                                );
-                                ui.selectable_value(
-                                    &mut self.wall_ordering,
-                                    "outer_inner".to_string(),
-                                    "Outer to inner",
-                                );
-                                ui.selectable_value(
-                                    &mut self.wall_ordering,
-                                    "inner_outer_inner".to_string(),
-                                    "Inner, outer, middle walls",
-                                );
-                            });
-                        if self.wall_ordering != prev_wall {
-                            changed = true;
-                        }
-                        let prev_eng = self.perimeter_engine.clone();
-                        egui::ComboBox::from_id_salt("ps-perimeter-engine")
-                            .selected_text(if self.perimeter_engine == "arachne" {
-                                "Arachne (variable thin walls)"
-                            } else {
-                                "Classic"
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.perimeter_engine,
-                                    "classic".to_string(),
-                                    "Classic",
-                                );
-                                ui.selectable_value(
-                                    &mut self.perimeter_engine,
-                                    "arachne".to_string(),
-                                    "Arachne (variable thin walls)",
-                                );
-                            });
-                        if self.perimeter_engine != prev_eng {
-                            changed = true;
-                        }
-                        changed |= ui
-                            .checkbox(
-                                &mut self.reverse_on_odd_overhangs,
-                                "Reverse odd-layer overhang walls",
-                            )
-                            .changed();
-                        changed |= ui
-                            .checkbox(
-                                &mut self.print_edits.overhang_cooling,
-                                "CPAP overhang fan boost",
-                            )
-                            .changed();
-                    });
-
-                    section_card(ui, palette, "Infill", |ui| {
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.print_edits.infill_density_pct,
-                                    0.0..=100.0,
-                                )
-                                .fixed_decimals(0)
-                                .suffix("%")
-                                .text("Fill density"),
-                            )
-                            .changed();
-                        let prev_pat = self.print_edits.infill_pattern;
-                        egui::ComboBox::from_id_salt("ps-infill-pattern")
-                            .selected_text(infill_pattern_label(self.print_edits.infill_pattern))
-                            .show_ui(ui, |ui| {
-                                for pat in [
-                                    slicebear_core::InfillPattern::Auto,
-                                    slicebear_core::InfillPattern::Rectilinear,
-                                    slicebear_core::InfillPattern::Grid,
-                                    slicebear_core::InfillPattern::CrossHatch,
-                                    slicebear_core::InfillPattern::Gyroid,
-                                    slicebear_core::InfillPattern::AdaptiveCubic,
-                                    slicebear_core::InfillPattern::Lightning,
-                                ] {
-                                    ui.selectable_value(
-                                        &mut self.print_edits.infill_pattern,
-                                        pat,
-                                        infill_pattern_label(pat),
-                                    );
-                                }
-                            });
-                        if self.print_edits.infill_pattern != prev_pat {
-                            changed = true;
-                        }
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.print_edits.infill_overlap_pct,
-                                    0.0..=50.0,
-                                )
-                                .fixed_decimals(0)
-                                .suffix("%")
-                                .text("Infill / perimeter overlap"),
-                            )
-                            .changed();
-                    });
-
-                    section_card(ui, palette, "Tree Supports", |ui| {
-                        changed |= ui
-                            .checkbox(&mut self.supports, "Generate organic tree supports")
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.print_edits.support_branch_spacing_mm,
-                                    2.0..=15.0,
-                                )
-                                .suffix(" mm")
-                                .text("Branch spacing"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.print_edits.support_trunk_diameter_mm,
-                                    2.0..=12.0,
-                                )
-                                .suffix(" mm")
-                                .text("Trunk diameter"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.print_edits.support_max_tip_drift_mm,
-                                    0.0..=40.0,
-                                )
-                                .suffix(" mm")
-                                .text("Max branch lean drift"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.print_edits.support_clearance_mm,
-                                    0.1..=2.0,
-                                )
-                                .suffix(" mm")
-                                .text("XY model clearance"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .checkbox(
-                                &mut self.print_edits.support_build_plate_only,
-                                "Build plate only",
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.print_edits.support_min_overhang_area_mm2,
-                                    0.0..=50.0,
-                                )
-                                .fixed_decimals(1)
-                                .suffix(" mm2")
-                                .text("Min overhang area (0 = all)"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.print_edits.critical_overhang_deg,
-                                    10.0..=80.0,
-                                )
-                                .fixed_decimals(0)
-                                .suffix(" deg")
-                                .text("Overhang angle threshold"),
-                            )
-                            .changed();
-                    });
-                    section_card(ui, palette, "Speeds", |ui| {
-                        if ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.print_edits.perimeter_mm_s,
-                                    10.0..=400.0,
-                                )
-                                .fixed_decimals(0)
-                                .suffix(" mm/s")
-                                .text("Perimeters"),
-                            )
-                            .changed()
-                        {
-                            if self.print_edits.external_perimeter_mm_s
-                                > self.print_edits.perimeter_mm_s
-                            {
-                                self.print_edits.external_perimeter_mm_s =
-                                    self.print_edits.perimeter_mm_s;
-                            }
-                            changed = true;
-                        }
-                        let max_ext = self.print_edits.perimeter_mm_s.max(10.0);
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.print_edits.external_perimeter_mm_s,
-                                    10.0..=max_ext,
-                                )
-                                .fixed_decimals(0)
-                                .suffix(" mm/s")
-                                .text("External perimeters"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut self.print_edits.infill_mm_s, 10.0..=500.0)
-                                    .fixed_decimals(0)
-                                    .suffix(" mm/s")
-                                    .text("Sparse infill"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.print_edits.solid_infill_mm_s,
-                                    10.0..=400.0,
-                                )
-                                .fixed_decimals(0)
-                                .suffix(" mm/s")
-                                .text("Solid infill"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.print_edits.first_layer_mm_s,
-                                    5.0..=150.0,
-                                )
-                                .fixed_decimals(0)
-                                .suffix(" mm/s")
-                                .text("First layer"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.print_edits.small_perimeter_radius_mm,
-                                    0.0..=20.0,
-                                )
-                                .fixed_decimals(1)
-                                .suffix(" mm")
-                                .text("Small perimeter radius (0 = off)"),
-                            )
-                            .changed();
-                        if self.print_edits.small_perimeter_radius_mm > 0.0 {
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.print_edits.small_perimeter_mm_s,
-                                        5.0..=120.0,
-                                    )
-                                    .fixed_decimals(0)
-                                    .suffix(" mm/s")
-                                    .text("Small perimeter speed"),
-                                )
-                                .changed();
-                        }
-                        changed |= ui
-                            .checkbox(
-                                &mut self.print_edits.overhang_slowdown_enabled,
-                                "Graduated overhang slowdown",
-                            )
-                            .changed();
-                        if self.print_edits.overhang_slowdown_enabled {
-                            for (label, val) in [
-                                (
-                                    "Overhang 10-25% speed",
-                                    &mut self.print_edits.overhang_10_pct_mm_s,
-                                ),
-                                (
-                                    "Overhang 25-50% speed",
-                                    &mut self.print_edits.overhang_25_pct_mm_s,
-                                ),
-                                (
-                                    "Overhang 50-75% speed",
-                                    &mut self.print_edits.overhang_50_pct_mm_s,
-                                ),
-                                (
-                                    "Overhang 75%+ speed",
-                                    &mut self.print_edits.overhang_75_pct_mm_s,
-                                ),
-                            ] {
-                                changed |= ui
-                                    .add(
-                                        egui::Slider::new(val, 5.0..=150.0)
-                                            .fixed_decimals(0)
-                                            .suffix(" mm/s")
-                                            .text(label),
-                                    )
-                                    .changed();
-                            }
-                        }
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.print_edits.elephant_foot_compensation_mm,
-                                    0.0..=1.0,
-                                )
-                                .fixed_decimals(2)
-                                .suffix(" mm")
-                                .text("Elephant-foot compensation"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .checkbox(
-                                &mut self.print_edits.extra_perimeters_on_overhangs,
-                                "Extra perimeters on overhangs",
-                            )
-                            .changed();
-                    });
-                    section_card(ui, palette, "Retraction", |ui| {
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.print_edits.retract_speed_mm_s,
-                                    5.0..=150.0,
-                                )
-                                .fixed_decimals(0)
-                                .suffix(" mm/s")
-                                .text("Retract speed"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.print_edits.retract_min_travel_mm,
-                                    0.0..=10.0,
-                                )
-                                .fixed_decimals(1)
-                                .suffix(" mm")
-                                .text("Minimum travel for retract"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .checkbox(
-                                &mut self.print_edits.retract_on_crossing_only,
-                                "Only retract when crossing perimeters",
-                            )
-                            .changed();
-                    });
-
-                    section_card(ui, palette, "Seams & Plate", |ui| {
-                        changed |= ui
-                            .checkbox(&mut self.scarf_seams, "Scarf seams (experimental)")
-                            .changed();
-                        let prev_seam = self.seam_position.clone();
-                        egui::ComboBox::from_id_salt("ps-seam-pos")
-                            .selected_text(match self.seam_position.as_str() {
-                                "aligned" => "Aligned between layers",
-                                "rear" => "Rear",
-                                _ => "Nearest nozzle position",
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.seam_position,
-                                    "nearest".to_string(),
-                                    "Nearest nozzle position",
-                                );
-                                ui.selectable_value(
-                                    &mut self.seam_position,
-                                    "aligned".to_string(),
-                                    "Aligned between layers",
-                                );
-                                ui.selectable_value(
-                                    &mut self.seam_position,
-                                    "rear".to_string(),
-                                    "Rear",
-                                );
-                            });
-                        if self.seam_position != prev_seam {
-                            changed = true;
-                        }
-                        if self.scarf_seams {
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut self.scarf_length_mm, 1.0..=30.0)
-                                        .suffix(" mm")
-                                        .text("Scarf length"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut self.scarf_steps, 4..=64)
-                                        .text("Scarf steps"),
-                                )
-                                .changed();
-                        }
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut self.gap_mm, 0.0..=20.0)
-                                    .suffix(" mm")
-                                    .text("Auto-arrange part gap"),
-                            )
-                            .changed()
-                        {
-                            self.queue_repack(false);
-                        }
-                    });
-                });
-            if changed {
-                self.print_edits.dirty = true;
-                self.mark_settings_stale();
-            }
-        });
-    }
-
-    fn filaments_page(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let palette = UiPalette::from_visuals(ui.visuals());
-            ui.horizontal(|ui| {
-                ui.heading("Filaments");
-                let mat_name = self
-                    .catalog
-                    .as_ref()
-                    .map(|c| c.material_name(&self.material_id).to_string())
-                    .unwrap_or_else(|| self.material_id.clone());
-                ui.label(
-                    RichText::new(format!("{mat_name} (on {})", self.machine_id))
-                        .color(palette.muted_text),
-                );
-                if self.filament_edits.dirty {
-                    ui.label(RichText::new("* unsaved changes").color(palette.warn_text));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Revert").clicked() {
-                        self.sync_edits_from_catalog();
-                        self.set_notice(Notice::Info("Reverted filament settings".to_string()));
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Save filament")
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(palette.primary_fill),
-                        )
-                        .clicked()
-                    {
-                        match save_filament_edits(
-                            &self.config_dir,
-                            &self.material_id,
-                            &self.machine_id,
-                            &self.filament_edits,
-                        ) {
-                            Ok(()) => {
-                                self.reload_catalog();
-                                self.sync_edits_from_catalog();
-                                self.mark_settings_stale();
-                                self.set_notice(Notice::Info(format!(
-                                    "Saved {} to materials.toml",
-                                    self.material_id
-                                )));
-                            }
-                            Err(error) => self.set_notice(Notice::Error(error)),
-                        }
-                    }
-                });
-            });
-            ui.separator();
-            ui.add_space(6.0);
-            let mut changed = false;
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    section_card(ui, palette, "Temperatures & Flow", |ui| {
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.filament_edits.nozzle_temp_c,
-                                    160..=320,
-                                )
-                                .suffix(" C")
-                                .text("Nozzle temperature"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.filament_edits.first_layer_nozzle_temp_c,
-                                    160..=320,
-                                )
-                                .suffix(" C")
-                                .text("First layer nozzle"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut self.filament_edits.bed_temp_c, 0..=130)
-                                    .suffix(" C")
-                                    .text("Bed temperature"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.filament_edits.first_layer_bed_temp_c,
-                                    0..=130,
-                                )
-                                .suffix(" C")
-                                .text("First layer bed"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.filament_edits.max_volumetric_flow_mm3_s,
-                                    2.0..=45.0,
-                                )
-                                .suffix(" mm3/s")
-                                .text("Max volumetric flow"),
-                            )
-                            .changed();
-                    });
-
-                    section_card(ui, palette, "Cooling", |ui| {
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut self.filament_edits.fan_min_pct, 0..=100)
-                                    .suffix("%")
-                                    .text("Min fan speed"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut self.filament_edits.fan_max_pct, 0..=100)
-                                    .suffix("%")
-                                    .text("Max fan speed"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut self.filament_edits.bridge_fan_pct, 0..=100)
-                                    .suffix("%")
-                                    .text("Bridge fan speed"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.filament_edits.disable_fan_first_layers,
-                                    0..=10,
-                                )
-                                .text("Disable fan for first N layers"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.filament_edits.full_fan_speed_layer,
-                                    0..=20,
-                                )
-                                .text("Full fan speed at layer"),
-                            )
-                            .changed();
-                    });
-
-                    section_card(
-                        ui,
-                        palette,
-                        "Adhesion, Retraction & Support Interface",
-                        |ui| {
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.filament_edits.retract_multiplier,
-                                        0.2..=3.0,
-                                    )
-                                    .text("Retraction multiplier"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .checkbox(
-                                    &mut self.filament_edits.avoid_crossing_perimeters,
-                                    "Avoid crossing perimeters",
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.filament_edits.auto_brim_mm,
-                                        0.0..=15.0,
-                                    )
-                                    .suffix(" mm")
-                                    .text("Auto model brim"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.filament_edits.first_layer_z_offset_mm,
-                                        -0.2..=0.2,
-                                    )
-                                    .fixed_decimals(3)
-                                    .suffix(" mm")
-                                    .text("First layer Z offset"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .checkbox(
-                                    &mut self.filament_edits.use_retract_override,
-                                    "Override retraction distance",
-                                )
-                                .changed();
-                            if self.filament_edits.use_retract_override {
-                                changed |= ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut self.filament_edits.retract_override_mm,
-                                            0.0..=5.0,
-                                        )
-                                        .fixed_decimals(2)
-                                        .suffix(" mm")
-                                        .text("Retraction override"),
-                                    )
-                                    .changed();
-                            }
-                            changed |= ui
-                                .checkbox(
-                                    &mut self.filament_edits.use_linear_advance,
-                                    "Emit Marlin Linear Advance (M900)",
-                                )
-                                .changed();
-                            if self.filament_edits.use_linear_advance {
-                                changed |= ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut self.filament_edits.linear_advance_k,
-                                            0.0..=2.0,
-                                        )
-                                        .fixed_decimals(3)
-                                        .text("Linear Advance K"),
-                                    )
-                                    .changed();
-                            }
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.filament_edits.support_z_gap_mm,
-                                        0.05..=0.60,
-                                    )
-                                    .suffix(" mm")
-                                    .text("Support Z contact gap"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.filament_edits.support_interface_layers,
-                                        0..=6,
-                                    )
-                                    .text("Support interface layers"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.filament_edits.support_interface_spacing_mm,
-                                        0.2..=2.0,
-                                    )
-                                    .suffix(" mm")
-                                    .text("Support interface spacing"),
-                                )
-                                .changed();
-                        },
-                    );
-                });
-            if changed {
-                self.filament_edits.dirty = true;
-            }
-        });
-    }
-
-    fn printers_page(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let palette = UiPalette::from_visuals(ui.visuals());
-            ui.horizontal(|ui| {
-                ui.heading("Printers");
-                ui.label(
-                    RichText::new(format!(
-                        "{} ({} / {})",
-                        self.machine_id, self.printer_edits.kinematics, self.printer_edits.firmware
-                    ))
-                    .color(palette.muted_text),
-                );
-                if self.printer_edits.dirty {
-                    ui.label(RichText::new("* unsaved changes").color(palette.warn_text));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Revert").clicked() {
-                        self.sync_edits_from_catalog();
-                        self.set_notice(Notice::Info("Reverted printer profile".to_string()));
-                    }
-                    if ui.button("Save as new...").clicked() {
-                        self.printer_edits.save_as_open = !self.printer_edits.save_as_open;
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Save printer").strong().color(Color32::WHITE),
-                            )
-                            .fill(palette.primary_fill),
-                        )
-                        .clicked()
-                    {
-                        match save_printer_edits(
-                            &self.config_dir,
-                            &self.machine_id,
-                            &self.machine_id,
-                            &self.printer_edits,
-                        ) {
-                            Ok(()) => {
-                                self.reload_catalog();
-                                self.sync_edits_from_catalog();
-                                self.mark_settings_stale();
-                                self.set_notice(Notice::Info(format!(
-                                    "Saved {}.toml",
-                                    self.machine_id
-                                )));
-                            }
-                            Err(error) => self.set_notice(Notice::Error(error)),
-                        }
-                    }
-                });
-            });
-            if self.printer_edits.save_as_open {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label("New printer name:");
-                    ui.text_edit_singleline(&mut self.printer_edits.save_as_name);
-                    if ui.button("Create profile").clicked() {
-                        let new_id = sanitize_profile_id(&self.printer_edits.save_as_name);
-                        if new_id.is_empty() {
-                            self.set_notice(Notice::Error(
-                                "Enter a valid name for the new printer profile".to_string(),
-                            ));
-                        } else {
-                            let mut copy = self.printer_edits.clone();
-                            copy.name = self.printer_edits.save_as_name.trim().to_string();
-                            match save_printer_edits(
-                                &self.config_dir,
-                                &self.machine_id,
-                                &new_id,
-                                &copy,
-                            ) {
-                                Ok(()) => {
-                                    self.machine_id = new_id.clone();
-                                    self.reload_catalog();
-                                    self.sync_edits_from_catalog();
-                                    self.printer_edits.save_as_open = false;
-                                    self.set_notice(Notice::Info(format!(
-                                        "Created new printer profile {new_id}.toml"
-                                    )));
-                                }
-                                Err(error) => self.set_notice(Notice::Error(error)),
-                            }
-                        }
-                    }
-                });
-            }
-            ui.separator();
-            ui.add_space(6.0);
-            let mut changed = false;
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    section_card(ui, palette, "Extruder & Nozzle", |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label("Display name");
-                            changed |= ui
-                                .text_edit_singleline(&mut self.printer_edits.name)
-                                .changed();
-                        });
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.printer_edits.nozzle_diameter_mm,
-                                    0.2..=1.2,
-                                )
-                                .suffix(" mm")
-                                .text("Nozzle diameter"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.printer_edits.extrusion_width_mm,
-                                    0.2..=1.5,
-                                )
-                                .suffix(" mm")
-                                .text("Extrusion width"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.printer_edits.first_layer_extrusion_width_mm,
-                                    0.2..=1.5,
-                                )
-                                .suffix(" mm")
-                                .text("First layer extrusion width"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.printer_edits.first_layer_height_mm,
-                                    0.10..=0.40,
-                                )
-                                .suffix(" mm")
-                                .text("First layer height"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.printer_edits.min_layer_height_mm,
-                                    0.04..=0.20,
-                                )
-                                .suffix(" mm")
-                                .text("Min adaptive layer height"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.printer_edits.max_layer_height_mm,
-                                    0.16..=0.60,
-                                )
-                                .suffix(" mm")
-                                .text("Max adaptive layer height"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.printer_edits.max_volumetric_flow_mm3_s,
-                                    4.0..=50.0,
-                                )
-                                .suffix(" mm3/s")
-                                .text("Hotend max flow"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.printer_edits.base_retract_mm,
-                                    0.0..=8.0,
-                                )
-                                .suffix(" mm")
-                                .text("Base retraction"),
-                            )
-                            .changed();
-                    });
-
-                    section_card(ui, palette, "Motion, Arc Fitting & Z-Hop", |ui| {
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.printer_edits.max_print_speed_mm_s,
-                                    20.0..=400.0,
-                                )
-                                .suffix(" mm/s")
-                                .text("Max print speed"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.printer_edits.travel_speed_mm_s,
-                                    40.0..=500.0,
-                                )
-                                .suffix(" mm/s")
-                                .text("Travel speed"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.printer_edits.max_speed_xy_mm_s,
-                                    40.0..=600.0,
-                                )
-                                .suffix(" mm/s")
-                                .text("Max XY velocity"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.printer_edits.max_speed_z_mm_s,
-                                    2.0..=300.0,
-                                )
-                                .suffix(" mm/s")
-                                .text("Max Z velocity"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.printer_edits.max_accel_mm_s2,
-                                    200.0..=15000.0,
-                                )
-                                .suffix(" mm/s2")
-                                .text("Max acceleration"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .checkbox(
-                                &mut self.printer_edits.use_adaptive_pa,
-                                "Adaptive Pressure Advance (SET_PRESSURE_ADVANCE / M900)",
-                            )
-                            .changed();
-                        if self.printer_edits.use_adaptive_pa {
-                            for (label, val) in [
-                                ("Outer wall PA", &mut self.printer_edits.pa_outer_wall),
-                                ("Inner wall PA", &mut self.printer_edits.pa_inner_wall),
-                                ("Infill PA", &mut self.printer_edits.pa_infill),
-                                ("Overhang PA", &mut self.printer_edits.pa_overhang),
-                                ("First layer PA", &mut self.printer_edits.pa_first_layer),
-                            ] {
-                                changed |= ui
-                                    .add(
-                                        egui::Slider::new(val, 0.0..=0.20)
-                                            .fixed_decimals(3)
-                                            .text(label),
-                                    )
-                                    .changed();
-                            }
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.printer_edits.pa_smooth_time_s,
-                                        0.010..=0.100,
-                                    )
-                                    .fixed_decimals(3)
-                                    .suffix(" s")
-                                    .text("PA smooth time (Klipper)"),
-                                )
-                                .changed();
-                        }
-                        changed |= ui
-                            .checkbox(
-                                &mut self.printer_edits.use_per_feature_accel,
-                                "Per-feature acceleration (SET_VELOCITY_LIMIT / M204)",
-                            )
-                            .changed();
-                        if self.printer_edits.use_per_feature_accel {
-                            let cap = self.printer_edits.max_accel_mm_s2.max(50.0);
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.printer_edits.accel_outer_wall_mm_s2,
-                                        50.0..=cap,
-                                    )
-                                    .fixed_decimals(0)
-                                    .suffix(" mm/s2")
-                                    .text("Outer wall accel"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.printer_edits.accel_inner_wall_mm_s2,
-                                        50.0..=cap,
-                                    )
-                                    .fixed_decimals(0)
-                                    .suffix(" mm/s2")
-                                    .text("Inner wall accel"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.printer_edits.accel_infill_mm_s2,
-                                        50.0..=cap,
-                                    )
-                                    .fixed_decimals(0)
-                                    .suffix(" mm/s2")
-                                    .text("Infill accel"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.printer_edits.accel_first_layer_mm_s2,
-                                        50.0..=cap,
-                                    )
-                                    .fixed_decimals(0)
-                                    .suffix(" mm/s2")
-                                    .text("First layer accel"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.printer_edits.accel_overhang_mm_s2,
-                                        50.0..=cap,
-                                    )
-                                    .fixed_decimals(0)
-                                    .suffix(" mm/s2")
-                                    .text("Overhang accel"),
-                                )
-                                .changed();
-                        }
-                        changed |= ui
-                            .checkbox(
-                                &mut self.printer_edits.arc_fitting_enabled,
-                                "Enable G2/G3 arc fitting",
-                            )
-                            .changed();
-                        if self.printer_edits.arc_fitting_enabled {
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.printer_edits.arc_chordal_tolerance_mm,
-                                        0.002..=0.05,
-                                    )
-                                    .suffix(" mm")
-                                    .text("Arc chordal tolerance"),
-                                )
-                                .changed();
-                        }
-                        let prev_zhop = self.printer_edits.zhop_type.clone();
-                        egui::ComboBox::from_id_salt("pr-zhop-type")
-                            .selected_text(&self.printer_edits.zhop_type)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.printer_edits.zhop_type,
-                                    "normal".to_string(),
-                                    "normal",
-                                );
-                                ui.selectable_value(
-                                    &mut self.printer_edits.zhop_type,
-                                    "slope".to_string(),
-                                    "slope",
-                                );
-                                ui.selectable_value(
-                                    &mut self.printer_edits.zhop_type,
-                                    "spiral".to_string(),
-                                    "spiral",
-                                );
-                            });
-                        if self.printer_edits.zhop_type != prev_zhop {
-                            changed = true;
-                        }
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.printer_edits.zhop_height_mm,
-                                    0.0..=2.0,
-                                )
-                                .suffix(" mm")
-                                .text("Z-hop height"),
-                            )
-                            .changed();
-                        if self.printer_edits.zhop_type == "spiral" {
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.printer_edits.zhop_spiral_radius_mm,
-                                        0.1..=5.0,
-                                    )
-                                    .fixed_decimals(2)
-                                    .suffix(" mm")
-                                    .text("Spiral hop radius"),
-                                )
-                                .changed();
-                        }
-                        changed |= ui
-                            .checkbox(
-                                &mut self.printer_edits.quantize_to_leadscrew,
-                                "Quantize Z to leadscrew step",
-                            )
-                            .changed();
-                        if self.printer_edits.quantize_to_leadscrew {
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.printer_edits.leadscrew_step_mm,
-                                        0.005..=0.5,
-                                    )
-                                    .fixed_decimals(3)
-                                    .suffix(" mm")
-                                    .text("Leadscrew step"),
-                                )
-                                .changed();
-                        }
-                    });
-                    section_card(ui, palette, "Part Cooling & CPAP", |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label("Blower type");
-                            changed |= ui
-                                .text_edit_singleline(&mut self.printer_edits.cooling_type)
-                                .changed();
-                        });
-                        if ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.printer_edits.max_power_cap_pct,
-                                    1.0..=100.0,
-                                )
-                                .fixed_decimals(0)
-                                .suffix("%")
-                                .text("Max power cap"),
-                            )
-                            .changed()
-                        {
-                            if self.printer_edits.min_spin_floor_pct
-                                >= self.printer_edits.max_power_cap_pct
-                            {
-                                self.printer_edits.min_spin_floor_pct =
-                                    (self.printer_edits.max_power_cap_pct - 1.0).max(0.0);
-                            }
-                            changed = true;
-                        }
-                        let max_floor = (self.printer_edits.max_power_cap_pct - 1.0).max(0.0);
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.printer_edits.min_spin_floor_pct,
-                                    0.0..=max_floor,
-                                )
-                                .fixed_decimals(0)
-                                .suffix("%")
-                                .text("Min spin floor"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.printer_edits.overhang_boost_pct,
-                                    0.0..=100.0,
-                                )
-                                .fixed_decimals(0)
-                                .suffix("%")
-                                .text("Overhang boost"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.printer_edits.fan_lead_time_ms,
-                                    0.0..=2000.0,
-                                )
-                                .fixed_decimals(0)
-                                .suffix(" ms")
-                                .text("Fan lead time"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.printer_edits.min_layer_time_s,
-                                    0.0..=60.0,
-                                )
-                                .fixed_decimals(1)
-                                .suffix(" s")
-                                .text("Min layer time (0 = off)"),
-                            )
-                            .changed();
-                        if self.printer_edits.min_layer_time_s > 0.0 {
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.printer_edits.min_print_speed_mm_s,
-                                        1.0..=100.0,
-                                    )
-                                    .fixed_decimals(1)
-                                    .suffix(" mm/s")
-                                    .text("Min slowdown speed"),
-                                )
-                                .changed();
-                        }
-                    });
-                    section_card(ui, palette, "Bed Probe & Mesh", |ui| {
-                        let prev_probe = self.printer_edits.probe_type.clone();
-                        egui::ComboBox::from_id_salt("pr-probe-type")
-                            .selected_text(&self.printer_edits.probe_type)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.printer_edits.probe_type,
-                                    "none".to_string(),
-                                    "none",
-                                );
-                                ui.selectable_value(
-                                    &mut self.printer_edits.probe_type,
-                                    "bltouch".to_string(),
-                                    "bltouch",
-                                );
-                                ui.selectable_value(
-                                    &mut self.printer_edits.probe_type,
-                                    "eddy".to_string(),
-                                    "eddy",
-                                );
-                            });
-                        if self.printer_edits.probe_type != prev_probe {
-                            if self.printer_edits.probe_type == "none" {
-                                self.printer_edits.mesh_in_gcode = false;
-                            }
-                            changed = true;
-                        }
-                        if self.printer_edits.probe_type != "none" {
-                            changed |= ui
-                                .checkbox(
-                                    &mut self.printer_edits.adaptive_mesh,
-                                    "Adaptive bed mesh",
-                                )
-                                .changed();
-                            changed |= ui
-                                .checkbox(
-                                    &mut self.printer_edits.mesh_in_gcode,
-                                    "Emit mesh command in G-code",
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.printer_edits.adaptive_margin_mm,
-                                        0.0..=50.0,
-                                    )
-                                    .fixed_decimals(1)
-                                    .suffix(" mm")
-                                    .text("Adaptive mesh margin"),
-                                )
-                                .changed();
-                        }
-                    });
-
-                    if self.printer_edits.has_network {
-                        section_card(ui, palette, "Network & Dispatch", |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Protocol: {}",
-                                    self.printer_edits.network_protocol
-                                ))
-                                .small()
-                                .color(palette.muted_text),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label("Host");
-                                changed |= ui
-                                    .text_edit_singleline(&mut self.printer_edits.network_host)
-                                    .changed();
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Port");
-                                changed |= ui
-                                    .add(
-                                        egui::DragValue::new(&mut self.printer_edits.network_port)
-                                            .range(1..=65535),
-                                    )
-                                    .changed();
-                            });
-                            changed |= ui
-                                .checkbox(
-                                    &mut self.printer_edits.wake_on_upload,
-                                    "Wake printer on upload",
-                                )
-                                .changed();
-                            if self.printer_edits.wake_on_upload {
-                                ui.horizontal(|ui| {
-                                    ui.label("Power device");
-                                    changed |= ui
-                                        .text_edit_singleline(&mut self.printer_edits.power_device)
-                                        .changed();
-                                });
-                            }
-                            changed |= ui
-                                .checkbox(
-                                    &mut self.printer_edits.auto_start_print,
-                                    "Auto-start print after upload",
-                                )
-                                .changed();
-                        });
-                    }
-                });
-            if changed {
-                self.printer_edits.dirty = true;
-            }
-        });
     }
 
     fn draw_drop_overlay(&self, ctx: &egui::Context) {

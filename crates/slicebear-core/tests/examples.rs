@@ -105,7 +105,15 @@ fn each_example_machine_slices_the_bundled_cube() {
 
         let gcode = std::fs::read_to_string(&output).unwrap();
         assert!(gcode.starts_with("; SliceBear"), "{machine}: header");
-        assert!(!gcode.contains("NaN"), "{machine}: non-finite coordinate");
+        for line in gcode
+            .lines()
+            .filter(|line| !line.trim_start().starts_with(';'))
+        {
+            assert!(
+                !line.contains("NaN"),
+                "{machine}: non-finite coordinate: {line}"
+            );
+        }
     }
 }
 

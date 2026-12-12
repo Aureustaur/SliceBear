@@ -6,7 +6,8 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use slicebear_core::calibration::{self, CalibrationKind, CalibrationParams};
-use slicebear_core::config::Firmware;
+use slicebear_core::config::{self, Firmware};
+use slicebear_core::gcode::{format_cost, format_duration};
 use slicebear_core::planner::InfillPattern;
 use slicebear_core::preset::Preset;
 use slicebear_core::{slice, Overrides, SliceReport, SliceRequest};
@@ -44,9 +45,21 @@ struct CalibrateArgs {
     /// Output G-code path.
     #[arg(short, long)]
     output: PathBuf,
-    /// Firmware flavor: klipper or marlin.
-    #[arg(long, default_value = "klipper")]
-    firmware: String,
+    /// Directory containing <machine>.toml profiles and materials.toml.
+    #[arg(long, default_value = "configs")]
+    config_dir: PathBuf,
+    /// Machine profile id; omit it when the directory holds exactly one profile.
+    #[arg(long)]
+    machine: Option<String>,
+    /// Material id from materials.toml.
+    #[arg(long)]
+    material: Option<String>,
+    /// Print preset: draft, functional, strong or fine.
+    #[arg(long, default_value = "functional")]
+    preset: String,
+    /// Override the profile firmware: klipper or marlin.
+    #[arg(long)]
+    firmware: Option<String>,
     /// Starting value (temp C, PA factor, or flow mm3/s).
     #[arg(long)]
     start: Option<f64>,
@@ -59,21 +72,24 @@ struct CalibrateArgs {
     /// Band height in millimetres.
     #[arg(long, default_value_t = 5.0)]
     step_height: f64,
-    /// Nozzle temperature in C (used for PA and flow towers).
-    #[arg(long, default_value_t = 210.0)]
-    nozzle_temp: f64,
-    /// Bed temperature in C.
-    #[arg(long, default_value_t = 60.0)]
-    bed_temp: f64,
-    /// Layer height in millimetres.
-    #[arg(long, default_value_t = 0.2)]
-    layer_height: f64,
-    /// Line width in millimetres.
-    #[arg(long, default_value_t = 0.45)]
-    line_width: f64,
-    /// Optional Klipper PA smooth time in seconds.
+    /// Override the profile's steady nozzle temperature in C.
+    #[arg(long)]
+    nozzle_temp: Option<f64>,
+    /// Override the profile's first-layer bed temperature in C.
+    #[arg(long)]
+    bed_temp: Option<f64>,
+    /// Override the profile's layer height in millimetres.
+    #[arg(long)]
+    layer_height: Option<f64>,
+    /// Override the profile's line width in millimetres.
+    #[arg(long)]
+    line_width: Option<f64>,
+    /// Override the profile's Klipper PA smooth time in seconds.
     #[arg(long)]
     smooth_time: Option<f64>,
+    /// Measured result to write into the selected profile.
+    #[arg(long)]
+    result: Option<f64>,
 }
 
 #[derive(Args)]
@@ -134,6 +150,14 @@ struct SliceArgs {
     /// Generate organic tree supports for overhangs.
     #[arg(long)]
     supports: bool,
+
+    /// Run a low-flow ironing pass over exposed top solid surfaces.
+    #[arg(long)]
+    ironing: bool,
+
+    /// Print one object at a time instead of one layer across the whole plate.
+    #[arg(long)]
+    sequential: bool,
 
     /// Perimeter sequence: inner-outer, outer-inner or inner-outer-inner.
     #[arg(long, value_name = "ORDER")]
@@ -290,6 +314,8 @@ fn run(args: SliceArgs) -> Result<()> {
             adaptive: args.adaptive,
             overhang_cooling: args.overhang_cooling,
             supports: args.supports,
+            ironing: args.ironing.then_some(true),
+            sequential: args.sequential.then_some(true),
             wall_ordering,
             perimeter_engine,
             reverse_on_odd_overhangs: args.reverse_on_odd_overhangs.then_some(true),
@@ -381,10 +407,23 @@ fn print_report(report: &SliceReport) {
         report.stats.path_mm, report.stats.travel_mm
     );
     println!(
-        "filament   {:.1} mm ({:.2} cm3)",
+        "filament   {:.1} mm ({:.2} cm3, {:.2} g)",
         report.stats.filament_mm,
-        report.stats.volume_mm3 / 1000.0
+        report.stats.volume_mm3 / 1000.0,
+        report.stats.filament_g
     );
+    println!(
+        "time       {} (estimate with acceleration, moves only)",
+        format_duration(report.stats.print_seconds)
+    );
+    if report.stats.cost > 0.0 {
+        println!(
+            "cost       {} (material, rough)",
+            format_cost(report.stats.cost, &report.material_currency)
+        );
+    } else {
+        println!("cost       set cost_per_kg in the material to show a price");
+    }
     println!("envelope   {}", report.envelope);
     println!(
         "extents    |x| {:.3} mm, |y| {:.3} mm, radius {:.3} mm, z {:.3} mm, fastest z {:.3} mm/s",
@@ -408,39 +447,79 @@ fn print_report(report: &SliceReport) {
 }
 
 fn run_calibrate(args: CalibrateArgs) -> Result<()> {
-    let firmware = match args.firmware.to_ascii_lowercase().as_str() {
-        "marlin" => Firmware::Marlin,
-        _ => Firmware::Klipper,
+    let machine_id = match args.machine {
+        Some(id) => id,
+        None => single_machine(&args.config_dir)?,
     };
+    let material_id = match args.material {
+        Some(id) => id,
+        None => default_material(&args.config_dir)?,
+    };
+    let preset = Preset::parse(&args.preset).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+
+    let machine_path = config::machine_path(&args.config_dir, &machine_id)?;
+    let machine = config::load_machine(&machine_path)
+        .with_context(|| format!("could not load {}", machine_path.display()))?;
+    let materials_path = args.config_dir.join("materials.toml");
+    let library = config::load_materials(&materials_path)
+        .with_context(|| format!("could not load {}", materials_path.display()))?;
+    let material = library.get(&material_id)?.resolved(&machine.machine.id);
+    let profile = config::resolve_for_print(&machine, preset.label(), &material_id)?;
+    let mut params = CalibrationParams::from_profiles(&profile, &material, preset.label());
+
+    if let Some(firmware) = args.firmware.as_deref() {
+        params.firmware = match firmware.to_ascii_lowercase().as_str() {
+            "marlin" => Firmware::Marlin,
+            "klipper" => Firmware::Klipper,
+            other => anyhow::bail!("--firmware must be klipper or marlin (got '{other}')"),
+        };
+    }
+    if let Some(value) = args.nozzle_temp {
+        params.nozzle_temp_c = value;
+    }
+    if let Some(value) = args.bed_temp {
+        params.bed_temp_c = value;
+    }
+    if let Some(value) = args.layer_height {
+        params.layer_height_mm = value;
+    }
+    if let Some(value) = args.line_width {
+        params.line_width_mm = value;
+    }
+    if let Some(value) = args.smooth_time {
+        params.pressure_advance_smooth_time_s = Some(value);
+    }
+
+    let (suggested_start, suggested_end, suggested_step) = match args.mode {
+        CalibrateMode::Temp => params.suggested_temp_range(),
+        CalibrateMode::Pa => params.suggested_pa_range(),
+        CalibrateMode::Flow => params.suggested_flow_range(),
+    };
+    let start = args.start.unwrap_or(suggested_start);
+    let end = args.end.unwrap_or(suggested_end);
+    let step = args.step.unwrap_or(suggested_step);
     let kind = match args.mode {
         CalibrateMode::Temp => CalibrationKind::TempTower {
-            start_c: args.start.unwrap_or(220.0),
-            end_c: args.end.unwrap_or(190.0),
-            step_c: args.step.unwrap_or(5.0),
+            start_c: start,
+            end_c: end,
+            step_c: step,
             step_height_mm: args.step_height,
         },
         CalibrateMode::Pa => CalibrationKind::PressureAdvanceTower {
-            start_pa: args.start.unwrap_or(0.0),
-            end_pa: args.end.unwrap_or(0.08),
-            step_pa: args.step.unwrap_or(0.01),
+            start_pa: start,
+            end_pa: end,
+            step_pa: step,
             step_height_mm: args.step_height,
-            smooth_time_s: args.smooth_time,
+            smooth_time_s: params.pressure_advance_smooth_time_s,
         },
         CalibrateMode::Flow => CalibrationKind::MaxFlowTower {
-            start_mm3_s: args.start.unwrap_or(10.0),
-            end_mm3_s: args.end.unwrap_or(25.0),
-            step_mm3_s: args.step.unwrap_or(2.5),
+            start_mm3_s: start,
+            end_mm3_s: end,
+            step_mm3_s: step,
             step_height_mm: args.step_height,
         },
     };
-    let params = CalibrationParams {
-        firmware,
-        layer_height_mm: args.layer_height,
-        line_width_mm: args.line_width,
-        bed_temp_c: args.bed_temp,
-        nozzle_temp_c: args.nozzle_temp,
-        ..CalibrationParams::default()
-    };
+
     let out = calibration::generate(&kind, &params);
     std::fs::write(&args.output, &out.gcode)
         .with_context(|| format!("failed to write {}", args.output.display()))?;
@@ -451,6 +530,54 @@ fn run_calibrate(args: CalibrateArgs) -> Result<()> {
         out.layers,
         out.total_height_mm
     );
+    println!(
+        "profile    {} / {} / {} ({:?})",
+        params.machine_name, params.material_name, params.preset_id, params.firmware
+    );
+    println!(
+        "bed        centre X{:.1} Y{:.1}; nozzle {:.0} C; bed {:.0} C",
+        params.center_x, params.center_y, params.nozzle_temp_c, params.bed_temp_c
+    );
+    let fan_full = params.full_fan_layer();
+    println!(
+        "fan        {:.0}-{:.0}% (off {} layers, full at {}); PA {}",
+        params.fan_min_pct,
+        params.fan_max_pct,
+        params.disable_fan_first_layers,
+        fan_full,
+        params
+            .pressure_advance
+            .map(|pa| format!("{pa:.4}"))
+            .unwrap_or_else(|| "not set".to_string())
+    );
+    println!(
+        "speeds     base {:.0}, external {:.0} mm/s; flow limit {:.1} mm3/s; start/end macros from the profile",
+        params.base_speed_mm_s, params.external_perimeter_speed_mm_s, params.flow_limit_mm3_s
+    );
+    if matches!(args.mode, CalibrateMode::Flow) {
+        println!(
+            "flow test  {:.2} mm test width; first layer {:.0} mm/s",
+            params.flow_test_line_width_mm(end.max(start)),
+            params.first_layer_speed_mm_s
+        );
+    }
+
+    if let Some(value) = args.result {
+        let write = calibration::write_result(
+            &args.config_dir,
+            &machine,
+            &material_id,
+            kind.result_kind(),
+            value,
+        )?;
+        println!(
+            "result     {} = {:.4} -> {} [{}]",
+            write.key,
+            write.value,
+            write.path.display(),
+            write.section
+        );
+    }
     Ok(())
 }
 

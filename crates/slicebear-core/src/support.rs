@@ -20,8 +20,12 @@
 use crate::config::{MachineProfile, Material};
 #[cfg(test)]
 use crate::geom::point_in_shapes;
-use crate::geom::{bounds, difference, union, Contour, Point, Shapes};
+use crate::geom::{
+    area, bounds, clean_contour, difference, normalize, point_in_shape, union, Contour, Point,
+    Shape, Shapes,
+};
 use crate::machine::Machine;
+use crate::paint::{PaintKind, PaintedFace};
 use crate::slicer::RawLayer;
 
 /// Overhang regions narrower than this in both X and Y are bridges and do not need
@@ -364,6 +368,143 @@ fn circle_contour(center: Point, radius: f64) -> Contour {
             ]
         })
         .collect()
+}
+
+/// Add forced support regions from painted faces. A painted triangle is projected to
+/// the bed; support starts on the plane just below the lowest point of the triangle.
+/// The projection covers the whole face, so a sloped paint stroke still carries a
+/// stable contact footprint.
+pub fn add_painted_supports(
+    overhangs: &mut Vec<OverhangLayer>,
+    layers: &[RawLayer],
+    painted: &[PaintedFace],
+) {
+    for face in painted
+        .iter()
+        .filter(|face| face.kind == PaintKind::Support)
+    {
+        let Some(shape) = projected_shape(&face.triangle) else {
+            continue;
+        };
+        let min_z = face
+            .triangle
+            .iter()
+            .map(|point| point[2])
+            .fold(f64::INFINITY, f64::min);
+        let Some(index) = layers.iter().position(|layer| layer.z + 1e-9 >= min_z) else {
+            continue;
+        };
+        if index == 0 {
+            continue;
+        }
+        let probes = probe_shape(&shape);
+        if probes.is_empty() {
+            continue;
+        }
+        if let Some(existing) = overhangs.iter_mut().find(|over| over.index == index) {
+            if existing.shapes.is_empty() {
+                existing.shapes = vec![shape];
+            } else {
+                existing.shapes = union(&existing.shapes, std::slice::from_ref(&shape));
+            }
+            existing.probes.extend(probes);
+            existing.forced = true;
+        } else {
+            overhangs.push(OverhangLayer {
+                index,
+                z: layers[index].z,
+                shapes: vec![shape],
+                probes,
+                forced: true,
+            });
+        }
+    }
+    overhangs.sort_by_key(|over| over.index);
+}
+
+/// Build a blocker mask for each layer. A painted face blocks the vertical column
+/// below its highest point, from the bed to that plane. Blocking below the whole face
+/// means a stroke on a sloped surface cannot leave a thin support shell behind.
+pub fn painted_blockers(layers: &[RawLayer], painted: &[PaintedFace]) -> Vec<Shapes> {
+    let mut blockers: Vec<Shapes> = vec![Vec::new(); layers.len()];
+    for face in painted.iter().filter(|face| face.kind == PaintKind::Block) {
+        let Some(shape) = projected_shape(&face.triangle) else {
+            continue;
+        };
+        let max_z = face
+            .triangle
+            .iter()
+            .map(|point| point[2])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let last = layers
+            .iter()
+            .rposition(|layer| layer.z <= max_z + 1e-9)
+            .unwrap_or(0);
+        for layer in blockers.iter_mut().take(last + 1) {
+            layer.push(shape.clone());
+        }
+    }
+    blockers
+}
+
+/// Remove painted blocker columns from the generated support regions.
+pub fn apply_painted_blockers(regions: &mut SupportRegions, blockers: &[Shapes]) {
+    for (index, block) in blockers.iter().enumerate() {
+        if block.is_empty() || index >= regions.body.len() {
+            continue;
+        }
+        let mask = union(block, &[]);
+        regions.body[index] = difference(&regions.body[index], &mask);
+        regions.interface[index] = difference(&regions.interface[index], &mask);
+    }
+}
+
+/// Project a triangle onto the bed and return a normalized polygon with area. Vertical
+/// triangles have no footprint and are ignored.
+fn projected_shape(triangle: &[[f64; 3]; 3]) -> Option<Shape> {
+    let contour = clean_contour(&triangle.map(|point| [point[0], point[1]]));
+    if contour.len() < 3 {
+        return None;
+    }
+    let shape = normalize(&[contour]).into_iter().next()?;
+    (area(std::slice::from_ref(&shape)) > crate::geom::AREA_EPS).then_some(shape)
+}
+
+/// Interior sample points for a painted footprint: the centroid plus a coarse grid.
+/// Trees need at least one probe per branch-spacing cell, and a thin painted triangle
+/// may not contain a grid point.
+fn probe_shape(shape: &Shape) -> Vec<Point> {
+    let Some((min, max)) = bounds(std::slice::from_ref(shape)) else {
+        return Vec::new();
+    };
+    let mut probes = Vec::new();
+    if let Some(outer) = shape.first().filter(|outer| !outer.is_empty()) {
+        let centroid = outer.iter().fold([0.0, 0.0], |sum, point| {
+            [sum[0] + point[0], sum[1] + point[1]]
+        });
+        let centroid = [
+            centroid[0] / outer.len() as f64,
+            centroid[1] / outer.len() as f64,
+        ];
+        if point_in_shape(centroid, shape) {
+            probes.push(centroid);
+        }
+    }
+    const PROBE: f64 = 0.75;
+    let cols = (((max[0] - min[0]) / PROBE).ceil() as i64).max(1);
+    let rows = (((max[1] - min[1]) / PROBE).ceil() as i64).max(1);
+    for row in 0..rows {
+        for col in 0..cols {
+            let point = [
+                min[0] + (col as f64 + 0.5) * PROBE,
+                min[1] + (row as f64 + 0.5) * PROBE,
+            ];
+            if point_in_shape(point, shape) {
+                probes.push(point);
+            }
+        }
+    }
+    probes
 }
 
 /// Grow tapering trees under the classified overhangs.
@@ -1543,6 +1684,38 @@ mod tests {
     }
 
     #[test]
+    fn a_painted_shallow_shelf_keeps_its_pad() {
+        let layers = shallow_shelf();
+        let s = settings(6.0);
+        let mut overhangs = classify_overhangs(&layers, &s);
+        assert!(grow_trees(&layers, &overhangs, &test_machine(), &s).is_empty());
+        let painted = PaintedFace {
+            triangle: [[0.0, 0.0, 1.2], [5.0, 0.0, 1.2], [0.0, 5.0, 1.2]],
+            kind: PaintKind::Support,
+        };
+        add_painted_supports(&mut overhangs, &layers, &[painted]);
+        let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
+        assert!(!trees.is_empty(), "a painted mark must keep its tree");
+        assert!(
+            trees
+                .iter()
+                .all(|tree| tree.stack.len() == tree.interface_count),
+            "the shelf only has room for a contact pad"
+        );
+        let regions = support_regions_per_layer(&trees, &overhangs, &layers, &s);
+        assert!(regions.interface.iter().any(|shapes| !shapes.is_empty()));
+
+        // The profile option wins: build-plate-only keeps no tree that rests on the part,
+        // painted or not.
+        let mut strict = s;
+        strict.build_plate_only = true;
+        assert!(
+            grow_trees(&layers, &overhangs, &test_machine(), &strict).is_empty(),
+            "build_plate_only must drop a painted pad"
+        );
+    }
+
+    #[test]
     fn a_forced_overhang_keeps_its_contact_pad() {
         let layers = shallow_shelf();
         let s = settings(6.0);
@@ -1599,6 +1772,88 @@ mod tests {
         assert!(
             !regions.interface[0].is_empty(),
             "the pad must print on the bed"
+        );
+    }
+
+    #[test]
+    fn a_painted_face_forces_support_under_a_bridge() {
+        let mut layers = Vec::new();
+        let plate = normalize(&[vec![
+            [-20.0, -20.0],
+            [20.0, -20.0],
+            [20.0, 20.0],
+            [-20.0, 20.0],
+        ]]);
+        let ledge = normalize(&[vec![[20.0, -2.0], [23.0, -2.0], [23.0, 2.0], [20.0, 2.0]]]);
+        for i in 0..6 {
+            layers.push(RawLayer {
+                z: i as f64 * 0.2 + 0.2,
+                shapes: if i >= 3 {
+                    union(&plate, &ledge)
+                } else {
+                    plate.clone()
+                },
+                open_chains: 0,
+            });
+        }
+        let s = settings(6.0);
+        let mut overhangs = classify_overhangs(&layers, &s);
+        assert!(overhangs.iter().all(|over| over.shapes.is_empty()));
+        let painted = PaintedFace {
+            triangle: [[20.5, -1.5, 1.2], [22.5, -1.5, 1.2], [21.5, 1.5, 1.2]],
+            kind: PaintKind::Support,
+        };
+        add_painted_supports(&mut overhangs, &layers, &[painted]);
+        let forced = overhangs
+            .iter()
+            .find(|over| over.index == 5)
+            .expect("the painted face must create a support region");
+        assert!(!forced.shapes.is_empty());
+        assert!(!forced.probes.is_empty());
+        let mut strict = s;
+        strict.min_overhang_area_mm2 = 1000.0;
+        assert!(
+            !grow_trees(&layers, &overhangs, &test_machine(), &strict).is_empty(),
+            "an explicit paint request must override the small-island filter"
+        );
+    }
+
+    #[test]
+    fn a_painted_blocker_removes_support_below_the_face() {
+        let layers = stem_and_cap();
+        let s = settings(6.0);
+        let overhangs = classify_overhangs(&layers, &s);
+        let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
+        let mut regions = support_regions_per_layer(&trees, &overhangs, &layers, &s);
+        assert!(regions.interface.iter().any(|shapes| !shapes.is_empty()));
+        let before: f64 = regions
+            .interface
+            .iter()
+            .map(|shapes| crate::geom::area(shapes))
+            .sum();
+        let painted = [
+            PaintedFace {
+                triangle: [[90.0, 110.0, 2.2], [112.0, 110.0, 2.2], [112.0, 130.0, 2.2]],
+                kind: PaintKind::Block,
+            },
+            PaintedFace {
+                triangle: [[90.0, 110.0, 2.2], [112.0, 130.0, 2.2], [90.0, 130.0, 2.2]],
+                kind: PaintKind::Block,
+            },
+        ];
+        let blockers = painted_blockers(&layers, &painted);
+        assert!(blockers.iter().any(|shapes| !shapes.is_empty()));
+        apply_painted_blockers(&mut regions, &blockers);
+        let after: f64 = regions
+            .interface
+            .iter()
+            .map(|shapes| crate::geom::area(shapes))
+            .sum();
+        assert!(
+            after < before * 0.05,
+            "the blocker removed only {:.3} of {:.3} mm2",
+            before - after,
+            before
         );
     }
 
