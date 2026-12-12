@@ -49,6 +49,8 @@ pub struct PlanSettings {
     pub perimeters: u32,
     pub infill_density: f64,
     pub infill_pattern: InfillPattern,
+    /// When true (Draft preset), Auto infill uses Lightning for large bulk cores.
+    pub draft_auto_infill: bool,
     pub top_solid_layers: u32,
     pub bottom_solid_layers: u32,
     pub infill_overlap_pct: f64,
@@ -488,8 +490,16 @@ pub fn plan(
             sparse_infill_group = if area(&sparse_region) > 0.01 && density > 0.0 {
                 match settings.infill_pattern {
                     InfillPattern::Auto => {
-                        let (paths, summary) =
-                            plan_auto_infill(&sparse_region, layer.z, index, width, density);
+                        let (paths, summary) = plan_auto_infill(
+                            &sparse_region,
+                            layer.z,
+                            index,
+                            layers.len(),
+                            settings.top_solid_layers,
+                            width,
+                            density,
+                            settings.draft_auto_infill,
+                        );
                         auto_infill_summary = summary;
                         paths
                     }
@@ -1529,6 +1539,7 @@ enum AutoIslandChoice {
     TiltedCrossHatch,
     Gyroid,
     AdaptiveCubic,
+    Lightning,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1584,27 +1595,40 @@ fn analyze_island_geometry(shape: &geom::Shape, island_area: f64) -> Option<Isla
     })
 }
 
-fn choose_auto_island_pattern(metrics: IslandMetrics, width: f64) -> AutoIslandChoice {
+fn choose_auto_island_pattern(
+    metrics: IslandMetrics,
+    width: f64,
+    draft_mode: bool,
+) -> AutoIslandChoice {
     if metrics.effective_width_mm <= width * 4.5 {
         AutoIslandChoice::TiltedRectilinear
     } else if metrics.aspect_ratio >= 2.2 || metrics.effective_width_mm <= width * 8.0 {
         AutoIslandChoice::TiltedCrossHatch
     } else if metrics.area_mm2 >= 400.0 && metrics.aspect_ratio < 1.8 {
-        AutoIslandChoice::AdaptiveCubic
+        if draft_mode {
+            AutoIslandChoice::Lightning
+        } else {
+            AutoIslandChoice::AdaptiveCubic
+        }
     } else {
         AutoIslandChoice::Gyroid
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_auto_infill(
     sparse_region: &Shapes,
     layer_z: f64,
     layer_index: usize,
+    total_layers: usize,
+    top_solid_layers: u32,
     width: f64,
     density: f64,
+    draft_mode: bool,
 ) -> (Vec<PlannedPath>, Option<String>) {
     let mut out = Vec::new();
-    let (mut n_rect, mut n_cross, mut n_gyroid, mut n_cubic) = (0usize, 0usize, 0usize, 0usize);
+    let (mut n_rect, mut n_cross, mut n_gyroid, mut n_cubic, mut n_lightning) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
     for shape in sparse_region {
         let island = vec![shape.clone()];
         let island_area = area(&island);
@@ -1616,12 +1640,13 @@ fn plan_auto_infill(
         } else {
             metrics.principal_angle_rad + std::f64::consts::FRAC_PI_4
         };
-        let choice = choose_auto_island_pattern(metrics, width);
+        let choice = choose_auto_island_pattern(metrics, width, draft_mode);
         match choice {
             AutoIslandChoice::TiltedRectilinear => n_rect += 1,
             AutoIslandChoice::TiltedCrossHatch => n_cross += 1,
             AutoIslandChoice::Gyroid => n_gyroid += 1,
             AutoIslandChoice::AdaptiveCubic => n_cubic += 1,
+            AutoIslandChoice::Lightning => n_lightning += 1,
         }
         match choice {
             AutoIslandChoice::TiltedRectilinear => {
@@ -1673,6 +1698,20 @@ fn plan_auto_infill(
                         .map(|points| infill_path(points, Role::SparseInfill, width)),
                 );
             }
+            AutoIslandChoice::Lightning => {
+                let band = top_solid_layers as usize + 2;
+                let spacing = if layer_index + band >= total_layers {
+                    (width * 2.0 / density).max(width * 0.5)
+                } else {
+                    (width * 6.0 / density).max(width * 2.0)
+                };
+                let segments = infill::scanlines(&island, tilt, spacing, width * 0.2);
+                out.extend(
+                    chain_segments(segments, &island, width, spacing)
+                        .into_iter()
+                        .map(|points| infill_path(points, Role::SparseInfill, width)),
+                );
+            }
         }
     }
     let mut parts = Vec::new();
@@ -1687,6 +1726,9 @@ fn plan_auto_infill(
     }
     if n_cubic > 0 {
         parts.push(format!("cubic={n_cubic}"));
+    }
+    if n_lightning > 0 {
+        parts.push(format!("lightning={n_lightning}"));
     }
     let summary = (!parts.is_empty()).then(|| parts.join(" "));
     (out, summary)
@@ -1723,6 +1765,7 @@ mod tests {
             perimeters: 3,
             infill_density: 0.2,
             infill_pattern: InfillPattern::Rectilinear,
+            draft_auto_infill: false,
             top_solid_layers: 3,
             bottom_solid_layers: 3,
             infill_overlap_pct: 10.0,
@@ -2946,7 +2989,7 @@ mod tests {
         assert!(metrics.aspect_ratio > 3.0);
         assert!((metrics.principal_angle_rad - theta).abs() < 0.05);
         assert_eq!(
-            choose_auto_island_pattern(metrics, 0.45),
+            choose_auto_island_pattern(metrics, 0.45, false),
             AutoIslandChoice::TiltedCrossHatch
         );
     }
@@ -2956,14 +2999,14 @@ mod tests {
         let med = vec![vec![[0.0, 0.0], [12.0, 0.0], [12.0, 12.0], [0.0, 12.0]]];
         let med_m = analyze_island_geometry(&med, area(std::slice::from_ref(&med))).unwrap();
         assert_eq!(
-            choose_auto_island_pattern(med_m, 0.45),
+            choose_auto_island_pattern(med_m, 0.45, false),
             AutoIslandChoice::Gyroid
         );
 
         let big = vec![vec![[0.0, 0.0], [30.0, 0.0], [30.0, 30.0], [0.0, 30.0]]];
         let big_m = analyze_island_geometry(&big, area(std::slice::from_ref(&big))).unwrap();
         assert_eq!(
-            choose_auto_island_pattern(big_m, 0.45),
+            choose_auto_island_pattern(big_m, 0.45, false),
             AutoIslandChoice::AdaptiveCubic
         );
     }

@@ -344,6 +344,7 @@ fn slice_impl(
         perimeters: params.perimeters,
         infill_density: params.infill_density,
         infill_pattern: params.infill_pattern,
+        draft_auto_infill: request.preset == Preset::Draft,
         top_solid_layers: machine.profile.print.top_solid_layers,
         bottom_solid_layers: machine.profile.print.bottom_solid_layers,
         infill_overlap_pct: machine.profile.print.infill_overlap_pct,
