@@ -555,8 +555,8 @@ fn build_machine_profile(
         max_accel_mm_s2: max_accel,
         allow_z_hop,
         z_hop_mm,
-        // Not carried by the vendor bundles: sequential printing stays unvalidated
-        // against gantry height, and the arc, Z-hop and per-feature accel passes stay off.
+        // Gantry-height, arc, Z-hop and per-feature accel passes stay off: the keys
+        // these read are not in a vendor bundle, and the emitted file omits them.
         gantry_clearance_mm: 0.0,
         arc_fitting: ArcFittingConfig::default(),
         zhop: None,
@@ -628,28 +628,9 @@ fn build_machine_profile(
         klipper.and_then(|k| k.cpap_min_spin_pct),
         klipper.and_then(|k| k.cpap_max_power_pct),
     ) {
-        Cooling {
-            cooling_type: "cpap".to_string(),
-            min_spin_floor_pct: lo.clamp(0.0, 99.0),
-            max_power_cap_pct: hi.max(lo + 1.0).min(100.0),
-            overhang_boost_pct: 100.0,
-            // Boost stays off; a CPAP turbine needs about 80 ms to reach a new speed.
-            overhang_boost_enabled: false,
-            fan_lead_time_ms: 80.0,
-            min_layer_time_s: 0.0,
-            min_print_speed_mm_s: 15.0,
-        }
+        cooling_config("cpap", lo.clamp(0.0, 99.0), hi.max(lo + 1.0).min(100.0))
     } else {
-        Cooling {
-            cooling_type: "axial".to_string(),
-            min_spin_floor_pct: 0.0,
-            max_power_cap_pct: 100.0,
-            overhang_boost_pct: 100.0,
-            overhang_boost_enabled: false,
-            fan_lead_time_ms: 0.0,
-            min_layer_time_s: 0.0,
-            min_print_speed_mm_s: 15.0,
-        }
+        cooling_config("axial", 0.0, 100.0)
     };
 
     // Per-material print overrides from specialized print profiles (e.g. PETG Speed, TPU!!)
@@ -703,8 +684,8 @@ fn build_machine_profile(
             .and_then(|p| p.infill_overlap_pct)
             .unwrap_or(15.0)
             .clamp(0.0, 90.0),
-        // Everything below is a SliceBear-only pass the vendor bundles do not describe,
-        // so each one keeps the value a profile gets when it omits the key.
+        // SliceBear-only passes: each keeps the value a profile gets when it omits the
+        // key, and the emitted file leaves them out.
         critical_overhang_deg: 45.0,
         adaptive_layer_height: false,
         wall_ordering: "inner_outer".to_string(),
@@ -894,6 +875,22 @@ fn build_bounds(
             bed_x_mm: Some(raw.bed_x_mm.unwrap_or(220.0).max(20.0)),
             bed_y_mm: Some(raw.bed_y_mm.unwrap_or(220.0).max(20.0)),
         },
+    }
+}
+
+/// A machine's cooling block. Every key a vendor bundle does not describe keeps the
+/// value a profile gets when it omits it, so boost, fan lead time and the layer-time
+/// floor stay off.
+fn cooling_config(cooling_type: &str, min_spin_floor_pct: f64, max_power_cap_pct: f64) -> Cooling {
+    Cooling {
+        cooling_type: cooling_type.to_string(),
+        min_spin_floor_pct,
+        max_power_cap_pct,
+        overhang_boost_pct: 100.0,
+        overhang_boost_enabled: false,
+        fan_lead_time_ms: 0.0,
+        min_layer_time_s: 0.0,
+        min_print_speed_mm_s: 15.0,
     }
 }
 
