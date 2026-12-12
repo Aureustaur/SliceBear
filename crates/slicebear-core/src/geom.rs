@@ -494,6 +494,30 @@ impl IndexedShapes {
         Self { shapes: indexed }
     }
 
+    pub fn len(&self) -> usize {
+        self.shapes.len()
+    }
+
+    pub fn island_index(&self, point: Point) -> Option<usize> {
+        if let Some(idx) = self.shapes.iter().position(|s| {
+            s.outer.contains(point) && !s.holes.iter().any(|h| h.contains(point))
+        }) {
+            return Some(idx);
+        }
+        // Fallback: nearest shape bounding-box center (handles points slightly outside due to rounding)
+        self.shapes
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let ca = [(a.outer.min[0] + a.outer.max[0]) * 0.5, (a.outer.min[1] + a.outer.max[1]) * 0.5];
+                let cb = [(b.outer.min[0] + b.outer.max[0]) * 0.5, (b.outer.min[1] + b.outer.max[1]) * 0.5];
+                let da = (point[0] - ca[0]).hypot(point[1] - ca[1]);
+                let db = (point[0] - cb[0]).hypot(point[1] - cb[1]);
+                da.total_cmp(&db)
+            })
+            .map(|(i, _)| i)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.shapes.is_empty()
     }

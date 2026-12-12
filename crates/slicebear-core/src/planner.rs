@@ -754,6 +754,7 @@ pub fn plan(
                     path.object = crate::objects::object_at(&settings.objects, path.points[0]);
                 }
             }
+            group_paths_by_island(&mut paths, &draft.indexed_shapes);
             optimize_layer_paths(&mut paths);
             mark_boundary_crossings_indexed(&mut paths, &draft.indexed_shapes);
             if settings.reverse_on_odd_overhangs && draft.index % 2 == 1 {
@@ -2607,6 +2608,68 @@ mod tests {
 
 
 /// Simplify polylines with RDP and reorder paths by nearest neighbor within each role block.
+
+/// Group part paths by layer island so each pillar finishes its walls and infill
+/// before the nozzle hops to the next nearest island. Brim stays first; supports stay last.
+fn group_paths_by_island(paths: &mut Vec<PlannedPath>, shapes: &geom::IndexedShapes) {
+    if shapes.len() <= 1 || paths.len() <= 1 {
+        return;
+    }
+    let mut brim = Vec::new();
+    let mut supports = Vec::new();
+    let mut buckets: Vec<Vec<PlannedPath>> = vec![Vec::new(); shapes.len()];
+    let mut unassigned = Vec::new();
+
+    for path in paths.drain(..) {
+        match path.role {
+            Role::Brim => brim.push(path),
+            Role::Support | Role::SupportInterface => supports.push(path),
+            _ => {
+                if let Some(&pt) = path.points.first() {
+                    if let Some(idx) = shapes.island_index(pt) {
+                        buckets[idx].push(path);
+                        continue;
+                    }
+                }
+                unassigned.push(path);
+            }
+        }
+    }
+
+    let mut cursor = brim
+        .last()
+        .and_then(|p| p.points.last().copied())
+        .unwrap_or([0.0, 0.0]);
+
+    let mut remaining: Vec<Vec<PlannedPath>> = buckets
+        .into_iter()
+        .filter(|b| !b.is_empty())
+        .collect();
+
+    paths.extend(brim);
+    while !remaining.is_empty() {
+        let best_idx = remaining
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let pa = a[0].points.first().copied().unwrap_or(cursor);
+                let pb = b[0].points.first().copied().unwrap_or(cursor);
+                let da = (pa[0] - cursor[0]).hypot(pa[1] - cursor[1]);
+                let db = (pb[0] - cursor[0]).hypot(pb[1] - cursor[1]);
+                da.total_cmp(&db)
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let island = remaining.swap_remove(best_idx);
+        if let Some(end) = island.last().and_then(|p| p.points.last().copied()) {
+            cursor = end;
+        }
+        paths.extend(island);
+    }
+    paths.extend(unassigned);
+    paths.extend(supports);
+}
+
 fn optimize_layer_paths(paths: &mut [PlannedPath]) {
 
     let mut cursor = [0.0, 0.0];
