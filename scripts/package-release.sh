@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Build one release archive from the release binary and the repository's
-# documentation, configs and examples. Used by .github/workflows/release.yml.
+# Build one release archive from the three release binaries (`slicebear`,
+# `slicebear-ui`, `slicebear-import`) and the repository's documentation, configs
+# and examples. Used by .github/workflows/release.yml.
 #
 #   scripts/package-release.sh <linux-x86_64|macos-aarch64|windows-x86_64>
 #
 # The output goes to dist/slicebear-v<version>-<platform>.tar.gz (or .zip on
 # Windows). The version comes from Cargo.toml; the release workflow checks that
-# it matches the tag before this runs.
+# it matches the tag before this runs, and that each binary starts.
 set -euo pipefail
 
 platform="${1:?usage: package-release.sh <linux-x86_64|macos-aarch64|windows-x86_64>}"
@@ -32,11 +33,14 @@ mkdir -p "${stage}/tests"
 if [ "${platform}" = "windows-x86_64" ]; then
   cp "${root}/target/release/slicebear.exe" "${stage}/slicebear.exe"
   cp "${root}/target/release/slicebear-ui.exe" "${stage}/slicebear-ui.exe"
+  cp "${root}/target/release/slicebear-import.exe" "${stage}/slicebear-import.exe"
 else
   cp "${root}/target/release/slicebear" "${stage}/slicebear"
   cp "${root}/target/release/slicebear-ui" "${stage}/slicebear-ui"
+  cp "${root}/target/release/slicebear-import" "${stage}/slicebear-import"
   chmod +x "${stage}/slicebear"
   chmod +x "${stage}/slicebear-ui"
+  chmod +x "${stage}/slicebear-import"
 fi
 
 cp "${root}/README.md" "${root}/LICENSE" "${root}/CHANGELOG.md" "${stage}/"

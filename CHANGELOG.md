@@ -7,6 +7,7 @@
 - **`crates/slicebear-import` is a workspace member.** The crate had its own workspace, so the root commands skipped it and it silently stopped compiling as the config schema grew. It is now built, linted and tested with the rest of the workspace.
 - **Fixed against the current schema.** Ten initializers needed the fields added since the crate last built: gantry clearance, arcs, Z-hop and per-feature accel on `[motion]`; small-perimeter and overhang tiers on `[speeds]`; pressure advance on `[extruder]`; boost, fan lead time and minimum layer time on `[cooling]`; the SliceBear-only print passes; probe, seam and traits on the machine; filament density, cost and currency; network power device; and Marlin linear advance. Each keeps the value a profile gets when it omits the key, so an imported profile says nothing the vendor bundle did not.
 - **Three clippy lints fixed**, which CI had never seen: two eager `or_else`/`unwrap_or_else` closures and one collapsible `if`.
+- **Shipped in the release archives.** `slicebear-import` is now packaged with `slicebear` and `slicebear-ui`, and the release workflow starts it from the archive before the assets are uploaded.
 - **Checked on the real bundle:** `slicebear-import inspect reference/PrusaSlicer_config_bundle_wake-v2.ini --klipper reference/printer_updated-v2.cfg` reads 3 machines and 6 materials, and reports 11 notes, including the omitted API keys and the `honeycomb` to `grid` infill mapping.
 
 All notable changes to SliceBear are recorded here. Releases are tagged from

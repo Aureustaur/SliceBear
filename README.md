@@ -85,7 +85,7 @@ flowchart TD
 | `crates/slicebear-core` | Pure-Rust slicing engine, config loader, polygon planner, kinematics guards, G-code emitter, and test suite |
 | `crates/slicebear-cli` | Thin CLI binary (`slicebear`) exposing `slicebear slice` with preset and override flags |
 | `crates/slicebear-ui` | Native desktop application (`slicebear-ui`) with drag-and-drop import, auto-orientation, plate packing and toolpath preview |
-| `crates/slicebear-import` | Config importer (`slicebear-import`) for PrusaSlicer, Orca, Cura, Simplify3D, Klipper and Moonraker sources; writes validated SliceBear TOML. A workspace member, built and tested by CI, and not shipped in the release archives |
+| `crates/slicebear-import` | Config importer (`slicebear-import`) for PrusaSlicer, Orca, Cura, Simplify3D, Klipper and Moonraker sources; writes validated SliceBear TOML. A workspace member, built and tested by CI, and shipped in the release archives |
 | `configs/` | Hardware-tuned reference profiles (`bearpole.toml`, `3dls.toml`, `materials.toml`) for the two machines this project was built on |
 | `examples/` | Generic Cartesian and delta profiles (either Marlin or Klipper) plus a starter material library — copy and adapt for your own printer |
 | `reference/` | **Local only, git-ignored** — ground-truth hardware configs and vendor exports (`printer_updated-v2.cfg`, `moonraker_updated-v2.conf`, `PrusaSlicer_config_bundle_wake-v2.ini`). Credentials never belong in TOML or in the repository; `configs/` is the distilled, shareable copy. |
@@ -226,7 +226,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-The compiled CLI binary is written to `target/release/slicebear`, and the native desktop application to `target/release/slicebear-ui`.
+The compiled CLI binary is written to `target/release/slicebear`, the native desktop application to `target/release/slicebear-ui`, and the config importer to `target/release/slicebear-import`.
 
 To rebuild and replace the desktop copy used by the local launcher, run:
 
@@ -347,6 +347,23 @@ cargo run --release -- slice tests/100mm_test_cube.stl \
 | `--quiet` | `false` | Suppress the post-slice summary report |
 
 </details>
+
+### Import a profile from another slicer
+
+`slicebear-import` converts a config from PrusaSlicer, SuperSlicer, OrcaSlicer, Bambu Studio, Cura, Simplify3D, Klipper or Moonraker into a validated SliceBear machine profile and material library:
+
+```bash
+# Show what would be imported, and write nothing
+slicebear-import inspect ~/Downloads/PrusaSlicer_config_bundle.ini \
+  --klipper ~/printer.cfg
+
+# Write the profiles into a config directory
+slicebear-import import ~/Downloads/PrusaSlicer_config_bundle.ini \
+  --klipper ~/printer.cfg \
+  --config-dir ~/.config/slicebear
+```
+
+The importer writes only the keys the source describes. Every SliceBear-only pass (tree supports, adaptive layers, overhang boost, hardware traits) stays out of the file, so the profile loads with the same defaults as one you write by hand. It refuses to overwrite a preset block it cannot reproduce, and it never writes an API key: set `BEARPOLE_MOONRAKER_KEY` or `3DLS_OCTOPRINT_KEY` in your environment instead.
 
 ### Calibration towers
 

@@ -183,6 +183,10 @@ def main() -> None:
         lines.append(f"| {platform} | {link} | {install_text(asset.name)} |")
     lines += [
         "",
+        "Each archive carries `slicebear` (command line), `slicebear-ui` (desktop"
+        " app) and `slicebear-import` (imports a PrusaSlicer, Orca, Cura, Simplify3D,"
+        " Klipper or Moonraker config into SliceBear TOML).",
+        "",
         "The Linux archive is built on Ubuntu 22.04 and needs glibc 2.35 or newer."
         " The macOS and Windows builds are unsigned: on macOS, right-click the binary"
         " and choose Open, or clear quarantine with"

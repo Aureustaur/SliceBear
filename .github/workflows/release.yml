@@ -86,12 +86,15 @@ jobs:
           if [ "${RUNNER_OS}" = "Windows" ]; then
             binary=target/release/slicebear.exe
             ui_binary=target/release/slicebear-ui.exe
+            import_binary=target/release/slicebear-import.exe
           else
             binary=target/release/slicebear
             ui_binary=target/release/slicebear-ui
+            import_binary=target/release/slicebear-import
           fi
           "${binary}" --version
           test -x "${ui_binary}"
+          "${import_binary}" --version
 
       - name: Package archive
         shell: bash
@@ -110,14 +113,19 @@ jobs:
                 7z x -y "${archive}" "-o${tmp}" >/dev/null
               fi
               binary="$(find "${tmp}" -name slicebear.exe -type f -print -quit)"
+              importer="$(find "${tmp}" -name slicebear-import.exe -type f -print -quit)"
               ;;
             *.tar.gz)
               tar -xzf "${archive}" -C "${tmp}"
               binary="$(find "${tmp}" -name slicebear -type f -print -quit)"
+              importer="$(find "${tmp}" -name slicebear-import -type f -print -quit)"
               ;;
           esac
           test -n "${binary}"
           "${binary}" --version
+          # The importer ships in the same archive: prove it starts from there.
+          test -n "${importer}"
+          "${importer}" --version
           rm -rf "${tmp}"
 
       - uses: actions/upload-artifact@v7

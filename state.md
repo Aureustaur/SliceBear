@@ -27,8 +27,9 @@ it omits the key, so an imported profile stays silent about what the vendor
 bundle does not describe. Its 17 tests pass, and a real import of
 `reference/PrusaSlicer_config_bundle_wake-v2.ini` with
 `--klipper reference/printer_updated-v2.cfg` reports 3 machines and 6 materials.
-`scripts/package-release.sh` copies both binaries by name, so the release
-archives are unchanged and do not carry the importer.
+`scripts/package-release.sh` now copies three binaries by name, and the release
+workflow starts `slicebear-import` from the unpacked archive, so the next tag is
+the first whose downloads carry the importer.
 
 ## What the project is
 
