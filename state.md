@@ -1,10 +1,11 @@
 # SliceBear project state
 
 Date: 2026-12-12 (UTC)
-Branch: `main`, the v1.16.0 batch is pushed and tagged
-Version: 1.16.0 (tag `v1.16.0`)
-Last work before the batch: `d5c3d41 feat(slicer): find bridge paths and apply the
-bridge fan`
+Branch: `main`, v1.16.0 is released, pushed and installed
+Version: 1.16.0 (tag `v1.16.0`, release published)
+Last batch commit: `e57f3eb chore(release): v1.16.0`
+Local install: `~/.local/bin/{slicebear,slicebear-ui,slicebear-import}` are 1.16.0
+and their hashes match `target/release`
 
 ## This batch: v1.16.0, fan fixes and the polymer picker
 
@@ -116,6 +117,10 @@ the same tree were still in progress, so no test run from that moment describes 
 finished batch. The final run is recorded in the commit message and the release
 notes.
 
+v1.16.0 tree: **435** tests in 11 suites (8, 267, 11, 4, 53, 2, 5, 0, 10, 6, 69; no
+doc tests). fmt, clippy with `-D warnings`, the release metadata check, a `--locked`
+release build and the unpacked Linux archive all passed before the tag.
+
 ## Install on this machine
 
 - `~/.local/bin/slicebear` is the command line binary; the auto-installer keeps it
@@ -164,18 +169,21 @@ notes.
 Resolved: the `roof.rs` to `planner.rs` import cycle. `roof.rs` now takes
 `chain_segments` from `infill.rs`.
 
-## Next steps, in order
+## Next steps
 
-1. Print a part with a painted support enforcer and a blocker. Check breakaway and
-   the surface finish at the pad.
-2. Print two small parts in sequential mode on the 3DLS and confirm the gantry
-   clearance and the lift between parts.
-3. Validate calibration write-back on both firmware targets: Klipper pressure
-   advance on Bearpole and Marlin linear advance on the 3DLS.
-4. Slice a second support model and record the rim and bare numbers next to the
-   Lion part.
-5. Decide the `[traits]` question in open issue 4 before any solver pass is called
-   finished.
+`ROADMAP.md` holds the ranked list with the reason and size of each item. The
+first three are:
+
+1. Add a G-code test for the bridge fan; only the planner marking and the run
+   split are covered today.
+2. Mark bridges that are not top skin; the 4 mm slab tunnel still gets no bridge
+   fan.
+3. Stop the bridge fan from switching on and off for every span; one layer of
+   the tunnel part has 18 toggles.
+
+The hardware validation work (painted support print, sequential print on the
+3DLS, calibration write-back) stays in the "Later" part of `ROADMAP.md` and in
+the open issues above.
 
 ## Standing rules
 
