@@ -616,6 +616,22 @@ impl<'a> Emitter<'a> {
                     duration_s: self.path_duration_s(run, layer.thickness_mm),
                 });
             }
+            // One bridging region prints as short runs (a supported piece, a span, another
+            // supported piece, ...). Hold the bridge fan across a run that follows a span
+            // within about one blower response time, so the fan does not drop and spin up
+            // again between neighbouring spans. The hold never lowers a run either.
+            const BRIDGE_HOLD_S: f64 = 1.0;
+            let mut last_bridge_end: Option<f64> = None;
+            let mut elapsed_s = 0.0;
+            for (run, step) in runs.iter().zip(steps.iter_mut()) {
+                if run.bridge {
+                    step.fan = bridge_fan;
+                    last_bridge_end = Some(elapsed_s + step.duration_s);
+                } else if last_bridge_end.is_some_and(|end| elapsed_s - end <= BRIDGE_HOLD_S) {
+                    step.fan = step.fan.max(bridge_fan);
+                }
+                elapsed_s += step.duration_s;
+            }
             let min_layer_time_s = self.input.machine.profile.cooling.min_layer_time_s;
             let raw_layer_time_s: f64 = steps.iter().map(|s| s.duration_s).sum();
             self.layer_speed_scale = if print_index > 0

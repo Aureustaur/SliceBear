@@ -2226,6 +2226,79 @@ fn a_bridge_prints_the_bridge_fan_value() {
 }
 
 #[test]
+fn bridge_fan_holds_across_neighbouring_spans() {
+    let dir = work_dir("bridge-hold");
+    let model = dir.join("bridge.stl");
+    // A cap over a narrow stem. Its underside is a ring: every scanline prints a supported
+    // piece and a span, so the bridge spans sit next to supported fill and a per-span fan
+    // would switch the blower many times in one layer. The fan must change once for the
+    // region, not once per span.
+    write_ascii_boxes(&model, &[(20.0, 20.0, 1.0, 0.0), (34.0, 34.0, 5.0, 1.0)]);
+    let output = dir.join("bridge.gcode");
+    slice(&SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Functional,
+        output: output.clone(),
+        overrides: Overrides::default(),
+        dispatch: false,
+    })
+    .unwrap();
+    let gcode = std::fs::read_to_string(output).unwrap();
+    assert!(
+        gcode.contains("M106 S191"),
+        "the layer fan never ran at 75 %, so a toggle would not show"
+    );
+
+    let mut layers: Vec<Vec<&str>> = Vec::new();
+    let mut layer: Vec<&str> = Vec::new();
+    for line in gcode.lines() {
+        if line.starts_with("; LAYER:") && !layer.is_empty() {
+            layers.push(std::mem::take(&mut layer));
+        }
+        layer.push(line);
+    }
+    layers.push(layer);
+
+    // The layer with the most bridge sections shows the neighbouring spans best.
+    let mut chosen = None;
+    for (index, lines) in layers.iter().enumerate() {
+        let first = lines
+            .iter()
+            .position(|line| line.starts_with("; TYPE:bridge"));
+        let last = lines
+            .iter()
+            .rposition(|line| line.starts_with("; TYPE:bridge"));
+        let count = lines
+            .iter()
+            .filter(|line| line.starts_with("; TYPE:bridge"))
+            .count();
+        if let (Some(first), Some(last)) = (first, last) {
+            if chosen.is_none_or(|(best, _, _, _)| count > best) {
+                chosen = Some((count, index, first, last));
+            }
+        }
+    }
+    let (count, index, first, last) = chosen.expect("the slab printed no bridge paths");
+    assert!(
+        count > 1,
+        "the layer has one bridge span only, so the hold cannot be checked"
+    );
+    let lines = &layers[index];
+    for line in &lines[first..=last] {
+        if let Some(rest) = line.strip_prefix("M106 S") {
+            let value: i32 = rest.split(';').next().unwrap().trim().parse().unwrap();
+            assert_eq!(
+                value, 255,
+                "the fan dropped between neighbouring spans: {line}"
+            );
+        }
+    }
+}
+
+#[test]
 fn bearpole_spiral_hop_lifts_the_nozzle_in_a_helix() {
     let dir = work_dir("spiral-hop");
     let model = dir.join("two-towers.stl");
