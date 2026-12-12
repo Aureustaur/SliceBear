@@ -6,6 +6,8 @@ Version: 1.16.0 (tag `v1.16.0`, release published)
 Last batch commit: `e57f3eb chore(release): v1.16.0`
 Local install: `~/.local/bin/{slicebear,slicebear-ui,slicebear-import}` are 1.16.0
 and their hashes match `target/release`
+Since the release: three follow-ups from `ROADMAP.md` are committed (the bridge
+fan test, the bridge fan hold and the importer cooling warning)
 
 ## This batch: v1.16.0, fan fixes and the polymer picker
 
@@ -19,6 +21,26 @@ every segment, needs 0.4 mm of open air, and the fan takes the bridge value on t
 run that crosses the air. The Filaments page has a Polymer row (PLA, PETG, ABS /
 ASA, TPU) that writes into the base `[materials.<id>]` table, never into a machine
 override.
+
+## After v1.16.0
+
+Three follow-ups are done, each in its own commit.
+
+- **Bridge fan test.** `a_bridge_prints_the_bridge_fan_value` lowers the PLA
+  bridge fan to 60 % on a copy of the config and checks that every bridge
+  section prints `M106 S153`. It fails when `path_fan` ignores the bridge flag:
+  the run then shows the layer fan, S127 on that layer.
+- **Bridge fan hold.** After a span the fan stays at the bridge value for up to
+  1 s, so the blower does not drop and spin up again between neighbours. A cap
+  on a stem went from 64 fan commands to 6. The tunnel's 18 spans print one
+  after another, so its fan commands do not change.
+- **Cooling warning.** The importer adds a caution when the vendor profile has
+  `cooling = 0` and keeps a fan band, and names the band. The reference bundle
+  notes Lion PETG at 30-100 % and Lion ABS at 0 %.
+
+Known limit: a 1 mm roof over a tunnel prints no bridge spans at all, because
+its lowest solid layer turns sparse. A 0.6 mm roof on the same tunnel prints 18
+spans. The bridge check needs a solid path that touches supported material.
 
 ## This batch: v1.15.0, the importer ships
 
@@ -171,15 +193,14 @@ Resolved: the `roof.rs` to `planner.rs` import cycle. `roof.rs` now takes
 
 ## Next steps
 
-`ROADMAP.md` holds the ranked list with the reason and size of each item. The
-first three are:
+`ROADMAP.md` holds the ranked list. The finished items sit under "Done after
+v1.16.0" there. The first three open items are:
 
-1. Add a G-code test for the bridge fan; only the planner marking and the run
-   split are covered today.
-2. Mark bridges that are not top skin; the 4 mm slab tunnel still gets no bridge
-   fan.
-3. Stop the bridge fan from switching on and off for every span; one layer of
-   the tunnel part has 18 toggles.
+1. Mark bridges that are not top skin; a 1 mm tunnel roof prints no bridge
+   spans, and a cap or a thin roof prints many.
+2. Split the fan statistics; `fan_boosts` counts overhang boosts and bridges.
+3. Write the bridge rule into `docs/PRINTERS.md`, including the 0.4 mm minimum,
+   the solid-infill limit and the thin-roof case.
 
 The hardware validation work (painted support print, sequential print on the
 3DLS, calibration write-back) stays in the "Later" part of `ROADMAP.md` and in
