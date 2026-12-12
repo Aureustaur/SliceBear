@@ -452,6 +452,7 @@ struct Emitter<'a> {
     layer_speed_scale: f64,
     path_speed_cap: Option<f64>,
     solver: Option<crate::solver::pipeline::SolverPipeline>,
+    solver_temp_c: Option<f64>,
     stats: Stats,
 }
 
@@ -503,6 +504,7 @@ impl<'a> Emitter<'a> {
                 };
                 crate::solver::pipeline::SolverPipeline::new(Some(traits), kin, input.material.nozzle_temp_c)
             }),
+            solver_temp_c: None,
             stats: Stats::default(),
         }
     }
@@ -608,7 +610,52 @@ impl<'a> Emitter<'a> {
             };
             let commands = plan_fan_commands(&steps, lead_s);
             self.stats.overhang_paths += boosted_runs;
+            let base_temp_c = self.input.material.nozzle_temp_c;
+            let temp_cmds = if print_index > 0 && self.solver.is_some() {
+                let temp_segs: Vec<crate::solver::dynamic_temp::TempSegment> = runs
+                    .iter()
+                    .zip(&steps)
+                    .map(|(run, step)| {
+                        let mut len_mm: f64 =
+                            run.points.windows(2).map(|w| distance2(w[0], w[1])).sum();
+                        if run.closed && run.points.len() >= 2 {
+                            len_mm += distance2(*run.points.last().unwrap(), run.points[0]);
+                        }
+                        let flow_mm3_s = if step.duration_s > 1e-6 {
+                            (len_mm * run.width_mm * layer.thickness_mm) / step.duration_s
+                        } else {
+                            0.0
+                        };
+                        crate::solver::dynamic_temp::TempSegment {
+                            duration_s: step.duration_s,
+                            flow_mm3_s,
+                            is_overhang_or_bridge: run.overhang || run.bridge,
+                            is_outer_wall: matches!(run.role, Role::OuterPerimeter),
+                        }
+                    })
+                    .collect();
+                self.solver
+                    .as_ref()
+                    .map(|s| s.plan_layer_temps(&temp_segs, base_temp_c))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mut temp_cmd_idx = 0usize;
+            let mut run_idx = 0usize;
             for (run, fan) in runs.iter().zip(commands.iter()) {
+                while temp_cmd_idx < temp_cmds.len()
+                    && temp_cmds[temp_cmd_idx].segment_index <= run_idx
+                {
+                    let target = temp_cmds[temp_cmd_idx].target_temp_c;
+                    let cur = self.solver_temp_c.unwrap_or(base_temp_c);
+                    if (target - cur).abs() >= 0.5 {
+                        self.line(format!("M104 S{target:.0} ; dynamic temp lookahead"));
+                        self.solver_temp_c = Some(target);
+                    }
+                    temp_cmd_idx += 1;
+                }
+                run_idx += 1;
                 // Mark feature roles so the preview can colour outer walls, inner walls,
                 // solid/sparse infill, overhangs, bridges, brim, and tree supports apart.
                 let feature_type = match run.role {
@@ -727,6 +774,14 @@ impl<'a> Emitter<'a> {
             }
             if (f64::from(self.fan) - base_fan).abs() > 0.5 {
                 self.set_fan(base_fan)?;
+            }
+            if print_index > 0 {
+                if let Some(cur) = self.solver_temp_c {
+                    if (cur - base_temp_c).abs() >= 0.5 {
+                        self.line(format!("M104 S{base_temp_c:.0} ; restore base temp"));
+                        self.solver_temp_c = Some(base_temp_c);
+                    }
+                }
             }
             if print_index == 0 {
                 self.first_layer_temperature_drop();
@@ -1194,6 +1249,10 @@ impl<'a> Emitter<'a> {
         let distance = distance2([from.x, from.y], to);
         if distance < 1e-9 {
             return Ok(());
+        }
+        let travel_mm_s = (self.travel_feed_mm_min() / 60.0).max(1.0);
+        if let Some(solver) = &mut self.solver {
+            solver.record_travel(distance / travel_mm_s);
         }
         let extruder = &self.input.machine.profile.extruder;
         let retract_min = extruder.retract_min_travel_mm;
