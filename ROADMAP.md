@@ -23,6 +23,9 @@ Updated: 2026-12-12, after the v1.16.0 release and the first follow-ups.
 - **The importer warns when cooling is off but a band is kept.** The caution
   names the band, so the user can compare it with the shipped material. The
   reference bundle notes Lion PETG at 30-100 % and Lion ABS at 0 %.
+- **The bridge rule is in `docs/PRINTERS.md`.** It states solid infill only, the
+  0.4 mm minimum, the 1 mm roof limit and that a vendor `bridge_fan_speed = 0`
+  means the maximum.
 
 ## Next, ranked by value
 
@@ -36,32 +39,26 @@ Updated: 2026-12-12, after the v1.16.0 release and the first follow-ups.
    longer means one thing, and the pipeline test already had to switch to
    `overhang_paths`. Size: small.
 
-3. **Write the bridge rule into the docs.** `bridge_fan_pct` in
-   `docs/PRINTERS.md` does not say that only solid infill counts, that 0.4 mm of
-   air is the minimum, that a roof thicker than the solid skin gets no spans, or
-   that a vendor `bridge_fan_speed = 0` means "use the maximum". Users will ask
-   why a bridge got no extra air. Size: small.
-
-4. **Check the README version in the release script.** Each release updates the
+3. **Check the README version in the release script.** Each release updates the
    badge and the "(`v1.16.0`)" line by hand. `scripts/check-release-metadata.sh`
    does not look at the README, so a stale badge ships without a failure.
    Size: small.
 
-5. **Deal with the stale `status.md`.** It still says v1.8.0 while `state.md`
+4. **Deal with the stale `status.md`.** It still says v1.8.0 while `state.md`
    says v1.16.0. Two status files that disagree will mislead the next person or
    agent who reads them. Update it or remove it. Size: small.
 
-6. **Warn when polymer and temperatures disagree.** The polymer picks the melt
+5. **Warn when polymer and temperatures disagree.** The polymer picks the melt
    model, and the editor accepts "ABS / ASA" at 210 °C without a word. A soft
    note would catch a wrong pick before it changes flow and temperature
    planning. Size: medium.
 
-7. **Measure the new bridge sampling cost.** The marking now tests up to nine
+6. **Measure the new bridge sampling cost.** The marking now tests up to nine
    points per solid segment. Slice time on the 100 mm cube was not measured. A
    short timing check would show a regression before users feel it.
    Size: small.
 
-8. **Show bridges in the preview legend.** The preview already has a bridge
+7. **Show bridges in the preview legend.** The preview already has a bridge
    colour. Check that the legend names it, so a user can see which spans get
    the bridge fan. Size: small.
 

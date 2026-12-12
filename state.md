@@ -6,8 +6,9 @@ Version: 1.16.0 (tag `v1.16.0`, release published)
 Last batch commit: `e57f3eb chore(release): v1.16.0`
 Local install: `~/.local/bin/{slicebear,slicebear-ui,slicebear-import}` are 1.16.0
 and their hashes match `target/release`
-Since the release: three follow-ups from `ROADMAP.md` are committed (the bridge
-fan test, the bridge fan hold and the importer cooling warning)
+Since the release: four follow-ups from `ROADMAP.md` are committed (the bridge
+fan test, the bridge fan hold, the importer cooling warning and the bridge rule
+in the docs)
 
 ## This batch: v1.16.0, fan fixes and the polymer picker
 
@@ -24,7 +25,7 @@ override.
 
 ## After v1.16.0
 
-Three follow-ups are done, each in its own commit.
+Four follow-ups are done, each in its own commit.
 
 - **Bridge fan test.** `a_bridge_prints_the_bridge_fan_value` lowers the PLA
   bridge fan to 60 % on a copy of the config and checks that every bridge
@@ -37,6 +38,9 @@ Three follow-ups are done, each in its own commit.
 - **Cooling warning.** The importer adds a caution when the vendor profile has
   `cooling = 0` and keeps a fan band, and names the band. The reference bundle
   notes Lion PETG at 30-100 % and Lion ABS at 0 %.
+- **Bridge rule in the docs.** `docs/PRINTERS.md` now states solid infill only,
+  the 0.4 mm minimum, the 1 mm roof limit and that a vendor
+  `bridge_fan_speed = 0` means the maximum.
 
 Known limit: a 1 mm roof over a tunnel prints no bridge spans at all, because
 its lowest solid layer turns sparse. A 0.6 mm roof on the same tunnel prints 18
@@ -199,8 +203,7 @@ v1.16.0" there. The first three open items are:
 1. Mark bridges that are not top skin; a 1 mm tunnel roof prints no bridge
    spans, and a cap or a thin roof prints many.
 2. Split the fan statistics; `fan_boosts` counts overhang boosts and bridges.
-3. Write the bridge rule into `docs/PRINTERS.md`, including the 0.4 mm minimum,
-   the solid-infill limit and the thin-roof case.
+3. Check the README version in the release script; the badge is edited by hand.
 
 The hardware validation work (painted support print, sequential print on the
 3DLS, calibration write-back) stays in the "Later" part of `ROADMAP.md` and in
