@@ -9,6 +9,7 @@ pub mod arc_fitting;
 pub mod calibration;
 pub mod config;
 pub mod dispatch;
+pub mod introspect;
 pub mod error;
 pub mod gcode;
 pub mod geom;
