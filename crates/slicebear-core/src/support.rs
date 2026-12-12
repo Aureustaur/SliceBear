@@ -254,28 +254,27 @@ fn layer_overhangs(
     if over.is_empty() && floating.is_empty() {
         return out;
     }
-    let Some((min, max)) = bounds(&over) else {
-        return out;
-    };
-    let indexed_over = crate::geom::IndexedShapes::build(&over);
     const PROBE: f64 = 0.75;
-    let cols = (((max[0] - min[0]) / PROBE).ceil() as i64).max(1);
-    let rows = (((max[1] - min[1]) / PROBE).ceil() as i64).max(1);
     let mut probes = Vec::new();
     for shape in &floating {
         push_shape_probes(shape, PROBE, &mut probes);
     }
-    for row in 0..rows {
-        for col in 0..cols {
-            let p = [
-                min[0] + (col as f64 + 0.5) * PROBE,
-                min[1] + (row as f64 + 0.5) * PROBE,
-            ];
-            if indexed_over.contains(p)
-                && (needs_support(p, &indexed_over, &indexed_prev, bridge_span_mm)
-                    || step_repeats(steps, index, p, bridge_span_mm))
-            {
-                probes.push(p);
+    if let Some((min, max)) = bounds(&over) {
+        let indexed_over = crate::geom::IndexedShapes::build(&over);
+        let cols = (((max[0] - min[0]) / PROBE).ceil() as i64).max(1);
+        let rows = (((max[1] - min[1]) / PROBE).ceil() as i64).max(1);
+        for row in 0..rows {
+            for col in 0..cols {
+                let p = [
+                    min[0] + (col as f64 + 0.5) * PROBE,
+                    min[1] + (row as f64 + 0.5) * PROBE,
+                ];
+                if indexed_over.contains(p)
+                    && (needs_support(p, &indexed_over, &indexed_prev, bridge_span_mm)
+                        || step_repeats(steps, index, p, bridge_span_mm))
+                {
+                    probes.push(p);
+                }
             }
         }
     }
@@ -697,8 +696,9 @@ fn grow_one(
     forced: bool,
 ) -> SupportTree {
     let trunk_radius = settings.trunk_diameter_mm * 0.5;
-    // A tip is two fifths of its trunk radius, but never thinner than one printed line.
+    // A tip is two fifths of its trunk radius, capped slender so thick trunks fit near walls.
     let tip_radius = (trunk_radius * 0.4)
+        .min(0.85)
         .max(settings.extrusion_width_mm)
         .min(trunk_radius);
     // The interface disc prints below the overhang with the material's z gap,
@@ -710,9 +710,9 @@ fn grow_one(
         let Some(plane) = interface_top.checked_sub(offset) else {
             break;
         };
-        // The uppermost contact disc is always kept; the model subtraction removes any
-        // overlap. Lower interface discs stop when they would enter the model.
-        if offset > 0 && disc_hits_model(tip_center, tip_radius, &layers[plane], settings) {
+        // The uppermost contact disc is always kept; lower interface discs stop only when
+        // they directly enter model geometry (model subtraction enforces XY clearance).
+        if offset > 0 && layers[plane].intersects_disc(tip_center, tip_radius) {
             break;
         }
         stack.push((plane, tip_radius, tip_center));
@@ -784,7 +784,12 @@ fn grow_one(
                 // and too sparse: a trunk one clearance-width from a wall stopped in the
                 // air instead of stepping the few hundredths of a millimetre that clears
                 // it. The wide ring is a steeper move, so it comes last.
-                for scale in [1.0, 2.0] {
+                let scales: &[f64] = if body_start.saturating_sub(plane) < 4 {
+                    &[1.0, 2.0, 4.0]
+                } else {
+                    &[1.0, 2.0]
+                };
+                for &scale in scales {
                     let reach = max_step * scale;
                     for heading in 0..16 {
                         let angle = std::f64::consts::TAU * heading as f64 / 16.0;
