@@ -52,6 +52,8 @@ pub struct MachineProfile {
     #[serde(default)]
     pub network: Option<Network>,
     pub gcode: GcodeConfig,
+    #[serde(default)]
+    pub traits: Option<crate::physics::traits::HardwareTraits>,
 }
 
 /// The bed probe. `eddy` is the BTT Eddy V2/Duo eddy-current scanner, which can mesh
