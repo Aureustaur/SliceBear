@@ -4,6 +4,34 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## v1.14.0 — 2026-12-12
+
+Per-island `Auto` infill: the slicer now chooses and orients the fill of each region on
+each layer from its own shape, with no external model and no change to the plain
+fixed-pattern slices.
+
+### Core
+
+- **Per-island infill selection.** `InfillPattern::Auto` reaches `planner::plan` directly;
+  the early static override is gone. For each sparse region the planner measures the
+  island (area, effective width from area and perimeter, and a 2D principal-component fit
+  for aspect ratio and principal angle) and picks one pattern:
+  - thin ribs (effective width <= 4.5 bead widths): `Rectilinear`, turned to the principal
+    angle;
+  - elongated arms and brackets (aspect ratio >= 2.2, or effective width <= 8 bead
+    widths): `CrossHatch` on the principal angle;
+  - large bulk cores (>= 400 mm^2 with aspect ratio < 1.8): `AdaptiveCubic`, or
+    `Lightning` while the `draft` preset is active;
+  - everything else: `Gyroid`.
+- **Deterministic.** The same mesh, profile and preset produce the same patterns in the
+  same island order. An explicit pattern still wins over `auto`.
+- **Readable output.** Every layer writes one `; AUTO_INFILL:` comment that lists the
+  patterns chosen and the island count for each, so the file shows what the solver did.
+  A plain slice with a fixed pattern is unchanged.
+
+Verified on the bundled 100 mm cube with `--infill-pattern auto`: 493 layer summaries,
+with `cubic`, `gyroid` and `crosshatch` each chosen on some layers of the same plate.
+
 ## v1.13.0 — 2026-12-12
 
 Desktop usability and accessibility pass, honest profile saving, and core fixes.

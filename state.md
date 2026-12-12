@@ -1,10 +1,21 @@
 # SliceBear project state
 
 Date: 2026-12-12 (UTC)
-Branch: `main`, the v1.13.0 batch is committed on top and pushed
-Version: 1.13.0 (tag `v1.13.0`)
-Last work before the batch: `6d14132 feat(core): pass InfillPattern::Auto to planner and
-record per-layer summary`
+Branch: `main`, the v1.14.0 batch is pushed and tagged
+Version: 1.14.0 (tag `v1.14.0`)
+Last work before the batch: `89c541e feat(core): use Lightning infill for bulk cores in
+Auto Draft preset`
+
+## This batch: per-island Auto infill (v1.14.0)
+
+`InfillPattern::Auto` now reaches `planner::plan` and is solved per island on each
+layer: thin ribs (effective width <= 4.5 bead widths) get `Rectilinear` turned to the
+principal angle; arms (aspect >= 2.2 or width <= 8 beads) get `CrossHatch` on that angle;
+bulk cores (>= 400 mm2, aspect < 1.8) get `AdaptiveCubic`, or `Lightning` on the draft
+preset; the rest get `Gyroid`. Every layer writes one `; AUTO_INFILL:` comment. The
+100 mm cube at `functional --infill-pattern auto` produced 493 summaries with cubic,
+gyroid and crosshatch all chosen. The desktop app offers `Auto` first in the Print Settings
+pattern list, and the CLI accepts `--infill-pattern auto`.
 
 ## What the project is
 

@@ -107,11 +107,16 @@ Once oriented, parts are packed onto the target build area using boundary-aware 
 
 ## **Auto-Selected Best Infill**
 
-The engine discards the concept of a single static infill pattern across a model. By analyzing local geometry, wall distances, mechanical profile targets, and the active material, SliceBear selects and blends optimal internal patterns:
+`auto` is a per-island solver, not one pattern for the whole model. For each sparse region on each layer the planner measures the island and picks one pattern. It is entirely local: no external model, no library call, no random choice.
 
-* Gyroid: Automatically assigned to structural parts and TPU profiles to guarantee uniform isotropic strength and flexible recovery without internal wall collisions.  
-* Adaptive Cubic & Lightning: Assigned to large cosmetic models or Fast Draft presets. Lightning pairs a sparse support skeleton with a denser top band, reducing material and print time without leaving the skin floating. This is a Phase 2 skeleton approximation, not a full PrusaSlicer Lightning port.
-* Rectilinear & Grid: Applied to functional, planar prismatic geometries requiring maximum directional rigidity. Cross-Hatch is the same two directions on one layer, but every line of the second direction is cut one bead width clear of each crossing, so no bead is laid twice; it is weaker at the crossings and is chosen explicitly with `cross-hatch`.
+Measured per island: area, effective width (four times area over perimeter), and a 2D principal-component fit of the outline that gives the aspect ratio and the principal angle.
+
+* Thin ribs (effective width at or below 4.5 bead widths): `Rectilinear`, turned to the principal angle so the lines run along the rib.  
+* Elongated arms and brackets (aspect ratio at or above 2.2, or effective width at or below 8 bead widths): `CrossHatch` on the principal angle. Cross-Hatch cuts every line of the second direction one bead width clear of each crossing, so no bead is laid twice.  
+* Large bulk cores (at least 400 mm^2 with aspect ratio below 1.8): `AdaptiveCubic`, or `Lightning` while the `draft` preset is active. Lightning pairs a sparse support skeleton with a denser top band, reducing material and print time without leaving the skin floating. This is a skeleton approximation, not a full PrusaSlicer Lightning port.  
+* Everything else, including medium isotropic hubs: `Gyroid`, which gives uniform strength in every direction with no internal wall collisions.
+
+An explicit pattern always wins over `auto`. The result is deterministic: the same mesh, profile and preset give the same patterns in the same island order. Every layer writes one `; AUTO_INFILL:` comment that lists the patterns chosen and the island count for each.
 
 ## **Variable Layer Height (Adaptive Slicing)**
 
@@ -161,7 +166,7 @@ The application is strictly divided into two discrete components:
 ### **Phase 2: Adaptive Slicing & Machine Integration (Implemented)**
 
 * Surface-slope variable layer height: fine layers on shallow/horizontal faces, coarse layers on vertical shells, bounded transitions, and a fixed top plane. Opt in with `--adaptive` or `[print].adaptive_layer_height`.
-* Dynamic auto-infill: `auto` resolves Gyroid, Adaptive Cubic, Lightning, grid or rectilinear from the material preference and preset; an explicit pattern still wins.
+* Dynamic auto-infill: `auto` selects and orients the pattern of each island from its own geometry on every layer (tilted rectilinear, tilted cross-hatch, gyroid, adaptive cubic, or lightning on the draft preset). The rule is in the section above; an explicit pattern still wins.
 * CPAP overhang cooling: paths over the previous layer's absent material receive the configured `overhang_boost_pct`; the existing floor/cap ESC mapping remains. The boost is per segment, and `[cooling].fan_lead_time_ms` starts the blower on the path before the overhang when that path is long enough.
 * Opt-in dispatch: audited G-code can be copied to a local folder, uploaded to Moonraker, or uploaded to OctoPrint, with optional wake and start. API keys come only from the environment. Plain slices remain offline and fixed-layer by default. The desktop app adds a **Printer** block: it names the destination, polls the printer state every ten seconds through `dispatch::status`, and sends the last slice with one press.
 
