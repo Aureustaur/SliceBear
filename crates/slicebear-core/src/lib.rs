@@ -11,6 +11,7 @@ pub mod config;
 pub mod dispatch;
 pub mod introspect;
 pub mod physics;
+pub mod solver;
 pub mod error;
 pub mod gcode;
 pub mod geom;
