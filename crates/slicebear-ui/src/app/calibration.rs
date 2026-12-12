@@ -12,6 +12,7 @@ pub(super) enum CalibrationUiKind {
     Temp,
     Pa,
     Flow,
+    Fingerprint,
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +27,10 @@ pub(super) struct CalibrationState {
     layer_height_mm: f64,
     line_width_mm: f64,
     result: f64,
+    fp_plan: slicebear_core::solver::fingerprint::FingerprintPlan,
+    fp_flow_z: f64,
+    fp_accel_z: f64,
+    fp_fan_band: usize,
     output_path: String,
     status: Option<String>,
     base: CalibrationParams,
@@ -45,6 +50,10 @@ impl Default for CalibrationState {
             layer_height_mm: 0.2,
             line_width_mm: 0.45,
             result: 210.0,
+            fp_plan: slicebear_core::solver::fingerprint::build_fingerprint_plan(None),
+            fp_flow_z: 10.0,
+            fp_accel_z: 10.0,
+            fp_fan_band: 1,
             output_path: format!("{home}/slicebear-calibration.gcode"),
             status: None,
             base: CalibrationParams::default(),
@@ -73,6 +82,11 @@ impl CalibrationState {
             CalibrationUiKind::Temp => self.base.suggested_temp_range(),
             CalibrationUiKind::Pa => self.base.suggested_pa_range(),
             CalibrationUiKind::Flow => self.base.suggested_flow_range(),
+            CalibrationUiKind::Fingerprint => (
+                self.fp_plan.flow_start_mm3_s,
+                self.fp_plan.flow_end_mm3_s,
+                5.0,
+            ),
         };
         self.start = start;
         self.end = end;
@@ -81,6 +95,7 @@ impl CalibrationState {
             CalibrationUiKind::Temp => self.nozzle_temp_c,
             CalibrationUiKind::Pa => self.base.pressure_advance.unwrap_or(0.04),
             CalibrationUiKind::Flow => self.base.flow_limit_mm3_s,
+            CalibrationUiKind::Fingerprint => self.fp_flow_z,
         };
     }
 
@@ -113,6 +128,9 @@ impl CalibrationState {
                 end_mm3_s: self.end,
                 step_mm3_s: self.step,
                 step_height_mm: self.step_height_mm,
+            },
+            CalibrationUiKind::Fingerprint => CalibrationKind::HardwareFingerprint {
+                plan: self.fp_plan.clone(),
             },
         }
     }
@@ -179,6 +197,27 @@ impl SliceBearApp {
                         self.calibration.kind = CalibrationUiKind::Flow;
                         self.calibration.apply_kind_defaults();
                     }
+                    if ui
+                        .selectable_label(
+                            self.calibration.kind == CalibrationUiKind::Fingerprint,
+                            "Fingerprint",
+                        )
+                        .clicked()
+                    {
+                        if let Some(profile) = self
+                            .catalog
+                            .as_ref()
+                            .and_then(|c| c.machine(&self.machine_id))
+                            .map(|m| &m.profile)
+                        {
+                            self.calibration.fp_plan =
+                                slicebear_core::solver::fingerprint::build_fingerprint_plan(
+                                    profile.traits.as_ref(),
+                                );
+                        }
+                        self.calibration.kind = CalibrationUiKind::Fingerprint;
+                        self.calibration.apply_kind_defaults();
+                    }
                 });
                 ui.separator();
                 let fan_full = self.calibration.base.full_fan_layer();
@@ -219,7 +258,9 @@ impl SliceBearApp {
                 let (unit, range, step_range, decimals) = match self.calibration.kind {
                     CalibrationUiKind::Temp => (" C", 160.0..=300.0, 1.0..=20.0, 0),
                     CalibrationUiKind::Pa => ("", 0.0..=0.25, 0.002..=0.05, 3),
-                    CalibrationUiKind::Flow => (" mm3/s", 0.1..=60.0, 0.5..=10.0, 1),
+                    CalibrationUiKind::Flow | CalibrationUiKind::Fingerprint => {
+                        (" mm3/s", 0.1..=60.0, 0.5..=10.0, 1)
+                    }
                 };
                 ui.add(
                     egui::Slider::new(&mut self.calibration.start, range.clone())
@@ -314,14 +355,58 @@ impl SliceBearApp {
                 let (result_range, result_decimals, result_suffix) = match self.calibration.kind {
                     CalibrationUiKind::Temp => (150.0..=300.0, 0, " C"),
                     CalibrationUiKind::Pa => (0.0..=0.2, 3, ""),
-                    CalibrationUiKind::Flow => (0.1..=60.0, 1, " mm3/s"),
+                    CalibrationUiKind::Flow | CalibrationUiKind::Fingerprint => {
+                        (0.1..=60.0, 1, " mm3/s")
+                    }
                 };
-                ui.add(
-                    egui::Slider::new(&mut self.calibration.result, result_range)
-                        .fixed_decimals(result_decimals)
-                        .suffix(result_suffix)
-                        .text("Measured"),
-                );
+                if self.calibration.kind == CalibrationUiKind::Fingerprint {
+                    ui.label(
+                        RichText::new(format!(
+                            "Plan: flow {:.1}..{:.1} mm3/s | accel {:.0}..{:.0} mm/s2 | fan lead {:?} ms",
+                            self.calibration.fp_plan.flow_start_mm3_s,
+                            self.calibration.fp_plan.flow_end_mm3_s,
+                            self.calibration.fp_plan.accel_start_mm_s2,
+                            self.calibration.fp_plan.accel_end_mm_s2,
+                            self.calibration.fp_plan.fan_lead_bands_ms,
+                        ))
+                        .small(),
+                    );
+                    ui.add(
+                        egui::Slider::new(
+                            &mut self.calibration.fp_flow_z,
+                            0.0..=self.calibration.fp_plan.flow_tower_height_mm,
+                        )
+                        .fixed_decimals(1)
+                        .suffix(" mm")
+                        .text("Clean Flow Z"),
+                    );
+                    ui.add(
+                        egui::Slider::new(
+                            &mut self.calibration.fp_accel_z,
+                            0.0..=self.calibration.fp_plan.accel_tower_height_mm,
+                        )
+                        .fixed_decimals(1)
+                        .suffix(" mm")
+                        .text("Clean Accel Z"),
+                    );
+                    let max_band = self
+                        .calibration
+                        .fp_plan
+                        .fan_lead_bands_ms
+                        .len()
+                        .saturating_sub(1);
+                    ui.add(
+                        egui::Slider::new(&mut self.calibration.fp_fan_band, 0..=max_band)
+                            .text("Best Fan Band"),
+                    );
+                } else {
+                    ui.add(
+                        egui::Slider::new(&mut self.calibration.result, result_range)
+                            .fixed_decimals(result_decimals)
+                            .suffix(result_suffix)
+                            .text("Measured"),
+                    );
+                }
                 if ui.button("Write result to profile").clicked() {
                     if self.print_edits.dirty
                         || self.filament_edits.dirty
@@ -343,6 +428,34 @@ impl SliceBearApp {
                             Some("No machine profile is selected".to_string());
                         return;
                     };
+                    if self.calibration.kind == CalibrationUiKind::Fingerprint {
+                        let meas = slicebear_core::solver::fingerprint::FingerprintMeasurement {
+                            clean_flow_z_mm: self.calibration.fp_flow_z,
+                            clean_accel_z_mm: self.calibration.fp_accel_z,
+                            best_fan_band_idx: self.calibration.fp_fan_band,
+                        };
+                        match calibration::write_fingerprint_result(
+                            &self.config_dir,
+                            &profile,
+                            &self.calibration.fp_plan,
+                            meas,
+                        ) {
+                            Ok(writes) => {
+                                self.reload_catalog();
+                                self.sync_edits_from_catalog();
+                                self.mark_settings_stale();
+                                self.calibration.status = Some(format!(
+                                    "Wrote {} fingerprint limits to {}.toml",
+                                    writes.len(),
+                                    profile.machine.id
+                                ));
+                            }
+                            Err(error) => {
+                                self.calibration.status = Some(format!("Write failed: {error}"));
+                            }
+                        }
+                        return;
+                    }
                     let kind = self.calibration.current_kind();
                     let value = self.calibration.result;
                     match calibration::write_result(

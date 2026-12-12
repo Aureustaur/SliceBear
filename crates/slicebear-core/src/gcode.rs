@@ -214,6 +214,11 @@ pub fn overhang_runs(path: &crate::planner::PlannedPath) -> Vec<crate::planner::
         } else {
             Vec::new()
         };
+        run.point_z_mm = if path.point_z_mm.len() == path.points.len() {
+            path.point_z_mm[start..=end].to_vec()
+        } else {
+            Vec::new()
+        };
         run.point_overhang = vec![flag; run.points.len()];
         run.overhang = flag;
         run.overhang_ratio = if flag { 1.0 } else { 0.0 };
@@ -1741,7 +1746,8 @@ impl<'a> Emitter<'a> {
         // fitting it becomes G2/G3 arcs; on 3DLS the fitter only drops collinear
         // points and keeps linear G1 segments. Scarf seams and variable-width
         // Arachne beads need their own point-by-point emission.
-        if !path.scarf_seam && uniform_width {
+        let has_point_z = path.point_z_mm.len() == path.points.len() && !path.point_z_mm.is_empty();
+        if !path.scarf_seam && uniform_width && !has_point_z {
             return self.emit_fitted_path(path, height);
         }
         self.travel(path.points[0], path.crosses_boundary)?;
@@ -1839,7 +1845,11 @@ impl<'a> Emitter<'a> {
                 } else {
                     path.width_mm
                 };
-                self.extrude(*to, width, height, path.role)?;
+                if has_point_z {
+                    self.extrude_at_z(*to, width, height, path.role, path.point_z_mm[index], 1.0)?;
+                } else {
+                    self.extrude(*to, width, height, path.role)?;
+                }
             }
         }
         Ok(())
@@ -2364,6 +2374,7 @@ mod tests {
             object: None,
             point_overhang: vec![false, false, true, true, false, false],
             point_widths_mm: Vec::new(),
+            point_z_mm: Vec::new(),
         };
         let runs = overhang_runs(&path);
         assert_eq!(runs.len(), 3, "supported, overhang, supported");
@@ -2400,6 +2411,7 @@ mod tests {
             object: None,
             point_overhang: vec![true, false, true],
             point_widths_mm: Vec::new(),
+            point_z_mm: Vec::new(),
         };
         assert_eq!(overhang_runs(&path).len(), 1);
     }

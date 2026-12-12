@@ -145,9 +145,30 @@ pub struct PlannedPath {
     pub point_overhang: Vec<bool>,
     /// Per-vertex line widths; empty for fixed-width paths.
     pub point_widths_mm: Vec<f64>,
+    /// Optional per-vertex Z coordinates (mm) for 2.5D slope-smoothed top surfaces.
+    pub point_z_mm: Vec<f64>,
 }
 
 impl PlannedPath {
+    /// Apply Section 12.7 nozzle-cone 2.5D slope smoothing to this path using target Z heights.
+    pub fn apply_slope_smoothing(
+        &mut self,
+        target_z_mm: &[f64],
+        clearance: crate::solver::slope_smooth::NozzleClearance,
+    ) -> crate::solver::slope_smooth::SlopeSmoothResult {
+        let pts3: Vec<[f64; 3]> = self
+            .points
+            .iter()
+            .zip(target_z_mm.iter())
+            .map(|(p, &z)| [p[0], p[1], z])
+            .collect();
+        let res = crate::solver::slope_smooth::smooth_top_surface_path(&pts3, clearance);
+        if res.is_non_planar && res.points.len() == self.points.len() {
+            self.point_z_mm = res.points.iter().map(|p| p[2]).collect();
+        }
+        res
+    }
+
     pub(crate) fn infill(points: Vec<Point>, role: Role, width: f64) -> Self {
         Self {
             role,
@@ -162,6 +183,7 @@ impl PlannedPath {
             overhang_ratio: 0.0,
             point_overhang: Vec::new(),
             point_widths_mm: Vec::new(),
+            point_z_mm: Vec::new(),
         }
     }
 }
@@ -273,6 +295,7 @@ pub fn plan(
                             overhang_ratio: 0.0,
                             point_overhang: Vec::new(),
                             point_widths_mm: Vec::new(),
+                            point_z_mm: Vec::new(),
                         });
                     }
                 }
@@ -355,6 +378,7 @@ pub fn plan(
                         overhang_ratio: 0.0,
                         point_overhang: Vec::new(),
                         point_widths_mm: Vec::new(),
+                        point_z_mm: Vec::new(),
                     });
                 }
             }
@@ -391,6 +415,7 @@ pub fn plan(
                         overhang_ratio: 0.0,
                         point_overhang: Vec::new(),
                         point_widths_mm: Vec::new(),
+                        point_z_mm: Vec::new(),
                     });
                 }
             }
@@ -594,6 +619,7 @@ pub fn plan(
                             overhang_ratio: 0.0,
                             point_overhang: Vec::new(),
                             point_widths_mm: Vec::new(),
+                            point_z_mm: Vec::new(),
                         });
                     }
                 }
@@ -1055,6 +1081,7 @@ fn narrow_wall_centerlines(
                 overhang_ratio: 0.0,
                 point_overhang: Vec::new(),
                 point_widths_mm,
+                point_z_mm: Vec::new(),
             })
             .collect(),
     )
@@ -1153,6 +1180,7 @@ fn narrow_ring_centerlines(
             overhang_ratio: 0.0,
             point_overhang: Vec::new(),
             point_widths_mm: widths,
+            point_z_mm: Vec::new(),
         });
     }
     Some(loops)
@@ -1202,6 +1230,7 @@ fn ring_path(contour: &[Point], role: Role, width: f64) -> Option<PlannedPath> {
         overhang_ratio: 0.0,
         point_overhang: Vec::new(),
         point_widths_mm: Vec::new(),
+        point_z_mm: Vec::new(),
     })
 }
 
@@ -1741,6 +1770,7 @@ mod tests {
             overhang_ratio: 0.0,
             point_overhang: Vec::new(),
             point_widths_mm: Vec::new(),
+            point_z_mm: Vec::new(),
         };
         let mut nearest = make_path();
         place_contour_seam(&mut nearest, SeamPosition::Nearest, [0.9, -0.9], [0.0, 0.0]);

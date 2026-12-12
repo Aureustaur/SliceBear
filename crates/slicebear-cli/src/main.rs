@@ -36,6 +36,7 @@ enum CalibrateMode {
     Temp,
     Pa,
     Flow,
+    Fingerprint,
 }
 
 #[derive(Args)]
@@ -90,6 +91,15 @@ struct CalibrateArgs {
     /// Measured result to write into the selected profile.
     #[arg(long)]
     result: Option<f64>,
+    /// Fingerprint: highest clean flow Z-height (mm).
+    #[arg(long)]
+    clean_flow_z: Option<f64>,
+    /// Fingerprint: highest clean accel/ringing Z-height (mm).
+    #[arg(long)]
+    clean_accel_z: Option<f64>,
+    /// Fingerprint: cleanest fan-lead band index (0-based).
+    #[arg(long)]
+    best_fan_band: Option<usize>,
 }
 
 #[derive(Args)]
@@ -490,10 +500,21 @@ fn run_calibrate(args: CalibrateArgs) -> Result<()> {
         params.pressure_advance_smooth_time_s = Some(value);
     }
 
+    let fingerprint_plan = if matches!(args.mode, CalibrateMode::Fingerprint) {
+        Some(slicebear_core::solver::fingerprint::build_fingerprint_plan(
+            machine.traits.as_ref(),
+        ))
+    } else {
+        None
+    };
     let (suggested_start, suggested_end, suggested_step) = match args.mode {
         CalibrateMode::Temp => params.suggested_temp_range(),
         CalibrateMode::Pa => params.suggested_pa_range(),
         CalibrateMode::Flow => params.suggested_flow_range(),
+        CalibrateMode::Fingerprint => {
+            let plan = fingerprint_plan.as_ref().unwrap();
+            (plan.flow_start_mm3_s, plan.flow_end_mm3_s, 5.0)
+        }
     };
     let start = args.start.unwrap_or(suggested_start);
     let end = args.end.unwrap_or(suggested_end);
@@ -517,6 +538,9 @@ fn run_calibrate(args: CalibrateArgs) -> Result<()> {
             end_mm3_s: end,
             step_mm3_s: step,
             step_height_mm: args.step_height,
+        },
+        CalibrateMode::Fingerprint => CalibrationKind::HardwareFingerprint {
+            plan: fingerprint_plan.clone().unwrap(),
         },
     };
 
@@ -562,7 +586,36 @@ fn run_calibrate(args: CalibrateArgs) -> Result<()> {
         );
     }
 
-    if let Some(value) = args.result {
+    if let Some(plan) = &fingerprint_plan {
+        println!(
+            "fingerprint flow {:.1}..{:.1} mm3/s | accel {:.0}..{:.0} mm/s2 | fan_lead {:?} ms",
+            plan.flow_start_mm3_s,
+            plan.flow_end_mm3_s,
+            plan.accel_start_mm_s2,
+            plan.accel_end_mm_s2,
+            plan.fan_lead_bands_ms
+        );
+        if let (Some(flow_z), Some(accel_z), Some(fan_band)) =
+            (args.clean_flow_z, args.clean_accel_z, args.best_fan_band)
+        {
+            let meas = slicebear_core::solver::fingerprint::FingerprintMeasurement {
+                clean_flow_z_mm: flow_z,
+                clean_accel_z_mm: accel_z,
+                best_fan_band_idx: fan_band,
+            };
+            let writes =
+                calibration::write_fingerprint_result(&args.config_dir, &machine, plan, meas)?;
+            for write in writes {
+                println!(
+                    "result     {} = {:.4} -> {} [{}]",
+                    write.key,
+                    write.value,
+                    write.path.display(),
+                    write.section
+                );
+            }
+        }
+    } else if let Some(value) = args.result {
         let write = calibration::write_result(
             &args.config_dir,
             &machine,

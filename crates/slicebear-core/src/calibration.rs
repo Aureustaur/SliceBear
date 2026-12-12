@@ -35,6 +35,9 @@ pub enum CalibrationKind {
         step_mm3_s: f64,
         step_height_mm: f64,
     },
+    HardwareFingerprint {
+        plan: crate::solver::fingerprint::FingerprintPlan,
+    },
 }
 
 /// The value a tower measures. This picks the profile key that
@@ -44,6 +47,7 @@ pub enum CalibrationResultKind {
     NozzleTemp,
     PressureAdvance,
     MaxFlow,
+    HardwareFingerprint,
 }
 
 impl CalibrationKind {
@@ -52,6 +56,9 @@ impl CalibrationKind {
             CalibrationKind::TempTower { .. } => CalibrationResultKind::NozzleTemp,
             CalibrationKind::PressureAdvanceTower { .. } => CalibrationResultKind::PressureAdvance,
             CalibrationKind::MaxFlowTower { .. } => CalibrationResultKind::MaxFlow,
+            CalibrationKind::HardwareFingerprint { .. } => {
+                CalibrationResultKind::HardwareFingerprint
+            }
         }
     }
 }
@@ -343,6 +350,19 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
                 "Max Volumetric Flow Tower",
             )
         }
+        CalibrationKind::HardwareFingerprint { plan } => {
+            let count = plan.fan_lead_bands_ms.len().max(4);
+            let step_h = (plan.flow_tower_height_mm / count as f64).max(lh * 5.0);
+            let denom = (count.saturating_sub(1)).max(1) as f64;
+            let vals: Vec<f64> = (0..count)
+                .map(|i| {
+                    let t = i as f64 / denom;
+                    (plan.flow_start_mm3_s + t * (plan.flow_end_mm3_s - plan.flow_start_mm3_s))
+                        .max(0.1)
+                })
+                .collect();
+            (vals, step_h, 60.0, 25.0, "Hardware Fingerprint Tower")
+        }
     };
 
     let layers_per_band = (step_h / lh).round().max(1.0) as usize;
@@ -350,7 +370,7 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
     let total_height_mm = first_h + (total_layers.saturating_sub(1)) as f64 * lh;
     let safe_z = (total_height_mm + 20.0).min(params.max_z_mm);
     let flow_width = match kind {
-        CalibrationKind::MaxFlowTower { .. } => {
+        CalibrationKind::MaxFlowTower { .. } | CalibrationKind::HardwareFingerprint { .. } => {
             let top = bands.last().copied().unwrap_or(params.flow_limit_mm3_s);
             params.flow_test_line_width_mm(top)
         }
@@ -587,6 +607,25 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
                         }
                     }
                 }
+                CalibrationKind::HardwareFingerprint { plan } => {
+                    let denom = bands.len().saturating_sub(1).max(1) as f64;
+                    let t = band_idx as f64 / denom;
+                    let accel = plan.accel_start_mm_s2
+                        + t * (plan.accel_end_mm_s2 - plan.accel_start_mm_s2);
+                    let fan_lead = plan.fan_lead_bands_ms.get(band_idx).copied().unwrap_or(350);
+                    let _ = writeln!(
+                        out,
+                        "; CALIBRATION_FINGERPRINT FLOW={band_val:.1}mm3/s ACCEL={accel:.0}mm/s2 FAN_LEAD={fan_lead}ms"
+                    );
+                    match params.firmware {
+                        Firmware::Klipper => {
+                            let _ = writeln!(out, "SET_VELOCITY_LIMIT ACCEL={accel:.0}");
+                        }
+                        Firmware::Marlin => {
+                            let _ = writeln!(out, "M204 P{accel:.0}");
+                        }
+                    }
+                }
             }
         }
 
@@ -606,7 +645,11 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
             );
         }
 
-        let (height, width) = if matches!(kind, CalibrationKind::MaxFlowTower { .. }) && layer > 0 {
+        let (height, width) = if matches!(
+            kind,
+            CalibrationKind::MaxFlowTower { .. } | CalibrationKind::HardwareFingerprint { .. }
+        ) && layer > 0
+        {
             (lh, flow_width)
         } else {
             params.bed_geometry(layer)
@@ -619,7 +662,7 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
         };
         let cap = |speed: f64| speed.min(max_speed).min(flow_cap).max(1.0);
         let (outer, inner) = match kind {
-            CalibrationKind::MaxFlowTower { .. } => {
+            CalibrationKind::MaxFlowTower { .. } | CalibrationKind::HardwareFingerprint { .. } => {
                 let speed = if layer == 0 {
                     params.first_layer_speed_mm_s.min(max_speed).max(1.0)
                 } else {
@@ -750,6 +793,11 @@ pub fn write_result(
             format!("{value:.1}"),
             true,
         ),
+        CalibrationResultKind::HardwareFingerprint => {
+            return Err(Error::config(
+                "use write_fingerprint_result() for HardwareFingerprint calibration",
+            ));
+        }
         CalibrationResultKind::PressureAdvance => match machine.machine.firmware {
             Firmware::Klipper => (
                 config::machine_path(config_dir, &machine.machine.id)?,
@@ -799,6 +847,37 @@ pub fn write_result(
         key,
         value,
     })
+}
+
+/// Write all three calibrated limits from a Hardware Fingerprint specimen back to `<machine>.toml`.
+pub fn write_fingerprint_result(
+    config_dir: &Path,
+    machine: &MachineProfile,
+    plan: &crate::solver::fingerprint::FingerprintPlan,
+    meas: crate::solver::fingerprint::FingerprintMeasurement,
+) -> Result<Vec<ProfileWrite>> {
+    let resolved = crate::solver::fingerprint::resolve_fingerprint(plan, meas);
+    let path = config::machine_path(config_dir, &machine.machine.id)?;
+    let original =
+        std::fs::read_to_string(&path).map_err(|error| Error::io(path.display(), error))?;
+    let mut updated = original.clone();
+    let mut writes = Vec::new();
+    for (section, key, formatted) in resolved.to_toml_updates() {
+        updated = upsert_toml_key(&updated, section, key, &formatted);
+        let value = formatted.parse::<f64>().unwrap_or(0.0);
+        writes.push(ProfileWrite {
+            path: path.clone(),
+            section: section.to_string(),
+            key: key.to_string(),
+            value,
+        });
+    }
+    std::fs::write(&path, &updated).map_err(|error| Error::io(path.display(), error))?;
+    if let Err(error) = load_machine(&path) {
+        let _ = std::fs::write(&path, &original);
+        return Err(error);
+    }
+    Ok(writes)
 }
 
 #[cfg(test)]
