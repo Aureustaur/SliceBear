@@ -1,5 +1,6 @@
 //! Section 12.1: Thermal-lag lookahead dynamic print temperature solver.
 
+use crate::physics::hotend_model::Polymer;
 use crate::physics::traits::HotendTrait;
 
 /// Configuration for dynamic temperature shifting.
@@ -22,16 +23,30 @@ pub struct DynamicTempConfig {
 }
 
 impl DynamicTempConfig {
-    pub fn pla_default(base_temp_c: f64) -> Self {
+    /// Window and thresholds for the filament's polymer. The shift stays inside the
+    /// polymer's own temperature window, so a PETG profile is not pushed below 220 C.
+    pub fn for_polymer(base_temp_c: f64, polymer: Polymer) -> Self {
+        let (window_low_c, window_high_c) = polymer.temperature_window_c();
+        let min_temp_c = (base_temp_c - 15.0).max(window_low_c);
+        let max_temp_c = (base_temp_c + 20.0).min(window_high_c).max(min_temp_c);
+        let high_flow_threshold_mm3_s = match polymer {
+            Polymer::Pla => 12.0,
+            Polymer::Petg | Polymer::AbsAsa => 10.0,
+            Polymer::Tpu => 4.0,
+        };
         Self {
             base_temp_c,
-            min_temp_c: (base_temp_c - 15.0).max(185.0),
-            max_temp_c: (base_temp_c + 20.0).min(235.0),
-            high_flow_threshold_mm3_s: 12.0,
+            min_temp_c,
+            max_temp_c,
+            high_flow_threshold_mm3_s,
             high_flow_boost_c: 12.0,
             overhang_drop_c: 8.0,
             min_regime_duration_s: 4.0,
         }
+    }
+
+    pub fn pla_default(base_temp_c: f64) -> Self {
+        Self::for_polymer(base_temp_c, Polymer::Pla)
     }
 }
 
@@ -208,6 +223,24 @@ mod tests {
         assert_eq!(cmds[0].target_temp_c, 222.0);
         // Must pre-trigger before index 5
         assert!(cmds[0].segment_index < 5);
+    }
+
+    #[test]
+    fn temperature_window_follows_the_polymer() {
+        let pla = DynamicTempConfig::for_polymer(210.0, Polymer::Pla);
+        assert_eq!((pla.min_temp_c, pla.max_temp_c), (195.0, 230.0));
+
+        // A PETG profile must not be dropped into the PLA window.
+        let petg = DynamicTempConfig::for_polymer(240.0, Polymer::Petg);
+        assert_eq!((petg.min_temp_c, petg.max_temp_c), (225.0, 260.0));
+        assert_eq!(petg.high_flow_threshold_mm3_s, 10.0);
+
+        let asa = DynamicTempConfig::for_polymer(260.0, Polymer::AbsAsa);
+        assert_eq!((asa.min_temp_c, asa.max_temp_c), (245.0, 280.0));
+
+        let tpu = DynamicTempConfig::for_polymer(230.0, Polymer::Tpu);
+        assert_eq!((tpu.min_temp_c, tpu.max_temp_c), (215.0, 250.0));
+        assert_eq!(tpu.high_flow_threshold_mm3_s, 4.0);
     }
 
     #[test]

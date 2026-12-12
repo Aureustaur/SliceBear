@@ -503,6 +503,7 @@ fn run_calibrate(args: CalibrateArgs) -> Result<()> {
     let fingerprint_plan = if matches!(args.mode, CalibrateMode::Fingerprint) {
         Some(slicebear_core::solver::fingerprint::build_fingerprint_plan(
             machine.traits.as_ref(),
+            &material.polymer_thermal_props(),
         ))
     } else {
         None

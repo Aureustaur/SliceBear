@@ -9,6 +9,7 @@ authors.workspace = true
 
 [dependencies]
 slicebear-core = { path = "../slicebear-core" }
+slicebear-import = { path = "../slicebear-import" }
 serde.workspace = true
 eframe.workspace = true
 winit.workspace = true

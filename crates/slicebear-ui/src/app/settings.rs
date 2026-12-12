@@ -1331,6 +1331,9 @@ impl SliceBearApp {
                     if ui.button("Setup wizard...").clicked() {
                         self.wizard_open = true;
                     }
+                    if ui.button("Import from another slicer...").clicked() {
+                        self.import_panel.open = !self.import_panel.open;
+                    }
                     if ui.button("Save as new...").clicked() {
                         self.printer_edits.save_as_open = !self.printer_edits.save_as_open;
                     }
@@ -1407,6 +1410,25 @@ impl SliceBearApp {
                         }
                     }
                 });
+            }
+            if self.import_panel.open {
+                ui.add_space(6.0);
+                let config_dir = self.config_dir.clone();
+                let written = egui::Frame::group(ui.style())
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Import from another slicer").strong());
+                        self.import_panel.ui(ui, &config_dir)
+                    })
+                    .inner;
+                if written {
+                    self.reload_catalog();
+                    self.mark_settings_stale();
+                    let summary = self
+                        .import_panel
+                        .take_summary()
+                        .unwrap_or_else(|| "Imported profiles".to_string());
+                    self.set_notice(Notice::Info(summary));
+                }
             }
             ui.separator();
             let mut search = SettingsSearch::load(ui.ctx(), "printers");

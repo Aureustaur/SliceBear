@@ -6,7 +6,7 @@ use slicebear_core::config::{
     normalize_material_id, validate_material_profiles, AccelConfig, ArcFittingConfig, BoundShape,
     BoundsConfig, Cooling, Extruder, Firmware, GcodeConfig, InfillPattern, Kinematics, MachineInfo,
     MachineProfile, Material, MaterialLibrary, MaterialOverride, MaterialPrint, Motion, Network,
-    PressureAdvanceConfig, PrintConfig, ProbeConfig, SeamConfig, Speeds, Towers,
+    Polymer, PressureAdvanceConfig, PrintConfig, ProbeConfig, SeamConfig, Speeds, Towers,
 };
 use slicebear_core::machine::Machine;
 
@@ -1101,6 +1101,13 @@ fn reconcile_materials(
 
         let mat = Material {
             name: base_raw.display_name.clone(),
+            // The vendor label says which polymer the melt model should use; a bundle with
+            // no filament type keeps PLA, the same default a hand-written profile gets.
+            polymer: base_raw
+                .filament_type
+                .as_deref()
+                .map(Polymer::from_label)
+                .unwrap_or_default(),
             nozzle_temp_c: nozzle,
             first_layer_nozzle_temp_c: nozzle_l1,
             bed_temp_c: bed,

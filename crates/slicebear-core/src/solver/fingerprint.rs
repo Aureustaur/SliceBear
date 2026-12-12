@@ -57,11 +57,16 @@ impl FingerprintResult {
     }
 }
 
-/// Build a tailored one-shot calibration plan centered around the printer's physics estimates.
-pub fn build_fingerprint_plan(traits: Option<&HardwareTraits>) -> FingerprintPlan {
+/// Build a tailored one-shot calibration plan centered around the printer's physics
+/// estimates. `polymer` carries the material's thermal constants, so the flow tower of a
+/// PETG spool is not sized from PLA.
+pub fn build_fingerprint_plan(
+    traits: Option<&HardwareTraits>,
+    polymer: &PolymerThermalProps,
+) -> FingerprintPlan {
     let est_flow = traits
         .and_then(|t| t.hotend.as_ref())
-        .map(|h| estimate_melt_capacity(h, &PolymerThermalProps::pla(210.0)).steady_flow_mm3_s)
+        .map(|h| estimate_melt_capacity(h, polymer).steady_flow_mm3_s)
         .unwrap_or(15.0);
 
     let est_accel = traits
@@ -167,7 +172,7 @@ mod tests {
             }),
         };
 
-        let plan = build_fingerprint_plan(Some(&traits));
+        let plan = build_fingerprint_plan(Some(&traits), &PolymerThermalProps::pla(210.0));
         assert!(plan.flow_end_mm3_s > 35.0);
         assert_eq!(plan.fan_lead_bands_ms[1], 650);
 

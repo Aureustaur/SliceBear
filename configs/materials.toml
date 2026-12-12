@@ -49,6 +49,7 @@
 
 [materials.pla]
 name = "PLA"
+polymer = "pla"                 # melt-model constants: semi-crystalline, latent heat counts
 nozzle_temp_c = 210
 first_layer_nozzle_temp_c = 215
 bed_temp_c = 60
@@ -97,6 +98,7 @@ full_fan_speed_layer = 0
 
 [materials.pla_plus]
 name = "PLA+"
+polymer = "pla"                 # same melt model as PLA
 # Note: [filament:Lion PLA PLUS Delta] stores 240/245 C, but it is a stock Prusament PLA
 # profile with only part of its bed/fan values changed. docs/SPEC.md pins PLA+ at 215-225 C,
 # so the nozzle temperature is kept in that window and only the proven fan values are taken.
@@ -132,6 +134,7 @@ disable_fan_first_layers = 5
 
 [materials.petg]
 name = "PETG"
+polymer = "petg"                # amorphous: no latent heat, so the hotend melts more per watt
 nozzle_temp_c = 240            # Lion PETG temperature
 first_layer_nozzle_temp_c = 245
 bed_temp_c = 75                # Lion PETG bed_temperature
@@ -158,6 +161,7 @@ density_g_cm3 = 1.27
 
 [materials.asa]
 name = "ASA"
+polymer = "abs_asa"             # ABS and ASA share one set of styrenic constants
 nozzle_temp_c = 260            # ASA-Tuff temperature
 first_layer_nozzle_temp_c = 265
 bed_temp_c = 95                # ASA-Tuff bed_temperature
@@ -180,6 +184,7 @@ density_g_cm3 = 1.07
 
 [materials.tpu]
 name = "TPU"
+polymer = "tpu"                 # flexible polyurethane: high specific heat, no latent heat
 nozzle_temp_c = 230            # Lion TPU! Delta temperature
 first_layer_nozzle_temp_c = 235
 # The Lion TPU profile is a stock Prusament entry; docs/SPEC.md keeps the TPU bed at 35-50 C.

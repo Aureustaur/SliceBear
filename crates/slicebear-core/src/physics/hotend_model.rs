@@ -2,6 +2,65 @@
 
 use super::traits::{HotendTrait, NozzleMaterial};
 
+/// Polymer family of a filament. The melt model's constants depend on it, so PETG or
+/// ABS is not modelled as PLA. A material profile that omits the key is PLA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Polymer {
+    /// PLA and PLA blends: semi-crystalline, so the latent heat of fusion counts.
+    #[default]
+    Pla,
+    /// PETG: amorphous copolyester, no latent heat.
+    Petg,
+    /// ABS and ASA: amorphous styrenics, one set of constants for both.
+    AbsAsa,
+    /// TPU and other flexible polyurethanes.
+    Tpu,
+}
+
+impl Polymer {
+    /// Name as written in a material profile.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pla => "pla",
+            Self::Petg => "petg",
+            Self::AbsAsa => "abs_asa",
+            Self::Tpu => "tpu",
+        }
+    }
+
+    /// Read a polymer from a vendor filament label, for example "PETG", "ASA-Tuff" or
+    /// "Lion TPU! Delta". PrusaSlicer writes `PET` for PETG, so that counts too. An
+    /// unknown or empty label is PLA.
+    pub fn from_label(label: &str) -> Self {
+        let label = label.to_ascii_uppercase();
+        if label.contains("PET") {
+            Self::Petg
+        } else if label.contains("ABS") || label.contains("ASA") {
+            Self::AbsAsa
+        } else if label.contains("TPU") || label.contains("FLEX") {
+            Self::Tpu
+        } else {
+            Self::Pla
+        }
+    }
+
+    /// Print temperature window the model must stay inside (C).
+    pub fn temperature_window_c(self) -> (f64, f64) {
+        match self {
+            Self::Pla => (185.0, 235.0),
+            Self::Petg => (220.0, 265.0),
+            Self::AbsAsa => (230.0, 285.0),
+            Self::Tpu => (200.0, 250.0),
+        }
+    }
+
+    /// Thermal properties at a print temperature.
+    pub fn thermal_props(self, print_temp_c: f64) -> PolymerThermalProps {
+        PolymerThermalProps::for_polymer(self, print_temp_c)
+    }
+}
+
 /// Thermal properties of a filament polymer for melt-rate estimation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PolymerThermalProps {
@@ -18,6 +77,16 @@ pub struct PolymerThermalProps {
 }
 
 impl PolymerThermalProps {
+    /// Constants for the material's polymer family.
+    pub fn for_polymer(polymer: Polymer, print_temp_c: f64) -> Self {
+        match polymer {
+            Polymer::Pla => Self::pla(print_temp_c),
+            Polymer::Petg => Self::petg(print_temp_c),
+            Polymer::AbsAsa => Self::abs_asa(print_temp_c),
+            Polymer::Tpu => Self::tpu(print_temp_c),
+        }
+    }
+
     pub fn pla(print_temp_c: f64) -> Self {
         Self {
             specific_heat_j_g_k: 1.80,
@@ -45,6 +114,17 @@ impl PolymerThermalProps {
             latent_heat_j_g: 0.0,
             print_temp_c,
             ambient_temp_c: 35.0,
+        }
+    }
+
+    /// Flexible polyurethane: high specific heat, no latent heat.
+    pub fn tpu(print_temp_c: f64) -> Self {
+        Self {
+            specific_heat_j_g_k: 2.00,
+            density_g_cm3: 1.21,
+            latent_heat_j_g: 0.0,
+            print_temp_c,
+            ambient_temp_c: 25.0,
         }
     }
 
@@ -143,6 +223,55 @@ mod tests {
         assert!(est_v6.steady_flow_mm3_s >= 11.0 && est_v6.steady_flow_mm3_s <= 14.0);
         assert!(est_k1.steady_flow_mm3_s > est_v6.steady_flow_mm3_s * 2.0);
         assert!(est_k1.burst_flow_mm3_s > est_k1.steady_flow_mm3_s);
+    }
+
+    #[test]
+    fn polymer_selects_its_own_constants() {
+        let pla = PolymerThermalProps::for_polymer(Polymer::Pla, 210.0);
+        let petg = PolymerThermalProps::for_polymer(Polymer::Petg, 240.0);
+        assert_eq!(pla, PolymerThermalProps::pla(210.0));
+        assert_eq!(petg, PolymerThermalProps::petg(240.0));
+        assert_ne!(pla, petg);
+        // PLA is semi-crystalline: it needs the latent heat on top of the specific heat.
+        assert!(pla.latent_heat_j_g > petg.latent_heat_j_g);
+        assert_eq!(
+            PolymerThermalProps::for_polymer(Polymer::Tpu, 230.0).latent_heat_j_g,
+            0.0
+        );
+    }
+
+    #[test]
+    fn heater_limited_flow_follows_the_polymer() {
+        // A 6 W heater, not the melt-zone geometry, is the limit here, so the energy
+        // per mm^3 decides how much the hotend can melt.
+        let weak_hotend = HotendTrait {
+            melt_zone_mm: 11.5,
+            heater_watts: 6.0,
+            nozzle_material: NozzleMaterial::Brass,
+            thermal_mass_j_per_k: 12.0,
+            max_temp_c: 285.0,
+        };
+        let pla = estimate_melt_capacity(&weak_hotend, &PolymerThermalProps::pla(210.0));
+        let petg = estimate_melt_capacity(&weak_hotend, &PolymerThermalProps::petg(240.0));
+        assert_eq!(pla.bottleneck, "heater_power");
+        assert!(
+            petg.steady_flow_mm3_s > pla.steady_flow_mm3_s,
+            "PETG at 240 C needs less energy per mm^3 than PLA at 210 C: {} vs {}",
+            petg.steady_flow_mm3_s,
+            pla.steady_flow_mm3_s
+        );
+    }
+
+    #[test]
+    fn vendor_labels_map_to_polymers() {
+        assert_eq!(Polymer::from_label("PETG"), Polymer::Petg);
+        // PrusaSlicer writes PET for PETG.
+        assert_eq!(Polymer::from_label("PET"), Polymer::Petg);
+        assert_eq!(Polymer::from_label("Lion TPU! Delta"), Polymer::Tpu);
+        assert_eq!(Polymer::from_label("FLEX"), Polymer::Tpu);
+        assert_eq!(Polymer::from_label("ASA-Tuff"), Polymer::AbsAsa);
+        assert_eq!(Polymer::from_label("Lion PLA Delta"), Polymer::Pla);
+        assert_eq!(Polymer::from_label(""), Polymer::Pla);
     }
 
     #[test]

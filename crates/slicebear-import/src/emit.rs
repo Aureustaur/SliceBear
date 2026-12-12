@@ -6,7 +6,7 @@ use std::path::Path;
 
 use slicebear_core::config::{
     BoundShape, Firmware, Kinematics, MachineProfile, Material, MaterialLibrary, MaterialOverride,
-    MaterialPrint,
+    MaterialPrint, Polymer,
 };
 
 use crate::error::{ImportError, Result};
@@ -288,6 +288,10 @@ pub fn format_material_block(id: &str, mat: &Material) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "[materials.{id}]");
     let _ = writeln!(s, "name = {}", toml_str(&mat.name));
+    // Only when it is not PLA, so an imported PLA profile keeps the file it always had.
+    if mat.polymer != Polymer::Pla {
+        let _ = writeln!(s, "polymer = {}", toml_str(mat.polymer.as_str()));
+    }
     let _ = writeln!(s, "nozzle_temp_c = {}", fmt_f(mat.nozzle_temp_c));
     let _ = writeln!(
         s,

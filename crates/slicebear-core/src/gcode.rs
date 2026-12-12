@@ -521,6 +521,7 @@ impl<'a> Emitter<'a> {
                     Some(traits),
                     kin,
                     input.material.nozzle_temp_c,
+                    input.material.polymer,
                 )
             }),
             solver_temp_c: None,

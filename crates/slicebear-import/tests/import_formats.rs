@@ -329,6 +329,103 @@ bed_temperature = 60
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Every key name in a TOML document, including the last part of each table header.
+fn toml_key_names(value: &toml::Value, out: &mut Vec<String>) {
+    match value {
+        toml::Value::Table(table) => {
+            for (key, child) in table {
+                out.push(key.clone());
+                toml_key_names(child, out);
+            }
+        }
+        toml::Value::Array(items) => {
+            for item in items {
+                toml_key_names(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn imported_profile_has_no_slicebear_only_keys() {
+    let dir = temp_dir("slicebear_only_keys");
+    let ini_path = dir.join("prusa.ini");
+    let ini = r#"
+[printer:Plain]
+bed_shape = 0x0,220x0,220x220,0x220
+gcode_flavor = marlin
+max_print_height = 250
+nozzle_diameter = 0.4
+filament_diameter = 1.75
+retract_length = 0.8
+
+[print:Plain]
+compatible_printers = Plain
+layer_height = 0.2
+fill_density = 20%
+fill_pattern = gyroid
+perimeters = 3
+
+[filament:PLA]
+filament_type = PLA
+temperature = 210
+bed_temperature = 60
+"#;
+    fs::write(&ini_path, ini).unwrap();
+
+    let bundle = inspect_paths(&[ini_path], &ImportOptions::default()).unwrap();
+    assert!(!bundle.machines.is_empty(), "the fixture should import");
+
+    // No vendor bundle has these keys, so the import sets each one to the value a
+    // profile gets when the key is missing. The emitted file must leave them out. If
+    // the emitter starts writing one, an imported machine would look as if the vendor
+    // bundle asked for that value, and a later change to the schema default would never
+    // reach the imported profile.
+    const SLICEBEAR_ONLY: &[&str] = &[
+        "gantry_clearance_mm",
+        "fan_lead_time_ms",
+        "tree_supports",
+        "tree_branch_spacing_mm",
+        "tree_trunk_diameter_mm",
+        "sequential",
+        "extra_perimeters_on_overhangs",
+        "min_layer_time_s",
+        "min_print_speed_mm_s",
+        "overhang_boost_enabled",
+        "arc_fitting",
+        "zhop",
+    ];
+
+    for machine in &bundle.machines {
+        let parsed: toml::Value = toml::from_str(&machine.toml_text).unwrap();
+        let mut names = Vec::new();
+        toml_key_names(&parsed, &mut names);
+
+        // The document must be the imported profile, or the check below proves nothing.
+        for supplied in ["nozzle_diameter_mm", "firmware", "kinematics"] {
+            assert!(
+                names.iter().any(|name| name == supplied),
+                "imported {} lost the key {supplied}:\n{}",
+                machine.id,
+                machine.toml_text
+            );
+        }
+
+        for key in SLICEBEAR_ONLY {
+            assert!(
+                !names.iter().any(|name| name.as_str() == *key),
+                "imported {} wrote the SliceBear-only key {key}; a vendor bundle has no such \
+                 value:\n{}",
+                machine.id,
+                machine.toml_text
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn orca_json_with_inherits_and_3mf_import_cleanly() {
     let dir = temp_dir("orca");

@@ -18,6 +18,12 @@
 # A preset or material block may set walls and layer height as well as fill, skin, speeds
 # and retraction policy; a material block wins over the preset it was selected with.
 #
+# No [traits] table, by decision. The Stage 11-12 physics passes run only when a machine
+# sets one, and reference/ carries no measurement for this printer: no melt zone, heater
+# wattage, thermal mass, blower spin-up or moving mass. A guessed table would change the
+# G-code of every print. Use the Mod & Hardware Physics Wizard on the machine, which
+# measures these values and writes the [traits] block into this file.
+#
 # All units are millimetres, seconds and degrees Celsius unless a unit is in the key name.
 #
 # This is a reference profile for one real machine. docs/PRINTERS.md documents the schema,

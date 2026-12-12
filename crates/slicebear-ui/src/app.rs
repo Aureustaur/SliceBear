@@ -2,6 +2,7 @@
 //! slicing) runs off the render thread; the UI only paints the latest state.
 
 mod calibration;
+mod import;
 mod settings;
 mod wizard;
 
@@ -30,6 +31,7 @@ use crate::transform::{
     PartTransform,
 };
 use calibration::CalibrationState;
+use import::ImportPanel;
 use wizard::WizardState;
 
 /// What a left-drag on a part does.
@@ -441,6 +443,8 @@ pub struct SliceBearApp {
     print_edits: PrintEdits,
     filament_edits: FilamentEdits,
     printer_edits: PrinterEdits,
+    /// State of the "Import from another slicer" panel on the Printers tab.
+    import_panel: ImportPanel,
     firmware_sync: crate::views::firmware_sync::FirmwareSyncState,
     mod_wizard: crate::views::mod_wizard::ModWizardState,
     undo: Option<UndoAction>,
@@ -699,6 +703,7 @@ impl SliceBearApp {
             print_edits,
             filament_edits,
             printer_edits,
+            import_panel: ImportPanel::default(),
             firmware_sync: crate::views::firmware_sync::FirmwareSyncState::default(),
             mod_wizard: crate::views::mod_wizard::ModWizardState::default(),
             undo: None,

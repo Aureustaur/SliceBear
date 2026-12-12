@@ -453,6 +453,12 @@ straight line would cross a printed wall; and `bridge_fan_pct` sets the
 part-cooling fan while a bridge prints. The three support values can also
 appear in a per-machine override.
 
+`polymer` (`pla`, `petg`, `abs_asa` or `tpu`; default `pla`) tells the melt model
+which thermal constants to use. The heater-limited flow estimate and the dynamic
+temperature window both read it, so PETG is not modelled as PLA. An imported
+material takes the polymer from the vendor filament type; leave the key out and
+the material is PLA.
+
 `density_g_cm3` (`0.5 .. 3.0`, default `1.24`) sets the filament density used
 for the grams estimate. Optional `cost_per_kg` (`>= 0`) and `currency` (at most 8
 characters, no control characters) enable the rough material cost; with no price

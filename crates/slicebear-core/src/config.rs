@@ -828,6 +828,8 @@ pub struct MaterialLibrary {
     pub materials: BTreeMap<String, Material>,
 }
 
+pub use crate::physics::hotend_model::Polymer;
+
 /// A material profile. `preferred_infill` feeds `--infill-pattern auto`; the support
 /// interface values are used when tree supports are enabled. `auto_brim_mm` adds
 /// first-layer brim loops, `first_layer_z_offset_mm` shifts the first layer's Z,
@@ -837,6 +839,10 @@ pub struct MaterialLibrary {
 #[serde(deny_unknown_fields)]
 pub struct Material {
     pub name: String,
+    /// Polymer family. It selects the melt model's thermal constants, so PETG or ABS
+    /// is not modelled as PLA. A profile that omits the key is PLA.
+    #[serde(default)]
+    pub polymer: Polymer,
     pub nozzle_temp_c: f64,
     pub first_layer_nozzle_temp_c: f64,
     pub bed_temp_c: f64,
@@ -1895,6 +1901,14 @@ impl MaterialLibrary {
 }
 
 impl Material {
+    /// Thermal properties the melt model uses for this filament at its print temperature.
+    pub fn polymer_thermal_props(&self) -> crate::physics::hotend_model::PolymerThermalProps {
+        crate::physics::hotend_model::PolymerThermalProps::for_polymer(
+            self.polymer,
+            self.nozzle_temp_c,
+        )
+    }
+
     pub fn validate(&self) -> Result<()> {
         require(!self.name.is_empty(), "name must not be empty")?;
         in_range(self.nozzle_temp_c, 150.0, 300.0, "nozzle_temp_c")?;

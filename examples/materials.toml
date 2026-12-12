@@ -13,10 +13,12 @@
 # The effective flow ceiling is min(machine.extruder.max_volumetric_flow_mm3_s,
 # material.max_volumetric_flow_mm3_s), clamped at slice time.
 # density_g_cm3 feeds the grams estimate; optional cost_per_kg and currency feed the
-# rough material cost.
+# rough material cost. `polymer` (pla, petg, abs_asa, tpu) selects the melt model's
+# thermal constants; leave it out and the material is PLA.
 
 [materials.pla]
 name = "PLA"
+polymer = "pla"
 nozzle_temp_c = 210
 first_layer_nozzle_temp_c = 215
 bed_temp_c = 60
@@ -39,6 +41,7 @@ density_g_cm3 = 1.24
 
 [materials.petg]
 name = "PETG"
+polymer = "petg"
 nozzle_temp_c = 240
 first_layer_nozzle_temp_c = 245
 bed_temp_c = 80

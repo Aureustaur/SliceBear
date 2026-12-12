@@ -1,6 +1,9 @@
 //! Unified Stage 11-12 physics solver pass for G-code emission.
 
-use crate::physics::{hotend_model::PolymerThermalProps, traits::HardwareTraits};
+use crate::physics::{
+    hotend_model::{Polymer, PolymerThermalProps},
+    traits::HardwareTraits,
+};
 use crate::solver::{
     directional_cooling::evaluate_overhang_cooling,
     dynamic_temp::{plan_dynamic_temps, DynamicTempConfig, TempCommand, TempSegment},
@@ -39,6 +42,9 @@ pub struct SolverPipeline {
     kinematics: EnvelopeKinematics,
     weld_grid: WeldTimeGrid,
     reservoir: Option<ThermalReservoirSolver>,
+    /// Polymer of the material being printed. The melt model and the temperature pass
+    /// both read it, so a PETG print is not modelled with PLA constants.
+    polymer: Polymer,
     elapsed_s: f64,
 }
 
@@ -47,17 +53,20 @@ impl SolverPipeline {
         traits: Option<HardwareTraits>,
         kinematics: EnvelopeKinematics,
         base_temp_c: f64,
+        polymer: Polymer,
     ) -> Self {
+        let props = PolymerThermalProps::for_polymer(polymer, base_temp_c);
         let reservoir = traits
             .as_ref()
             .and_then(|t| t.hotend.as_ref())
-            .map(|h| ThermalReservoirSolver::new(h, &PolymerThermalProps::pla(base_temp_c)));
+            .map(|h| ThermalReservoirSolver::new(h, &props));
 
         Self {
             traits,
             kinematics,
             weld_grid: WeldTimeGrid::new(WeldTimeConfig::default()),
             reservoir,
+            polymer,
             elapsed_s: 0.0,
         }
     }
@@ -142,7 +151,7 @@ impl SolverPipeline {
         let Some(hotend) = self.traits.as_ref().and_then(|t| t.hotend.as_ref()) else {
             return Vec::new();
         };
-        let cfg = DynamicTempConfig::pla_default(base_temp_c);
+        let cfg = DynamicTempConfig::for_polymer(base_temp_c, self.polymer);
         plan_dynamic_temps(segments, hotend, &cfg)
     }
 }
@@ -188,7 +197,7 @@ mod tests {
             outer_zone_fraction: 0.20,
             edge_accel_floor: 0.55,
         };
-        let mut pipe = SolverPipeline::new(Some(traits), kin, 210.0);
+        let mut pipe = SolverPipeline::new(Some(traits), kin, 210.0, Polymer::Pla);
 
         let out = pipe.evaluate_path(PathEvalInput {
             centroid_xy: [130.0, 0.0],
@@ -205,5 +214,47 @@ mod tests {
         assert!(out.accel_mm_s2 < 3000.0);
         assert!(out.speed_mm_s < 100.0);
         assert!(out.fan_delta_pct > 10.0);
+    }
+
+    #[test]
+    fn melt_throttle_follows_the_material() {
+        // A 6 W heater is the flow limit here, so the polymer's energy per mm^3 decides
+        // what the reservoir allows. Both printers use the same hardware traits.
+        let traits = HardwareTraits {
+            hotend: Some(HotendTrait {
+                melt_zone_mm: 11.5,
+                heater_watts: 6.0,
+                nozzle_material: NozzleMaterial::Brass,
+                thermal_mass_j_per_k: 12.0,
+                max_temp_c: 285.0,
+            }),
+            extruder: None,
+            motion: None,
+            cooling: None,
+        };
+        let kin = EnvelopeKinematics::BeltCartesian;
+        let mut pla = SolverPipeline::new(Some(traits.clone()), kin, 210.0, Polymer::Pla);
+        let mut petg = SolverPipeline::new(Some(traits), kin, 240.0, Polymer::Petg);
+
+        let input = PathEvalInput {
+            centroid_xy: [0.0, 0.0],
+            length_mm: 400.0,
+            width_mm: 0.45,
+            layer_height_mm: 0.2,
+            requested_speed_mm_s: 200.0,
+            requested_accel_mm_s2: 1000.0,
+            is_outer_wall: false,
+            is_overhang_or_bridge: false,
+            overhang_normal_xy: [0.0, 1.0],
+        };
+        let pla_out = pla.evaluate_path(input);
+        let petg_out = petg.evaluate_path(input);
+
+        assert!(
+            petg_out.speed_mm_s > pla_out.speed_mm_s,
+            "PETG needs less heat per mm^3, so it throttles later: PETG {:?} vs PLA {:?}",
+            petg_out.speed_mm_s,
+            pla_out.speed_mm_s
+        );
     }
 }

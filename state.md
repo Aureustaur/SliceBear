@@ -1,10 +1,22 @@
 # SliceBear project state
 
 Date: 2026-12-12 (UTC)
-Branch: `main`, the v1.14.0 batch is pushed and tagged
-Version: 1.14.0 (tag `v1.14.0`)
-Last work before the batch: `89c541e feat(core): use Lightning infill for bulk cores in
-Auto Draft preset`
+Branch: `main`, the v1.15.0 batch is pushed and tagged
+Version: 1.15.0 (tag `v1.15.0`)
+Last work before the batch: `51b96b0 feat(import): install the importer locally and
+fall back to auto for unknown fills`
+
+## This batch: v1.15.0, the importer ships
+
+`slicebear-import` now reaches every install: it is in the release archives and in
+`scripts/install-local.sh`, and the desktop app's Printers tab runs an import in
+process, writes into the active config directory and lists every note. A new test
+holds imported machine TOML to the rule that no SliceBear-only key may be written,
+and it fails when the emitter writes one. The melt model takes the polymer from the
+material (`polymer` in `materials.toml`: `pla`, `petg`, `abs_asa`, `tpu`) for the
+thermal reservoir, the dynamic temperature window and the calibration flow tower.
+By decision the two reference profiles still carry no `[traits]`, so the Stage 11-12
+passes stay off until the Mod Wizard measures the hardware.
 
 ## This batch: per-island Auto infill (v1.14.0)
 
@@ -118,12 +130,13 @@ notes.
 3. Narrow strips. Per-point widths cut the under-0.15 mm bare share from 37.8 % to
    17.5 %. A bead thinner than 0.12 mm is not printable, so some strips cannot be
    covered.
-4. `[traits]` is never enabled. No profile in `configs/` or `examples/` sets it, so
-   the Stage 11-12 solver passes never run for Bearpole or 3DLS. The table is also
-   the master switch: adding `[traits.cooling]` for one measured value turns the
-   whole pipeline on, and the melt model uses PLA constants whatever the material.
-   Decide whether to ship traits in the reference profiles, and take the polymer
-   from the material before that happens.
+4. (decided) `[traits]` stays out of the reference profiles, so the Stage 11-12
+   passes stay off for Bearpole and 3DLS. The values that drive them are not
+   measured on either machine, and the table is the master switch, so one guessed
+   value would turn the whole pipeline on for every print. The Mod & Hardware
+   Physics Wizard measures them. The melt model now takes the polymer from the
+   material (see `polymer` in `materials.toml`), so a profile that does add
+   `[traits]` models PETG as PETG.
 5. Model view artifact. A plain 100 mm cube shows dark jagged lines across its
    faces in the 3D preview, in both themes. It looks like damage on the part. The
    cause is not found yet; check the depth and edge drawing path.

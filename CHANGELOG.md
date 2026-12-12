@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+All notable changes to SliceBear are recorded here. Releases are tagged from
+`main`; the GitHub release page carries the same entries with download links and
+checksums.
+
+## v1.15.0 — 2026-12-12
+
+The importer reaches every install: `slicebear-import` ships in the release
+archives and in the local install, the desktop app runs an import from the
+Printers tab and lists its notes, and the melt model takes the polymer from the
+material instead of always using PLA.
 
 ### Importer
 
@@ -9,11 +18,17 @@
 - **Three clippy lints fixed**, which CI had never seen: two eager `or_else`/`unwrap_or_else` closures and one collapsible `if`.
 - **Shipped in the release archives.** `slicebear-import` is now packaged with `slicebear` and `slicebear-ui`, and the release workflow starts it from the archive before the assets are uploaded.
 - **An unknown vendor infill name now becomes `auto`**, not `grid`. A pattern SliceBear cannot express (`honeycomb`, `hilbertcurve`, `3dhoneycomb`) lets the per-island solver choose, and the import note says so. A pattern SliceBear can express, including `auto` itself, is kept as written.
-- **Checked on the real bundle:** `slicebear-import inspect reference/PrusaSlicer_config_bundle_wake-v2.ini --klipper reference/printer_updated-v2.cfg` reads 3 machines and 6 materials, and reports 11 notes, including the omitted API keys and the `honeycomb` to `auto` infill fallback.
+### Materials and physics
 
-All notable changes to SliceBear are recorded here. Releases are tagged from
-`main`; the GitHub release page carries the same entries with download links and
-checksums.
+- **The melt model follows the material.** `Material` gains an optional `polymer` key (`pla`, `petg`, `abs_asa` or `tpu`); a profile that leaves it out is PLA, so every existing file keeps its meaning. The Stage 11-12 thermal reservoir and the dynamic temperature pass now take their constants and their temperature window from that polymer, and the calibration fingerprint plan sizes its flow tower the same way, so a PETG print is no longer modelled as PLA. `slicebear-import` reads the polymer from the vendor filament type and writes `polymer` when it is not PLA; `configs/materials.toml` and `examples/materials.toml` name it for each material.
+- **Decision: the reference profiles keep no `[traits]`.** Bearpole and 3DLS stay without the table, so the Stage 11-12 passes stay off for them. The values that drive the passes are not measured on either printer: the Bearpole Klipper config gives an extruder `max_temp` of 270 C and nothing about the melt zone, heater watts, thermal mass, blower spin-up or moving mass, and `reference/` has no measurement for the 3DLS. The table is also the master switch, so one guessed value would turn the whole pipeline on for every print. The Mod & Hardware Physics Wizard measures the values and writes the block; the decision is recorded in both profile headers.
+
+### Desktop app
+
+- **Printers tab: "Import from another slicer..."**. The panel runs the importer in this process, so the app needs no copy of the `slicebear-import` binary beside it. Enter the slicer config path and, if you have one, the Klipper `printer.cfg`. The import writes its machine and material profiles into the active config directory, reloads the catalog, and lists every note the import made, with a count for notes that repeat across presets. A machine file that already exists is kept unless you tick "Replace existing machine files", so a second import cannot silently replace a hand-edited machine.
+- **Checked on the real PrusaSlicer bundle:** the panel wrote 3 machine files and `materials.toml` into the config directory and showed 11 notes, including the `honeycomb` to `auto` infill fallback; a second run without the tick stopped with the file it would have replaced.
+
+- **Checked on the real bundle:** `slicebear-import inspect reference/PrusaSlicer_config_bundle_wake-v2.ini --klipper reference/printer_updated-v2.cfg` reads 3 machines and 6 materials, and reports 11 notes, including the omitted API keys and the `honeycomb` to `auto` infill fallback.
 
 ## v1.14.0 — 2026-12-12
 

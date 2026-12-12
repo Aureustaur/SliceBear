@@ -50,7 +50,10 @@ impl Default for CalibrationState {
             layer_height_mm: 0.2,
             line_width_mm: 0.45,
             result: 210.0,
-            fp_plan: slicebear_core::solver::fingerprint::build_fingerprint_plan(None),
+            fp_plan: slicebear_core::solver::fingerprint::build_fingerprint_plan(
+                None,
+                &slicebear_core::physics::hotend_model::PolymerThermalProps::pla(210.0),
+            ),
             fp_flow_z: 10.0,
             fp_accel_z: 10.0,
             fp_fan_band: 1,
@@ -210,9 +213,21 @@ impl SliceBearApp {
                             .and_then(|c| c.machine(&self.machine_id))
                             .map(|m| &m.profile)
                         {
+                            // The flow tower follows the selected filament's polymer.
+                            let polymer = self
+                                .catalog
+                                .as_ref()
+                                .and_then(|c| c.material(&self.material_id))
+                                .map(|m| m.polymer_thermal_props());
+                            let fallback = || {
+                                slicebear_core::physics::hotend_model::PolymerThermalProps::pla(
+                                    210.0,
+                                )
+                            };
                             self.calibration.fp_plan =
                                 slicebear_core::solver::fingerprint::build_fingerprint_plan(
                                     profile.traits.as_ref(),
+                                    &polymer.unwrap_or_else(fallback),
                                 );
                         }
                         self.calibration.kind = CalibrationUiKind::Fingerprint;
