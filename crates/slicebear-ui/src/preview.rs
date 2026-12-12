@@ -283,6 +283,26 @@ impl PreviewColor {
             PreviewColor::Arcs => "Arcs",
         }
     }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            PreviewColor::Role => "role",
+            PreviewColor::LayerHeight => "layer-height",
+            PreviewColor::Flow => "flow",
+            PreviewColor::Cooling => "cooling",
+            PreviewColor::Arcs => "arcs",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        match key.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "layer-height" | "layerheight" => PreviewColor::LayerHeight,
+            "flow" => PreviewColor::Flow,
+            "cooling" => PreviewColor::Cooling,
+            "arcs" => PreviewColor::Arcs,
+            _ => PreviewColor::Role,
+        }
+    }
 }
 
 /// Layer height colour ramp: fine (0.08 mm, blue) -> mid (0.16 mm, green) -> thick (0.28 mm, orange).

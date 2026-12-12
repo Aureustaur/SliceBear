@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use eframe::egui::{self, RichText};
+use serde::{Deserialize, Serialize};
 use slicebear_core::{config, InfillPattern, MachineProfile, Material, Preset};
 
 use crate::theme::UiPalette;
@@ -33,10 +34,29 @@ impl WorkspaceTab {
             WorkspaceTab::Printers => "Printers",
         }
     }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            WorkspaceTab::Plater => "plater",
+            WorkspaceTab::PrintSettings => "print-settings",
+            WorkspaceTab::Filaments => "filaments",
+            WorkspaceTab::Printers => "printers",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        match key.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "print-settings" | "printsettings" => WorkspaceTab::PrintSettings,
+            "filaments" => WorkspaceTab::Filaments,
+            "printers" => WorkspaceTab::Printers,
+            _ => WorkspaceTab::Plater,
+        }
+    }
 }
 
 /// Editable Print Settings state (overrides + profile-saved print parameters).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PrintEdits {
     pub layer_height_mm: f64,
     pub perimeters: u32,

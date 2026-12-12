@@ -72,6 +72,13 @@ checksums.
 - CI now runs on every push and pull request: the release metadata check plus a
   workspace check on macOS and Windows. The release workflow keeps the tag checks.
 
+### Desktop app
+
+- The desktop app now keeps its settings between launches in
+  `$XDG_CONFIG_HOME/slicebear/ui.toml`: the last machine, material and preset, the Quick
+  settings, the preview options and any modified Print Settings. It restores them on
+  start. A profile that no longer exists falls back to the default.
+
 ### Fixes
 
 - The desktop app no longer crashes after a slice when the Legend is open in Feature

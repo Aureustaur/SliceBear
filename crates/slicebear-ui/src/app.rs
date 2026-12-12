@@ -20,8 +20,9 @@ use slicebear_core::{
 };
 
 use crate::pages::{FilamentEdits, PrintEdits, PrinterEdits, WorkspaceTab};
+use crate::prefs::{load_prefs, save_prefs, UiPrefs};
 use crate::preview::{draw_bed, BedShape, PreviewColor, ToolpathPreview};
-use crate::theme::{color_swatch, load_theme_mode, save_theme_mode, ThemeMode, UiPalette};
+use crate::theme::{color_swatch, ThemeMode, UiPalette};
 use crate::transform::{
     bed_drag_delta, clamp_footprint_center, compose, face_normal, matrix_to_euler, ortho_ray,
     ray_hits_box, ray_hits_triangle, rotation_from_to, rotation_matrix, transformed_part,
@@ -378,6 +379,9 @@ pub struct SliceBearApp {
     undo: Option<UndoAction>,
     focus_add_path: bool,
     notice: Option<Notice>,
+    /// The settings state written to disk, and when it last changed.
+    seen_prefs: UiPrefs,
+    prefs_changed_at: Option<std::time::Instant>,
 }
 
 impl SliceBearApp {
@@ -420,13 +424,21 @@ impl SliceBearApp {
             Ok(catalog) => (Some(catalog), None),
             Err(error) => (None, Some(error)),
         };
+        let prefs = load_prefs();
+        // Start from the last choice, but only when that profile still exists.
         let machine_id = catalog
             .as_ref()
             .and_then(|catalog| {
-                catalog
-                    .machines
-                    .iter()
-                    .find(|choice| choice.id == "bearpole")
+                prefs
+                    .machine
+                    .as_ref()
+                    .and_then(|id| catalog.machines.iter().find(|choice| &choice.id == id))
+                    .or_else(|| {
+                        catalog
+                            .machines
+                            .iter()
+                            .find(|choice| choice.id == "bearpole")
+                    })
                     .or_else(|| catalog.machines.first())
             })
             .map(|choice| choice.id.clone())
@@ -434,14 +446,20 @@ impl SliceBearApp {
         let material_id = catalog
             .as_ref()
             .and_then(|catalog| {
-                catalog
-                    .materials
-                    .iter()
-                    .find(|choice| choice.id == "pla")
+                prefs
+                    .material
+                    .as_ref()
+                    .and_then(|id| catalog.materials.iter().find(|choice| &choice.id == id))
+                    .or_else(|| catalog.materials.iter().find(|choice| choice.id == "pla"))
                     .or_else(|| catalog.materials.first())
             })
             .map(|choice| choice.id.clone())
             .unwrap_or_else(|| "pla".to_string());
+        let preset = prefs
+            .preset
+            .as_deref()
+            .and_then(|key| Preset::parse(key).ok())
+            .unwrap_or(Preset::Functional);
         let (
             wall_ordering,
             perimeter_engine,
@@ -482,13 +500,24 @@ impl SliceBearApp {
             .to_string();
         let (load_tx, load_rx) = mpsc::channel();
         let (pack_tx, pack_rx) = mpsc::channel();
-        let theme_mode = load_theme_mode();
+        let theme_mode = prefs.theme;
         theme_mode.apply(&cc.egui_ctx);
         let print_edits = catalog
             .as_ref()
             .and_then(|cat| cat.machine(&machine_id))
-            .map(|m| PrintEdits::from_profile(&m.profile, Preset::Functional, &material_id))
+            .map(|m| PrintEdits::from_profile(&m.profile, preset, &material_id))
             .unwrap_or_default();
+        // Restore the print settings only for the profile pair they were saved with.
+        let saved_print = prefs.print.clone().filter(|_| {
+            prefs.machine.as_deref() == Some(machine_id.as_str())
+                && prefs.material.as_deref() == Some(material_id.as_str())
+                && prefs
+                    .preset
+                    .as_deref()
+                    .and_then(|key| Preset::parse(key).ok())
+                    == Some(preset)
+        });
+        let print_edits = saved_print.unwrap_or(print_edits);
         let filament_edits = catalog
             .as_ref()
             .and_then(|cat| cat.material(&material_id))
@@ -505,10 +534,10 @@ impl SliceBearApp {
             catalog_error,
             machine_id,
             material_id,
-            preset: Preset::Functional,
-            auto_prepare: true,
-            adaptive: false,
-            supports: false,
+            preset,
+            auto_prepare: prefs.auto_prepare.unwrap_or(true),
+            adaptive: prefs.adaptive.unwrap_or(false),
+            supports: prefs.supports.unwrap_or(false),
             wall_ordering,
             perimeter_engine,
             reverse_on_odd_overhangs,
@@ -586,11 +615,19 @@ impl SliceBearApp {
             settings_version: 0,
             slice_settings_version: 0,
             show_layers: false,
-            layers_3d: true,
-            show_travel: true,
-            preview_color: PreviewColor::Role,
-            legend_open: true,
-            active_tab: WorkspaceTab::Plater,
+            layers_3d: prefs.layers_3d.unwrap_or(true),
+            show_travel: prefs.show_travel.unwrap_or(true),
+            preview_color: prefs
+                .preview_color
+                .as_deref()
+                .map(PreviewColor::from_key)
+                .unwrap_or_default(),
+            legend_open: prefs.legend_open.unwrap_or(true),
+            active_tab: prefs
+                .active_tab
+                .as_deref()
+                .map(WorkspaceTab::from_key)
+                .unwrap_or_default(),
             theme_mode,
             print_edits,
             filament_edits,
@@ -598,10 +635,13 @@ impl SliceBearApp {
             undo: None,
             focus_add_path: false,
             notice: None,
+            seen_prefs: UiPrefs::default(),
+            prefs_changed_at: None,
         };
         if !open_paths.is_empty() {
             app.add_files(open_paths, &cc.egui_ctx);
         }
+        app.seen_prefs = app.snapshot_prefs();
         app
     }
 
@@ -4372,6 +4412,46 @@ impl SliceBearApp {
         }
     }
 
+    /// The settings that should come back on the next launch.
+    fn snapshot_prefs(&self) -> UiPrefs {
+        UiPrefs {
+            theme: self.theme_mode,
+            machine: Some(self.machine_id.clone()),
+            material: Some(self.material_id.clone()),
+            preset: Some(self.preset.label().to_string()),
+            auto_prepare: Some(self.auto_prepare),
+            adaptive: Some(self.adaptive),
+            supports: Some(self.supports),
+            show_travel: Some(self.show_travel),
+            layers_3d: Some(self.layers_3d),
+            legend_open: Some(self.legend_open),
+            preview_color: Some(self.preview_color.as_key().to_string()),
+            active_tab: Some(self.active_tab.as_key().to_string()),
+            // Unmodified settings come from the profile again, so an external profile
+            // edit stays visible. Only overrides need to survive the restart.
+            print: self.print_edits.dirty.then(|| self.print_edits.clone()),
+        }
+    }
+
+    /// Write the settings after a short pause, so a slider drag causes one write, and
+    /// one at exit. A failed write keeps the old file and is retried on the next change.
+    fn save_prefs_if_due(&mut self, now: std::time::Instant) {
+        let current = self.snapshot_prefs();
+        if current != self.seen_prefs {
+            self.seen_prefs = current;
+            self.prefs_changed_at = Some(now);
+            return;
+        }
+        let Some(since) = self.prefs_changed_at else {
+            return;
+        };
+        if now.duration_since(since) < std::time::Duration::from_millis(600) {
+            return;
+        }
+        save_prefs(&self.seen_prefs);
+        self.prefs_changed_at = None;
+    }
+
     fn sync_edits_from_catalog(&mut self) {
         if let Some(catalog) = &self.catalog {
             if let Some(machine) = catalog.machine(&self.machine_id) {
@@ -4443,7 +4523,6 @@ impl SliceBearApp {
                             });
                         if self.theme_mode != previous {
                             self.theme_mode.apply(ctx);
-                            save_theme_mode(self.theme_mode);
                         }
                         ui.label(RichText::new("Theme").small());
                     });
@@ -4521,9 +4600,14 @@ impl eframe::App for SliceBearApp {
         if let Some(due) = self.pack_due {
             ctx.request_repaint_after(due.saturating_duration_since(std::time::Instant::now()));
         }
+        self.save_prefs_if_due(std::time::Instant::now());
+        if self.prefs_changed_at.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        save_prefs(&self.snapshot_prefs());
         if let (Some(renderer), Some(gl)) = (&self.gl_renderer, gl) {
             renderer.destroy(gl);
         }

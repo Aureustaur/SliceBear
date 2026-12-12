@@ -1,11 +1,11 @@
-//! Theme preference (`System`, `Dark`, `Light`) with lightweight persistence in
-//! `$XDG_CONFIG_HOME/slicebear/ui.toml` and theme-aware UI accent colors.
-
-use std::path::PathBuf;
+//! Theme preference (`System`, `Dark`, `Light`) and theme-aware UI accent colors.
+//! The preference is persisted with the rest of the session in `prefs.rs`.
 
 use eframe::egui::{self, Color32};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
     #[default]
     System,
@@ -21,22 +21,6 @@ impl ThemeMode {
             ThemeMode::System => "System",
             ThemeMode::Dark => "Dark",
             ThemeMode::Light => "Light",
-        }
-    }
-
-    pub fn as_key(self) -> &'static str {
-        match self {
-            ThemeMode::System => "system",
-            ThemeMode::Dark => "dark",
-            ThemeMode::Light => "light",
-        }
-    }
-
-    pub fn from_key(key: &str) -> Self {
-        match key.trim().to_ascii_lowercase().as_str() {
-            "dark" => ThemeMode::Dark,
-            "light" => ThemeMode::Light,
-            _ => ThemeMode::System,
         }
     }
 
@@ -89,52 +73,6 @@ impl UiPalette {
             }
         }
     }
-}
-
-fn prefs_path() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.trim().is_empty() {
-            return Some(PathBuf::from(xdg).join("slicebear").join("ui.toml"));
-        }
-    }
-    std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.trim().is_empty())
-        .map(|home| {
-            PathBuf::from(home)
-                .join(".config")
-                .join("slicebear")
-                .join("ui.toml")
-        })
-}
-
-pub fn load_theme_mode() -> ThemeMode {
-    let Some(path) = prefs_path() else {
-        return ThemeMode::System;
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return ThemeMode::System;
-    };
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("theme") {
-            if let Some((_, val)) = rest.split_once('=') {
-                return ThemeMode::from_key(val.trim().trim_matches('"'));
-            }
-        }
-    }
-    ThemeMode::System
-}
-
-pub fn save_theme_mode(mode: ThemeMode) {
-    let Some(path) = prefs_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let content = format!("theme = \"{}\"\n", mode.as_key());
-    let _ = std::fs::write(path, content);
 }
 
 /// Draw a tiny crisp color swatch square without relying on Unicode box/circle glyphs.

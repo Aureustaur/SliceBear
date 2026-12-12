@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::preset::Preset;
@@ -602,7 +602,8 @@ pub fn validate_material_profiles(
 
 /// Infill patterns available to the planner. `Auto` is resolved to a concrete pattern
 /// from the material and preset before planning; it never reaches the planner itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum InfillPattern {
     Rectilinear,
     Grid,
