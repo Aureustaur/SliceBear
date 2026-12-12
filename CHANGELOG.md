@@ -4,7 +4,17 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
-## Unreleased
+## v1.11.0 - 2026-12-11
+
+### Toolpath & Support Optimizations
+- Nearest-neighbor contour and infill sorting reduces unnecessary travel moves and retractions across complex models.
+- Organic tree supports now slice with a single-wall, 12-gon profile and a 0.20 mm² sliver filter after model subtraction, cutting G-code move counts and file size by over 50% on real prints while keeping branches clean and removable.
+- Pruned floating support interface islands lacking a trunk or body anchor below them.
+
+### Printer Setup Wizard & Starter Profiles
+- Added a re-launchable **Printer Setup Wizard** (`Printers` tab -> `Setup wizard...`) that auto-opens on fresh installs, lets you pick Bed-Slinger, CoreXY, or Delta archetypes, validates geometry against `slicebear-core`, and saves a ready-to-slice TOML profile.
+- Added `examples/corexy.toml` (Generic Klipper CoreXY, 250x250x250 mm) alongside the existing Cartesian and Delta starter profiles, verified in `tests/examples.rs`.
+
 
 ### Supports
 

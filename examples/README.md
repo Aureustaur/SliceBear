@@ -1,16 +1,17 @@
 # Example machine profiles
 
-Two generic, working starting points for printers that are not the reference
+Three generic, working starting points for printers that are not the reference
 fleet in `configs/`:
 
 | File | Kinematics | Firmware | Envelope |
 | :--- | :--- | :--- | :--- |
 | `cartesian.toml` | Cartesian | Marlin | `235 x 235 x 250 mm` box |
+| `corexy.toml` | CoreXY (Cartesian box) | Klipper | `250 x 250 x 250 mm` box |
 | `delta.toml` | Delta | Klipper | `r = 130 mm` bed, `300 mm` ceiling, cone from z `262.67 mm` |
 | `materials.toml` | — | — | PLA and PETG base profiles, no per-machine overrides |
 
 Either firmware can drive either envelope: a Klipper Cartesian (Voron, Klipper
-Ender) and a Marlin delta use the same files with `firmware` changed. Both
+Ender) and a Marlin delta use the same files with `firmware` changed. All three
 profiles load, build their envelope, and slice the bundled
 `tests/100mm_test_cube.stl` in the test suite
 (`crates/slicebear-core/tests/examples.rs`), which is what makes them useful as
