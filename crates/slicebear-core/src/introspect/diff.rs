@@ -1,7 +1,7 @@
 //! Section 9.3: Bidirectional profile drift diff engine.
 
-use crate::config::MachineProfile;
 use super::FirmwareSnapshot;
+use crate::config::MachineProfile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriftSeverity {
@@ -196,6 +196,9 @@ mod tests {
         assert_eq!(diffs[1].severity, DriftSeverity::Warning);
 
         let updates = toml_updates_from_drift(&diffs);
-        assert_eq!(updates[0], ("machine".into(), "nozzle_diameter_mm".into(), "0.6".into()));
+        assert_eq!(
+            updates[0],
+            ("machine".into(), "nozzle_diameter_mm".into(), "0.6".into())
+        );
     }
 }

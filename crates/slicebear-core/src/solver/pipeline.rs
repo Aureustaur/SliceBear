@@ -1,9 +1,6 @@
 //! Unified Stage 11-12 physics solver pass for G-code emission.
 
-use crate::physics::{
-    hotend_model::PolymerThermalProps,
-    traits::HardwareTraits,
-};
+use crate::physics::{hotend_model::PolymerThermalProps, traits::HardwareTraits};
 use crate::solver::{
     directional_cooling::evaluate_overhang_cooling,
     dynamic_temp::{plan_dynamic_temps, DynamicTempConfig, TempCommand, TempSegment},
@@ -51,9 +48,10 @@ impl SolverPipeline {
         kinematics: EnvelopeKinematics,
         base_temp_c: f64,
     ) -> Self {
-        let reservoir = traits.as_ref().and_then(|t| t.hotend.as_ref()).map(|h| {
-            ThermalReservoirSolver::new(h, &PolymerThermalProps::pla(base_temp_c))
-        });
+        let reservoir = traits
+            .as_ref()
+            .and_then(|t| t.hotend.as_ref())
+            .map(|h| ThermalReservoirSolver::new(h, &PolymerThermalProps::pla(base_temp_c)));
 
         Self {
             traits,
@@ -99,7 +97,9 @@ impl SolverPipeline {
         }
 
         // 3. Local XY weld-time grid
-        let weld = self.weld_grid.evaluate_and_stamp(inp.centroid_xy, self.elapsed_s);
+        let weld = self
+            .weld_grid
+            .evaluate_and_stamp(inp.centroid_xy, self.elapsed_s);
         speed *= weld.speed_scale;
         fan_delta += weld.fan_delta_pct;
         flow_mult *= weld.flow_multiplier;
@@ -119,7 +119,8 @@ impl SolverPipeline {
         if inp.is_outer_wall {
             if let Some(motion) = self.traits.as_ref().and_then(|t| t.motion.as_ref()) {
                 if !motion.avoid_speed_bands.is_empty() {
-                    let dodged = dodge_vfa_speed(speed, 10.0, speed, &motion.avoid_speed_bands, 2.0);
+                    let dodged =
+                        dodge_vfa_speed(speed, 10.0, speed, &motion.avoid_speed_bands, 2.0);
                     speed = dodged.speed_mm_s;
                 }
             }
@@ -149,7 +150,9 @@ impl SolverPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::physics::traits::{BlowerType, CoolingTrait, HotendTrait, MotionTrait, NozzleMaterial};
+    use crate::physics::traits::{
+        BlowerType, CoolingTrait, HotendTrait, MotionTrait, NozzleMaterial,
+    };
 
     #[test]
     fn unified_pipeline_damps_delta_rim_and_wind_shadow_overhang() {

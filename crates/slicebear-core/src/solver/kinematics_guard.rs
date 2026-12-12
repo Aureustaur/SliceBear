@@ -82,7 +82,8 @@ pub fn evaluate_envelope_guard(
             max_safe_rpm,
             backlash_mm,
         } => {
-            let whip_cap_mm_s = ((pitch_mm.max(0.5) * max_safe_rpm.max(60.0)) / 60.0 * 10.0).round() / 10.0;
+            let whip_cap_mm_s =
+                ((pitch_mm.max(0.5) * max_safe_rpm.max(60.0)) / 60.0 * 10.0).round() / 10.0;
             let speed = req_v.min(whip_cap_mm_s);
             EnvelopeCap {
                 accel_mm_s2: req_a,

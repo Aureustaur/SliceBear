@@ -1367,6 +1367,121 @@ fn order_group(paths: Vec<PlannedPath>, start: Point) -> Vec<PlannedPath> {
     ordered
 }
 
+/// Group part paths by layer island so each pillar finishes its walls and infill
+/// before the nozzle hops to the next nearest island. Brim stays first; supports stay last.
+fn group_paths_by_island(paths: &mut Vec<PlannedPath>, shapes: &geom::IndexedShapes) {
+    if shapes.len() <= 1 || paths.len() <= 1 {
+        return;
+    }
+    let mut brim = Vec::new();
+    let mut supports = Vec::new();
+    let mut buckets: Vec<Vec<PlannedPath>> = vec![Vec::new(); shapes.len()];
+    let mut unassigned = Vec::new();
+
+    for path in paths.drain(..) {
+        match path.role {
+            Role::Brim => brim.push(path),
+            Role::Support | Role::SupportInterface => supports.push(path),
+            _ => {
+                if let Some(&pt) = path.points.first() {
+                    if let Some(idx) = shapes.island_index(pt) {
+                        buckets[idx].push(path);
+                        continue;
+                    }
+                }
+                unassigned.push(path);
+            }
+        }
+    }
+
+    let mut cursor = brim
+        .last()
+        .and_then(|p| p.points.last().copied())
+        .unwrap_or([0.0, 0.0]);
+
+    let mut remaining: Vec<Vec<PlannedPath>> =
+        buckets.into_iter().filter(|b| !b.is_empty()).collect();
+
+    paths.extend(brim);
+    while !remaining.is_empty() {
+        let best_idx = remaining
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let pa = a[0].points.first().copied().unwrap_or(cursor);
+                let pb = b[0].points.first().copied().unwrap_or(cursor);
+                let da = (pa[0] - cursor[0]).hypot(pa[1] - cursor[1]);
+                let db = (pb[0] - cursor[0]).hypot(pb[1] - cursor[1]);
+                da.total_cmp(&db)
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let island = remaining.swap_remove(best_idx);
+        if let Some(end) = island.last().and_then(|p| p.points.last().copied()) {
+            cursor = end;
+        }
+        paths.extend(island);
+    }
+    paths.extend(unassigned);
+    paths.extend(supports);
+}
+
+/// Simplify polylines with RDP and reorder paths by nearest neighbor within each role block.
+fn optimize_layer_paths(paths: &mut [PlannedPath]) {
+    let mut cursor = [0.0, 0.0];
+    let mut start = 0;
+    while start < paths.len() {
+        let role = paths[start].role;
+        let mut end = start + 1;
+        while end < paths.len() && paths[end].role == role {
+            end += 1;
+        }
+        if matches!(role, Role::SolidInfill | Role::Ironing) {
+            if let Some(&e) = paths[end - 1].points.last() {
+                cursor = e;
+            }
+            start = end;
+            continue;
+        }
+        let slice = &mut paths[start..end];
+        for i in 0..slice.len() {
+            let mut best_idx = i;
+            let mut best_dist = f64::INFINITY;
+            let mut best_flip = false;
+            for (j, cand) in slice.iter().enumerate().skip(i) {
+                if let Some(&s) = cand.points.first() {
+                    let d = (s[0] - cursor[0]).hypot(s[1] - cursor[1]);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_idx = j;
+                        best_flip = false;
+                    }
+                }
+                if !cand.closed {
+                    if let Some(&e) = cand.points.last() {
+                        let d = (e[0] - cursor[0]).hypot(e[1] - cursor[1]);
+                        if d < best_dist {
+                            best_dist = d;
+                            best_idx = j;
+                            best_flip = true;
+                        }
+                    }
+                }
+            }
+            slice.swap(i, best_idx);
+            if best_flip {
+                slice[i].points.reverse();
+                slice[i].point_overhang.reverse();
+                slice[i].point_widths_mm.reverse();
+            }
+            if let Some(&e) = slice[i].points.last() {
+                cursor = e;
+            }
+        }
+        start = end;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2603,125 +2718,5 @@ mod tests {
                 "expected varying width along taper, got {min_w}..{max_w}"
             );
         }
-    }
-}
-
-
-/// Simplify polylines with RDP and reorder paths by nearest neighbor within each role block.
-
-/// Group part paths by layer island so each pillar finishes its walls and infill
-/// before the nozzle hops to the next nearest island. Brim stays first; supports stay last.
-fn group_paths_by_island(paths: &mut Vec<PlannedPath>, shapes: &geom::IndexedShapes) {
-    if shapes.len() <= 1 || paths.len() <= 1 {
-        return;
-    }
-    let mut brim = Vec::new();
-    let mut supports = Vec::new();
-    let mut buckets: Vec<Vec<PlannedPath>> = vec![Vec::new(); shapes.len()];
-    let mut unassigned = Vec::new();
-
-    for path in paths.drain(..) {
-        match path.role {
-            Role::Brim => brim.push(path),
-            Role::Support | Role::SupportInterface => supports.push(path),
-            _ => {
-                if let Some(&pt) = path.points.first() {
-                    if let Some(idx) = shapes.island_index(pt) {
-                        buckets[idx].push(path);
-                        continue;
-                    }
-                }
-                unassigned.push(path);
-            }
-        }
-    }
-
-    let mut cursor = brim
-        .last()
-        .and_then(|p| p.points.last().copied())
-        .unwrap_or([0.0, 0.0]);
-
-    let mut remaining: Vec<Vec<PlannedPath>> = buckets
-        .into_iter()
-        .filter(|b| !b.is_empty())
-        .collect();
-
-    paths.extend(brim);
-    while !remaining.is_empty() {
-        let best_idx = remaining
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                let pa = a[0].points.first().copied().unwrap_or(cursor);
-                let pb = b[0].points.first().copied().unwrap_or(cursor);
-                let da = (pa[0] - cursor[0]).hypot(pa[1] - cursor[1]);
-                let db = (pb[0] - cursor[0]).hypot(pb[1] - cursor[1]);
-                da.total_cmp(&db)
-            })
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-        let island = remaining.swap_remove(best_idx);
-        if let Some(end) = island.last().and_then(|p| p.points.last().copied()) {
-            cursor = end;
-        }
-        paths.extend(island);
-    }
-    paths.extend(unassigned);
-    paths.extend(supports);
-}
-
-fn optimize_layer_paths(paths: &mut [PlannedPath]) {
-
-    let mut cursor = [0.0, 0.0];
-    let mut start = 0;
-    while start < paths.len() {
-        let role = paths[start].role;
-        let mut end = start + 1;
-        while end < paths.len() && paths[end].role == role {
-            end += 1;
-        }
-        if matches!(role, Role::SolidInfill | Role::Ironing) {
-            if let Some(&e) = paths[end - 1].points.last() {
-                cursor = e;
-            }
-            start = end;
-            continue;
-        }
-        let slice = &mut paths[start..end];
-        for i in 0..slice.len() {
-            let mut best_idx = i;
-            let mut best_dist = f64::INFINITY;
-            let mut best_flip = false;
-            for (j, cand) in slice.iter().enumerate().skip(i) {
-                if let Some(&s) = cand.points.first() {
-                    let d = (s[0] - cursor[0]).hypot(s[1] - cursor[1]);
-                    if d < best_dist {
-                        best_dist = d;
-                        best_idx = j;
-                        best_flip = false;
-                    }
-                }
-                if !cand.closed {
-                    if let Some(&e) = cand.points.last() {
-                        let d = (e[0] - cursor[0]).hypot(e[1] - cursor[1]);
-                        if d < best_dist {
-                            best_dist = d;
-                            best_idx = j;
-                            best_flip = true;
-                        }
-                    }
-                }
-            }
-            slice.swap(i, best_idx);
-            if best_flip {
-                slice[i].points.reverse();
-                slice[i].point_overhang.reverse();
-                slice[i].point_widths_mm.reverse();
-            }
-            if let Some(&e) = slice[i].points.last() {
-                cursor = e;
-            }
-        }
-        start = end;
     }
 }

@@ -40,7 +40,8 @@ impl FirmwareSyncState {
         self.status_msg = None;
         let url = self.moonraker_url.trim();
         if url.is_empty() {
-            self.error_msg = Some("Enter a Moonraker URL first (e.g. http://bearpole.local:7125)".into());
+            self.error_msg =
+                Some("Enter a Moonraker URL first (e.g. http://bearpole.local:7125)".into());
             return;
         }
         let api_key = profile.network.as_ref().and_then(|n| {
@@ -96,7 +97,10 @@ impl FirmwareSyncState {
             .map_err(|e| format!("Failed to write {}: {e}", toml_path.display()))?;
         let count = updates.len();
         self.drifts.clear();
-        self.status_msg = Some(format!("Applied {count} firmware value(s) to {}", toml_path.display()));
+        self.status_msg = Some(format!(
+            "Applied {count} firmware value(s) to {}",
+            toml_path.display()
+        ));
         Ok(count)
     }
 
@@ -159,7 +163,9 @@ impl FirmwareSyncState {
                 }
             }
         } else if self.snapshot.is_some() {
-            ui.label(RichText::new("No profile drift detected.").color(Color32::from_rgb(100, 210, 120)));
+            ui.label(
+                RichText::new("No profile drift detected.").color(Color32::from_rgb(100, 210, 120)),
+            );
         }
 
         profile_updated

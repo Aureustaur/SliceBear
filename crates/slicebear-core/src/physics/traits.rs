@@ -16,21 +16,16 @@ pub struct HardwareTraits {
     pub cooling: Option<CoolingTrait>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum NozzleMaterial {
+    #[default]
     Brass,
     Copper,
     HardenedSteel,
     TungstenCarbide,
     ChtBrass,
     ChtHardened,
-}
-
-impl Default for NozzleMaterial {
-    fn default() -> Self {
-        Self::Brass
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,21 +44,20 @@ pub struct HotendTrait {
     pub max_temp_c: f64,
 }
 
-fn default_thermal_mass() -> f64 { 12.0 }
-fn default_max_temp() -> f64 { 300.0 }
+fn default_thermal_mass() -> f64 {
+    12.0
+}
+fn default_max_temp() -> f64 {
+    300.0
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DriveTopology {
+    #[default]
     DirectDrive,
     Bowden,
     RemoteDirect,
-}
-
-impl Default for DriveTopology {
-    fn default() -> Self {
-        Self::DirectDrive
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -82,9 +76,15 @@ pub struct ExtruderTrait {
     pub max_push_force_n: f64,
 }
 
-fn default_gear_ratio() -> f64 { 3.5 }
-fn default_path_mm() -> f64 { 45.0 }
-fn default_push_force() -> f64 { 45.0 }
+fn default_gear_ratio() -> f64 {
+    3.5
+}
+fn default_path_mm() -> f64 {
+    45.0
+}
+fn default_push_force() -> f64 {
+    45.0
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,19 +104,14 @@ pub struct MotionTrait {
     pub avoid_speed_bands: Vec<[f64; 2]>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BlowerType {
     Axial,
+    #[default]
     Radial5015,
     Dual5015,
     CpapEsc,
-}
-
-impl Default for BlowerType {
-    fn default() -> Self {
-        Self::Radial5015
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -144,12 +139,22 @@ pub struct CoolingTrait {
     pub duct_spread_deg: f64,
 }
 
-fn default_duct_spread() -> f64 { 65.0 }
+fn default_duct_spread() -> f64 {
+    65.0
+}
 
-fn default_spinup() -> u32 { 350 }
-fn default_spindown() -> u32 { 500 }
-fn default_min_pwm() -> f64 { 15.0 }
-fn default_cfm() -> f64 { 4.5 }
+fn default_spinup() -> u32 {
+    350
+}
+fn default_spindown() -> u32 {
+    500
+}
+fn default_min_pwm() -> f64 {
+    15.0
+}
+fn default_cfm() -> f64 {
+    4.5
+}
 
 #[cfg(test)]
 mod tests {

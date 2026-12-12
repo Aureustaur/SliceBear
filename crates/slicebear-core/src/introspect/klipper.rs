@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::error::{Error, Result};
 use super::FirmwareSnapshot;
+use crate::error::{Error, Result};
 
 /// Query a live Moonraker instance for Klipper's active `configfile.settings`.
 pub fn fetch_moonraker(base_url: &str, api_key: Option<&str>) -> Result<FirmwareSnapshot> {
@@ -39,7 +39,9 @@ pub fn parse_moonraker_configfile(json: &str) -> Result<FirmwareSnapshot> {
     let settings = root
         .pointer("/result/status/configfile/settings")
         .ok_or_else(|| {
-            Error::Dispatch("missing result.status.configfile.settings in moonraker response".into())
+            Error::Dispatch(
+                "missing result.status.configfile.settings in moonraker response".into(),
+            )
         })?;
 
     let mut snap = FirmwareSnapshot {
@@ -108,12 +110,9 @@ pub fn parse_printer_cfg(cfg: &str) -> FirmwareSnapshot {
         }
     }
 
-    let get_str = |sec: &str, key: &str| -> Option<String> {
-        sections.get(sec)?.get(key).cloned()
-    };
-    let get_f64 = |sec: &str, key: &str| -> Option<f64> {
-        sections.get(sec)?.get(key)?.parse::<f64>().ok()
-    };
+    let get_str = |sec: &str, key: &str| -> Option<String> { sections.get(sec)?.get(key).cloned() };
+    let get_f64 =
+        |sec: &str, key: &str| -> Option<f64> { sections.get(sec)?.get(key)?.parse::<f64>().ok() };
 
     FirmwareSnapshot {
         firmware: "klipper".into(),

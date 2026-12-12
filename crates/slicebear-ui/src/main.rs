@@ -7,11 +7,11 @@ mod app;
 mod branding;
 mod gl_view;
 mod pages;
-mod views;
 mod prefs;
 mod preview;
 mod theme;
 mod transform;
+mod views;
 
 use std::ffi::OsString;
 use std::path::PathBuf;

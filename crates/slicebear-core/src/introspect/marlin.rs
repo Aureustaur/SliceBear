@@ -10,10 +10,7 @@ pub fn parse_m503(output: &str) -> FirmwareSnapshot {
     };
 
     for raw in output.lines() {
-        let line = raw
-            .trim()
-            .trim_start_matches("echo:")
-            .trim();
+        let line = raw.trim().trim_start_matches("echo:").trim();
         let line = line.split(';').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
@@ -69,8 +66,8 @@ pub fn parse_m503(output: &str) -> FirmwareSnapshot {
             }
             // Input Shaping: M593 X F42.5 D0.15
             "M593" => {
-                let has_x = params.iter().any(|t| *t == "X");
-                let has_y = params.iter().any(|t| *t == "Y");
+                let has_x = params.contains(&"X");
+                let has_y = params.contains(&"Y");
                 if let Some(freq) = param_f64(&params, 'F') {
                     if has_x || (!has_x && !has_y) {
                         snap.input_shaper_type_x = Some("zv".into());

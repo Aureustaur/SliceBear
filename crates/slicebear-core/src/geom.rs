@@ -499,9 +499,11 @@ impl IndexedShapes {
     }
 
     pub fn island_index(&self, point: Point) -> Option<usize> {
-        if let Some(idx) = self.shapes.iter().position(|s| {
-            s.outer.contains(point) && !s.holes.iter().any(|h| h.contains(point))
-        }) {
+        if let Some(idx) = self
+            .shapes
+            .iter()
+            .position(|s| s.outer.contains(point) && !s.holes.iter().any(|h| h.contains(point)))
+        {
             return Some(idx);
         }
         // Fallback: nearest shape bounding-box center (handles points slightly outside due to rounding)
@@ -509,8 +511,14 @@ impl IndexedShapes {
             .iter()
             .enumerate()
             .min_by(|(_, a), (_, b)| {
-                let ca = [(a.outer.min[0] + a.outer.max[0]) * 0.5, (a.outer.min[1] + a.outer.max[1]) * 0.5];
-                let cb = [(b.outer.min[0] + b.outer.max[0]) * 0.5, (b.outer.min[1] + b.outer.max[1]) * 0.5];
+                let ca = [
+                    (a.outer.min[0] + a.outer.max[0]) * 0.5,
+                    (a.outer.min[1] + a.outer.max[1]) * 0.5,
+                ];
+                let cb = [
+                    (b.outer.min[0] + b.outer.max[0]) * 0.5,
+                    (b.outer.min[1] + b.outer.max[1]) * 0.5,
+                ];
                 let da = (point[0] - ca[0]).hypot(point[1] - ca[1]);
                 let db = (point[0] - cb[0]).hypot(point[1] - cb[1]);
                 da.total_cmp(&db)
@@ -659,70 +667,6 @@ pub fn rotate_inv(p: Point, angle: f64) -> Point {
     rotate(p, -angle)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn square(size: f64) -> Shape {
-        vec![vec![[0.0, 0.0], [size, 0.0], [size, size], [0.0, size]]]
-    }
-
-    #[test]
-    fn area_of_unit_square_is_positive() {
-        assert!((shape_area(&square(10.0)) - 100.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn inset_erodes_each_side() {
-        let inset = inset(&[square(10.0)], 1.0);
-        assert_eq!(inset.len(), 1);
-        assert!((shape_area(&inset[0]) - 64.0).abs() < 0.05);
-    }
-
-    #[test]
-    fn inset_past_collapse_is_empty() {
-        let inset = inset(&[square(4.0)], 3.0);
-        assert!(area(&inset) < AREA_EPS);
-    }
-
-    #[test]
-    fn normalize_builds_holes_from_unordered_rings() {
-        let outer = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
-        let hole = vec![[3.0, 3.0], [3.0, 7.0], [7.0, 7.0], [7.0, 3.0]];
-        let shapes = normalize(&[outer, hole]);
-        assert_eq!(shapes.len(), 1);
-        assert_eq!(shapes[0].len(), 2);
-        assert!((area(&shapes) - 84.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn travels_inside_a_shape_do_not_cross_it() {
-        let shapes = normalize(&[vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]]);
-        assert!(!segment_crosses_shapes([2.0, 2.0], [8.0, 8.0], &shapes));
-        assert!(segment_crosses_shapes([2.0, 2.0], [20.0, 5.0], &shapes));
-    }
-
-    #[test]
-    fn point_containment_handles_holes_and_edges() {
-        let outer = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
-        let hole = vec![[3.0, 3.0], [3.0, 7.0], [7.0, 7.0], [7.0, 3.0]];
-        let shapes = normalize(&[outer, hole]);
-        assert!(point_in_shapes([1.0, 1.0], &shapes));
-        assert!(!point_in_shapes([5.0, 5.0], &shapes));
-        assert!(point_in_shapes([0.0, 5.0], &shapes));
-        assert!(!point_in_shapes([11.0, 5.0], &shapes));
-    }
-
-    #[test]
-    fn difference_removes_overlap() {
-        let a = square(10.0);
-        let b = vec![vec![[5.0, 0.0], [15.0, 0.0], [15.0, 10.0], [5.0, 10.0]]];
-        let d = difference(&[a], &[b]);
-        assert!((area(&d) - 50.0).abs() < 1e-6);
-    }
-}
-
-
 /// Squared perpendicular distance from point `p` to segment `a`..`b`.
 #[inline]
 fn rdp_point_segment_dist_sq(p: Point, a: Point, b: Point) -> f64 {
@@ -795,5 +739,68 @@ pub fn simplify_rdp_closed_indices(ring: &[Point], epsilon: f64) -> Vec<usize> {
         (0..ring.len()).collect()
     } else {
         idxs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn square(size: f64) -> Shape {
+        vec![vec![[0.0, 0.0], [size, 0.0], [size, size], [0.0, size]]]
+    }
+
+    #[test]
+    fn area_of_unit_square_is_positive() {
+        assert!((shape_area(&square(10.0)) - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn inset_erodes_each_side() {
+        let inset = inset(&[square(10.0)], 1.0);
+        assert_eq!(inset.len(), 1);
+        assert!((shape_area(&inset[0]) - 64.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn inset_past_collapse_is_empty() {
+        let inset = inset(&[square(4.0)], 3.0);
+        assert!(area(&inset) < AREA_EPS);
+    }
+
+    #[test]
+    fn normalize_builds_holes_from_unordered_rings() {
+        let outer = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        let hole = vec![[3.0, 3.0], [3.0, 7.0], [7.0, 7.0], [7.0, 3.0]];
+        let shapes = normalize(&[outer, hole]);
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].len(), 2);
+        assert!((area(&shapes) - 84.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn travels_inside_a_shape_do_not_cross_it() {
+        let shapes = normalize(&[vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]]);
+        assert!(!segment_crosses_shapes([2.0, 2.0], [8.0, 8.0], &shapes));
+        assert!(segment_crosses_shapes([2.0, 2.0], [20.0, 5.0], &shapes));
+    }
+
+    #[test]
+    fn point_containment_handles_holes_and_edges() {
+        let outer = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        let hole = vec![[3.0, 3.0], [3.0, 7.0], [7.0, 7.0], [7.0, 3.0]];
+        let shapes = normalize(&[outer, hole]);
+        assert!(point_in_shapes([1.0, 1.0], &shapes));
+        assert!(!point_in_shapes([5.0, 5.0], &shapes));
+        assert!(point_in_shapes([0.0, 5.0], &shapes));
+        assert!(!point_in_shapes([11.0, 5.0], &shapes));
+    }
+
+    #[test]
+    fn difference_removes_overlap() {
+        let a = square(10.0);
+        let b = vec![vec![[5.0, 0.0], [15.0, 0.0], [15.0, 10.0], [5.0, 10.0]]];
+        let d = difference(&[a], &[b]);
+        assert!((area(&d) - 50.0).abs() < 1e-6);
     }
 }

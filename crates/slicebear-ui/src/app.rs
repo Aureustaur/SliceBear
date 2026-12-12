@@ -2,8 +2,8 @@
 //! slicing) runs off the render thread; the UI only paints the latest state.
 
 mod calibration;
-mod wizard;
 mod settings;
+mod wizard;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};

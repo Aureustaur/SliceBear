@@ -84,9 +84,21 @@ mod tests {
             duct_spread_deg: 65.0,
         };
         let segs = vec![
-            CoolingSegment { duration_s: 0.4, target_fan_pct: 30.0, is_overhang_or_bridge: false },
-            CoolingSegment { duration_s: 0.4, target_fan_pct: 30.0, is_overhang_or_bridge: false },
-            CoolingSegment { duration_s: 0.5, target_fan_pct: 100.0, is_overhang_or_bridge: true },
+            CoolingSegment {
+                duration_s: 0.4,
+                target_fan_pct: 30.0,
+                is_overhang_or_bridge: false,
+            },
+            CoolingSegment {
+                duration_s: 0.4,
+                target_fan_pct: 30.0,
+                is_overhang_or_bridge: false,
+            },
+            CoolingSegment {
+                duration_s: 0.5,
+                target_fan_pct: 100.0,
+                is_overhang_or_bridge: true,
+            },
         ];
         let plan = plan_layer_cooling(&segs, &cpap, 10.0, 0.2);
         // Short 1.3s layer should slow down

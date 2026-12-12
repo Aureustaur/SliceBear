@@ -483,10 +483,8 @@ impl<'a> Emitter<'a> {
             layer_speed_scale: 1.0,
             path_speed_cap: None,
             solver: input.machine.profile.traits.clone().map(|traits| {
-                let kin = if let Some(pitch) = traits
-                    .motion
-                    .as_ref()
-                    .and_then(|m| m.leadscrew_pitch_mm)
+                let kin = if let Some(pitch) =
+                    traits.motion.as_ref().and_then(|m| m.leadscrew_pitch_mm)
                 {
                     crate::solver::kinematics_guard::EnvelopeKinematics::Leadscrew {
                         pitch_mm: pitch,
@@ -502,7 +500,11 @@ impl<'a> Emitter<'a> {
                 } else {
                     crate::solver::kinematics_guard::EnvelopeKinematics::BeltCartesian
                 };
-                crate::solver::pipeline::SolverPipeline::new(Some(traits), kin, input.material.nozzle_temp_c)
+                crate::solver::pipeline::SolverPipeline::new(
+                    Some(traits),
+                    kin,
+                    input.material.nozzle_temp_c,
+                )
             }),
             solver_temp_c: None,
             stats: Stats::default(),
@@ -642,8 +644,7 @@ impl<'a> Emitter<'a> {
                 Vec::new()
             };
             let mut temp_cmd_idx = 0usize;
-            let mut run_idx = 0usize;
-            for (run, fan) in runs.iter().zip(commands.iter()) {
+            for (run_idx, (run, fan)) in runs.iter().zip(commands.iter()).enumerate() {
                 while temp_cmd_idx < temp_cmds.len()
                     && temp_cmds[temp_cmd_idx].segment_index <= run_idx
                 {
@@ -655,7 +656,6 @@ impl<'a> Emitter<'a> {
                     }
                     temp_cmd_idx += 1;
                 }
-                run_idx += 1;
                 // Mark feature roles so the preview can colour outer walls, inner walls,
                 // solid/sparse infill, overhangs, bridges, brim, and tree supports apart.
                 let feature_type = match run.role {

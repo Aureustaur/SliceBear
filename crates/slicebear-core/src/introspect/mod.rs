@@ -1,8 +1,8 @@
 //! Stage 9: Live firmware introspection and profile drift detection.
 
+pub mod diff;
 pub mod klipper;
 pub mod marlin;
-pub mod diff;
 
 /// Normalized machine parameters extracted from live firmware or a config dump.
 #[derive(Debug, Clone, Default, PartialEq)]

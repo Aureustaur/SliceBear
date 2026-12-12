@@ -172,10 +172,25 @@ impl ModWizardState {
             BlowerType::CpapEsc => r#""cpap_esc""#,
         };
         text = upsert_toml_key(&text, "traits.cooling", "blower_type", blower_str);
-        text = upsert_toml_key(&text, "traits.cooling", "max_cfm", &format!("{:.1}", self.max_cfm));
-        text = upsert_toml_key(&text, "traits.cooling", "spinup_ms", &format!("{}", self.spinup_ms));
+        text = upsert_toml_key(
+            &text,
+            "traits.cooling",
+            "max_cfm",
+            &format!("{:.1}", self.max_cfm),
+        );
+        text = upsert_toml_key(
+            &text,
+            "traits.cooling",
+            "spinup_ms",
+            &format!("{}", self.spinup_ms),
+        );
         text = upsert_toml_key(&text, "traits.cooling", "duct_angles_deg", &angles_toml);
-        text = upsert_toml_key(&text, "traits.cooling", "duct_spread_deg", &format!("{:.1}", self.duct_spread_deg));
+        text = upsert_toml_key(
+            &text,
+            "traits.cooling",
+            "duct_spread_deg",
+            &format!("{:.1}", self.duct_spread_deg),
+        );
         fs::write(toml_path, text)
             .map_err(|e| format!("Failed to write {}: {e}", toml_path.display()))?;
 
@@ -196,23 +211,43 @@ impl ModWizardState {
             .spacing([12.0, 4.0])
             .show(ui, |ui| {
                 ui.label("Melt zone (mm):");
-                ui.add(egui::DragValue::new(&mut self.melt_zone_mm).speed(0.5).range(8.0..=35.0));
+                ui.add(
+                    egui::DragValue::new(&mut self.melt_zone_mm)
+                        .speed(0.5)
+                        .range(8.0..=35.0),
+                );
                 ui.end_row();
 
                 ui.label("Heater power (W):");
-                ui.add(egui::DragValue::new(&mut self.heater_watts).speed(1.0).range(20.0..=120.0));
+                ui.add(
+                    egui::DragValue::new(&mut self.heater_watts)
+                        .speed(1.0)
+                        .range(20.0..=120.0),
+                );
                 ui.end_row();
 
                 ui.label("Filament path (mm):");
-                ui.add(egui::DragValue::new(&mut self.filament_path_mm).speed(2.0).range(15.0..=700.0));
+                ui.add(
+                    egui::DragValue::new(&mut self.filament_path_mm)
+                        .speed(2.0)
+                        .range(15.0..=700.0),
+                );
                 ui.end_row();
 
                 ui.label("Moving mass (g):");
-                ui.add(egui::DragValue::new(&mut self.moving_mass_g).speed(5.0).range(60.0..=1200.0));
+                ui.add(
+                    egui::DragValue::new(&mut self.moving_mass_g)
+                        .speed(5.0)
+                        .range(60.0..=1200.0),
+                );
                 ui.end_row();
 
                 ui.label("Shaper freq (Hz):");
-                ui.add(egui::DragValue::new(&mut self.shaper_freq_hz).speed(0.5).range(0.0..=120.0));
+                ui.add(
+                    egui::DragValue::new(&mut self.shaper_freq_hz)
+                        .speed(0.5)
+                        .range(0.0..=120.0),
+                );
                 ui.end_row();
 
                 ui.label("Blower type:");
@@ -224,27 +259,67 @@ impl ModWizardState {
                         BlowerType::CpapEsc => "CPAP ESC",
                     })
                     .show_ui(ui, |ui| {
-                        if ui.selectable_value(&mut self.blower_type, BlowerType::Axial, "Axial (4010/4020)").clicked() {
-                            self.max_cfm = 2.5; self.spinup_ms = 250;
+                        if ui
+                            .selectable_value(
+                                &mut self.blower_type,
+                                BlowerType::Axial,
+                                "Axial (4010/4020)",
+                            )
+                            .clicked()
+                        {
+                            self.max_cfm = 2.5;
+                            self.spinup_ms = 250;
                         }
-                        if ui.selectable_value(&mut self.blower_type, BlowerType::Radial5015, "Single 5015").clicked() {
-                            self.max_cfm = 4.5; self.spinup_ms = 350;
+                        if ui
+                            .selectable_value(
+                                &mut self.blower_type,
+                                BlowerType::Radial5015,
+                                "Single 5015",
+                            )
+                            .clicked()
+                        {
+                            self.max_cfm = 4.5;
+                            self.spinup_ms = 350;
                         }
-                        if ui.selectable_value(&mut self.blower_type, BlowerType::Dual5015, "Dual 5015").clicked() {
-                            self.max_cfm = 9.0; self.spinup_ms = 350;
+                        if ui
+                            .selectable_value(
+                                &mut self.blower_type,
+                                BlowerType::Dual5015,
+                                "Dual 5015",
+                            )
+                            .clicked()
+                        {
+                            self.max_cfm = 9.0;
+                            self.spinup_ms = 350;
                         }
-                        if ui.selectable_value(&mut self.blower_type, BlowerType::CpapEsc, "CPAP ESC").clicked() {
-                            self.max_cfm = 14.0; self.spinup_ms = 650;
+                        if ui
+                            .selectable_value(
+                                &mut self.blower_type,
+                                BlowerType::CpapEsc,
+                                "CPAP ESC",
+                            )
+                            .clicked()
+                        {
+                            self.max_cfm = 14.0;
+                            self.spinup_ms = 650;
                         }
                     });
                 ui.end_row();
 
                 ui.label("Max airflow (CFM):");
-                ui.add(egui::DragValue::new(&mut self.max_cfm).speed(0.5).range(1.0..=30.0));
+                ui.add(
+                    egui::DragValue::new(&mut self.max_cfm)
+                        .speed(0.5)
+                        .range(1.0..=30.0),
+                );
                 ui.end_row();
 
                 ui.label("Blower spinup (ms):");
-                ui.add(egui::DragValue::new(&mut self.spinup_ms).speed(10).range(50..=1500));
+                ui.add(
+                    egui::DragValue::new(&mut self.spinup_ms)
+                        .speed(10)
+                        .range(50..=1500),
+                );
                 ui.end_row();
 
                 ui.label("Duct layout:");
@@ -257,11 +332,21 @@ impl ModWizardState {
 
                 if self.duct_mode > 0 {
                     ui.label("Duct angle (deg):");
-                    ui.add(egui::DragValue::new(&mut self.duct_angle_deg).speed(5.0).range(0.0..=359.0).suffix("°"));
+                    ui.add(
+                        egui::DragValue::new(&mut self.duct_angle_deg)
+                            .speed(5.0)
+                            .range(0.0..=359.0)
+                            .suffix("°"),
+                    );
                     ui.end_row();
 
                     ui.label("Cone spread (deg):");
-                    ui.add(egui::DragValue::new(&mut self.duct_spread_deg).speed(2.0).range(20.0..=150.0).suffix("°"));
+                    ui.add(
+                        egui::DragValue::new(&mut self.duct_spread_deg)
+                            .speed(2.0)
+                            .range(20.0..=150.0)
+                            .suffix("°"),
+                    );
                     ui.end_row();
                 }
             });
@@ -273,7 +358,11 @@ impl ModWizardState {
         let r = 28.0_f32;
         p.circle_stroke(c, r, egui::Stroke::new(1.0_f32, Color32::from_gray(90)));
         if self.duct_mode == 0 {
-            p.circle_filled(c, r - 2.0, Color32::from_rgba_unmultiplied(70, 200, 140, 55));
+            p.circle_filled(
+                c,
+                r - 2.0,
+                Color32::from_rgba_unmultiplied(70, 200, 140, 55),
+            );
         } else {
             let angles: Vec<f64> = if self.duct_mode == 1 {
                 vec![self.duct_angle_deg]
@@ -287,10 +376,19 @@ impl ModWizardState {
                 let a2 = rad + spread;
                 let p1 = egui::pos2(c.x + r * a1.cos(), c.y - r * a1.sin());
                 let p2 = egui::pos2(c.x + r * a2.cos(), c.y - r * a2.sin());
-                p.line_segment([c, p1], egui::Stroke::new(1.5_f32, Color32::from_rgb(70, 210, 140)));
-                p.line_segment([c, p2], egui::Stroke::new(1.5_f32, Color32::from_rgb(70, 210, 140)));
+                p.line_segment(
+                    [c, p1],
+                    egui::Stroke::new(1.5_f32, Color32::from_rgb(70, 210, 140)),
+                );
+                p.line_segment(
+                    [c, p2],
+                    egui::Stroke::new(1.5_f32, Color32::from_rgb(70, 210, 140)),
+                );
                 let mid = egui::pos2(c.x + r * rad.cos(), c.y - r * rad.sin());
-                p.line_segment([mid, c], egui::Stroke::new(2.0_f32, Color32::from_rgb(90, 230, 160)));
+                p.line_segment(
+                    [mid, c],
+                    egui::Stroke::new(2.0_f32, Color32::from_rgb(90, 230, 160)),
+                );
             }
         }
         p.circle_filled(c, 3.5, Color32::from_rgb(240, 190, 70));

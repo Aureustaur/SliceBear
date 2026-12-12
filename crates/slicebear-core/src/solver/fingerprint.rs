@@ -52,11 +52,7 @@ impl FingerprintResult {
                 "max_accel_mm_s2",
                 format!("{:.1}", self.max_accel_mm_s2),
             ),
-            (
-                "traits.cooling",
-                "spinup_ms",
-                format!("{}", self.spinup_ms),
-            ),
+            ("traits.cooling", "spinup_ms", format!("{}", self.spinup_ms)),
         ]
     }
 }
@@ -117,7 +113,8 @@ pub fn resolve_fingerprint(
     let safe_flow = ((raw_flow * 0.95) * 10.0).round() / 10.0;
 
     let accel_t = (meas.clean_accel_z_mm / plan.accel_tower_height_mm.max(1.0)).clamp(0.0, 1.0);
-    let raw_accel = plan.accel_start_mm_s2 + accel_t * (plan.accel_end_mm_s2 - plan.accel_start_mm_s2);
+    let raw_accel =
+        plan.accel_start_mm_s2 + accel_t * (plan.accel_end_mm_s2 - plan.accel_start_mm_s2);
     let safe_accel = ((raw_accel / 100.0).round() * 100.0).max(500.0);
 
     let spinup_ms = plan
@@ -137,7 +134,9 @@ pub fn resolve_fingerprint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::physics::traits::{BlowerType, CoolingTrait, HotendTrait, MotionTrait, NozzleMaterial};
+    use crate::physics::traits::{
+        BlowerType, CoolingTrait, HotendTrait, MotionTrait, NozzleMaterial,
+    };
 
     #[test]
     fn builds_and_resolves_tailored_fingerprint_for_high_flow_cpap_printer() {

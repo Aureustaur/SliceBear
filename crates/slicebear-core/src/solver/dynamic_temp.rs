@@ -102,7 +102,11 @@ pub fn plan_dynamic_temps(
             i += 1;
         }
         let delta = (target - cfg.base_temp_c).abs();
-        let slew = if target > cfg.base_temp_c { heat_rate } else { cool_rate };
+        let slew = if target > cfg.base_temp_c {
+            heat_rate
+        } else {
+            cool_rate
+        };
         let min_needed = cfg.min_regime_duration_s.max(delta / slew);
         if dur >= min_needed {
             for slot in &mut filtered[start..i] {
@@ -115,11 +119,14 @@ pub fn plan_dynamic_temps(
     let mut scheduled: Vec<(usize, f64)> = Vec::new();
     let mut current_cmd = cfg.base_temp_c.clamp(min_c, max_c).round();
 
-    for idx in 0..filtered.len() {
-        let next = filtered[idx];
+    for (idx, next) in filtered.iter().copied().enumerate() {
         if (next - current_cmd).abs() >= 2.0 {
             let delta = (next - current_cmd).abs();
-            let rate = if next > current_cmd { heat_rate } else { cool_rate };
+            let rate = if next > current_cmd {
+                heat_rate
+            } else {
+                cool_rate
+            };
             let lead_s = delta / rate;
 
             // Walk backward to find the segment where M104 should be emitted.
@@ -177,12 +184,22 @@ mod tests {
         let hotend = fast_ceramic_hotend();
         let cfg = DynamicTempConfig::pla_default(210.0);
         let mut segs = vec![
-            TempSegment { duration_s: 2.0, flow_mm3_s: 6.0, is_overhang_or_bridge: false, is_outer_wall: true };
+            TempSegment {
+                duration_s: 2.0,
+                flow_mm3_s: 6.0,
+                is_overhang_or_bridge: false,
+                is_outer_wall: true
+            };
             5
         ];
         // Sustained 10s high-flow infill starting at index 5
         segs.extend(vec![
-            TempSegment { duration_s: 2.0, flow_mm3_s: 18.0, is_overhang_or_bridge: false, is_outer_wall: false };
+            TempSegment {
+                duration_s: 2.0,
+                flow_mm3_s: 18.0,
+                is_overhang_or_bridge: false,
+                is_outer_wall: false
+            };
             5
         ]);
 
@@ -198,9 +215,24 @@ mod tests {
         let hotend = fast_ceramic_hotend();
         let cfg = DynamicTempConfig::pla_default(210.0);
         let segs = vec![
-            TempSegment { duration_s: 2.0, flow_mm3_s: 6.0, is_overhang_or_bridge: false, is_outer_wall: true },
-            TempSegment { duration_s: 1.0, flow_mm3_s: 20.0, is_overhang_or_bridge: false, is_outer_wall: false },
-            TempSegment { duration_s: 2.0, flow_mm3_s: 6.0, is_overhang_or_bridge: false, is_outer_wall: true },
+            TempSegment {
+                duration_s: 2.0,
+                flow_mm3_s: 6.0,
+                is_overhang_or_bridge: false,
+                is_outer_wall: true,
+            },
+            TempSegment {
+                duration_s: 1.0,
+                flow_mm3_s: 20.0,
+                is_overhang_or_bridge: false,
+                is_outer_wall: false,
+            },
+            TempSegment {
+                duration_s: 2.0,
+                flow_mm3_s: 6.0,
+                is_overhang_or_bridge: false,
+                is_outer_wall: true,
+            },
         ];
         let cmds = plan_dynamic_temps(&segs, &hotend, &cfg);
         assert!(cmds.is_empty());
@@ -211,11 +243,21 @@ mod tests {
         let hotend = fast_ceramic_hotend();
         let cfg = DynamicTempConfig::pla_default(210.0);
         let mut segs = vec![
-            TempSegment { duration_s: 2.0, flow_mm3_s: 6.0, is_overhang_or_bridge: false, is_outer_wall: true };
+            TempSegment {
+                duration_s: 2.0,
+                flow_mm3_s: 6.0,
+                is_overhang_or_bridge: false,
+                is_outer_wall: true
+            };
             4
         ];
         segs.extend(vec![
-            TempSegment { duration_s: 2.0, flow_mm3_s: 5.0, is_overhang_or_bridge: true, is_outer_wall: true };
+            TempSegment {
+                duration_s: 2.0,
+                flow_mm3_s: 5.0,
+                is_overhang_or_bridge: true,
+                is_outer_wall: true
+            };
             5
         ]);
         let cmds = plan_dynamic_temps(&segs, &hotend, &cfg);

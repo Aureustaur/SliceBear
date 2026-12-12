@@ -4,6 +4,24 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## v1.12.0 - 2026-12-11
+
+### Firmware Introspection & Drift Guard (Stage 9)
+- Added Moonraker/Klipper `printer.cfg` and Marlin `M503` parsers with a bidirectional profile drift diff engine.
+- Added the **Firmware Sync & Drift Guard** panel to the `Printers` tab to detect and reconcile hardware drift.
+
+### Hardware Physics Traits & Mod Wizard (Stage 10)
+- Added the composable `[traits.*]` hardware schema (`hotend`, `extruder`, `motion`, `cooling`) plus melt-capacity, thermal reservoir, inertia, and CPAP airflow physics models.
+- Added the **Mod & Hardware Physics Wizard** to the `Printers` tab.
+
+### Advanced Physics Solvers & Live G-code Pipeline (Stages 11-12)
+- Wired the unified `SolverPipeline` into G-code emission with travel thermal-reservoir recharge and lookahead `M104` dynamic print temperature scheduling.
+- Added curvature-coupled acceleration, CPAP layer balancing, VFA/resonance-band speed dodging, directional duct cooling compensation, delta/leadscrew kinematics envelope guards, a local XY weld-time grid, one-shot Hardware Fingerprint calibration, and nozzle-cone 2.5D slope smoothing.
+- Added **Curvature** and **Thermal Load** analytics color maps in the G-code preview.
+
+### Toolpath Planning
+- Grouped layer paths by island to reduce cross-pillar travel moves and retractions.
+
 ## v1.11.0 - 2026-12-11
 
 ### Toolpath & Support Optimizations

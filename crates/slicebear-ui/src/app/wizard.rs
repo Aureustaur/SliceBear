@@ -105,8 +105,16 @@ impl WizardState {
     fn render_toml(&self, clean_id: &str) -> Result<String, String> {
         let ext_w = (self.nozzle_mm * 1.125).max(0.2);
         let first_w = ext_w * 1.2;
-        let retract = if self.drive_type == "bowden" { 4.5 } else { 0.8 };
-        let retract_spd = if self.drive_type == "bowden" { 45.0 } else { 35.0 };
+        let retract = if self.drive_type == "bowden" {
+            4.5
+        } else {
+            0.8
+        };
+        let retract_spd = if self.drive_type == "bowden" {
+            45.0
+        } else {
+            35.0
+        };
         let arc_enabled = self.firmware == "klipper";
 
         let (kinematics, bounds_block, motion_block, speeds_block, flow) = match self.archetype {
@@ -193,7 +201,13 @@ impl WizardState {
             .trim()
             .to_lowercase()
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         if clean_id.is_empty() {
             return Err("Profile ID cannot be empty.".to_string());
