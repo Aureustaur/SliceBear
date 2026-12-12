@@ -11,7 +11,9 @@
 //! carries. A leaning disc that would enter the model backs off, then drops the lean;
 //! one that still hits truncates the tree there, so a trunk rests on the model surface
 //! instead of cutting through it. A trunk that cannot reach the bed and cannot rest on the
-//! part is not emitted at all, because every disc of it would hang in the air. Each tree starts with a dense material-tuned contact
+//! part is not emitted at all, because every disc of it would hang in the air. A tree with no room
+//! for a trunk is a contact pad only: it prints on the bed if it can, but never on the part,
+//! unless a painted mark asks for it. Each tree starts with a dense material-tuned contact
 //! interface and tapers into a sparse body. Support regions are emitted per plane with
 //! the model subtracted, so printed support can never overlap the part.
 
@@ -37,6 +39,9 @@ pub struct OverhangLayer {
     /// Probe points that were classified as needing support. Every point lies inside the
     /// real overhang, unlike `shapes`, so trees are seeded from these.
     pub probes: Vec<Point>,
+    /// A painted face requested support here, so the automatic small-island filter must
+    /// not discard it.
+    pub forced: bool,
 }
 
 /// One grown tree, ready for planning.
@@ -52,6 +57,17 @@ pub struct SupportTree {
     pub interface_count: usize,
     /// The layer index the tree's interface disc supports.
     pub top_layer: usize,
+}
+
+impl SupportTree {
+    /// A tree that was dropped before it could print anything.
+    fn empty(top_layer: usize) -> Self {
+        Self {
+            stack: Vec::new(),
+            interface_count: 0,
+            top_layer,
+        }
+    }
 }
 
 /// Support regions split by role. Interface layers print dense paths; body layers use
@@ -154,6 +170,7 @@ fn layer_overhangs(
         z: layers[index].z,
         shapes: Vec::new(),
         probes: Vec::new(),
+        forced: false,
     };
     if index == 0 || layers[index].shapes.is_empty() {
         return out;
@@ -365,12 +382,12 @@ pub fn grow_trees(
     settings: &SupportSettings,
 ) -> Vec<SupportTree> {
     let spacing = settings.branch_spacing_mm.max(0.5);
-    let mut tasks: Vec<(usize, Point, Point)> = Vec::new();
+    let mut tasks: Vec<(usize, Point, Point, bool)> = Vec::new();
     for over in overhangs {
         if over.shapes.is_empty() || over.index == 0 {
             continue;
         }
-        let kept_shapes: Shapes = if settings.min_overhang_area_mm2 > 0.0 {
+        let kept_shapes: Shapes = if !over.forced && settings.min_overhang_area_mm2 > 0.0 {
             over.shapes
                 .iter()
                 .filter(|s| {
@@ -393,7 +410,8 @@ pub fn grow_trees(
         // rim of `shapes`, where the tree stood beside the ledge instead of under it.
         let mut seeds: Vec<Point> = Vec::new();
         for probe in &over.probes {
-            if settings.min_overhang_area_mm2 > 0.0
+            if !over.forced
+                && settings.min_overhang_area_mm2 > 0.0
                 && !crate::geom::point_in_shapes(*probe, &kept_shapes)
             {
                 continue;
@@ -411,7 +429,7 @@ pub fn grow_trees(
         }
         let gathers = gather_targets(&seeds, min, max, spacing * 4.0, machine);
         for (seed, gather) in seeds.into_iter().zip(gathers) {
-            tasks.push((over.index, seed, gather));
+            tasks.push((over.index, seed, gather, over.forced));
         }
     }
     if tasks.is_empty() {
@@ -421,7 +439,7 @@ pub fn grow_trees(
         crate::geom::IndexedShapes::build(&layer.shapes)
     });
     let layer_zs: Vec<f64> = layers.iter().map(|layer| layer.z).collect();
-    let mut trees = crate::geom::par_map(&tasks, |_, &(top_layer, seed, gather)| {
+    let mut trees = crate::geom::par_map(&tasks, |_, &(top_layer, seed, gather, forced)| {
         grow_one(
             &indexed_layers,
             &layer_zs,
@@ -429,6 +447,7 @@ pub fn grow_trees(
             seed,
             gather,
             settings,
+            forced,
         )
     });
     // `grow_one` returns an empty stack for a trunk that would hang in the air.
@@ -485,6 +504,7 @@ fn grow_one(
     tip_center: Point,
     gather: Point,
     settings: &SupportSettings,
+    forced: bool,
 ) -> SupportTree {
     let trunk_radius = settings.trunk_diameter_mm * 0.5;
     // A tip is two fifths of its trunk radius, but never thinner than one printed line.
@@ -607,22 +627,20 @@ fn grow_one(
     // A trunk that ran out of free space is only useful when it stands on the bed or on
     // the part. Otherwise every disc below the stop hangs in the air, so the tree supports
     // nothing: drop it rather than print a floating column.
-    let rests = match stack.last() {
-        Some(&(plane, radius, centre)) => {
-            if settings.build_plate_only {
-                plane == 0
-            } else {
-                plane == 0 || layers[plane - 1].intersects_disc(centre, radius)
-            }
-        }
-        None => false,
+    let Some(&(plane, radius, centre)) = stack.last() else {
+        return SupportTree::empty(top_layer);
     };
+    let rests = plane == 0
+        || (!settings.build_plate_only && layers[plane - 1].intersects_disc(centre, radius));
     if !rests {
-        return SupportTree {
-            stack: Vec::new(),
-            interface_count: 0,
-            top_layer,
-        };
+        return SupportTree::empty(top_layer);
+    }
+    // A tree with no body is only a contact pad. Under a small ledge it prints its dense
+    // interface layers straight onto the part and fuses there. Keep that pad on the bed,
+    // where it leaves no mark, or where a painted face asked for it; a tree that stands on
+    // the part without a request needs a real trunk.
+    if !forced && plane > 0 && stack.len() == interface_count {
+        return SupportTree::empty(top_layer);
     }
     SupportTree {
         stack,
@@ -724,7 +742,8 @@ pub fn support_regions_per_layer(
                 continue;
             }
             for shape in &over.shapes {
-                if settings.min_overhang_area_mm2 > 0.0
+                if !over.forced
+                    && settings.min_overhang_area_mm2 > 0.0
                     && crate::geom::area(std::slice::from_ref(shape))
                         < settings.min_overhang_area_mm2
                 {
@@ -1287,20 +1306,34 @@ mod tests {
         assert!(regions.body[6].iter().flat_map(|s| s.iter()).count() > 0);
     }
 
-    /// A 40 x 1.4 mm ledge along the top edge of a 40 x 40 mm plate. A 6 mm seed lattice
-    /// over the bounding box puts no point inside it.
+    /// A 4 mm wall with a 40 x 1.4 mm ledge along its top edge. The ledge overhangs the
+    /// bed, so its trees can grow a trunk all the way down.
     fn thin_ledge() -> Vec<RawLayer> {
+        let wall = normalize(&[vec![
+            [90.0, 90.0],
+            [94.0, 90.0],
+            [94.0, 130.0],
+            [90.0, 130.0],
+        ]]);
+        let ledge = normalize(&[vec![
+            [90.0, 130.0],
+            [130.0, 130.0],
+            [130.0, 131.4],
+            [90.0, 131.4],
+        ]]);
+        let cap = union(&wall, &ledge);
         let mut layers = Vec::new();
         for i in 0..10 {
-            layers.push(square_at_xy(i as f64 * 0.2 + 0.2, 110.0, 110.0, 20.0));
+            layers.push(RawLayer {
+                z: i as f64 * 0.2 + 0.2,
+                shapes: wall.clone(),
+                open_chains: 0,
+            });
         }
         for i in 10..16 {
             layers.push(RawLayer {
                 z: i as f64 * 0.2 + 0.2,
-                shapes: normalize(&[
-                    vec![[90.0, 90.0], [130.0, 90.0], [130.0, 130.0], [90.0, 130.0]],
-                    vec![[90.0, 130.0], [130.0, 130.0], [130.0, 131.4], [90.0, 131.4]],
-                ]),
+                shapes: cap.clone(),
                 open_chains: 0,
             });
         }
@@ -1396,6 +1429,77 @@ mod tests {
         )
         .unwrap();
         let plate = normalize(&[vec![
+            [-40.0, -40.0],
+            [40.0, -40.0],
+            [40.0, 40.0],
+            [-40.0, 40.0],
+        ]]);
+        let sheet = normalize(&[vec![
+            [-40.0, -40.0],
+            [40.0, -40.0],
+            [40.0, 40.0],
+            [-40.0, 40.0],
+        ]]);
+        let mut layers = Vec::new();
+        // A low plate, then a wide sheet eight layers above it. The trunks reach the
+        // plate and rest on it, so they have a body and survive the contact-pad rule.
+        for i in 0..3 {
+            layers.push(RawLayer {
+                z: i as f64 * 0.2 + 0.2,
+                shapes: plate.clone(),
+                open_chains: 0,
+            });
+        }
+        for i in 3..10 {
+            layers.push(RawLayer {
+                z: i as f64 * 0.2 + 0.2,
+                shapes: Vec::new(),
+                open_chains: 0,
+            });
+        }
+        for i in 10..12 {
+            layers.push(RawLayer {
+                z: i as f64 * 0.2 + 0.2,
+                shapes: sheet.clone(),
+                open_chains: 0,
+            });
+        }
+        let mut s = settings(6.0);
+        s.bridge_span_mm = 2.0;
+        s.max_tip_drift_mm = 0.0;
+        let overhangs = classify_overhangs(&layers, &s);
+        let trees = grow_trees(&layers, &overhangs, &machine, &s);
+        assert!(!trees.is_empty());
+        assert!(
+            trees
+                .iter()
+                .all(|tree| tree.stack.len() > tree.interface_count),
+            "the sheet needs trunks with a body"
+        );
+        for tree in &trees {
+            let (plane, radius, centre) = *tree.stack.last().unwrap();
+            assert!(plane > 0, "the sheet rests on the plate, not the bed");
+            assert!(
+                crate::geom::IndexedShapes::build(&layers[plane - 1].shapes)
+                    .intersects_disc(centre, radius),
+                "every tree must rest on the plate"
+            );
+        }
+
+        s.build_plate_only = true;
+        let trees = grow_trees(&layers, &overhangs, &machine, &s);
+        assert!(
+            trees.is_empty(),
+            "expected no trees when build_plate_only is set"
+        );
+        let regions = support_regions_per_layer(&trees, &overhangs, &layers, &s);
+        assert!(regions.interface.iter().all(|shapes| shapes.is_empty()));
+    }
+
+    /// A wide shelf 0.6 mm above a plate, with a pillar between them. The gap fits the
+    /// contact interface but not a trunk.
+    fn shallow_shelf() -> Vec<RawLayer> {
+        let plate = normalize(&[vec![
             [-20.0, -20.0],
             [20.0, -20.0],
             [20.0, 20.0],
@@ -1420,20 +1524,82 @@ mod tests {
                 open_chains: 0,
             });
         }
-        let mut s = settings(6.0);
-        s.bridge_span_mm = 2.0;
-        s.max_tip_drift_mm = 0.0;
-        let overhangs = classify_overhangs(&layers, &s);
-        assert!(!grow_trees(&layers, &overhangs, &machine, &s).is_empty());
+        layers
+    }
 
-        s.build_plate_only = true;
-        let trees = grow_trees(&layers, &overhangs, &machine, &s);
+    #[test]
+    fn a_shallow_shelf_gets_no_contact_pad_on_the_part() {
+        let layers = shallow_shelf();
+        let s = settings(6.0);
+        let overhangs = classify_overhangs(&layers, &s);
         assert!(
-            trees.is_empty(),
-            "expected no trees when build_plate_only is set"
+            !overhangs.last().unwrap().probes.is_empty(),
+            "the shelf must be probed"
         );
+        assert!(
+            grow_trees(&layers, &overhangs, &test_machine(), &s).is_empty(),
+            "a pad with no trunk must not print on the part"
+        );
+    }
+
+    #[test]
+    fn a_forced_overhang_keeps_its_contact_pad() {
+        let layers = shallow_shelf();
+        let s = settings(6.0);
+        let mut overhangs = classify_overhangs(&layers, &s);
+        overhangs.last_mut().unwrap().forced = true;
+        let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
+        assert!(!trees.is_empty(), "a forced overhang must keep its pad");
+        assert!(
+            trees
+                .iter()
+                .all(|tree| tree.stack.len() == tree.interface_count),
+            "the shelf only has room for a contact pad"
+        );
+    }
+
+    #[test]
+    fn a_forced_overhang_ignores_the_small_area_filter() {
+        let layers = shallow_shelf();
+        let mut s = settings(6.0);
+        s.min_overhang_area_mm2 = 10_000.0;
+        let mut overhangs = classify_overhangs(&layers, &s);
+        for over in &mut overhangs {
+            over.forced = true;
+        }
+        let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
+        assert!(
+            !trees.is_empty(),
+            "a forced overhang must not be filtered by area"
+        );
+    }
+
+    #[test]
+    fn a_contact_pad_on_the_bed_is_kept() {
+        // A wide shelf over the bed, four layers up. The interface reaches plane 0, so the
+        // pad prints on the bed and leaves no mark on the part.
+        let mut layers = Vec::new();
+        for i in 0..4 {
+            layers.push(square_at_xy(i as f64 * 0.2 + 0.2, 20.0, 0.0, 2.0));
+        }
+        layers.push(square_at_xy(4.0 * 0.2 + 0.2, 20.0, 0.0, 10.0));
+        let s = settings(6.0);
+        let overhangs = classify_overhangs(&layers, &s);
+        let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
+        assert!(!trees.is_empty(), "the shelf needs support");
+        for tree in &trees {
+            assert_eq!(tree.stack.len(), tree.interface_count);
+            assert_eq!(
+                tree.stack.last().unwrap().0,
+                0,
+                "the pad must reach the bed"
+            );
+        }
         let regions = support_regions_per_layer(&trees, &overhangs, &layers, &s);
-        assert!(regions.interface.iter().all(|shapes| shapes.is_empty()));
+        assert!(
+            !regions.interface[0].is_empty(),
+            "the pad must print on the bed"
+        );
     }
 
     #[test]
@@ -1442,23 +1608,14 @@ mod tests {
             crate::config::load_machine(&crate::paths::config_file("3dls.toml")).unwrap(),
         )
         .unwrap();
-        let plate = normalize(&[vec![
-            [-20.0, -20.0],
-            [20.0, -20.0],
-            [20.0, 20.0],
-            [-20.0, 20.0],
-        ]]);
-        let ledge = normalize(&[vec![[20.0, -3.0], [26.0, -3.0], [26.0, 3.0], [20.0, 3.0]]]);
+        // A 6 x 6 mm island floating above the bed. Its trees descend to the bed, so the
+        // area filter is the only reason they would disappear.
+        let island = normalize(&[vec![[20.0, -3.0], [26.0, -3.0], [26.0, 3.0], [20.0, 3.0]]]);
         let mut layers = Vec::new();
         for i in 0..6 {
-            let shapes = if i >= 3 {
-                union(&plate, &ledge)
-            } else {
-                plate.clone()
-            };
             layers.push(RawLayer {
                 z: i as f64 * 0.2 + 0.2,
-                shapes,
+                shapes: if i >= 3 { island.clone() } else { Vec::new() },
                 open_chains: 0,
             });
         }

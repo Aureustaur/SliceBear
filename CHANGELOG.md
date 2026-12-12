@@ -8,6 +8,10 @@ checksums.
 
 ### Support
 
+- Small ledges no longer get a dense support pad printed on the part. A tree with no
+  room for a trunk is dropped unless it stands on the bed or a painted support mark asks
+  for it. This removes the scattered support specks on cosmetic surfaces.
+
 - The contact-roof code sat inline in `plan()`, beside the brim and the tree body, so a
   roof change had to be made inside a long function. It now lives in its own module,
   `roof.rs`, behind one entry point, `roof_paths`, with the strip-line helpers and their
