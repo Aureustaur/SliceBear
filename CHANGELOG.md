@@ -10,6 +10,10 @@ checksums.
 
 - **PETG keeps its fan band.** The PrusaSlicer parser read `cooling = 0` as "no part cooling" and wrote `fan_min_pct = 0` and `fan_max_pct = 0`, so imported PETG printed with the fan off. `cooling = 0` only switches off PrusaSlicer's automatic fan modulation, so the parser now reads `min_fan_speed` and `max_fan_speed` either way. A `bridge_fan_speed = 0` also means "no separate bridge speed", not "no air at a bridge", so the fan maximum applies. The reference bundle's PETG now imports as 30-100 % with a 100 % bridge fan.
 
+### Slicer
+
+- **Bridge paths are found, so the bridge fan runs.** Bridge marking only looked at the points of a solid infill path, and a scanline that crosses a gap keeps its two ends on the supported area. No path was ever marked, so `bridge_fan_pct` never changed a fan command. The marking now also tests the middle of every segment, and the fan takes the bridge value on the run that crosses the air. A span needs at least 0.4 mm of open air, so a thin sliver from layer rounding does not count. The bridge fan appears in the G-code as its own `M106` speed.
+
 ### Desktop app
 
 - **Polymer picker in the filament editor.** The Filaments page has a Polymer row (PLA, PETG, ABS / ASA, TPU) above the temperatures, because the melt model constants come from it. A save writes the value into the base table `[materials.<id>]`, never into a machine override, and a card reset restores the value from the file.

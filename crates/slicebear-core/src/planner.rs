@@ -1262,9 +1262,9 @@ fn infill_path(points: Vec<Point>, role: Role, width: f64) -> PlannedPath {
 
 /// Mark paths that are printed over air. A path is overhanging when any of its
 /// points falls in the part of this layer that the previous layer did not cover.
-/// A bridge is a solid path that partly rests on the layer below and partly spans open
-/// air. The supported vertices anchor the run, and the open vertices are what the fan
-/// has to cool. Profiles that set `bridge_fan_pct` cool these runs harder.
+/// A bridge is a solid path that rests on the layer below and crosses open air, so a line
+/// printed from a supported edge out over a gap counts. Profiles that set `bridge_fan_pct`
+/// cool the spans over air harder.
 #[cfg(test)]
 fn mark_bridges(paths: &mut [PlannedPath], open: &Shapes) {
     if open.is_empty() {
@@ -1274,24 +1274,52 @@ fn mark_bridges(paths: &mut [PlannedPath], open: &Shapes) {
     mark_bridges_indexed(paths, &indexed);
 }
 
+/// A bridge must cross at least this much open air. Layer rounding leaves slivers of a few
+/// hundredths of a millimetre, and a solid path that only grazes one is not a bridge.
+const MIN_BRIDGE_AIR_MM: f64 = 0.4;
+
 fn mark_bridges_indexed(paths: &mut [PlannedPath], open: &geom::IndexedShapes) {
     if open.is_empty() {
         return;
     }
+    let half_air = MIN_BRIDGE_AIR_MM * 0.5;
     for path in paths {
-        if path.role != Role::SolidInfill || path.points.len() < 3 {
+        if path.role != Role::SolidInfill || path.points.len() < 2 {
             continue;
         }
-        let mut supported = 0;
-        let mut spanning = 0;
+        let mut supported = false;
+        let mut over_air = false;
         for point in &path.points {
             if open.contains(*point) {
-                spanning += 1;
+                over_air = true;
             } else {
-                supported += 1;
+                supported = true;
             }
         }
-        path.bridge = supported > 0 && spanning > 0;
+        // A scanline puts its points on the rim of the gap and crosses the air in between,
+        // so the middle of a segment is what shows the crossing. The air counts only when
+        // it stays open for the minimum width on both sides of the sample.
+        for segment in path.points.windows(2) {
+            let (a, b) = (segment[0], segment[1]);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let length = (dx * dx + dy * dy).sqrt();
+            if length < 1e-9 {
+                continue;
+            }
+            let (ux, uy) = (dx / length, dy / length);
+            for share in [0.25, 0.5, 0.75] {
+                let sample = [a[0] + dx * share, a[1] + dy * share];
+                if !open.contains(sample) {
+                    continue;
+                }
+                let before = [sample[0] - ux * half_air, sample[1] - uy * half_air];
+                let after = [sample[0] + ux * half_air, sample[1] + uy * half_air];
+                if open.contains(before) && open.contains(after) {
+                    over_air = true;
+                }
+            }
+        }
+        path.bridge = supported && over_air;
     }
 }
 
@@ -1951,6 +1979,41 @@ mod tests {
         assert!(
             !inside[0].bridge,
             "both ends inside the void is not a bridge"
+        );
+        // A plain scanline has no middle point: its two ends rest on the layer below and
+        // the air is crossed between them.
+        let mut straight = vec![infill_path(
+            vec![[-5.0, 0.0], [5.0, 0.0]],
+            Role::SolidInfill,
+            0.45,
+        )];
+        mark_bridges(&mut straight, &open);
+        assert!(
+            straight[0].bridge,
+            "a scanline that crosses the gap is a bridge"
+        );
+        let mut resting = vec![infill_path(
+            vec![[-5.0, 3.0], [5.0, 3.0]],
+            Role::SolidInfill,
+            0.45,
+        )];
+        mark_bridges(&mut resting, &open);
+        assert!(
+            !resting[0].bridge,
+            "a scanline that clears the void is not a bridge"
+        );
+        // A sliver of open air from layer rounding is not a span the fan has to cool.
+        let sliver =
+            geom::normalize(&[vec![[-0.05, -1.0], [0.05, -1.0], [0.05, 1.0], [-0.05, 1.0]]]);
+        let mut across_sliver = vec![infill_path(
+            vec![[-5.0, 0.0], [5.0, 0.0]],
+            Role::SolidInfill,
+            0.45,
+        )];
+        mark_bridges(&mut across_sliver, &sliver);
+        assert!(
+            !across_sliver[0].bridge,
+            "air narrower than the minimum width is not a bridge"
         );
     }
 

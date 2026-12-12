@@ -224,9 +224,9 @@ pub fn overhang_runs(path: &crate::planner::PlannedPath) -> Vec<crate::planner::
         run.overhang_ratio = if flag { 1.0 } else { 0.0 };
         run.closed = false;
         run.scarf_seam = false;
-        // A bridge needs both of its anchors, so only keep the mark when the run is the
-        // whole span.
-        run.bridge = path.bridge && start == 0 && end == last;
+        // A bridge keeps its mark on the run that crosses the air: that is the span the
+        // bridge fan has to cool. A path with no split runs keeps the mark whole.
+        run.bridge = path.bridge && (flag || (start == 0 && end == last));
         run.crosses_boundary = path.crosses_boundary && start == 0;
         start = end;
         runs.push(run);
@@ -2423,6 +2423,15 @@ mod tests {
         // The runs cover the whole path in order.
         assert_eq!(runs[0].points.first(), path.points.first());
         assert_eq!(runs[2].points.last(), path.points.last());
+
+        // A bridge keeps its mark on the run that crosses the air, not on its supports.
+        let mut bridge = path.clone();
+        bridge.bridge = true;
+        let runs = overhang_runs(&bridge);
+        assert_eq!(
+            runs.iter().map(|run| run.bridge).collect::<Vec<_>>(),
+            vec![false, true, false]
+        );
     }
 
     #[test]
