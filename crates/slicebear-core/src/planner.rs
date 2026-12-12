@@ -483,7 +483,10 @@ pub fn plan(
             let density = settings.infill_density.clamp(0.0, 1.0);
             sparse_infill_group = if area(&sparse_region) > 0.01 && density > 0.0 {
                 match settings.infill_pattern {
-                    InfillPattern::Rectilinear | InfillPattern::Auto => {
+                    InfillPattern::Auto => {
+                        plan_auto_infill(&sparse_region, layer.z, index, width, density)
+                    }
+                    InfillPattern::Rectilinear => {
                         let spacing = (width / density).max(width * 0.5);
                         let segments =
                             infill::scanlines(&sparse_region, base_angle, spacing, width * 0.2);
@@ -1509,6 +1512,153 @@ fn optimize_layer_paths(paths: &mut [PlannedPath]) {
         }
         start = end;
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoIslandChoice {
+    TiltedRectilinear,
+    TiltedCrossHatch,
+    Gyroid,
+    AdaptiveCubic,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IslandMetrics {
+    area_mm2: f64,
+    effective_width_mm: f64,
+    aspect_ratio: f64,
+    principal_angle_rad: f64,
+}
+
+fn analyze_island_geometry(shape: &geom::Shape, island_area: f64) -> Option<IslandMetrics> {
+    let outer = shape.first()?;
+    if outer.len() < 3 || island_area <= 0.01 {
+        return None;
+    }
+    let n = outer.len() as f64;
+    let (mut sx, mut sy) = (0.0, 0.0);
+    let mut perim = 0.0;
+    for i in 0..outer.len() {
+        let a = outer[i];
+        let b = outer[(i + 1) % outer.len()];
+        sx += a[0];
+        sy += a[1];
+        perim += geom::distance(a, b);
+    }
+    let cx = sx / n;
+    let cy = sy / n;
+    let (mut cxx, mut cxy, mut cyy) = (0.0, 0.0, 0.0);
+    for pt in outer {
+        let dx = pt[0] - cx;
+        let dy = pt[1] - cy;
+        cxx += dx * dx;
+        cxy += dx * dy;
+        cyy += dy * dy;
+    }
+    cxx /= n;
+    cxy /= n;
+    cyy /= n;
+
+    let principal_angle_rad = 0.5 * (2.0 * cxy).atan2(cxx - cyy);
+    let trace = cxx + cyy;
+    let disc = (cxx - cyy).hypot(2.0 * cxy);
+    let l1 = ((trace + disc) * 0.5).max(1e-9);
+    let l2 = ((trace - disc) * 0.5).max(1e-9);
+    let aspect_ratio = (l1 / l2).sqrt();
+    let effective_width_mm = 4.0 * island_area / perim.max(1e-6);
+
+    Some(IslandMetrics {
+        area_mm2: island_area,
+        effective_width_mm,
+        aspect_ratio,
+        principal_angle_rad,
+    })
+}
+
+fn choose_auto_island_pattern(metrics: IslandMetrics, width: f64) -> AutoIslandChoice {
+    if metrics.effective_width_mm <= width * 4.5 {
+        AutoIslandChoice::TiltedRectilinear
+    } else if metrics.aspect_ratio >= 2.2 || metrics.effective_width_mm <= width * 8.0 {
+        AutoIslandChoice::TiltedCrossHatch
+    } else if metrics.area_mm2 >= 400.0 && metrics.aspect_ratio < 1.8 {
+        AutoIslandChoice::AdaptiveCubic
+    } else {
+        AutoIslandChoice::Gyroid
+    }
+}
+
+fn plan_auto_infill(
+    sparse_region: &Shapes,
+    layer_z: f64,
+    layer_index: usize,
+    width: f64,
+    density: f64,
+) -> Vec<PlannedPath> {
+    let mut out = Vec::new();
+    for shape in sparse_region {
+        let island = vec![shape.clone()];
+        let island_area = area(&island);
+        let Some(metrics) = analyze_island_geometry(shape, island_area) else {
+            continue;
+        };
+        let tilt = if layer_index.is_multiple_of(2) {
+            metrics.principal_angle_rad
+        } else {
+            metrics.principal_angle_rad + std::f64::consts::FRAC_PI_4
+        };
+        match choose_auto_island_pattern(metrics, width) {
+            AutoIslandChoice::TiltedRectilinear => {
+                let spacing = (width / density).max(width * 0.5);
+                let segments = infill::scanlines(&island, tilt, spacing, width * 0.2);
+                out.extend(
+                    chain_segments(segments, &island, width, spacing)
+                        .into_iter()
+                        .map(|points| infill_path(points, Role::SparseInfill, width)),
+                );
+            }
+            AutoIslandChoice::TiltedCrossHatch => {
+                let spacing = (width * 2.0 / density).max(width * 0.5);
+                let hatch = infill::crosshatch(&island, tilt, spacing, width, width * 0.2);
+                out.extend(
+                    chain_segments(hatch.first, &island, width, spacing)
+                        .into_iter()
+                        .map(|points| infill_path(points, Role::SparseInfill, width)),
+                );
+                out.extend(
+                    hatch
+                        .second
+                        .into_iter()
+                        .map(|(a, b)| infill_path(vec![a, b], Role::SparseInfill, width)),
+                );
+            }
+            AutoIslandChoice::Gyroid => {
+                let period = (8.0 * width / density).clamp(4.0, 40.0);
+                out.extend(
+                    infill::gyroid_paths(&island, layer_z, period, width * 0.2)
+                        .into_iter()
+                        .map(|points| {
+                            let mut path = infill_path(points, Role::SparseInfill, width);
+                            path.closed = path.points.len() > 2
+                                && geom::distance(
+                                    *path.points.first().unwrap(),
+                                    *path.points.last().unwrap(),
+                                ) <= geom::SNAP;
+                            path
+                        }),
+                );
+            }
+            AutoIslandChoice::AdaptiveCubic => {
+                let spacing = (width * 2.0 / density).max(width * 0.5);
+                let segments = infill::cubic_scanlines(&island, layer_z, spacing, width * 0.2);
+                out.extend(
+                    chain_segments(segments, &island, width, spacing)
+                        .into_iter()
+                        .map(|points| infill_path(points, Role::SparseInfill, width)),
+                );
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2748,5 +2898,42 @@ mod tests {
                 "expected varying width along taper, got {min_w}..{max_w}"
             );
         }
+    }
+
+    #[test]
+    fn auto_infill_tilts_slender_rib_along_principal_axis() {
+        let theta = 30.0_f64.to_radians();
+        let (c, s) = (theta.cos(), theta.sin());
+        let rect = [[-20.0, -2.5], [20.0, -2.5], [20.0, 2.5], [-20.0, 2.5]];
+        let rotated: Vec<Point> = rect
+            .into_iter()
+            .map(|[x, y]| [x * c - y * s, x * s + y * c])
+            .collect();
+        let shape = vec![rotated];
+        let island = vec![shape.clone()];
+        let metrics = analyze_island_geometry(&shape, area(&island)).unwrap();
+        assert!(metrics.aspect_ratio > 3.0);
+        assert!((metrics.principal_angle_rad - theta).abs() < 0.05);
+        assert_eq!(
+            choose_auto_island_pattern(metrics, 0.45),
+            AutoIslandChoice::TiltedCrossHatch
+        );
+    }
+
+    #[test]
+    fn auto_infill_picks_gyroid_for_medium_and_cubic_for_large_bulk() {
+        let med = vec![vec![[0.0, 0.0], [12.0, 0.0], [12.0, 12.0], [0.0, 12.0]]];
+        let med_m = analyze_island_geometry(&med, area(std::slice::from_ref(&med))).unwrap();
+        assert_eq!(
+            choose_auto_island_pattern(med_m, 0.45),
+            AutoIslandChoice::Gyroid
+        );
+
+        let big = vec![vec![[0.0, 0.0], [30.0, 0.0], [30.0, 30.0], [0.0, 30.0]]];
+        let big_m = analyze_island_geometry(&big, area(std::slice::from_ref(&big))).unwrap();
+        assert_eq!(
+            choose_auto_island_pattern(big_m, 0.45),
+            AutoIslandChoice::AdaptiveCubic
+        );
     }
 }
