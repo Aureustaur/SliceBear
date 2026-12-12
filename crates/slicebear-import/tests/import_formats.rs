@@ -329,6 +329,55 @@ bed_temperature = 60
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn prusaslicer_petg_fan_band_is_kept_when_cooling_is_off() {
+    let dir = temp_dir("petg_fan");
+    let ini_path = dir.join("petg.ini");
+    // The reference bundle's Lion PETG entry: auto cooling off, but a 30-100 % fan band and
+    // no separate bridge speed. That band is the only cooling SliceBear can schedule from.
+    let ini = r#"
+[printer:PetgFan]
+bed_shape = 0x0,220x0,220x220,0x220
+gcode_flavor = marlin
+max_print_height = 250
+nozzle_diameter = 0.4
+filament_diameter = 1.75
+
+[print:PetgFan]
+compatible_printers = PetgFan
+layer_height = 0.2
+fill_density = 20%
+fill_pattern = gyroid
+
+[filament:Lion PETG]
+cooling = 0
+min_fan_speed = 30
+max_fan_speed = 100
+bridge_fan_speed = 0
+"#;
+    fs::write(&ini_path, ini).unwrap();
+
+    let bundle = inspect_paths(&[ini_path], &ImportOptions::default()).unwrap();
+    let petg = bundle
+        .materials
+        .iter()
+        .find(|m| m.id == "petg")
+        .expect("the PETG filament should import");
+
+    assert_eq!(
+        petg.material.fan_min_pct, 30.0,
+        "auto cooling off must not remove the fan band"
+    );
+    assert_eq!(petg.material.fan_max_pct, 100.0);
+    // 0 means "no separate bridge speed" in the vendor file, so the maximum applies.
+    assert_eq!(
+        petg.material.bridge_fan_pct, 100.0,
+        "a bridge still needs air"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Every key name in a TOML document, including the last part of each table header.
 fn toml_key_names(value: &toml::Value, out: &mut Vec<String>) {
     match value {

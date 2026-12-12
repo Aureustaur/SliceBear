@@ -398,18 +398,12 @@ fn material_from_map(
         })
         .unwrap_or_default();
 
-    let fan_enabled = map
-        .get("cooling")
-        .and_then(|v| parse_bool_flag(v))
-        .unwrap_or(true);
-    let (fan_min, fan_max) = if !fan_enabled {
-        (Some(0.0), Some(0.0))
-    } else {
-        (
-            map.get("min_fan_speed").and_then(|v| parse_first_number(v)),
-            map.get("max_fan_speed").and_then(|v| parse_first_number(v)),
-        )
-    };
+    // `cooling = 0` switches off PrusaSlicer's automatic fan modulation; it does not mean
+    // "the part gets no cooling". The fan band in the same section still describes the range
+    // the printer may use, and SliceBear schedules overhangs and bridges from that band, so
+    // read it either way. A section with no band at all falls back to the import defaults.
+    let fan_min = map.get("min_fan_speed").and_then(|v| parse_first_number(v));
+    let fan_max = map.get("max_fan_speed").and_then(|v| parse_first_number(v));
 
     RawMaterial {
         source_name: name.to_string(),
@@ -433,9 +427,12 @@ fn material_from_map(
             .filter(|&v| v > 0.0),
         fan_min_pct: fan_min,
         fan_max_pct: fan_max,
+        // PrusaSlicer writes `bridge_fan_speed = 0` for "no separate bridge speed", not for
+        // "blow no air at a bridge". Leave it unset so the importer uses the fan maximum.
         bridge_fan_pct: map
             .get("bridge_fan_speed")
-            .and_then(|v| parse_first_number(v)),
+            .and_then(|v| parse_first_number(v))
+            .filter(|&v| v > 0.0),
         disable_fan_first_layers: map
             .get("disable_fan_first_layers")
             .and_then(|v| parse_first_number(v))
