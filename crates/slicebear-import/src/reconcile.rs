@@ -1356,21 +1356,33 @@ fn detect_preset_tag(name: &str) -> Option<&'static str> {
 }
 
 fn map_phase1_infill(raw: &str, warnings: &mut Vec<ImportWarning>, scope: &str) -> String {
+    // A pattern SliceBear can express is kept as written, including `auto`: a vendor
+    // profile that lets the slicer choose must not arrive as a fixed pattern. Only
+    // names SliceBear has no equivalent for reach the translation below.
     if let Ok(pat) = InfillPattern::parse(raw) {
         return pat.label().to_string();
     }
     let lower = raw.trim().to_ascii_lowercase();
-    let mapped = match lower.as_str() {
+    match lower.as_str() {
         "alignedrectilinear" | "monotonic" | "monotoniclines" | "concentric" | "lines" => {
-            "rectilinear"
+            warnings.push(ImportWarning::info(
+                scope,
+                format!("mapped vendor infill pattern '{raw}' to 'rectilinear'"),
+            ));
+            "rectilinear".to_string()
         }
-        _ => "grid",
-    };
-    warnings.push(ImportWarning::info(
-        scope,
-        format!("mapped Phase 1 infill pattern '{raw}' -> '{mapped}'"),
-    ));
-    mapped.to_string()
+        // A name with no SliceBear equivalent is not a guess at a fixed pattern: let
+        // the per-island solver choose, which beats pinning the profile to grid.
+        _ => {
+            warnings.push(ImportWarning::info(
+                scope,
+                format!(
+                    "vendor infill pattern '{raw}' has no SliceBear equivalent; using 'auto' so the solver chooses per island"
+                ),
+            ));
+            "auto".to_string()
+        }
+    }
 }
 
 fn resolve_width(abs: Option<f64>, pct: Option<f64>, ref_mm: f64) -> Option<f64> {

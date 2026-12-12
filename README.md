@@ -234,7 +234,7 @@ To rebuild and replace the desktop copy used by the local launcher, run:
 scripts/install-local.sh
 ```
 
-This installs `slicebear-ui` (the desktop app) and `slicebear` (the command line binary) in `~/.local/bin` by default. Set `SLICEBEAR_INSTALL_DIR` to use another directory. The script also writes the launcher entry `~/.local/share/applications/slicebear.desktop` with `Icon=slicebear`, installs `~/.local/share/icons/hicolor/256x256/apps/slicebear.png`, and removes the older `slicebear-ui.desktop` entry, so a reinstall keeps the icon. Restart SliceBear after the script finishes.
+This installs `slicebear-ui` (the desktop app), `slicebear` (the command line binary) and `slicebear-import` (the config importer) in `~/.local/bin` by default. Set `SLICEBEAR_INSTALL_DIR` to use another directory. The script also writes the launcher entry `~/.local/share/applications/slicebear.desktop` with `Icon=slicebear`, installs `~/.local/share/icons/hicolor/256x256/apps/slicebear.png`, and removes the older `slicebear-ui.desktop` entry, so a reinstall keeps the icon. Restart SliceBear after the script finishes.
 
 To keep the local copy current after each release build or commit:
 
@@ -242,7 +242,7 @@ To keep the local copy current after each release build or commit:
 scripts/auto-install.sh enable
 ```
 
-This adds a user service that watches `target/release/slicebear-ui` and `target/release/slicebear`, and a post-commit hook. Debug builds are not installed. The installed file changes atomically, and concurrent builds wait for each other.
+This adds a user service that watches `target/release/slicebear-ui`, `target/release/slicebear` and `target/release/slicebear-import`, and a post-commit hook. Debug builds are not installed. The installed file changes atomically, and concurrent builds wait for each other.
 
 Before unfinished work, pause automatic installs:
 
@@ -362,6 +362,8 @@ slicebear-import import ~/Downloads/PrusaSlicer_config_bundle.ini \
   --klipper ~/printer.cfg \
   --config-dir ~/.config/slicebear
 ```
+
+Infill patterns carry over as written, including `auto`. A vendor pattern SliceBear cannot express (`honeycomb`, `hilbertcurve`) becomes `auto` rather than a guessed fixed fill, so the solver chooses per island.
 
 The importer writes only the keys the source describes. Every SliceBear-only pass (tree supports, adaptive layers, overhang boost, hardware traits) stays out of the file, so the profile loads with the same defaults as one you write by hand. It refuses to overwrite a preset block it cannot reproduce, and it never writes an API key: set `BEARPOLE_MOONRAKER_KEY` or `3DLS_OCTOPRINT_KEY` in your environment instead.
 

@@ -18,10 +18,11 @@ if [ -e "${pause_file}" ]; then
     exit 0
 fi
 
-# Wait until the linker has stopped writing either binary.
+# Wait until the linker has stopped writing any of the three binaries.
 previous=""
 for _ in 1 2 3; do
-    current="$(stat -c '%s:%Y' "${root}/target/release/slicebear-ui" "${root}/target/release/slicebear" 2>/dev/null || true)"
+    current="$(stat -c '%s:%Y' "${root}/target/release/slicebear-ui" "${root}/target/release/slicebear" \
+        "${root}/target/release/slicebear-import" 2>/dev/null || true)"
     if [ "${current}" = "${previous}" ]; then
         break
     fi
@@ -36,3 +37,4 @@ source "$(dirname "${BASH_SOURCE[0]}")/install-lib.sh"
 
 install_binary --skip-newer "${root}/target/release/slicebear-ui" "${install_dir}/slicebear-ui"
 install_binary --skip-newer "${root}/target/release/slicebear" "${install_dir}/slicebear"
+install_binary --skip-newer "${root}/target/release/slicebear-import" "${install_dir}/slicebear-import"

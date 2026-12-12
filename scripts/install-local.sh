@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Build the desktop app and the command line binary, then replace the local copies.
+# Build the desktop app, the command line binary and the config importer, then
+# replace the local copies.
 #
 #   scripts/install-local.sh          build and install now
 #   scripts/install-local.sh --auto   build and install for an automatic trigger
 #
 # --auto does nothing while automatic installs are paused. The destination
-# defaults to ~/.local/bin for slicebear-ui and slicebear. Set SLICEBEAR_INSTALL_DIR
+# defaults to ~/.local/bin for slicebear-ui, slicebear and slicebear-import. Set
+# SLICEBEAR_INSTALL_DIR
 # to use another directory.
 set -euo pipefail
 
@@ -17,6 +19,7 @@ lock_file="${state}/auto-install.lock"
 install_dir="${SLICEBEAR_INSTALL_DIR:-${HOME}/.local/bin}"
 destination="${install_dir}/slicebear-ui"
 cli_destination="${install_dir}/slicebear"
+import_destination="${install_dir}/slicebear-import"
 source "$(dirname "${BASH_SOURCE[0]}")/install-lib.sh"
 auto=false
 
@@ -91,10 +94,12 @@ exec 8>"${lock_file}"
 flock -w 120 8
 
 echo "[$(date -Is)] building ${root}"
-cargo build --release --locked --manifest-path "${root}/Cargo.toml" -p slicebear-ui -p slicebear-cli
+cargo build --release --locked --manifest-path "${root}/Cargo.toml" \
+    -p slicebear-ui -p slicebear-cli -p slicebear-import
 
 mkdir -p "${install_dir}"
 install_launcher
 
 install_binary "${root}/target/release/slicebear-ui" "${destination}"
 install_binary "${root}/target/release/slicebear" "${cli_destination}"
+install_binary "${root}/target/release/slicebear-import" "${import_destination}"

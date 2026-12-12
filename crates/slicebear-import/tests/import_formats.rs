@@ -239,6 +239,97 @@ max_fan_speed = 30
 }
 
 #[test]
+fn prusaslicer_auto_infill_is_kept_as_auto() {
+    let dir = temp_dir("auto_infill");
+    let ini_path = dir.join("auto.ini");
+    let ini = r#"
+[printer:AutoTest]
+bed_shape = 0x0,200x0,200x200,0x200
+gcode_flavor = marlin
+max_print_height = 200
+nozzle_diameter = 0.4
+filament_diameter = 1.75
+
+[print:AutoTest]
+compatible_printers = AutoTest
+layer_height = 0.2
+fill_density = 20%
+fill_pattern = auto
+
+[filament:PLA]
+filament_type = PLA
+temperature = 210
+bed_temperature = 60
+"#;
+    fs::write(&ini_path, ini).unwrap();
+
+    let bundle = inspect_paths(&[ini_path], &ImportOptions::default()).unwrap();
+    let machine = &bundle.machines[0];
+
+    // The vendor asked the slicer to choose the fill. Keep that choice instead of
+    // pinning the profile to one pattern.
+    assert!(
+        machine.toml_text.contains("infill_pattern = \"auto\""),
+        "imported TOML lost the auto pattern:\n{}",
+        machine.toml_text
+    );
+    assert!(
+        !bundle.warnings.iter().any(|w| w.message.contains("infill")),
+        "auto should not need a translation note: {:?}",
+        bundle.warnings
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unknown_vendor_infill_falls_back_to_auto() {
+    let dir = temp_dir("unknown_infill");
+    let ini_path = dir.join("unknown.ini");
+    let ini = r#"
+[printer:OddFill]
+bed_shape = 0x0,200x0,200x200,0x200
+gcode_flavor = marlin
+max_print_height = 200
+nozzle_diameter = 0.4
+filament_diameter = 1.75
+
+[print:OddFill]
+compatible_printers = OddFill
+layer_height = 0.2
+fill_density = 20%
+fill_pattern = hilbertcurve
+
+[filament:PLA]
+filament_type = PLA
+temperature = 210
+bed_temperature = 60
+"#;
+    fs::write(&ini_path, ini).unwrap();
+
+    let bundle = inspect_paths(&[ini_path], &ImportOptions::default()).unwrap();
+    let machine = &bundle.machines[0];
+
+    // SliceBear has no Hilbert curve. Rather than pin the profile to grid, let the
+    // per-island solver choose.
+    assert!(
+        machine.toml_text.contains("infill_pattern = \"auto\""),
+        "an unknown pattern should fall back to auto:\n{}",
+        machine.toml_text
+    );
+    assert!(
+        bundle
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("hilbertcurve") && w.message.contains("auto")),
+        "the import should say what it did with the pattern: {:?}",
+        bundle.warnings
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn orca_json_with_inherits_and_3mf_import_cleanly() {
     let dir = temp_dir("orca");
     let base_json = dir.join("base_printer.json");

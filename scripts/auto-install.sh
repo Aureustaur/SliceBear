@@ -55,7 +55,7 @@ enable() {
     mkdir -p "${unit_dir}"
     cat >"${unit_dir}/${service_name}" <<EOF
 [Unit]
-Description=Install the newest SliceBear app and command line build
+Description=Install the newest SliceBear app, command line and importer build
 
 [Service]
 Type=oneshot
@@ -65,7 +65,7 @@ StandardError=append:${log_file}
 EOF
     cat >"${unit_dir}/${path_name}" <<EOF
 [Unit]
-Description=Watch SliceBear release builds (app and command line)
+Description=Watch SliceBear release builds (app, command line and importer)
 Wants=${service_name}
 
 [Path]
@@ -73,6 +73,8 @@ PathChanged=${root}/target/release/slicebear-ui
 PathModified=${root}/target/release/slicebear-ui
 PathChanged=${root}/target/release/slicebear
 PathModified=${root}/target/release/slicebear
+PathChanged=${root}/target/release/slicebear-import
+PathModified=${root}/target/release/slicebear-import
 Unit=${service_name}
 
 [Install]
