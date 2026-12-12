@@ -189,19 +189,14 @@ impl FeatureRole {
         Self::Ironing,
     ];
 
+    /// The role's place in [`FeatureRole::ALL`]. The list is the only source of the
+    /// order, so the list and the indexes cannot drift apart. A new variant must join
+    /// the list; the exhaustive matches on `label` and `color` make that visible.
     pub fn index(self) -> usize {
-        match self {
-            Self::OuterWall => 0,
-            Self::InnerWall => 1,
-            Self::SolidInfill => 2,
-            Self::SparseInfill => 3,
-            Self::Overhang => 4,
-            Self::Bridge => 5,
-            Self::Brim => 6,
-            Self::Support => 7,
-            Self::SupportInterface => 8,
-            Self::Ironing => 9,
-        }
+        Self::ALL
+            .iter()
+            .position(|role| *role == self)
+            .expect("FeatureRole::ALL must list every role")
     }
 
     pub fn label(self) -> &'static str {
@@ -401,8 +396,8 @@ pub struct ToolpathPreview {
     /// header comment, so the flow overlay is scaled by the same number the emitter used.
     pub flow_limit_mm3_s: f64,
     /// Total extruded path length per `FeatureRole`, in mm (for the Legend breakdown).
-    /// The length follows `FeatureRole::ALL` so a new role cannot leave the Legend out of
-    /// bounds.
+    /// The length follows `FeatureRole::ALL`, and a role's index is its position in that
+    /// list, so every lookup stays in bounds.
     pub role_path_mm: [f64; FeatureRole::ALL.len()],
     /// Min and max layer thicknesses (mm) observed across layers.
     pub layer_height_range_mm: (f32, f32),
@@ -1573,18 +1568,30 @@ G1 X10 Y0 E0.5 F1800
     }
 
     #[test]
-    fn every_feature_role_has_its_own_path_bucket() {
-        let mut seen = [false; FeatureRole::ALL.len()];
-        for role in FeatureRole::ALL {
-            let index = role.index();
-            assert!(index < seen.len(), "{role:?} indexes past role_path_mm");
-            assert!(!seen[index], "{role:?} shares a path bucket");
-            seen[index] = true;
+    fn role_indexes_follow_the_role_list() {
+        assert_eq!(
+            ToolpathPreview::default().role_path_mm.len(),
+            FeatureRole::ALL.len(),
+            "the Legend table and the role list must have equal length"
+        );
+        for (position, role) in FeatureRole::ALL.into_iter().enumerate() {
+            assert_eq!(role.index(), position, "{role:?} index drifted");
         }
     }
 
     #[test]
-    fn ironing_paths_are_counted_in_the_legend() {
+    fn the_legend_reads_every_bucket_without_an_ironing_move() {
+        // The app panicked on a slice with no ironing moves: the Legend still reads the
+        // bucket of every role in `ALL`, including the tenth (Ironing) one.
+        let preview = ToolpathPreview::parse("; LAYER:0\n; Z:0.2\nG0 X0 Y0\nG1 X10 Y0 E1 F1800\n");
+        for role in FeatureRole::ALL {
+            let len = preview.role_path_mm[role.index()];
+            assert!(len.is_finite(), "{role:?} has no legend bucket");
+        }
+    }
+
+    #[test]
+    fn ironing_paths_are_counted_in_their_own_bucket() {
         let gcode = "\
 ; LAYER:0
 ; Z:0.2

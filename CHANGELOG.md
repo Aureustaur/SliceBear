@@ -76,8 +76,9 @@ checksums.
 
 - The desktop app no longer crashes after a slice when the Legend is open in Feature
   type mode. The per-feature path list had room for nine roles, but Ironing is a tenth
-  role; drawing the Legend read past the end of the list. The list now follows the role
-  table, and a test keeps every role on its own row.
+  role; drawing the Legend read past the end of the list. The list size and the indexes
+  now both come from the role table, the Legend walks the two lists together, and a test
+  repeats the exact Legend read on a parsed ironing path.
 
 ## v1.11.0 — 2026-12-11
 

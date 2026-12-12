@@ -3558,11 +3558,13 @@ impl SliceBearApp {
                                                         .num_columns(2)
                                                         .spacing([12.0, 3.0])
                                                         .show(ui, |ui| {
-                                                            for role in
+                                                            // Walk both lists together, so
+                                                            // there is no index to get wrong.
+                                                            for (role, len) in
                                                                 crate::preview::FeatureRole::ALL
+                                                                    .into_iter()
+                                                                    .zip(preview.role_path_mm)
                                                             {
-                                                                let len = preview.role_path_mm
-                                                                    [role.index()];
                                                                 if len <= 0.01 && total_mm > 0.0 {
                                                                     continue;
                                                                 }
