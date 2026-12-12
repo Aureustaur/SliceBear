@@ -32,7 +32,7 @@ pub fn evaluate_overhang_cooling(
     cooling: &CoolingTrait,
 ) -> CoolingExposure {
     let mag = (overhang_normal_xy[0].powi(2) + overhang_normal_xy[1].powi(2)).sqrt();
-    if cooling.duct_angles_deg.is_empty() || mag < 1e-6 {
+    if mag < 1e-6 || (cooling.duct_arcs_deg.is_empty() && cooling.duct_angles_deg.is_empty()) {
         return CoolingExposure {
             exposure: 1.0,
             speed_scale: 1.0,
@@ -45,21 +45,44 @@ pub fn evaluate_overhang_cooling(
         .atan2(overhang_normal_xy[0])
         .to_degrees()
         .rem_euclid(360.0);
-    let spread = cooling.duct_spread_deg.clamp(15.0, 180.0);
 
     let mut best_exposure = 0.25_f64;
-    for &duct_deg in &cooling.duct_angles_deg {
-        let diff = angle_diff_deg(normal_deg, duct_deg.rem_euclid(360.0));
-        let exp = if diff <= spread {
-            // Smooth cosine rolloff inside the cone (1.0 dead-on -> 0.65 at edge).
-            let t = diff / spread;
-            0.65 + 0.35 * (t * std::f64::consts::FRAC_PI_2).cos()
-        } else {
-            // Wind shadow behind the nozzle.
-            let shadow_t = ((diff - spread) / (180.0 - spread).max(1.0)).clamp(0.0, 1.0);
-            0.65 - 0.40 * shadow_t
-        };
-        best_exposure = best_exposure.max(exp);
+    if !cooling.duct_arcs_deg.is_empty() {
+        for &[start_raw, end_raw] in &cooling.duct_arcs_deg {
+            let span = (end_raw - start_raw).clamp(0.0, 360.0);
+            if span <= 1e-6 {
+                continue;
+            }
+            if span >= 359.999 {
+                best_exposure = 1.0;
+                break;
+            }
+            let start = start_raw.rem_euclid(360.0);
+            let rel = (normal_deg - start).rem_euclid(360.0);
+            let exp = if rel <= span {
+                1.0
+            } else {
+                let dist_outside = (rel - span).min(360.0 - rel);
+                let shadow_t = (dist_outside / 45.0).clamp(0.0, 1.0);
+                0.85 - 0.60 * shadow_t
+            };
+            best_exposure = best_exposure.max(exp);
+        }
+    } else {
+        let spread = cooling.duct_spread_deg.clamp(15.0, 180.0);
+        for &duct_deg in &cooling.duct_angles_deg {
+            let diff = angle_diff_deg(normal_deg, duct_deg.rem_euclid(360.0));
+            let exp = if diff <= spread {
+                // Smooth cosine rolloff inside the cone (1.0 dead-on -> 0.65 at edge).
+                let t = diff / spread;
+                0.65 + 0.35 * (t * std::f64::consts::FRAC_PI_2).cos()
+            } else {
+                // Wind shadow behind the nozzle.
+                let shadow_t = ((diff - spread) / (180.0 - spread).max(1.0)).clamp(0.0, 1.0);
+                0.65 - 0.40 * shadow_t
+            };
+            best_exposure = best_exposure.max(exp);
+        }
     }
 
     let exposure = best_exposure.clamp(0.25, 1.0);
@@ -90,6 +113,7 @@ mod tests {
             max_cfm: 4.5,
             duct_angles_deg: vec![270.0], // blows from -Y (front)
             duct_spread_deg: 60.0,
+            duct_arcs_deg: Vec::new(),
         }
     }
 
@@ -113,5 +137,30 @@ mod tests {
         let right = evaluate_overhang_cooling([1.0, 0.0], &duct);
         assert_eq!(left.exposure, 1.0);
         assert_eq!(right.exposure, 1.0);
+    }
+
+    #[test]
+    fn ring_with_excluded_dead_zone_shadows_dead_zone_only() {
+        let mut duct = front_duct();
+        duct.duct_angles_deg.clear();
+        // 360 ring with rear dead zone at 60..120 deg (active arc 120..420 deg)
+        duct.duct_arcs_deg = vec![[120.0, 420.0]];
+        let front = evaluate_overhang_cooling([0.0, -1.0], &duct);
+        let right = evaluate_overhang_cooling([1.0, 0.0], &duct);
+        let rear = evaluate_overhang_cooling([0.0, 1.0], &duct);
+        assert_eq!(front.exposure, 1.0);
+        assert_eq!(right.exposure, 1.0);
+        assert!(rear.exposure < 0.60);
+        assert!(rear.speed_scale < 0.85);
+    }
+
+    #[test]
+    fn custom_painted_arc_cools_only_painted_sector() {
+        let mut duct = front_duct();
+        duct.duct_arcs_deg = vec![[240.0, 300.0]];
+        let front = evaluate_overhang_cooling([0.0, -1.0], &duct);
+        let rear = evaluate_overhang_cooling([0.0, 1.0], &duct);
+        assert_eq!(front.exposure, 1.0);
+        assert_eq!(rear.exposure, 0.25);
     }
 }

@@ -33,6 +33,8 @@ pub struct ModWizardState {
     pub duct_mode: u8, // 0=360 ring, 1=single, 2=dual opposing
     pub duct_angle_deg: f64,
     pub duct_spread_deg: f64,
+    pub duct_sectors: [bool; 36], // 36 x 10-degree active airflow sectors (0=+X right, 90=+Y rear)
+    pub duct_paint_active: bool,
     pub status_msg: Option<String>,
     pub error_msg: Option<String>,
 }
@@ -57,6 +59,8 @@ impl Default for ModWizardState {
             duct_mode: 0,
             duct_angle_deg: 270.0,
             duct_spread_deg: 65.0,
+            duct_sectors: [true; 36],
+            duct_paint_active: false,
             status_msg: None,
             error_msg: None,
         }
@@ -117,8 +121,75 @@ impl ModWizardState {
                     self.duct_mode = 2;
                     self.duct_angle_deg = c.duct_angles_deg[0];
                 }
+                if !c.duct_arcs_deg.is_empty() {
+                    for i in 0..36 {
+                        let mid = i as f64 * 10.0 + 5.0;
+                        self.duct_sectors[i] = c.duct_arcs_deg.iter().any(|&[start, end]| {
+                            let span = (end - start).clamp(0.0, 360.0);
+                            span > 1e-6 && (mid - start).rem_euclid(360.0) <= span
+                        });
+                    }
+                } else {
+                    self.sync_sectors_from_preset();
+                }
+                self.duct_paint_active = self.duct_mode != 0;
             }
         }
+    }
+
+    pub fn sync_sectors_from_preset(&mut self) {
+        if self.duct_mode == 0 {
+            self.duct_sectors = [true; 36];
+            return;
+        }
+        let centers: Vec<f64> = if self.duct_mode == 1 {
+            vec![self.duct_angle_deg.rem_euclid(360.0)]
+        } else {
+            vec![
+                self.duct_angle_deg.rem_euclid(360.0),
+                (self.duct_angle_deg + 180.0).rem_euclid(360.0),
+            ]
+        };
+        let spread = self.duct_spread_deg.clamp(10.0, 180.0);
+        for i in 0..36 {
+            let mid = i as f64 * 10.0 + 5.0;
+            self.duct_sectors[i] = centers.iter().any(|&c| {
+                let mut d = (mid - c).rem_euclid(360.0);
+                if d > 180.0 {
+                    d = 360.0 - d;
+                }
+                d <= spread
+            });
+        }
+    }
+
+    pub fn sectors_to_arcs(&self) -> Vec<[f64; 2]> {
+        if self.duct_sectors.iter().all(|&b| b) {
+            return Vec::new();
+        }
+        let Some(gap) = self.duct_sectors.iter().position(|&b| !b) else {
+            return Vec::new();
+        };
+        if self.duct_sectors.iter().all(|&b| !b) {
+            return vec![[0.0, 0.0]];
+        }
+        let mut arcs = Vec::new();
+        let mut i = 0;
+        while i < 36 {
+            let idx = (gap + 1 + i) % 36;
+            if self.duct_sectors[idx] {
+                let start = idx as f64 * 10.0;
+                let mut len = 0usize;
+                while i < 36 && self.duct_sectors[(gap + 1 + i) % 36] {
+                    len += 1;
+                    i += 1;
+                }
+                arcs.push([start, start + len as f64 * 10.0]);
+            } else {
+                i += 1;
+            }
+        }
+        arcs
     }
 
     pub fn apply_to_toml(&mut self, toml_path: &Path) -> Result<(), String> {
@@ -201,6 +272,16 @@ impl ModWizardState {
             "spinup_ms",
             &format!("{}", self.spinup_ms),
         );
+        let arcs = self.sectors_to_arcs();
+        let arcs_toml = if arcs.is_empty() {
+            "[]".to_string()
+        } else {
+            let parts: Vec<String> = arcs
+                .iter()
+                .map(|&[a, b]| format!("[{:.1}, {:.1}]", a, b))
+                .collect();
+            format!("[{}]", parts.join(", "))
+        };
         text = upsert_toml_key(&text, "traits.cooling", "duct_angles_deg", &angles_toml);
         text = upsert_toml_key(
             &text,
@@ -208,6 +289,7 @@ impl ModWizardState {
             "duct_spread_deg",
             &format!("{:.1}", self.duct_spread_deg),
         );
+        text = upsert_toml_key(&text, "traits.cooling", "duct_arcs_deg", &arcs_toml);
         // Refuse to write a profile that would no longer load: the machine would vanish
         // from every picker with no message.
         let profile: MachineProfile = toml::from_str(&text)
@@ -346,104 +428,236 @@ impl ModWizardState {
                 ui.end_row();
 
                 ui.label("Duct layout:");
+                let prev_mode = self.duct_mode;
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.duct_mode, 0, "360 Ring");
                     ui.selectable_value(&mut self.duct_mode, 1, "Single");
                     ui.selectable_value(&mut self.duct_mode, 2, "Dual");
                 });
+                if self.duct_mode != prev_mode {
+                    self.sync_sectors_from_preset();
+                    self.duct_paint_active = self.duct_mode != 0;
+                }
                 ui.end_row();
 
                 if self.duct_mode > 0 {
                     ui.label("Duct angle (deg):");
-                    ui.add(
-                        egui::DragValue::new(&mut self.duct_angle_deg)
-                            .speed(5.0)
-                            .range(0.0..=359.0)
-                            .suffix("°"),
-                    );
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.duct_angle_deg)
+                                .speed(5.0)
+                                .range(0.0..=359.0)
+                                .suffix("°"),
+                        )
+                        .changed()
+                    {
+                        self.sync_sectors_from_preset();
+                    }
                     ui.end_row();
 
                     ui.label("Cone spread (deg):");
-                    ui.add(
-                        egui::DragValue::new(&mut self.duct_spread_deg)
-                            .speed(2.0)
-                            .range(20.0..=150.0)
-                            .suffix("°"),
-                    );
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.duct_spread_deg)
+                                .speed(2.0)
+                                .range(20.0..=150.0)
+                                .suffix("°"),
+                        )
+                        .changed()
+                    {
+                        self.sync_sectors_from_preset();
+                    }
                     ui.end_row();
                 }
             });
 
-        // Live 2D nozzle airflow preview (click or drag to aim duct)
-        let (rect, resp) =
-            ui.allocate_exact_size(egui::vec2(110.0, 110.0), egui::Sense::click_and_drag());
-        let p = ui.painter();
-        let c = rect.center();
-        let r = 40.0_f32;
-        if self.duct_mode > 0 && (resp.clicked() || resp.dragged()) {
-            if let Some(pos) = resp.interact_pointer_pos() {
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("Nozzle Airflow Map (Top-Down Bed View — Nozzle at Center)")
+                .size(14.5)
+                .strong(),
+        );
+        ui.add_space(4.0);
+
+        // Large, high-contrast 36-sector (10 deg) paintable nozzle airflow configurator
+        ui.horizontal_top(|ui| {
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(280.0, 250.0), egui::Sense::click_and_drag());
+            let p = ui.painter();
+            let c = rect.center();
+            let r = 92.0_f32;
+
+            let hovered_idx = resp.hover_pos().and_then(|pos| {
                 let v = pos - c;
-                if v.length_sq() > 4.0 {
-                    self.duct_angle_deg =
-                        (-v.y).atan2(v.x).to_degrees().rem_euclid(360.0).round() as f64;
+                if v.length_sq() > 100.0 && v.length() <= r + 14.0 {
+                    let deg = (-v.y).atan2(v.x).to_degrees().rem_euclid(360.0);
+                    Some(((deg / 10.0).floor() as usize) % 36)
+                } else {
+                    None
+                }
+            });
+
+            let primary = resp.clicked_by(egui::PointerButton::Primary)
+                || resp.dragged_by(egui::PointerButton::Primary);
+            let secondary = resp.clicked_by(egui::PointerButton::Secondary)
+                || resp.dragged_by(egui::PointerButton::Secondary);
+            if primary || secondary {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let v = pos - c;
+                    if v.length_sq() > 100.0 {
+                        let deg = (-v.y).atan2(v.x).to_degrees().rem_euclid(360.0);
+                        let idx = ((deg / 10.0).floor() as usize) % 36;
+                        self.duct_sectors[idx] = if primary {
+                            self.duct_paint_active
+                        } else {
+                            !self.duct_paint_active
+                        };
+                    }
                 }
             }
-        }
-        p.circle_stroke(c, r, egui::Stroke::new(1.0_f32, Color32::from_gray(90)));
-        let label_font = egui::FontId::proportional(9.5);
-        let label_col = Color32::from_gray(150);
-        p.text(egui::pos2(c.x, c.y - r - 7.0), egui::Align2::CENTER_CENTER, "B", label_font.clone(), label_col);
-        p.text(egui::pos2(c.x, c.y + r + 7.0), egui::Align2::CENTER_CENTER, "F", label_font.clone(), label_col);
-        p.text(egui::pos2(c.x - r - 7.0, c.y), egui::Align2::CENTER_CENTER, "L", label_font.clone(), label_col);
-        p.text(egui::pos2(c.x + r + 7.0, c.y), egui::Align2::CENTER_CENTER, "R", label_font, label_col);
-        if self.duct_mode == 0 {
-            p.circle_filled(
-                c,
-                r - 2.0,
-                Color32::from_rgba_unmultiplied(70, 200, 140, 65),
-            );
-        } else {
-            let angles: Vec<f64> = if self.duct_mode == 1 {
-                vec![self.duct_angle_deg]
-            } else {
-                vec![self.duct_angle_deg, (self.duct_angle_deg + 180.0) % 360.0]
-            };
-            let fill = Color32::from_rgba_unmultiplied(70, 200, 140, 65);
-            for deg in angles {
-                let rad = (deg as f32).to_radians();
-                let spread = (self.duct_spread_deg as f32).to_radians();
-                let a1 = rad - spread;
-                let a2 = rad + spread;
-                let steps = 12;
-                for i in 0..steps {
-                    let t0 = a1 + (a2 - a1) * (i as f32 / steps as f32);
-                    let t1 = a1 + (a2 - a1) * ((i + 1) as f32 / steps as f32);
-                    let q0 = egui::pos2(c.x + r * t0.cos(), c.y - r * t0.sin());
-                    let q1 = egui::pos2(c.x + r * t1.cos(), c.y - r * t1.sin());
-                    p.add(egui::Shape::convex_polygon(
-                        vec![c, q0, q1],
-                        fill,
-                        egui::Stroke::NONE,
-                    ));
-                }
-                let p1 = egui::pos2(c.x + r * a1.cos(), c.y - r * a1.sin());
-                let p2 = egui::pos2(c.x + r * a2.cos(), c.y - r * a2.sin());
-                p.line_segment(
-                    [c, p1],
-                    egui::Stroke::new(1.5_f32, Color32::from_rgb(70, 210, 140)),
-                );
-                p.line_segment(
-                    [c, p2],
-                    egui::Stroke::new(1.5_f32, Color32::from_rgb(70, 210, 140)),
-                );
-                let mid = egui::pos2(c.x + r * rad.cos(), c.y - r * rad.sin());
-                p.line_segment(
-                    [mid, c],
-                    egui::Stroke::new(2.0_f32, Color32::from_rgb(90, 230, 160)),
-                );
+
+            let active_fill = Color32::from_rgba_unmultiplied(55, 205, 125, 150);
+            let active_edge = egui::Stroke::new(3.0_f32, Color32::from_rgb(80, 240, 155));
+            let blocked_fill = Color32::from_rgba_unmultiplied(210, 65, 65, 125);
+            let blocked_edge = egui::Stroke::new(3.0_f32, Color32::from_rgb(245, 95, 95));
+
+            for i in 0..36 {
+                let a0 = (i as f32 * 10.0).to_radians();
+                let a1 = ((i + 1) as f32 * 10.0).to_radians();
+                let q0 = egui::pos2(c.x + r * a0.cos(), c.y - r * a0.sin());
+                let q1 = egui::pos2(c.x + r * a1.cos(), c.y - r * a1.sin());
+                let (fill, edge) = if self.duct_sectors[i] {
+                    (active_fill, active_edge)
+                } else {
+                    (blocked_fill, blocked_edge)
+                };
+                p.add(egui::Shape::convex_polygon(
+                    vec![c, q0, q1],
+                    fill,
+                    egui::Stroke::NONE,
+                ));
+                p.line_segment([q0, q1], edge);
             }
-        }
-        p.circle_filled(c, 4.0, Color32::from_rgb(240, 190, 70));
+
+            // 10-degree wedge dividers (stronger every 30 degrees)
+            for i in 0..36 {
+                let a = (i as f32 * 10.0).to_radians();
+                let outer = egui::pos2(c.x + r * a.cos(), c.y - r * a.sin());
+                let stroke = if i % 3 == 0 {
+                    egui::Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(220, 220, 220, 95))
+                } else {
+                    egui::Stroke::new(0.6_f32, Color32::from_rgba_unmultiplied(200, 200, 200, 35))
+                };
+                p.line_segment([c, outer], stroke);
+            }
+
+            // Highlight hovered 10-degree wedge
+            if let Some(hi) = hovered_idx {
+                let a0 = (hi as f32 * 10.0).to_radians();
+                let a1 = ((hi + 1) as f32 * 10.0).to_radians();
+                let q0 = egui::pos2(c.x + r * a0.cos(), c.y - r * a0.sin());
+                let q1 = egui::pos2(c.x + r * a1.cos(), c.y - r * a1.sin());
+                p.add(egui::Shape::convex_polygon(
+                    vec![c, q0, q1],
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 55),
+                    egui::Stroke::new(2.0_f32, Color32::from_rgb(255, 235, 120)),
+                ));
+            }
+
+            p.circle_stroke(c, r, egui::Stroke::new(1.5_f32, Color32::from_gray(180)));
+            let label_font = egui::FontId::proportional(13.5);
+            let label_col = Color32::from_gray(235);
+            p.text(egui::pos2(c.x, c.y - r - 16.0), egui::Align2::CENTER_CENTER, "BACK", label_font.clone(), label_col);
+            p.text(egui::pos2(c.x, c.y + r + 16.0), egui::Align2::CENTER_CENTER, "FRONT", label_font.clone(), label_col);
+            p.text(egui::pos2(c.x - r - 28.0, c.y), egui::Align2::CENTER_CENTER, "LEFT", label_font.clone(), label_col);
+            p.text(egui::pos2(c.x + r + 28.0, c.y), egui::Align2::CENTER_CENTER, "RIGHT", label_font, label_col);
+            p.circle_filled(c, 7.5, Color32::from_rgb(245, 195, 70));
+            p.circle_stroke(c, 7.5, egui::Stroke::new(1.5_f32, Color32::from_gray(35)));
+
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                let active_deg = self.duct_sectors.iter().filter(|&&b| b).count() * 10;
+                let blocked_deg = 360 - active_deg;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Airflow: {active_deg}°"))
+                            .size(14.0)
+                            .strong()
+                            .color(Color32::from_rgb(95, 235, 160)),
+                    );
+                    ui.label(RichText::new("|").size(14.0));
+                    ui.label(
+                        RichText::new(format!("Blocked: {blocked_deg}°"))
+                            .size(14.0)
+                            .strong()
+                            .color(Color32::from_rgb(245, 115, 115)),
+                    );
+                });
+                ui.add_space(6.0);
+
+                ui.label(RichText::new("Left-click brush:").size(13.5).strong());
+                ui.horizontal(|ui| {
+                    ui.selectable_value(
+                        &mut self.duct_paint_active,
+                        false,
+                        RichText::new("Exclude / Dead Zone (Red)").size(13.0),
+                    );
+                    ui.selectable_value(
+                        &mut self.duct_paint_active,
+                        true,
+                        RichText::new("Paint Airflow (Green)").size(13.0),
+                    );
+                });
+                ui.add_space(8.0);
+
+                let text_col = Color32::from_gray(225);
+                ui.label(
+                    RichText::new("• Green = active duct airflow")
+                        .size(13.0)
+                        .color(text_col),
+                );
+                ui.label(
+                    RichText::new("• Red = blocked / dead zone (e.g. probe cutout)")
+                        .size(13.0)
+                        .color(text_col),
+                );
+                ui.label(
+                    RichText::new("• Left-drag applies brush; right-drag does opposite")
+                        .size(13.0)
+                        .color(text_col),
+                );
+                ui.label(
+                    RichText::new("• Each wedge is 10° — click Apply below to save")
+                        .size(13.0)
+                        .color(text_col),
+                );
+
+                if let Some(hi) = hovered_idx {
+                    let a0 = hi * 10;
+                    let a1 = a0 + 10;
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("Pointer: {a0}°–{a1}°"))
+                            .size(13.0)
+                            .strong()
+                            .color(Color32::from_rgb(255, 230, 120)),
+                    );
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Reset Preset").clicked() {
+                        self.sync_sectors_from_preset();
+                    }
+                    if ui.button("Fill 360°").clicked() {
+                        self.duct_sectors = [true; 36];
+                    }
+                    if ui.button("Clear All").clicked() {
+                        self.duct_sectors = [false; 36];
+                    }
+                });
+            });
+        });
 
         let hotend = HotendTrait {
             melt_zone_mm: self.melt_zone_mm,
@@ -477,6 +691,7 @@ impl ModWizardState {
                 _ => Vec::new(),
             },
             duct_spread_deg: self.duct_spread_deg,
+            duct_arcs_deg: self.sectors_to_arcs(),
         };
 
         let melt = estimate_melt_capacity(&hotend, &PolymerThermalProps::pla(210.0));

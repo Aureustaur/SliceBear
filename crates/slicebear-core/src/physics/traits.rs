@@ -137,6 +137,11 @@ pub struct CoolingTrait {
     /// Half-angle (deg) of each duct's effective airflow cone.
     #[serde(default = "default_duct_spread")]
     pub duct_spread_deg: f64,
+    /// Optional painted active airflow arcs `[start_deg, end_deg]` (0=+X right, 90=+Y rear, 270=-Y front).
+    /// When non-empty, overrides `duct_angles_deg` and `duct_spread_deg` so 360 rings can carry
+    /// excluded dead zones and custom layouts can define arbitrary active sectors.
+    #[serde(default)]
+    pub duct_arcs_deg: Vec<[f64; 2]>,
 }
 
 fn default_duct_spread() -> f64 {
