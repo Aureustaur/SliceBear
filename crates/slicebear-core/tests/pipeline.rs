@@ -2141,6 +2141,91 @@ fn overhang_cooling_raises_the_fan_before_the_overhang_run() {
 }
 
 #[test]
+fn a_bridge_prints_the_bridge_fan_value() {
+    let dir = work_dir("bridge-fan");
+    let model = dir.join("mushroom.stl");
+    // A short stem with a wide cap. The first cap layer crosses open air, so its solid
+    // infill is a bridge. Bearpole PLA runs the layer fan at 75 % by then, and the copied
+    // material lowers the bridge fan to 60 %, so the two values differ and a bridge that
+    // missed its own fan would show the layer value instead.
+    write_ascii_boxes(&model, &[(20.0, 20.0, 1.0, 0.0), (34.0, 34.0, 5.0, 1.0)]);
+    let config_dir = dir.join("configs");
+    std::fs::create_dir(&config_dir).unwrap();
+    for entry in std::fs::read_dir(paths::config_dir()).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().is_file() {
+            std::fs::copy(entry.path(), config_dir.join(entry.file_name())).unwrap();
+        }
+    }
+    let materials = config_dir.join("materials.toml");
+    let text = std::fs::read_to_string(&materials).unwrap();
+    assert!(
+        text.contains("bridge_fan_pct = 100"),
+        "the PLA bridge fan moved; update this test"
+    );
+    std::fs::write(
+        &materials,
+        text.replacen("bridge_fan_pct = 100", "bridge_fan_pct = 60", 1),
+    )
+    .unwrap();
+
+    let output = dir.join("bridge.gcode");
+    slice(&SliceRequest {
+        model,
+        config_dir,
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Functional,
+        output: output.clone(),
+        overrides: Overrides::default(),
+        dispatch: false,
+    })
+    .unwrap();
+    let gcode = std::fs::read_to_string(output).unwrap();
+
+    // 60 % of the fan scale is M106 S153; the layer fan is 75 %, or M106 S191.
+    let mut fan = 0i32;
+    let mut in_bridge = false;
+    let mut sections = 0usize;
+    for line in gcode.lines() {
+        if let Some(rest) = line.strip_prefix("M106 S") {
+            fan = rest
+                .split(';')
+                .next()
+                .unwrap()
+                .trim()
+                .parse()
+                .expect("a fan value");
+            if in_bridge {
+                assert_eq!(fan, 153, "a bridge run used the layer fan: {line}");
+            }
+        } else if let Some(kind) = line.strip_prefix("; TYPE:") {
+            if in_bridge {
+                assert_eq!(
+                    fan, 153,
+                    "the bridge section ended on the layer fan: {line}"
+                );
+            }
+            in_bridge = kind.trim() == "bridge";
+            if in_bridge {
+                sections += 1;
+            }
+        }
+    }
+    assert!(sections > 0, "the cap printed no bridge paths");
+    // The lead time can raise the fan before the first span, so a bridge section may
+    // start at the bridge value and print no fan line of its own.
+    assert!(
+        gcode.contains("M106 S153"),
+        "no run used the bridge fan, so the test proves nothing"
+    );
+    assert!(
+        gcode.contains("M106 S191"),
+        "the layer fan never ran at 75 %, so the bridge value is not distinct"
+    );
+}
+
+#[test]
 fn bearpole_spiral_hop_lifts_the_nozzle_in_a_helix() {
     let dir = work_dir("spiral-hop");
     let model = dir.join("two-towers.stl");
