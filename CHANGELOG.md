@@ -4,6 +4,17 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## Unreleased
+
+### Slicer
+
+- **Tree supports honor `critical_overhang_deg` and support cantilevers.** Overhang classification now subtracts the printable overhang allowance (`dz * tan(critical_overhang_deg)`) so printable 45° bottom chamfers stop spawning stray bed nubs. Bridge skipping now requires both ends of a span to anchor to the previous layer within `BRIDGE_SPAN_MM`; unanchored cantilevers deeper than 1.5 mm, long narrow spans, floating islands, and steep curved flares keep their supports.
+- **Slender branch tips and wall escape.** Tree branch tips are capped at 0.85 mm radius so thick trunks fit beside adjacent walls, lower interface layers only abort on direct model contact, and the top four body layers widen their heading search to glide clear of vertical walls.
+
+### Desktop app
+
+- **Interactive fan-duct airflow preview.** The Mod Wizard fan-duct diagram now accepts click and drag input to aim the shaded airflow cone for Single and Dual duct layouts.
+
 ## v1.16.0 — 2026-12-12
 
 An imported profile now keeps its part-cooling band, so PETG no longer prints with the fan off, and the desktop app can set the polymer that picks the melt model. The slicer finds bridge paths again, so a bridge fan reaches the G-code.

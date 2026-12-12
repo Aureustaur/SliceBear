@@ -6,9 +6,13 @@ Version: 1.16.0 (tag `v1.16.0`, release published)
 Last batch commit: `e57f3eb chore(release): v1.16.0`
 Local install: `~/.local/bin/{slicebear,slicebear-ui,slicebear-import}` are 1.16.0
 and their hashes match `target/release`
-Since the release: four follow-ups from `ROADMAP.md` are committed (the bridge
-fan test, the bridge fan hold, the importer cooling warning and the bridge rule
-in the docs)
+Since the release: four follow-ups from `ROADMAP.md` (bridge fan test, bridge
+fan hold, importer cooling warning, bridge docs) plus tree-support and Mod Wizard
+fixes (`ee0b68f`, `cd53c9e`, `33999b1`) are committed and installed in
+`~/.local/bin/{slicebear,slicebear-ui,slicebear-import}`: `critical_overhang_deg`
+filtering, anchored-bridge vs. cantilever/long-span/steep-flare detection,
+slender tips with top-body wall escape, floating-island retention, and click/drag
+aiming on the Mod Wizard fan-duct preview.
 
 ## This batch: v1.16.0, fan fixes and the polymer picker
 
