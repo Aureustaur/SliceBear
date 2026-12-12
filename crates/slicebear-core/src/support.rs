@@ -104,6 +104,7 @@ pub struct SupportSettings {
     pub extrusion_width_mm: f64,
     pub build_plate_only: bool,
     pub min_overhang_area_mm2: f64,
+    pub critical_overhang_deg: f64,
 }
 
 impl SupportSettings {
@@ -117,6 +118,7 @@ impl SupportSettings {
             enabled: print.tree_supports,
             build_plate_only: print.tree_build_plate_only,
             min_overhang_area_mm2: print.tree_min_overhang_area_mm2,
+            critical_overhang_deg: print.critical_overhang_deg,
             bridge_span_mm: BRIDGE_SPAN_MM,
             z_gap_mm: material.support_z_gap_mm.clamp(0.0, 1.0),
             interface_layers: material.support_interface_layers.clamp(1, 20),
@@ -146,11 +148,18 @@ pub fn classify_overhangs(layers: &[RawLayer], settings: &SupportSettings) -> Ve
     let indices: Vec<usize> = (1..layers.len()).collect();
     // The new material of every layer, so a step can be compared with the steps just above
     // it: a dome adds a thin band layer after layer, and a single step does not.
+    let tan_crit = settings.critical_overhang_deg.clamp(1.0, 89.0).to_radians().tan();
     let steps: Vec<Shapes> = crate::geom::par_map(&indices, |_, &index| {
-        difference(&layers[index].shapes, &layers[index - 1].shapes)
+        let dz_prev = (layers[index].z - layers[index - 1].z).max(0.0);
+        let allowed = if dz_prev > 1e-6 && !layers[index - 1].shapes.is_empty() {
+            crate::geom::outset(&layers[index - 1].shapes, dz_prev * tan_crit + 0.02)
+        } else {
+            layers[index - 1].shapes.clone()
+        };
+        difference(&layers[index].shapes, &allowed)
     });
     crate::geom::par_map(&indices, |_, &index| {
-        let mut over = layer_overhangs(layers, &steps, index, settings.bridge_span_mm, gap_planes);
+        let mut over = layer_overhangs(layers, &steps, index, settings.bridge_span_mm, gap_planes, tan_crit);
         // The probes round the overhang out by their radius, and the rounded part reaches
         // over material that is already there on the layer below. Trim the region back to
         // the material that really appears on this layer, so the contact roof and the
@@ -168,6 +177,7 @@ fn layer_overhangs(
     index: usize,
     bridge_span_mm: f64,
     gap_planes: usize,
+    tan_crit: f64,
 ) -> OverhangLayer {
     let mut out = OverhangLayer {
         index,
@@ -180,8 +190,8 @@ fn layer_overhangs(
         return out;
     }
     let prev = &layers[index - 1].shapes;
-    let immediate = difference(&layers[index].shapes, prev);
-    // If every point of this layer rests directly on the layer below, it has no overhang.
+    let immediate = steps[index - 1].clone();
+    // If every point of this layer rests within the printable overhang angle, it has no overhang.
     if immediate.is_empty() {
         return out;
     }
@@ -209,7 +219,7 @@ fn layer_overhangs(
     }
     let dz = (z - layers[ref_idx].z).max(0.0);
     let steep_flare = if ref_idx < index - 1 && dz >= 0.5 && !layers[ref_idx].shapes.is_empty() {
-        let allowed = crate::geom::outset(&layers[ref_idx].shapes, dz * 1.05);
+        let allowed = crate::geom::outset(&layers[ref_idx].shapes, dz * tan_crit * 1.05);
         let flare = difference(&layers[index].shapes, &allowed);
         // Keep only flare regions that actually intersect the newly expanding band.
         if flare.is_empty() {
@@ -245,7 +255,7 @@ fn layer_overhangs(
                 min[1] + (row as f64 + 0.5) * PROBE,
             ];
             if indexed_over.contains(p)
-                && (needs_support(p, &indexed_over, bridge_span_mm)
+                && (needs_support(p, &indexed_over, &indexed_prev, bridge_span_mm)
                     || step_repeats(steps, index, p, bridge_span_mm))
             {
                 probes.push(p);
@@ -332,29 +342,48 @@ fn step_repeats(steps: &[Shapes], index: usize, p: Point, bridge_span_mm: f64) -
 
 /// A probe point needs support when the model-free run through it in X or in Y is
 /// longer than the bridge span: narrow in both directions is a printable bridge.
-fn needs_support(p: Point, region: &crate::geom::IndexedShapes, bridge_span_mm: f64) -> bool {
+fn needs_support(
+    p: Point,
+    region: &crate::geom::IndexedShapes,
+    prev: &crate::geom::IndexedShapes,
+    bridge_span_mm: f64,
+) -> bool {
+    const CANTILEVER_LIMIT_MM: f64 = 1.5;
     let limit = bridge_span_mm + 1.0;
-    let run_x = free_run(p, region, [1.0, 0.0], limit) + free_run(p, region, [-1.0, 0.0], limit);
-    if run_x > bridge_span_mm {
-        return true;
+    let (px, anc_px) = free_run_anchored(p, region, prev, [1.0, 0.0], limit);
+    let (nx, anc_nx) = free_run_anchored(p, region, prev, [-1.0, 0.0], limit);
+    let run_x = px + nx;
+    if anc_px && anc_nx && run_x <= bridge_span_mm {
+        return false;
     }
-    let run_y = free_run(p, region, [0.0, 1.0], limit) + free_run(p, region, [0.0, -1.0], limit);
-    run_y > bridge_span_mm
+    let (py, anc_py) = free_run_anchored(p, region, prev, [0.0, 1.0], limit);
+    let (ny, anc_ny) = free_run_anchored(p, region, prev, [0.0, -1.0], limit);
+    let run_y = py + ny;
+    if anc_py && anc_ny && run_y <= bridge_span_mm {
+        return false;
+    }
+    run_x.min(run_y) > CANTILEVER_LIMIT_MM
 }
 
-/// Length of the straight run from `p` in `dir` that stays inside `region`, capped at `limit`.
-fn free_run(p: Point, region: &crate::geom::IndexedShapes, dir: Point, limit: f64) -> f64 {
+/// Length of the straight run from `p` in `dir` inside `region`, plus whether it exits onto `prev`.
+fn free_run_anchored(
+    p: Point,
+    region: &crate::geom::IndexedShapes,
+    prev: &crate::geom::IndexedShapes,
+    dir: Point,
+    limit: f64,
+) -> (f64, bool) {
     let mut t = 0.0;
     let step = 0.5;
     let max_steps = ((limit / step).ceil() as usize).clamp(1, 400);
     for _ in 0..max_steps {
         let q = [p[0] + dir[0] * t, p[1] + dir[1] * t];
         if !region.contains(q) {
-            return t;
+            return (t, prev.intersects_disc(q, 0.75));
         }
         t += step;
     }
-    t
+    (t, false)
 }
 
 fn circle_contour(center: Point, radius: f64) -> Contour {
@@ -949,6 +978,7 @@ mod tests {
             enabled: true,
             build_plate_only: false,
             min_overhang_area_mm2: 0.0,
+            critical_overhang_deg: 45.0,
             bridge_span_mm: BRIDGE_SPAN_MM,
             z_gap_mm: 0.25,
             interface_layers: 3,
@@ -1048,11 +1078,11 @@ mod tests {
             "layer 4 repeats the step, so it must need support"
         );
 
-        // One step only: the same 3 mm ledge on one layer, then a straight wall.
+        // One step only: a printable 1.2 mm lip on one layer, then a straight wall.
         let mut single = Vec::new();
         for i in 0..8 {
             let shapes = if i == 3 {
-                union(&plate(), &ledge(3.0))
+                union(&plate(), &ledge(1.2))
             } else {
                 plate()
             };
@@ -1536,7 +1566,46 @@ mod tests {
 
     #[test]
     fn narrow_ledges_are_bridges_and_get_no_support() {
-        // A 3 mm x 4 mm ledge on a wide plate: within the bridge span both ways.
+        // A 3 mm x 4 mm span anchored on both X sides: a true bridge within BRIDGE_SPAN_MM.
+        let mut layers = Vec::new();
+        let left = normalize(&[vec![
+            [-20.0, -10.0],
+            [-1.5, -10.0],
+            [-1.5, 10.0],
+            [-20.0, 10.0],
+        ]]);
+        let right = normalize(&[vec![
+            [1.5, -10.0],
+            [20.0, -10.0],
+            [20.0, 10.0],
+            [1.5, 10.0],
+        ]]);
+        let piers = union(&left, &right);
+        let bridge = normalize(&[vec![
+            [-1.5, -2.0],
+            [1.5, -2.0],
+            [1.5, 2.0],
+            [-1.5, 2.0],
+        ]]);
+        for i in 0..6 {
+            let shapes = if i >= 3 {
+                union(&piers, &bridge)
+            } else {
+                piers.clone()
+            };
+            layers.push(RawLayer {
+                z: i as f64 * 0.2 + 0.2,
+                shapes,
+                open_chains: 0,
+            });
+        }
+        let overhangs = classify_overhangs(&layers, &settings(6.0));
+        assert!(overhangs.iter().all(|o| o.shapes.is_empty()));
+    }
+
+    #[test]
+    fn unanchored_cantilever_ear_gets_support() {
+        // A 3 mm x 4 mm one-sided ear has no opposite wall and must be supported.
         let mut layers = Vec::new();
         let plate = normalize(&[vec![
             [-20.0, -20.0],
@@ -1546,13 +1615,13 @@ mod tests {
         ]]);
         for i in 0..6 {
             let shapes = if i >= 3 {
-                let ledge = normalize(&[vec![
+                let ear = normalize(&[vec![
                     [-23.0, -2.0],
                     [-20.0, -2.0],
                     [-20.0, 2.0],
                     [-23.0, 2.0],
                 ]]);
-                union(&plate, &ledge)
+                union(&plate, &ear)
             } else {
                 plate.clone()
             };
@@ -1563,7 +1632,7 @@ mod tests {
             });
         }
         let overhangs = classify_overhangs(&layers, &settings(6.0));
-        assert!(overhangs.iter().all(|o| o.shapes.is_empty()));
+        assert!(overhangs.iter().any(|o| !o.shapes.is_empty()));
     }
 
     #[test]
@@ -1781,20 +1850,27 @@ mod tests {
     #[test]
     fn a_painted_face_forces_support_under_a_bridge() {
         let mut layers = Vec::new();
-        let plate = normalize(&[vec![
-            [-20.0, -20.0],
-            [20.0, -20.0],
-            [20.0, 20.0],
-            [-20.0, 20.0],
+        let left = normalize(&[vec![
+            [-20.0, -1.5],
+            [-2.2, -1.5],
+            [-2.2, 1.5],
+            [-20.0, 1.5],
         ]]);
-        let ledge = normalize(&[vec![[20.0, -2.0], [23.0, -2.0], [23.0, 2.0], [20.0, 2.0]]]);
+        let right = normalize(&[vec![
+            [2.2, -1.5],
+            [20.0, -1.5],
+            [20.0, 1.5],
+            [2.2, 1.5],
+        ]]);
+        let piers = union(&left, &right);
+        let bridge = normalize(&[vec![[-2.2, -1.5], [2.2, -1.5], [2.2, 1.5], [-2.2, 1.5]]]);
         for i in 0..6 {
             layers.push(RawLayer {
                 z: i as f64 * 0.2 + 0.2,
                 shapes: if i >= 3 {
-                    union(&plate, &ledge)
+                    union(&piers, &bridge)
                 } else {
-                    plate.clone()
+                    piers.clone()
                 },
                 open_chains: 0,
             });
@@ -1803,7 +1879,7 @@ mod tests {
         let mut overhangs = classify_overhangs(&layers, &s);
         assert!(overhangs.iter().all(|over| over.shapes.is_empty()));
         let painted = PaintedFace {
-            triangle: [[20.5, -1.5, 1.2], [22.5, -1.5, 1.2], [21.5, 1.5, 1.2]],
+            triangle: [[-1.5, -1.2, 1.2], [1.5, -1.2, 1.2], [0.0, 1.2, 1.2]],
             kind: PaintKind::Support,
         };
         add_painted_supports(&mut overhangs, &layers, &[painted]);

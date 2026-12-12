@@ -739,17 +739,15 @@ fn a_painted_support_face_reaches_the_plate_pipeline() {
     // A 4 x 4 mm ledge at the corner of a short post. It is small enough to count as a
     // bridge, so only the painted face can ask for support.
     let mesh = offset_boxes_mesh(&[
-        (0.0, 0.0, 20.0, 20.0, 6.0, 0.0),
-        (20.0, 20.0, 4.0, 4.0, 4.0, 4.0),
+        (0.0, 0.0, 14.0, 10.0, 8.0, 0.0),
+        (18.5, 0.0, 14.0, 10.0, 8.0, 0.0),
+        (13.5, 0.0, 5.5, 4.0, 2.0, 6.0),
     ]);
     let triangle = mesh
         .triangles
         .iter()
-        .position(|tri| {
-            tri.iter().all(|point| (point[2] - 4.0).abs() < 1e-9)
-                && tri.iter().map(|point| point[0]).fold(0.0, f64::max) > 21.0
-        })
-        .expect("the ledge underside");
+        .position(|tri| tri.iter().all(|point| (point[2] - 6.0).abs() < 1e-9))
+        .expect("the bridge underside");
     let mut paint = vec![None; mesh.triangles.len()];
     paint[triangle] = Some(PaintKind::Support);
 

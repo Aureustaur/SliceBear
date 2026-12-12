@@ -374,17 +374,33 @@ impl ModWizardState {
                 }
             });
 
-        // Live 2D nozzle airflow preview
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(72.0, 72.0), egui::Sense::hover());
+        // Live 2D nozzle airflow preview (click or drag to aim duct)
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(110.0, 110.0), egui::Sense::click_and_drag());
         let p = ui.painter();
         let c = rect.center();
-        let r = 28.0_f32;
+        let r = 40.0_f32;
+        if self.duct_mode > 0 && (resp.clicked() || resp.dragged()) {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let v = pos - c;
+                if v.length_sq() > 4.0 {
+                    self.duct_angle_deg =
+                        (-v.y).atan2(v.x).to_degrees().rem_euclid(360.0).round() as f64;
+                }
+            }
+        }
         p.circle_stroke(c, r, egui::Stroke::new(1.0_f32, Color32::from_gray(90)));
+        let label_font = egui::FontId::proportional(9.5);
+        let label_col = Color32::from_gray(150);
+        p.text(egui::pos2(c.x, c.y - r - 7.0), egui::Align2::CENTER_CENTER, "B", label_font.clone(), label_col);
+        p.text(egui::pos2(c.x, c.y + r + 7.0), egui::Align2::CENTER_CENTER, "F", label_font.clone(), label_col);
+        p.text(egui::pos2(c.x - r - 7.0, c.y), egui::Align2::CENTER_CENTER, "L", label_font.clone(), label_col);
+        p.text(egui::pos2(c.x + r + 7.0, c.y), egui::Align2::CENTER_CENTER, "R", label_font, label_col);
         if self.duct_mode == 0 {
             p.circle_filled(
                 c,
                 r - 2.0,
-                Color32::from_rgba_unmultiplied(70, 200, 140, 55),
+                Color32::from_rgba_unmultiplied(70, 200, 140, 65),
             );
         } else {
             let angles: Vec<f64> = if self.duct_mode == 1 {
@@ -392,11 +408,24 @@ impl ModWizardState {
             } else {
                 vec![self.duct_angle_deg, (self.duct_angle_deg + 180.0) % 360.0]
             };
+            let fill = Color32::from_rgba_unmultiplied(70, 200, 140, 65);
             for deg in angles {
                 let rad = (deg as f32).to_radians();
                 let spread = (self.duct_spread_deg as f32).to_radians();
                 let a1 = rad - spread;
                 let a2 = rad + spread;
+                let steps = 12;
+                for i in 0..steps {
+                    let t0 = a1 + (a2 - a1) * (i as f32 / steps as f32);
+                    let t1 = a1 + (a2 - a1) * ((i + 1) as f32 / steps as f32);
+                    let q0 = egui::pos2(c.x + r * t0.cos(), c.y - r * t0.sin());
+                    let q1 = egui::pos2(c.x + r * t1.cos(), c.y - r * t1.sin());
+                    p.add(egui::Shape::convex_polygon(
+                        vec![c, q0, q1],
+                        fill,
+                        egui::Stroke::NONE,
+                    ));
+                }
                 let p1 = egui::pos2(c.x + r * a1.cos(), c.y - r * a1.sin());
                 let p2 = egui::pos2(c.x + r * a2.cos(), c.y - r * a2.sin());
                 p.line_segment(
@@ -414,7 +443,7 @@ impl ModWizardState {
                 );
             }
         }
-        p.circle_filled(c, 3.5, Color32::from_rgb(240, 190, 70));
+        p.circle_filled(c, 4.0, Color32::from_rgb(240, 190, 70));
 
         let hotend = HotendTrait {
             melt_zone_mm: self.melt_zone_mm,
