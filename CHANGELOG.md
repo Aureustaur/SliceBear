@@ -4,7 +4,9 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
-## Unreleased
+## v1.16.0 — 2026-12-12
+
+An imported profile now keeps its part-cooling band, so PETG no longer prints with the fan off, and the desktop app can set the polymer that picks the melt model. The slicer finds bridge paths again, so a bridge fan reaches the G-code.
 
 ### Importer
 

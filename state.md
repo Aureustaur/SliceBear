@@ -1,10 +1,23 @@
 # SliceBear project state
 
 Date: 2026-12-12 (UTC)
-Branch: `main`, the v1.15.0 batch is pushed and tagged
-Version: 1.15.0 (tag `v1.15.0`)
-Last work before the batch: `51b96b0 feat(import): install the importer locally and
-fall back to auto for unknown fills`
+Branch: `main`, the v1.16.0 batch is pushed and tagged
+Version: 1.16.0 (tag `v1.16.0`)
+Last work before the batch: `d5c3d41 feat(slicer): find bridge paths and apply the
+bridge fan`
+
+## This batch: v1.16.0, fan fixes and the polymer picker
+
+The PrusaSlicer parser read `cooling = 0` as "no part cooling" and wrote a 0-0 fan
+band, so imported PETG printed with the fan off; the band is now read either way,
+and `bridge_fan_speed = 0` means "no separate bridge speed" instead of "no air at a
+bridge". Bridge marking only tested the points of a solid infill path, and a
+scanline keeps its points on the supported rim, so no path was ever marked and
+`bridge_fan_pct` never reached the G-code; the marking now samples the middle of
+every segment, needs 0.4 mm of open air, and the fan takes the bridge value on the
+run that crosses the air. The Filaments page has a Polymer row (PLA, PETG, ABS /
+ASA, TPU) that writes into the base `[materials.<id>]` table, never into a machine
+override.
 
 ## This batch: v1.15.0, the importer ships
 
