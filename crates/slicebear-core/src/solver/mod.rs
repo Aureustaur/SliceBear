@@ -9,3 +9,4 @@ pub mod directional_cooling;
 pub mod kinematics_guard;
 pub mod weld_time;
 pub mod fingerprint;
+pub mod slope_smooth;
