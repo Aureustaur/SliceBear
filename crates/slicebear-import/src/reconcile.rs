@@ -3,9 +3,10 @@
 use std::collections::BTreeMap;
 
 use slicebear_core::config::{
-    normalize_material_id, validate_material_profiles, BoundShape, BoundsConfig, Cooling, Extruder,
-    Firmware, GcodeConfig, InfillPattern, Kinematics, MachineInfo, MachineProfile, Material,
-    MaterialLibrary, MaterialOverride, MaterialPrint, Motion, Network, PrintConfig, Speeds, Towers,
+    normalize_material_id, validate_material_profiles, AccelConfig, ArcFittingConfig, BoundShape,
+    BoundsConfig, Cooling, Extruder, Firmware, GcodeConfig, InfillPattern, Kinematics, MachineInfo,
+    MachineProfile, Material, MaterialLibrary, MaterialOverride, MaterialPrint, Motion, Network,
+    PressureAdvanceConfig, PrintConfig, ProbeConfig, SeamConfig, Speeds, Towers,
 };
 use slicebear_core::machine::Machine;
 
@@ -337,12 +338,10 @@ fn build_machine_profile(
     let kinematics = klipper
         .and_then(|k| k.kinematics)
         .or(raw.kinematics)
-        .unwrap_or_else(|| {
-            if raw.bed_is_circular {
-                Kinematics::Delta
-            } else {
-                Kinematics::Cartesian
-            }
+        .unwrap_or(if raw.bed_is_circular {
+            Kinematics::Delta
+        } else {
+            Kinematics::Cartesian
         });
 
     let requested_firmware = if klipper.is_some() {
@@ -556,6 +555,12 @@ fn build_machine_profile(
         max_accel_mm_s2: max_accel,
         allow_z_hop,
         z_hop_mm,
+        // Not carried by the vendor bundles: sequential printing stays unvalidated
+        // against gantry height, and the arc, Z-hop and per-feature accel passes stay off.
+        gantry_clearance_mm: 0.0,
+        arc_fitting: ArcFittingConfig::default(),
+        zhop: None,
+        accel: AccelConfig::default(),
     };
 
     let speeds = Speeds {
@@ -564,6 +569,14 @@ fn build_machine_profile(
         infill_mm_s: infill_spd,
         solid_infill_mm_s: solid_spd,
         first_layer_mm_s: first_spd,
+        // Optional slowdown passes stay off, as a profile that omits them gets.
+        small_perimeter_radius_mm: 0.0,
+        small_perimeter_mm_s: 25.0,
+        overhang_slowdown_enabled: false,
+        overhang_10_pct_mm_s: 60.0,
+        overhang_25_pct_mm_s: 45.0,
+        overhang_50_pct_mm_s: 30.0,
+        overhang_75_pct_mm_s: 20.0,
     };
 
     let retract_len = klipper
@@ -608,6 +621,7 @@ fn build_machine_profile(
             .and_then(|p| p.retract_on_crossing_only)
             .or(raw.retract_on_crossing_only)
             .unwrap_or(false),
+        pressure_advance: PressureAdvanceConfig::default(),
     };
 
     let cooling = if let (Some(lo), Some(hi)) = (
@@ -619,6 +633,11 @@ fn build_machine_profile(
             min_spin_floor_pct: lo.clamp(0.0, 99.0),
             max_power_cap_pct: hi.max(lo + 1.0).min(100.0),
             overhang_boost_pct: 100.0,
+            // Boost stays off; a CPAP turbine needs about 80 ms to reach a new speed.
+            overhang_boost_enabled: false,
+            fan_lead_time_ms: 80.0,
+            min_layer_time_s: 0.0,
+            min_print_speed_mm_s: 15.0,
         }
     } else {
         Cooling {
@@ -626,6 +645,10 @@ fn build_machine_profile(
             min_spin_floor_pct: 0.0,
             max_power_cap_pct: 100.0,
             overhang_boost_pct: 100.0,
+            overhang_boost_enabled: false,
+            fan_lead_time_ms: 0.0,
+            min_layer_time_s: 0.0,
+            min_print_speed_mm_s: 15.0,
         }
     };
 
@@ -680,6 +703,25 @@ fn build_machine_profile(
             .and_then(|p| p.infill_overlap_pct)
             .unwrap_or(15.0)
             .clamp(0.0, 90.0),
+        // Everything below is a SliceBear-only pass the vendor bundles do not describe,
+        // so each one keeps the value a profile gets when it omits the key.
+        critical_overhang_deg: 45.0,
+        adaptive_layer_height: false,
+        wall_ordering: "inner_outer".to_string(),
+        perimeter_engine: "classic".to_string(),
+        min_feature_size_ratio: 0.65,
+        max_line_width_ratio: 1.35,
+        reverse_on_odd_overhangs: false,
+        elephant_foot_compensation_mm: 0.0,
+        extra_perimeters_on_overhangs: false,
+        sequential: false,
+        tree_supports: false,
+        tree_branch_spacing_mm: 6.0,
+        tree_trunk_diameter_mm: 3.0,
+        tree_max_tip_drift_mm: 8.0,
+        tree_clearance_mm: 0.6,
+        tree_build_plate_only: false,
+        tree_min_overhang_area_mm2: 0.0,
         infill_density_pct: base_print
             .and_then(|p| p.infill_density_pct)
             .map(|v| v.clamp(0.0, 100.0)),
@@ -723,6 +765,9 @@ fn build_machine_profile(
         print,
         network,
         gcode,
+        seam: SeamConfig::default(),
+        probe: ProbeConfig::default(),
+        traits: None,
     };
 
     // A block's layer height has to fit the machine that owns it, so clamp an out-of-range
@@ -917,6 +962,7 @@ fn build_material_print(
         first_layer_height_mm: p.first_layer_height_mm,
         layer_height_mm: p.layer_height_mm,
         perimeters: p.perimeters.map(|v| v.clamp(1, 16)),
+        adaptive_layer_height: None,
     }
 }
 
@@ -981,6 +1027,7 @@ fn build_network(
         output_dir: None, // local_export is not imported from the bundle yet
         wake_on_upload: moonraker.is_some_and(|m| m.wake_on_upload),
         auto_start_print: false,
+        power_device: None,
     })
 }
 
@@ -1073,6 +1120,9 @@ fn reconcile_materials(
                 .unwrap_or(defaults.full_fan_layer),
             retract_multiplier: base_raw.retract_multiplier.unwrap_or(1.0).clamp(0.0, 3.0),
             retract_override_mm: base_raw.retract_override_mm.map(|v| v.clamp(0.0, 5.0)),
+            // The K value is per machine and firmware, so an imported material leaves
+            // the firmware value alone instead of emitting a guessed M900.
+            linear_advance_k: None,
             avoid_crossing_perimeters: base_raw
                 .avoid_crossing_perimeters
                 .unwrap_or(defaults.avoid_crossing),
@@ -1094,6 +1144,11 @@ fn reconcile_materials(
                 .first_layer_z_offset_mm
                 .unwrap_or(0.0)
                 .clamp(-0.2, 0.2),
+            // A vendor bundle gives no filament price or density; 1.24 g/cm3 is the
+            // documented PLA fallback, and a zero cost hides the cost line.
+            density_g_cm3: 1.24,
+            cost_per_kg: 0.0,
+            currency: String::new(),
             overrides,
         };
 

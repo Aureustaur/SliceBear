@@ -101,7 +101,7 @@ pub fn load_and_detect(path: &Path, forced: Option<SourceFormat>) -> Result<Inpu
     let content = String::from_utf8_lossy(&bytes).into_owned();
     let format = forced
         .or_else(|| detect_text_format(path, &content))
-        .ok_or_else(|| ImportError::UnsupportedFormat { path: label })?;
+        .ok_or(ImportError::UnsupportedFormat { path: label })?;
     Ok(InputPayload::Text {
         path: path.to_path_buf(),
         format,

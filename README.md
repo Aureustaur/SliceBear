@@ -85,7 +85,7 @@ flowchart TD
 | `crates/slicebear-core` | Pure-Rust slicing engine, config loader, polygon planner, kinematics guards, G-code emitter, and test suite |
 | `crates/slicebear-cli` | Thin CLI binary (`slicebear`) exposing `slicebear slice` with preset and override flags |
 | `crates/slicebear-ui` | Native desktop application (`slicebear-ui`) with drag-and-drop import, auto-orientation, plate packing and toolpath preview |
-| `crates/slicebear-import` | Preset-import prototype (PrusaSlicer, Orca, Cura, Simplify3D and Klipper sources). It declares its own workspace, is **not** part of the build, and is not covered by CI |
+| `crates/slicebear-import` | Config importer (`slicebear-import`) for PrusaSlicer, Orca, Cura, Simplify3D, Klipper and Moonraker sources; writes validated SliceBear TOML. A workspace member, built and tested by CI, and not shipped in the release archives |
 | `configs/` | Hardware-tuned reference profiles (`bearpole.toml`, `3dls.toml`, `materials.toml`) for the two machines this project was built on |
 | `examples/` | Generic Cartesian and delta profiles (either Marlin or Klipper) plus a starter material library — copy and adapt for your own printer |
 | `reference/` | **Local only, git-ignored** — ground-truth hardware configs and vendor exports (`printer_updated-v2.cfg`, `moonraker_updated-v2.conf`, `PrusaSlicer_config_bundle_wake-v2.ini`). Credentials never belong in TOML or in the repository; `configs/` is the distilled, shareable copy. |

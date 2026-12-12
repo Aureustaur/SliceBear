@@ -206,20 +206,20 @@ pub fn parse_moonraker_conf(text: &str, source_label: &str, out: &mut ParsedInpu
             }
         }
         if sec.name == "server" {
-            if let Some(port) = sec
+            let port = sec
                 .entries
                 .get("port")
-                .and_then(|s| s.trim().parse::<u16>().ok())
-            {
+                .and_then(|s| s.trim().parse::<u16>().ok());
+            if let Some(port) = port {
                 mr.port = Some(port);
             }
         } else if sec.name.starts_with("power ") {
-            if sec
+            let wakes_on_job = sec
                 .entries
                 .get("on_when_job_queued")
                 .and_then(|s| parse_bool_flag(s))
-                == Some(true)
-            {
+                == Some(true);
+            if wakes_on_job {
                 mr.wake_on_upload = true;
             }
         }

@@ -17,6 +17,19 @@ preset; the rest get `Gyroid`. Every layer writes one `; AUTO_INFILL:` comment. 
 gyroid and crosshatch all chosen. The desktop app offers `Auto` first in the Print Settings
 pattern list, and the CLI accepts `--infill-pattern auto`.
 
+## After v1.14.0: the importer is in the workspace
+
+`crates/slicebear-import` is now the fourth workspace member, so the root fmt,
+clippy and test commands cover it. It had stopped compiling because the config
+schema grew: ten initializers in `reconcile.rs` were missing fields, and three
+clippy lints were also there. Each new field takes the value a profile gets when
+it omits the key, so an imported profile stays silent about what the vendor
+bundle does not describe. Its 17 tests pass, and a real import of
+`reference/PrusaSlicer_config_bundle_wake-v2.ini` with
+`--klipper reference/printer_updated-v2.cfg` reports 3 machines and 6 materials.
+`scripts/package-release.sh` copies both binaries by name, so the release
+archives are unchanged and do not carry the importer.
+
 ## What the project is
 
 SliceBear is a deterministic slicer in Rust. It turns STL, OBJ and 3MF meshes into
@@ -113,9 +126,8 @@ notes.
 5. Model view artifact. A plain 100 mm cube shows dark jagged lines across its
    faces in the 3D preview, in both themes. It looks like damage on the part. The
    cause is not found yet; check the depth and edge drawing path.
-6. `slicebear-import` is not built. The crate declares its own workspace, so the
-   root workspace commands skip it, and it does not compile against the current
-   schema. Either bring it into the workspace and fix it, or remove it.
+6. (resolved) `slicebear-import` is now a workspace member and compiles against
+   the current schema. See the section above.
 7. Two test homes. Four roof tests drive `plan()` and stay in `planner.rs`; four
    call the roof functions and live in `roof.rs`. Decide which file owns roof
    behaviour before the next roof change.

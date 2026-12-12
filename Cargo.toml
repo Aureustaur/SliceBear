@@ -1,5 +1,10 @@
 [workspace]
-members = ["crates/slicebear-core", "crates/slicebear-cli", "crates/slicebear-ui"]
+members = [
+    "crates/slicebear-core",
+    "crates/slicebear-cli",
+    "crates/slicebear-ui",
+    "crates/slicebear-import",
+]
 resolver = "2"
 
 [workspace.package]

@@ -316,7 +316,7 @@ fn orca_json_with_inherits_and_3mf_import_cleanly() {
     )
     .unwrap();
 
-    let bundle = inspect_paths(&[dir.clone()], &ImportOptions::default()).unwrap();
+    let bundle = inspect_paths(std::slice::from_ref(&dir), &ImportOptions::default()).unwrap();
     assert!(bundle.detected_formats.contains(&SourceFormat::OrcaSlicer));
     assert_eq!(bundle.machines.len(), 1);
     let m = &bundle.machines[0];

@@ -3119,6 +3119,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "slicebear-import"
+version = "1.14.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "flate2",
+ "serde",
+ "serde_json",
+ "slicebear-core",
+ "thiserror 2.0.21",
+ "toml",
+]
+
+[[package]]
 name = "slicebear-ui"
 version = "1.14.0"
 dependencies = [
