@@ -75,7 +75,7 @@ fn the_example_machines_validate_and_build_envelopes() {
         .expect("examples/materials.toml must validate");
     assert!(materials.materials.contains_key("pla"));
 
-    for name in ["cartesian.toml", "delta.toml"] {
+    for name in ["cartesian.toml", "corexy.toml", "delta.toml"] {
         let path = paths::examples_dir().join(name);
         let profile = load_machine(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_ne!(profile.machine.id, "bearpole", "{name} is a template");
@@ -88,7 +88,7 @@ fn the_example_machines_validate_and_build_envelopes() {
 #[test]
 fn each_example_machine_slices_the_bundled_cube() {
     let dir = work_dir("slice");
-    for machine in ["cartesian", "delta"] {
+    for machine in ["cartesian", "corexy", "delta"] {
         let output = dir.join(&format!("{machine}.gcode"));
         let report = slice_file(
             paths::test_model(),
@@ -172,7 +172,7 @@ fn each_example_machine_finishes_a_part_near_its_ceiling() {
     // The end templates must not lift Z past the ceiling: a relative +10 mm lift fails a
     // part that ends within 10 mm of max_z, and only a near-ceiling part catches that.
     let dir = work_dir("tall");
-    for (machine, height) in [("cartesian", 241.0), ("delta", 290.0)] {
+    for (machine, height) in [("cartesian", 241.0), ("corexy", 241.0), ("delta", 290.0)] {
         let model = dir.join(&format!("{machine}-tall.stl"));
         write_ascii_box(&model, 10.0, 10.0, height);
         let output = dir.join(&format!("{machine}-tall.gcode"));

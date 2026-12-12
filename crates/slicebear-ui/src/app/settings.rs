@@ -834,6 +834,9 @@ impl SliceBearApp {
                         self.sync_edits_from_catalog();
                         self.set_notice(Notice::Info("Reverted printer profile".to_string()));
                     }
+                    if ui.button("Setup wizard...").clicked() {
+                        self.wizard_open = true;
+                    }
                     if ui.button("Save as new...").clicked() {
                         self.printer_edits.save_as_open = !self.printer_edits.save_as_open;
                     }

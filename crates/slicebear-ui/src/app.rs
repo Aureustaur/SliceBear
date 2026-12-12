@@ -2,6 +2,7 @@
 //! slicing) runs off the render thread; the UI only paints the latest state.
 
 mod calibration;
+mod wizard;
 mod settings;
 
 use std::path::{Path, PathBuf};
@@ -29,6 +30,7 @@ use crate::transform::{
     PartTransform,
 };
 use calibration::CalibrationState;
+use wizard::WizardState;
 
 /// What a left-drag on a part does.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -412,6 +414,8 @@ pub struct SliceBearApp {
     slice_seq: u64,
     calibration_open: bool,
     calibration: CalibrationState,
+    wizard_open: bool,
+    wizard: WizardState,
     save_prompt: Option<SavePrompt>,
     dispatch_rx: Option<Receiver<DispatchMessage>>,
     dispatch_saved: Option<PathBuf>,
@@ -621,6 +625,8 @@ impl SliceBearApp {
             slice_seq: 0,
             calibration_open: false,
             calibration: CalibrationState::default(),
+            wizard_open: prefs.machine.is_empty(),
+            wizard: WizardState::default(),
             save_prompt: None,
             dispatch_rx: None,
             dispatch_saved: None,
@@ -4593,6 +4599,7 @@ impl eframe::App for SliceBearApp {
         self.draw_output_browser(ctx);
         self.draw_save_window(ctx);
         self.draw_calibration_window(ctx);
+        self.draw_wizard_window(ctx);
         self.draw_drop_overlay(ctx);
         if self.pending_loads > 0 || self.packing || self.slicing {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
