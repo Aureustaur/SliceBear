@@ -10,3 +10,4 @@ pub mod kinematics_guard;
 pub mod weld_time;
 pub mod fingerprint;
 pub mod slope_smooth;
+pub mod pipeline;

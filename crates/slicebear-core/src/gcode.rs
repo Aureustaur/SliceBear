@@ -451,6 +451,7 @@ struct Emitter<'a> {
     current_pa: Option<f64>,
     layer_speed_scale: f64,
     path_speed_cap: Option<f64>,
+    solver: Option<crate::solver::pipeline::SolverPipeline>,
     stats: Stats,
 }
 
@@ -480,6 +481,28 @@ impl<'a> Emitter<'a> {
             current_pa: None,
             layer_speed_scale: 1.0,
             path_speed_cap: None,
+            solver: input.machine.profile.traits.clone().map(|traits| {
+                let kin = if let Some(pitch) = traits
+                    .motion
+                    .as_ref()
+                    .and_then(|m| m.leadscrew_pitch_mm)
+                {
+                    crate::solver::kinematics_guard::EnvelopeKinematics::Leadscrew {
+                        pitch_mm: pitch,
+                        max_safe_rpm: 750.0,
+                        backlash_mm: 0.04,
+                    }
+                } else if let Some(r) = input.machine.profile.bounds.bed_radius_mm {
+                    crate::solver::kinematics_guard::EnvelopeKinematics::Delta {
+                        bed_radius_mm: r,
+                        outer_zone_fraction: 0.20,
+                        edge_accel_floor: 0.55,
+                    }
+                } else {
+                    crate::solver::kinematics_guard::EnvelopeKinematics::BeltCartesian
+                };
+                crate::solver::pipeline::SolverPipeline::new(Some(traits), kin, input.material.nozzle_temp_c)
+            }),
             stats: Stats::default(),
         }
     }
@@ -648,6 +671,57 @@ impl<'a> Emitter<'a> {
                 } else {
                     None
                 };
+                if print_index > 0 && self.solver.is_some() && !run.points.is_empty() {
+                    let n_pts = run.points.len() as f64;
+                    let cx = run.points.iter().map(|p| p[0]).sum::<f64>() / n_pts;
+                    let cy = run.points.iter().map(|p| p[1]).sum::<f64>() / n_pts;
+                    let mut length_mm: f64 =
+                        run.points.windows(2).map(|w| distance2(w[0], w[1])).sum();
+                    if run.closed && run.points.len() >= 2 {
+                        length_mm += distance2(*run.points.last().unwrap(), run.points[0]);
+                    }
+                    let p0 = run.points[0];
+                    let p1 = *run.points.last().unwrap_or(&p0);
+                    let dx = p1[0] - p0[0];
+                    let dy = p1[1] - p0[1];
+                    let overhang_normal_xy = if dx * dx + dy * dy > 1e-6 {
+                        [dy, -dx]
+                    } else {
+                        [cx, cy]
+                    };
+                    let est_t = self.path_time_s(run, layer.thickness_mm).max(1e-4);
+                    let req_speed = (length_mm / est_t).clamp(5.0, 1000.0);
+                    let req_accel =
+                        target_accel.unwrap_or(self.input.machine.profile.motion.max_accel_mm_s2);
+                    let eval = self.solver.as_mut().map(|s| {
+                        s.evaluate_path(crate::solver::pipeline::PathEvalInput {
+                            centroid_xy: [cx, cy],
+                            length_mm,
+                            width_mm: run.width_mm,
+                            layer_height_mm: layer.thickness_mm,
+                            requested_speed_mm_s: req_speed,
+                            requested_accel_mm_s2: req_accel,
+                            is_outer_wall: matches!(run.role, Role::OuterPerimeter),
+                            is_overhang_or_bridge: run.overhang || run.bridge,
+                            overhang_normal_xy,
+                        })
+                    });
+                    if let Some(out) = eval {
+                        self.path_speed_cap = Some(match self.path_speed_cap {
+                            Some(cap) => cap.min(out.speed_mm_s),
+                            None => out.speed_mm_s,
+                        });
+                        if (out.accel_mm_s2 - req_accel).abs() > 1.0 {
+                            self.set_accel(out.accel_mm_s2);
+                        }
+                        if out.fan_delta_pct.abs() > 0.5 {
+                            let adj_fan = (*fan + out.fan_delta_pct).clamp(0.0, 100.0);
+                            if (adj_fan - f64::from(self.fan)).abs() > 0.5 {
+                                self.set_fan(adj_fan)?;
+                            }
+                        }
+                    }
+                }
                 self.emit_path(run, layer.thickness_mm)?;
                 self.path_speed_cap = None;
             }
