@@ -107,6 +107,7 @@ impl ModWizardState {
             leadscrew_pitch_mm: (self.leadscrew_pitch_mm > 0.0).then_some(self.leadscrew_pitch_mm),
             shaper_freq_x_hz: (self.shaper_freq_hz > 0.0).then_some(self.shaper_freq_hz),
             shaper_freq_y_hz: (self.shaper_freq_hz > 0.0).then_some(self.shaper_freq_hz),
+            avoid_speed_bands: Vec::new(),
         };
 
         let melt = estimate_melt_capacity(&hotend, &PolymerThermalProps::pla(210.0));
@@ -201,6 +202,7 @@ impl ModWizardState {
             leadscrew_pitch_mm: (self.leadscrew_pitch_mm > 0.0).then_some(self.leadscrew_pitch_mm),
             shaper_freq_x_hz: (self.shaper_freq_hz > 0.0).then_some(self.shaper_freq_hz),
             shaper_freq_y_hz: (self.shaper_freq_hz > 0.0).then_some(self.shaper_freq_hz),
+            avoid_speed_bands: Vec::new(),
         };
         let cooling = CoolingTrait {
             blower_type: self.blower_type.clone(),

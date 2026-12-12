@@ -116,6 +116,7 @@ mod tests {
             leadscrew_pitch_mm: Some(8.0),
             shaper_freq_x_hz: Some(48.0),
             shaper_freq_y_hz: Some(40.0),
+            avoid_speed_bands: Vec::new(),
         };
         let lim = estimate_motion_limits(&m);
         assert_eq!(lim.leadscrew_max_speed_mm_s, Some(120.0));

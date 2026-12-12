@@ -99,6 +99,9 @@ pub struct MotionTrait {
     pub shaper_freq_x_hz: Option<f64>,
     #[serde(default)]
     pub shaper_freq_y_hz: Option<f64>,
+    /// Speed ranges (mm/s) that excite VFAs or frame resonance, e.g. [[65.0, 85.0]].
+    #[serde(default)]
+    pub avoid_speed_bands: Vec<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
