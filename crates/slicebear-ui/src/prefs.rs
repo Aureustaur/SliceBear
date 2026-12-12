@@ -28,6 +28,8 @@ pub struct UiPrefs {
     pub legend_open: bool,
     pub preview_color: String,
     pub active_tab: String,
+    /// Interface text scale. 1.0 is the platform default.
+    pub ui_scale: f32,
     /// Only set when the Print Settings differ from the profile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub print: Option<PrintEdits>,
@@ -48,6 +50,7 @@ impl Default for UiPrefs {
             legend_open: true,
             preview_color: PreviewColor::Role.as_key().to_string(),
             active_tab: WorkspaceTab::Plater.as_key().to_string(),
+            ui_scale: 1.0,
             print: None,
         }
     }
@@ -120,6 +123,7 @@ mod tests {
             legend_open: false,
             preview_color: "flow".to_string(),
             active_tab: "print-settings".to_string(),
+            ui_scale: 1.2,
             print: Some(PrintEdits {
                 infill_density_pct: 42.0,
                 dirty: true,

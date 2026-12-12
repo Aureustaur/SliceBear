@@ -570,15 +570,20 @@ pub fn resolve_for_print(
     let preset_id = preset_id.trim().to_string();
     let material_id = normalize_material_id(material_id);
 
+    // The base profile must be valid on its own before a block is layered over it,
+    // otherwise an invalid base would let every block through unchecked. The error is
+    // returned against the base, which is where the reader has to fix it.
+    profile.validate()?;
+
     let with_preset = profile.for_preset(&preset_id);
-    if profile.print.presets.contains_key(&preset_id) && profile.validate().is_ok() {
+    if profile.print.presets.contains_key(&preset_id) {
         with_preset
             .validate()
             .map_err(|error| error.with_config_prefix(&format!("print.presets.{preset_id}")))?;
     }
 
     let resolved = with_preset.for_material(&material_id);
-    if with_preset.print.materials.contains_key(&material_id) && with_preset.validate().is_ok() {
+    if with_preset.print.materials.contains_key(&material_id) {
         resolved
             .validate()
             .map_err(|error| error.with_config_prefix(&format!("print.materials.{material_id}")))?;
@@ -986,12 +991,31 @@ pub fn machine_path(config_dir: &Path, machine_id: &str) -> Result<PathBuf> {
     }
 }
 
-/// Sorted ids of the machine profiles in a config directory. `materials.toml` is the shared
-/// library, not a machine, so it is never reported.
-pub fn machine_ids(config_dir: &Path) -> Result<Vec<String>> {
+/// One TOML file in a config directory that could not be used as a machine profile.
+/// `reason` names the file and the parse or validation error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedProfile {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+/// One file in a config directory that is shaped like a machine profile.
+struct ProfileFile {
+    stem: String,
+    path: PathBuf,
+    text: String,
+}
+
+/// Every `.toml` file in the config directory that carries a `[machine]` table, in file
+/// name order. `materials.toml` is the shared library, not a machine, so it is skipped.
+/// A file that cannot be read or parsed is returned as an error entry, because it may
+/// have been a profile with a typo; a file without a `[machine]` table is a notes file
+/// and is not returned at all.
+fn profile_files(config_dir: &Path) -> Result<(Vec<ProfileFile>, Vec<SkippedProfile>)> {
     let entries =
         std::fs::read_dir(config_dir).map_err(|error| Error::io(config_dir.display(), error))?;
-    let mut ids = Vec::new();
+    let mut files = Vec::new();
+    let mut broken = Vec::new();
     for entry in entries {
         let path = entry
             .map_err(|error| Error::io(config_dir.display(), error))?
@@ -1005,27 +1029,81 @@ pub fn machine_ids(config_dir: &Path) -> Result<Vec<String>> {
         if stem == "materials" {
             continue;
         }
-        // A TOML file without a `[machine]` table is not a profile: a notes or settings
-        // file beside the profiles must not block the automatic selection.
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                broken.push(SkippedProfile {
+                    path: path.clone(),
+                    reason: format!("{}: {error}", path.display()),
+                });
+                continue;
+            }
         };
         // Parse the document rather than sniff the text: `[ machine ]` is legal TOML, and
         // a comment mentioning `[machine]` does not make a notes file a profile.
-        let Ok(document) = text.parse::<toml::Table>() else {
-            continue;
-        };
-        if document
-            .get("machine")
-            .and_then(toml::Value::as_table)
-            .is_none()
-        {
-            continue;
+        match text.parse::<toml::Table>() {
+            Ok(document) => {
+                if document
+                    .get("machine")
+                    .and_then(toml::Value::as_table)
+                    .is_none()
+                {
+                    continue;
+                }
+            }
+            Err(error) => {
+                broken.push(SkippedProfile {
+                    path: path.clone(),
+                    reason: format!("{}: {error}", path.display()),
+                });
+                continue;
+            }
         }
-        ids.push(stem.to_string());
+        files.push(ProfileFile {
+            stem: stem.to_string(),
+            path: path.clone(),
+            text,
+        });
+    }
+    files.sort_by(|left, right| left.stem.cmp(&right.stem));
+    broken.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok((files, broken))
+}
+
+/// Sorted ids of the machine profiles in a config directory. `materials.toml` is the shared
+/// library, not a machine, so it is never reported. This keeps the original rule: a TOML
+/// file with a `[machine]` table is a profile. A profile that fails to load is left out
+/// without a word; use [`machine_ids_reporting`] to show the user why.
+pub fn machine_ids(config_dir: &Path) -> Result<Vec<String>> {
+    let (files, _) = profile_files(config_dir)?;
+    Ok(files.into_iter().map(|file| file.stem).collect())
+}
+
+/// The same list as [`machine_ids`], plus one entry for every file that was meant to be a
+/// machine profile but does not load, so a picker can say `bearpole.toml: line 4: ...`
+/// instead of hiding the machine. Files that fail to parse or fail the value checks are
+/// reported and left out of the id list.
+pub fn machine_ids_reporting(config_dir: &Path) -> Result<(Vec<String>, Vec<SkippedProfile>)> {
+    let (files, mut skipped) = profile_files(config_dir)?;
+    let mut ids = Vec::new();
+    for file in files {
+        match toml::from_str::<MachineProfile>(&file.text) {
+            Ok(profile) => match profile.validate() {
+                Ok(()) => ids.push(file.stem),
+                Err(error) => skipped.push(SkippedProfile {
+                    path: file.path.clone(),
+                    reason: format!("{}: {error}", file.path.display()),
+                }),
+            },
+            Err(error) => skipped.push(SkippedProfile {
+                path: file.path.clone(),
+                reason: format!("{}: {error}", file.path.display()),
+            }),
+        }
     }
     ids.sort();
-    Ok(ids)
+    skipped.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok((ids, skipped))
 }
 
 /// Brace expressions in a template, in order, without their braces. Both the public
@@ -2046,6 +2124,39 @@ impl FlowLimit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broken_profile_is_reported_with_its_file_name() {
+        let dir =
+            std::env::temp_dir().join(format!("slicebear-machine-ids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = std::fs::read_to_string(crate::paths::config_file("bearpole.toml")).unwrap();
+        std::fs::write(dir.join("bearpole.toml"), source).unwrap();
+        // A profile with a syntax error, and a notes file that is not a profile.
+        std::fs::write(
+            dir.join("broken.toml"),
+            "[machine]\nid = \"broken\"\nnozzle =\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("notes.toml"),
+            "text = \"remember to level the bed\"\n",
+        )
+        .unwrap();
+
+        let ids = machine_ids(&dir).unwrap();
+        assert_eq!(ids, vec!["bearpole".to_string()]);
+        let (reported, skipped) = machine_ids_reporting(&dir).unwrap();
+        assert_eq!(reported, ids, "both calls agree on what loads");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(
+            skipped[0].reason.contains("broken.toml"),
+            "the reason names the file: {}",
+            skipped[0].reason
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn flow_limit_uses_the_tighter_cap() {

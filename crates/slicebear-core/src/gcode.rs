@@ -357,6 +357,14 @@ fn bead_cross_section_mm2(width: f64, height: f64) -> f64 {
     crate::thermal::volumetric::bead_area_mm2(width, height)
 }
 
+/// Width one path prints at after the solver's weld-time flow boost. The scale is
+/// clamped to `0.5..=1.5`, so a bad solve can never turn a bead into a blob or a
+/// thread. Passed through the same bead-area function as everything else, so the
+/// emitted `E` and the melt ceiling always agree.
+fn flow_scaled_width(width_mm: f64, flow_multiplier: f64) -> f64 {
+    width_mm * flow_multiplier.clamp(0.5, 1.5)
+}
+
 fn scarf_modulation(
     progress: f64,
     ramp_fraction: f64,
@@ -456,6 +464,9 @@ struct Emitter<'a> {
     current_pa: Option<f64>,
     layer_speed_scale: f64,
     path_speed_cap: Option<f64>,
+    /// Bead-width scale the solver asked for on the current path. 1.0 outside a
+    /// solver-evaluated path.
+    path_flow_scale: f64,
     solver: Option<crate::solver::pipeline::SolverPipeline>,
     solver_temp_c: Option<f64>,
     stats: Stats,
@@ -487,6 +498,7 @@ impl<'a> Emitter<'a> {
             current_pa: None,
             layer_speed_scale: 1.0,
             path_speed_cap: None,
+            path_flow_scale: 1.0,
             solver: input.machine.profile.traits.clone().map(|traits| {
                 let kin = if let Some(pitch) =
                     traits.motion.as_ref().and_then(|m| m.leadscrew_pitch_mm)
@@ -562,6 +574,9 @@ impl<'a> Emitter<'a> {
             self.comment(format!("LAYER:{index}"));
             let layer_z = self.quantize_z(layer.z);
             self.comment(format!("Z:{layer_z:.3}"));
+            if let Some(summary) = &layer.auto_infill_summary {
+                self.comment(format!("AUTO_INFILL:{summary}"));
+            }
             self.layer_walls = layer.walls.clone();
             self.set_layer(layer_z)?;
             let base_fan = self.fan_pct(print_index);
@@ -763,6 +778,9 @@ impl<'a> Emitter<'a> {
                             Some(cap) => cap.min(out.speed_mm_s),
                             None => out.speed_mm_s,
                         });
+                        // Weld-time flow boost: a wider bead on this path, so the
+                        // emitted `E` and the melt ceiling both use it.
+                        self.path_flow_scale = out.flow_multiplier;
                         if (out.accel_mm_s2 - req_accel).abs() > 1.0 {
                             self.set_accel(out.accel_mm_s2);
                         }
@@ -776,6 +794,7 @@ impl<'a> Emitter<'a> {
                 }
                 self.emit_path(run, layer.thickness_mm)?;
                 self.path_speed_cap = None;
+                self.path_flow_scale = 1.0;
             }
             if (f64::from(self.fan) - base_fan).abs() > 0.5 {
                 self.set_fan(base_fan)?;
@@ -1599,7 +1618,9 @@ impl<'a> Emitter<'a> {
         } else {
             path.point_widths_mm.iter().sum::<f64>() / path.point_widths_mm.len() as f64
         };
-        let speed = self.feed_for(path.role, width, height).max(0.5);
+        let speed = self
+            .feed_for(path.role, self.bead_width(width), height)
+            .max(0.5);
         let length: f64 = if path.closed {
             (0..path.points.len())
                 .map(|i| distance2(path.points[i], path.points[(i + 1) % path.points.len()]))
@@ -1660,6 +1681,11 @@ impl<'a> Emitter<'a> {
             Role::Ironing => (self.input.settings.ironing_flow_pct / 100.0).clamp(0.0, 1.0),
             _ => 1.0,
         }
+    }
+
+    /// Width one path prints at after the solver's flow scale.
+    fn bead_width(&self, width: f64) -> f64 {
+        flow_scaled_width(width, self.path_flow_scale)
     }
 
     fn feed_for(&self, role: Role, width: f64, height: f64) -> f64 {
@@ -1931,6 +1957,7 @@ impl<'a> Emitter<'a> {
             previous = point;
         }
         self.input.machine.check_move(from, target)?;
+        let width = self.bead_width(width);
         let volume = length_mm * bead_cross_section_mm2(width, height) * self.role_flow(role);
         let filament = volume / self.filament_area;
         let feed = self.feed_for(role, width, height);
@@ -1986,6 +2013,7 @@ impl<'a> Emitter<'a> {
         }
         let target = Point3::new(to[0], to[1], z);
         self.input.machine.check_move(from, target)?;
+        let width = self.bead_width(width);
         let volume = length
             * bead_cross_section_mm2(width, height)
             * flow.clamp(0.0, 1.0)
@@ -2463,6 +2491,27 @@ mod tests {
             [0.0, 10.0],
             [10.0, 10.0]
         ));
+    }
+
+    #[test]
+    fn a_solver_flow_boost_widens_the_bead_and_keeps_the_melt_ceiling() {
+        let plain = flow_scaled_width(0.45, 1.0);
+        let boosted = flow_scaled_width(0.45, 1.04);
+        assert!((plain - 0.45).abs() < 1e-12);
+        assert!((boosted - 0.468).abs() < 1e-9);
+        assert!(
+            bead_cross_section_mm2(boosted, 0.2) > bead_cross_section_mm2(plain, 0.2),
+            "the boosted bead deposits more plastic"
+        );
+        // The melt ceiling is computed from the same bead, so a boosted path is never
+        // printed faster than the plain one at the same ceiling.
+        let plain_speed = crate::thermal::volumetric::throttle(180.0, plain, 0.2, 3.5).limited_mm_s;
+        let boosted_speed =
+            crate::thermal::volumetric::throttle(180.0, boosted, 0.2, 3.5).limited_mm_s;
+        assert!(boosted_speed < plain_speed);
+        // A wild solve is clamped, so the bead stays within half to 1.5x the width.
+        assert!((flow_scaled_width(0.45, 9.0) - 0.675).abs() < 1e-9);
+        assert!((flow_scaled_width(0.45, 0.0) - 0.225).abs() < 1e-9);
     }
 
     #[test]

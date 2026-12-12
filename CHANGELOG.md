@@ -4,7 +4,51 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
-## v1.12.0 - 2026-12-11
+## v1.13.0 — 2026-12-12
+
+Desktop usability and accessibility pass, honest profile saving, and core fixes.
+
+### Desktop app
+
+- **Readable light theme.** The logo wordmark, the status text and the disabled button
+  labels now follow the theme palette, and the wordmark sits on a dark plate in both
+  themes. The light theme no longer hides the product name.
+- **Accessibility.** The window enables the platform screen-reader bridge, the app has a
+  text scale, the paint row carries a written colour key beside the green and red tint,
+  and the printer error is shown inline instead of only in a tooltip.
+- **Honest save scope.** Each settings page names the file and the section it writes, so
+  a save no longer looks like it changes only the selected preset.
+- **Basic and advanced settings.** Every settings card shows the common rows first and
+  folds the rest behind an **Advanced** toggle, each card has **Reset**, and the settings
+  pages can be searched.
+- **Shortcut sheet.** **F1** opens a sheet that lists every shortcut, built from the same
+  table the key handler reads.
+- **Slice again.** After a slice the primary action stays as **Slice again**; **Export**
+  and **Send** are secondary and **Send** is disabled while the printer is offline.
+- **One vocabulary and one unit set.** One save verb, `°C`, `mm³/s`, `°` and `mm²`
+  everywhere, and save, error and revert messages now appear on all four tabs.
+- **Profile write safety.** A new profile refuses an id that already exists, keeps a
+  `.bak` copy of the file it replaces, and validates the profile before and after the
+  write.
+- **Clean start.** A restored session no longer shows an unsaved-changes marker before
+  the user edits anything.
+
+### Core
+
+- **Weld-time flow.** The flow multiplier now widens the bead of the path it was solved
+  for, so the value reaches the emitted extrusion and the melt ceiling still holds.
+- **Validation.** A resolved preset or material block is validated even when the base
+  profile is invalid.
+- **Load errors.** A profile that fails to load is reported with its file and error
+  instead of being dropped from the picker.
+- **Determinism.** The 24 orientation candidates are ordered by a stable key.
+
+### Docs
+
+- README, SPEC, PRINTERS and this file describe the real shortcuts, the real schema
+  (`[seam]`, `[probe]`, `[traits]`) and the real dispatch targets.
+
+## v1.12.0 — 2026-12-11
 
 ### Firmware Introspection & Drift Guard (Stage 9)
 - Added Moonraker/Klipper `printer.cfg` and Marlin `M503` parsers with a bidirectional profile drift diff engine.
@@ -22,7 +66,10 @@ checksums.
 ### Toolpath Planning
 - Grouped layer paths by island to reduce cross-pillar travel moves and retractions.
 
-## v1.11.0 - 2026-12-11
+## v1.11.0 — 2026-12-11
+
+Graduated overhang slowdown, Adaptive Pressure Advance, calibration towers, and the macOS
+and Windows builds again.
 
 ### Toolpath & Support Optimizations
 - Nearest-neighbor contour and infill sorting reduces unnecessary travel moves and retractions across complex models.
@@ -32,7 +79,6 @@ checksums.
 ### Printer Setup Wizard & Starter Profiles
 - Added a re-launchable **Printer Setup Wizard** (`Printers` tab -> `Setup wizard...`) that auto-opens on fresh installs, lets you pick Bed-Slinger, CoreXY, or Delta archetypes, validates geometry against `slicebear-core`, and saves a ready-to-slice TOML profile.
 - Added `examples/corexy.toml` (Generic Klipper CoreXY, 250x250x250 mm) alongside the existing Cartesian and Delta starter profiles, verified in `tests/examples.rs`.
-
 
 ### Supports
 
@@ -45,6 +91,9 @@ checksums.
   treats it as a bridge. A blocker removes support from the column below the painted
   face. Painting support turns the support pass on automatically. Place on face and paint
   mode are mutually exclusive; Shift-drag and right-drag orbit while painting.
+
+- The contact roof is printed only where a trunk or the support body below reaches the
+  interface plane, so no roof floats above nothing.
 
 ### Thumbnails
 
@@ -77,6 +126,10 @@ checksums.
 - The app follows the profile firmware; its manual Marlin option is gone. The CLI
   `--firmware` remains a one-off override and does not change the profile write target.
 
+- `slicebear calibrate temp|pa|flow` writes a temperature, pressure-advance or
+  maximum-flow tower, and the desktop app has the same generator in a dialog. Each band
+  is labelled in the G-code.
+
 ### Motion
 
 - Sequential printing: `[print].sequential = true` or `--sequential` prints each packed
@@ -85,6 +138,22 @@ checksums.
   the slicer rejects the plate otherwise. The nozzle lifts to the gantry clearance and
   travels at that Z to the next part. The mode needs per-part objects and rejects tree
   supports.
+
+- Graduated overhang slowdown: `[print.speeds].overhang_slowdown_enabled` caps an outer
+  wall by its share of overhang. The four tiers (10, 25, 50 and 75 percent) print at
+  `overhang_10_pct_mm_s`, `overhang_25_pct_mm_s`, `overhang_50_pct_mm_s` and
+  `overhang_75_pct_mm_s` (60, 45, 30 and 20 mm/s by default).
+
+- Per-feature Adaptive Pressure Advance: `[extruder.pressure_advance]` sets `outer_wall`,
+  `inner_wall`, `infill`, `overhang` and `first_layer` values, with an optional
+  `smooth_time_s`. The emitter writes the Klipper or Marlin command when the active value
+  changes.
+
+- Elephant-foot compensation: `[print].elephant_foot_compensation_mm` insets the first
+  layer by that distance.
+
+- Extra perimeters on overhang layers: `[print].extra_perimeters_on_overhangs` adds a
+  backing inner ring on layers that overhang.
 
 ### Estimates
 
@@ -100,6 +169,9 @@ checksums.
 - CI now runs on every push and pull request: the release metadata check plus a
   workspace check on macOS and Windows. The release workflow keeps the tag checks.
 
+- `scripts/check-release-metadata.sh` runs on every push and on every tag. A version bump
+  without a changelog section now fails before the release starts.
+
 ### Desktop app
 
 - The desktop app now keeps its settings between launches in
@@ -109,6 +181,9 @@ checksums.
   cannot load at all, the saved choices stay, so a broken profile does not overwrite
   them.
 
+- The print and printer pages expose the new overhang slowdown, per-feature pressure
+  advance, elephant-foot compensation and extra overhang perimeter fields.
+
 ### Fixes
 
 - The desktop app no longer crashes after a slice when the Legend is open in Feature
@@ -117,52 +192,9 @@ checksums.
   now both come from the role table, the Legend walks the two lists together, and a test
   repeats the exact Legend read on a parsed ironing path.
 
-## v1.11.0 — 2026-12-11
-
-Graduated overhang slowdown, Adaptive Pressure Advance, calibration towers, and the macOS
-and Windows builds again.
-
-### Motion
-
-- Graduated overhang slowdown: `[print.speeds].overhang_slowdown_enabled` caps an outer
-  wall by its share of overhang. The four tiers (10, 25, 50 and 75 percent) print at
-  `overhang_10_pct_mm_s`, `overhang_25_pct_mm_s`, `overhang_50_pct_mm_s` and
-  `overhang_75_pct_mm_s` (60, 45, 30 and 20 mm/s by default).
-- Per-feature Adaptive Pressure Advance: `[extruder.pressure_advance]` sets `outer_wall`,
-  `inner_wall`, `infill`, `overhang` and `first_layer` values, with an optional
-  `smooth_time_s`. The emitter writes the Klipper or Marlin command when the active value
-  changes.
-- Elephant-foot compensation: `[print].elephant_foot_compensation_mm` insets the first
-  layer by that distance.
-- Extra perimeters on overhang layers: `[print].extra_perimeters_on_overhangs` adds a
-  backing inner ring on layers that overhang.
-
-### Calibration
-
-- `slicebear calibrate temp|pa|flow` writes a temperature, pressure-advance or
-  maximum-flow tower, and the desktop app has the same generator in a dialog. Each band
-  is labelled in the G-code.
-
-### Support
-
-- The contact roof is printed only where a trunk or the support body below reaches the
-  interface plane, so no roof floats above nothing.
-
-### Desktop app
-
-- The print and printer pages expose the new overhang slowdown, per-feature pressure
-  advance, elephant-foot compensation and extra overhang perimeter fields.
-
-### Fixed
-
 - The desktop app forced the X11 event loop on every platform, so the macOS and Windows
   builds failed. The hook is now Linux only; the other platforms keep the default event
   loop.
-
-### Packaging
-
-- `scripts/check-release-metadata.sh` runs on every push and on every tag. A version bump
-  without a changelog section now fails before the release starts.
 
 ### Tests
 

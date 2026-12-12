@@ -92,7 +92,12 @@ pub struct PrintEdits {
     pub retract_speed_mm_s: f64,
     pub retract_min_travel_mm: f64,
     pub retract_on_crossing_only: bool,
+    /// The user changed a value in this session and has not saved it to the profile.
+    /// Drives the unsaved marker only.
     pub dirty: bool,
+    /// These values differ from the profile, so they are sent to the slicer as
+    /// overrides. A restored session sets this without setting `dirty`.
+    pub differs: bool,
 }
 
 impl Default for PrintEdits {
@@ -112,7 +117,8 @@ impl Default for PrintEdits {
             support_clearance_mm: 0.4,
             support_build_plate_only: false,
             support_min_overhang_area_mm2: 0.0,
-            critical_overhang_deg: 50.0,
+            // Matches the core default in `config.rs`, so an unedited profile is not moved.
+            critical_overhang_deg: 45.0,
             perimeter_mm_s: 120.0,
             external_perimeter_mm_s: 80.0,
             infill_mm_s: 150.0,
@@ -133,6 +139,7 @@ impl Default for PrintEdits {
             retract_min_travel_mm: 2.0,
             retract_on_crossing_only: false,
             dirty: false,
+            differs: false,
         }
     }
 }
@@ -194,6 +201,7 @@ impl PrintEdits {
             retract_min_travel_mm: resolved.extruder.retract_min_travel_mm,
             retract_on_crossing_only: resolved.extruder.retract_on_crossing_only,
             dirty: false,
+            differs: false,
         }
     }
 }
@@ -575,63 +583,8 @@ impl PrinterEdits {
     }
 }
 
-/// Update or insert `key = value` inside `[section]` of a TOML document while preserving
-/// comments and all other keys.
-pub fn upsert_toml_key(text: &str, section: &str, key: &str, value: &str) -> String {
-    let header = format!("[{section}]");
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let mut in_section = false;
-    let mut section_end = None;
-    let mut found_section = false;
-
-    for (index, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if in_section {
-                section_end = Some(index);
-                break;
-            }
-            if trimmed == header {
-                in_section = true;
-                found_section = true;
-            }
-            continue;
-        }
-        if !in_section || trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some((existing_key, _)) = trimmed.split_once('=') {
-            if existing_key.trim() == key {
-                let comment = line
-                    .find('#')
-                    .map(|pos| format!("  {}", &line[pos..]))
-                    .unwrap_or_default();
-                lines[index] = format!("{key} = {value}{comment}");
-                let mut out = lines.join("\n");
-                if text.ends_with('\n') {
-                    out.push('\n');
-                }
-                return out;
-            }
-        }
-    }
-
-    if found_section {
-        let insert_at = section_end.unwrap_or(lines.len());
-        lines.insert(insert_at, format!("{key} = {value}"));
-    } else {
-        if !lines.is_empty() && !lines.last().unwrap().is_empty() {
-            lines.push(String::new());
-        }
-        lines.push(header);
-        lines.push(format!("{key} = {value}"));
-    }
-    let mut out = lines.join("\n");
-    if text.ends_with('\n') || !out.ends_with('\n') {
-        out.push('\n');
-    }
-    out
-}
+// One TOML writer for the whole app: the core owns the comment-preserving upsert.
+pub use slicebear_core::config::upsert_toml_key;
 
 pub fn save_print_edits_to_machine(
     config_dir: &Path,
@@ -1414,6 +1367,150 @@ pub fn infill_pattern_key(pattern: InfillPattern) -> &'static str {
     }
 }
 
+/// Case-insensitive row filter for the settings pages.
+///
+/// The query is kept in egui's temporary store, keyed per page, so the pages need no
+/// extra field on the application state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsSearch {
+    query: String,
+    /// Labels drawn in the current card's basic pass. The advanced pass skips them, so a
+    /// row appears exactly once: in the basic view, or in the fold, never both.
+    basics: std::cell::RefCell<Vec<String>>,
+    advanced_pass: std::cell::Cell<bool>,
+}
+
+impl SettingsSearch {
+    fn key(page: &str) -> egui::Id {
+        egui::Id::new(("settings-search", page))
+    }
+
+    pub fn load(ctx: &egui::Context, page: &str) -> Self {
+        let query = ctx
+            .data(|data| data.get_temp::<String>(Self::key(page)))
+            .unwrap_or_default();
+        Self {
+            query,
+            ..Self::default()
+        }
+    }
+
+    /// Start a card: forget the labels the previous card drew.
+    pub fn start_card(&self) {
+        self.basics.borrow_mut().clear();
+        self.advanced_pass.set(false);
+    }
+
+    /// The advanced pass is about to run for this card.
+    pub fn begin_advanced(&self) {
+        self.advanced_pass.set(true);
+    }
+
+    /// Row admission for one pass: the query must match, and a label already drawn in the
+    /// basic pass is skipped in the advanced pass.
+    pub fn row_hit(&self, label: &str) -> bool {
+        if !self.hit(label) {
+            return false;
+        }
+        if self.advanced_pass.get() {
+            return !self.basics.borrow().iter().any(|drawn| drawn == label);
+        }
+        let mut basics = self.basics.borrow_mut();
+        if !basics.iter().any(|drawn| drawn == label) {
+            basics.push(label.to_string());
+        }
+        true
+    }
+
+    /// Draw the search box and keep its text for the next frame.
+    pub fn ui(&mut self, ui: &mut egui::Ui, page: &str) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Search").small());
+            ui.add(
+                egui::TextEdit::singleline(&mut self.query)
+                    .hint_text("Filter rows by name")
+                    .desired_width(260.0),
+            );
+            if !self.query.is_empty() && ui.small_button("Clear").clicked() {
+                self.query.clear();
+            }
+        });
+        let query = self.query.clone();
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(Self::key(page), query));
+    }
+
+    pub fn active(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    /// True when the row may be drawn: always without a query, otherwise only on a match.
+    pub fn hit(&self, label: &str) -> bool {
+        if !self.active() {
+            return true;
+        }
+        label
+            .to_lowercase()
+            .contains(&self.query.trim().to_lowercase())
+    }
+
+    /// True when the card holds at least one matching row.
+    pub fn card(&self, labels: &[&str]) -> bool {
+        !self.active() || labels.iter().any(|label| self.hit(label))
+    }
+}
+
+/// A settings card with a `Reset` button and an `Advanced` fold.
+///
+/// `body` runs twice: once with `advanced = false` for the basic rows, then inside the
+/// `Advanced` fold with `advanced = true`. Rows filter themselves through [`SettingsSearch`],
+/// and the fold opens by itself while a query is active so a match is never hidden.
+pub fn settings_card(
+    ui: &mut egui::Ui,
+    palette: UiPalette,
+    title: &str,
+    labels: &[&str],
+    search: &SettingsSearch,
+    reset: &mut bool,
+    mut body: impl FnMut(&mut egui::Ui, bool),
+) {
+    if !search.card(labels) {
+        return;
+    }
+    egui::Frame::NONE
+        .fill(palette.card_fill)
+        .stroke(egui::Stroke::new(1.0_f32, palette.card_stroke))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width().min(1040.0));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).size(15.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Reset")
+                        .on_hover_text(format!("Restore the {title} rows from the loaded profile"))
+                        .clicked()
+                    {
+                        *reset = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            search.start_card();
+            body(ui, false);
+            search.begin_advanced();
+            let mut header = egui::CollapsingHeader::new(RichText::new("Advanced").size(13.0))
+                .id_salt(("settings-advanced", title))
+                .default_open(false);
+            if search.active() {
+                header = header.open(Some(true));
+            }
+            header.show(ui, |ui| body(ui, true));
+        });
+    ui.add_space(10.0);
+}
+
 pub fn section_card(
     ui: &mut egui::Ui,
     palette: UiPalette,
@@ -1437,6 +1534,66 @@ pub fn section_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_matches_rows_case_insensitively() {
+        let search = SettingsSearch {
+            query: "FAN".to_string(),
+            ..SettingsSearch::default()
+        };
+        assert!(search.active());
+        assert!(search.hit("Min fan speed"));
+        assert!(!search.hit("Nozzle temperature"));
+        assert!(search.card(&["Nozzle temperature", "Min fan speed"]));
+        assert!(!search.card(&["Nozzle temperature", "Bed temperature"]));
+    }
+
+    #[test]
+    fn a_row_is_drawn_in_one_pass_only() {
+        let search = SettingsSearch::default();
+        search.start_card();
+        assert!(search.row_hit("Layer height"), "a basic row shows");
+        search.begin_advanced();
+        assert!(
+            !search.row_hit("Layer height"),
+            "a basic row must not repeat inside the fold"
+        );
+        assert!(
+            search.row_hit("Top solid layers"),
+            "an advanced row still shows in the fold"
+        );
+        search.start_card();
+        assert!(
+            search.row_hit("Layer height"),
+            "the next card starts with a clean list"
+        );
+    }
+
+    #[test]
+    fn a_search_reaches_both_the_basic_and_the_advanced_rows() {
+        let search = SettingsSearch {
+            query: "layer".to_string(),
+            ..SettingsSearch::default()
+        };
+        search.start_card();
+        assert!(search.row_hit("Layer height"));
+        search.begin_advanced();
+        assert!(search.row_hit("Top solid layers"));
+        assert!(!search.row_hit("Branch spacing"));
+    }
+
+    #[test]
+    fn an_empty_search_shows_every_row() {
+        let search = SettingsSearch::default();
+        assert!(!search.active());
+        assert!(search.hit("anything at all"));
+        assert!(search.card(&[]));
+    }
+
+    #[test]
+    fn the_ui_overhang_default_matches_the_core() {
+        assert_eq!(PrintEdits::default().critical_overhang_deg, 45.0);
+    }
 
     fn profile_dir(name: &str, text: &str) -> std::path::PathBuf {
         let dir =

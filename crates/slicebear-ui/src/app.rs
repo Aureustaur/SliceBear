@@ -446,9 +446,52 @@ pub struct SliceBearApp {
     undo: Option<UndoAction>,
     focus_add_path: bool,
     notice: Option<Notice>,
+    /// True while the keyboard-shortcut sheet is open.
+    shortcuts_open: bool,
+    /// True while the Clear plate button waits for a second click.
+    confirm_clear: bool,
+    /// Interface text scale, kept in the session prefs.
+    ui_scale: f32,
     /// The settings state written to disk, and when it last changed.
     seen_prefs: UiPrefs,
     prefs_changed_at: Option<std::time::Instant>,
+}
+
+/// Every key the app answers to. Keep this list in step with `process_shortcuts`,
+/// `apply_part_keys` and the camera keys in `central_panel`.
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("Ctrl+Enter", "Slice the plate"),
+    (
+        "Ctrl+Shift+Enter",
+        "Slice the plate, then send it to the printer",
+    ),
+    ("Ctrl+O", "Focus the mesh path field"),
+    ("Ctrl+Z / Ctrl+Y", "Undo or redo a move, rotate or scale"),
+    ("Delete", "Remove the selected model"),
+    ("F", "Fit the whole view"),
+    ("Z", "Fit the selected model"),
+    ("M / R / S", "Move, rotate or scale the selected model"),
+    ("Shift+F", "Place a face on the bed"),
+    ("A", "Arrange the plate"),
+    (
+        "0 / 1 / 3 / 4 / 5",
+        "Isometric, top, front, right, bottom view",
+    ),
+    ("Left / Right", "Previous or next layer in the preview"),
+    ("F1", "Show or hide this list"),
+    ("Esc", "Close a window, or dismiss the message"),
+    ("Tab / Shift+Tab", "Move the keyboard focus"),
+];
+
+/// Cut a long message so it fits one line. The full text stays in the tooltip.
+fn short_message(text: &str, max: usize) -> String {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= max {
+        return one_line;
+    }
+    let mut cut: String = one_line.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
 }
 
 impl SliceBearApp {
@@ -492,6 +535,7 @@ impl SliceBearApp {
             Err(error) => (None, Some(error)),
         };
         let prefs = load_prefs();
+        cc.egui_ctx.set_zoom_factor(prefs.ui_scale);
         let machine_id = resolve_machine(catalog.as_ref(), &prefs.machine);
         let material_id = resolve_material(catalog.as_ref(), &prefs.material);
         let preset = Preset::parse(&prefs.preset).unwrap_or(Preset::Functional);
@@ -637,6 +681,9 @@ impl SliceBearApp {
             status_rx: None,
             status_poll_at: None,
             browse_open: false,
+            shortcuts_open: false,
+            confirm_clear: false,
+            ui_scale: prefs.ui_scale,
             browse_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             browse_name: "slicebear-output.gcode".to_string(),
             settings_stale: false,
@@ -1960,19 +2007,19 @@ impl SliceBearApp {
             overrides: Overrides {
                 layer_height_mm: self
                     .print_edits
-                    .dirty
+                    .differs
                     .then_some(self.print_edits.layer_height_mm),
                 perimeters: self
                     .print_edits
-                    .dirty
+                    .differs
                     .then_some(self.print_edits.perimeters),
                 infill_density: self
                     .print_edits
-                    .dirty
+                    .differs
                     .then_some((self.print_edits.infill_density_pct / 100.0).clamp(0.0, 1.0)),
                 infill_pattern: self
                     .print_edits
-                    .dirty
+                    .differs
                     .then_some(self.print_edits.infill_pattern),
                 adaptive: self.adaptive,
                 overhang_cooling: self.print_edits.overhang_cooling,
@@ -2272,6 +2319,7 @@ impl SliceBearApp {
                         bottom: 4,
                     }))
                     .show_inside(ui, |ui| {
+                        let footer_palette = UiPalette::from_visuals(ui.visuals());
                         ui.separator();
                         ui.add_space(6.0);
                         if self.slicing {
@@ -2279,7 +2327,7 @@ impl SliceBearApp {
                                 ui.label(
                                     RichText::new("Will send to printer when finished")
                                         .small()
-                                        .color(Color32::from_rgb(245, 175, 95)),
+                                        .color(footer_palette.warn_text),
                                 );
                             }
                             ui.horizontal(|ui| {
@@ -2304,7 +2352,7 @@ impl SliceBearApp {
                                             started.elapsed().as_secs_f32()
                                         ))
                                         .small()
-                                        .color(Color32::from_gray(155)),
+                                        .color(footer_palette.muted_text),
                                     );
                                 }
                             });
@@ -2319,8 +2367,22 @@ impl SliceBearApp {
                                         format_bytes(report.output_bytes),
                                     ))
                                     .small()
-                                    .color(Color32::from_gray(165)),
+                                    .color(footer_palette.muted_text),
                                 );
+                            }
+                            // The slice action stays first: after a settings change it is
+                            // still what the user wants, not the export.
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("Slice again").strong())
+                                        .min_size(egui::vec2(ui.available_width(), 30.0)),
+                                )
+                                .on_hover_text(
+                                    "Slice the plate again with the current settings (Ctrl+Enter)",
+                                )
+                                .clicked()
+                            {
+                                slice = true;
                             }
                             let sending = self.dispatch_rx.is_some();
                             let export_fill = Color32::from_rgb(38, 128, 224);
@@ -2349,20 +2411,38 @@ impl SliceBearApp {
                                     } else {
                                         "Send to printer"
                                     };
+                                    let offline =
+                                        self.printer_status.is_none() && self.printer_error.is_some();
+                                    let send_tip = if offline {
+                                        format!(
+                                            "Printer offline: {}. Choose Refresh to try again.",
+                                            short_message(
+                                                self.printer_error.as_deref().unwrap_or(""),
+                                                90
+                                            )
+                                        )
+                                    } else {
+                                        format!("Send sliced G-code to {dest} (Ctrl+Shift+Enter)")
+                                    };
+                                    let send_ready = !sending && !offline;
                                     if ui
                                         .add_enabled(
-                                            !sending,
-                                            egui::Button::new(
-                                                RichText::new(send_label)
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(send_fill)
+                                            send_ready,
+                                            egui::Button::new(RichText::new(send_label).strong().color(
+                                                if send_ready {
+                                                    Color32::WHITE
+                                                } else {
+                                                    footer_palette.subtle_text
+                                                },
+                                            ))
+                                            .fill(if send_ready {
+                                                send_fill
+                                            } else {
+                                                Color32::from_gray(70)
+                                            })
                                             .min_size(egui::vec2(half, 36.0)),
                                         )
-                                        .on_hover_text(format!(
-                                            "Send sliced G-code to {dest} (Ctrl+Shift+Enter)"
-                                        ))
+                                        .on_hover_text(send_tip)
                                         .clicked()
                                     {
                                         send_slice = true;
@@ -2397,11 +2477,14 @@ impl SliceBearApp {
                             } else {
                                 Color32::from_gray(52)
                             };
-                            let send_enabled = can_slice && self.dispatch_rx.is_none();
+                            let printer_offline =
+                                self.printer_status.is_none() && self.printer_error.is_some();
+                            let send_enabled =
+                                can_slice && self.dispatch_rx.is_none() && !printer_offline;
                             let send_fill = if send_enabled {
                                 Color32::from_rgb(218, 108, 32)
                             } else {
-                                Color32::from_gray(52)
+                                Color32::from_gray(70)
                             };
                             if let Some(dest) = &destination {
                                 let spacing = ui.spacing().item_spacing.x;
@@ -2442,9 +2525,19 @@ impl SliceBearApp {
                                             .fill(send_fill)
                                             .min_size(egui::vec2(half, 36.0)),
                                         )
-                                        .on_hover_text(format!(
-                                            "Slice the plate and send to {dest} (Ctrl+Shift+Enter)"
-                                        ))
+                                        .on_hover_text(if printer_offline {
+                                            format!(
+                                                "Printer offline: {}. Choose Refresh to try again.",
+                                                short_message(
+                                                    self.printer_error.as_deref().unwrap_or(""),
+                                                    90
+                                                )
+                                            )
+                                        } else {
+                                            format!(
+                                                "Slice the plate and send to {dest} (Ctrl+Shift+Enter)"
+                                            )
+                                        })
                                         .clicked()
                                     {
                                         slice_and_send = true;
@@ -2473,18 +2566,29 @@ impl SliceBearApp {
                         }
                     });
                 ui.add_space(6.0);
+                // The wordmark art is white on transparent, so it needs a dark plate under
+                // it in the light theme as well as in the dark one.
                 if let Some(logo) = &self.logo {
                     let width = ui.available_width().min(300.0);
                     let size = egui::vec2(width, width / crate::branding::LOGO_ASPECT);
-                    ui.add(
-                        egui::Image::new(egui::load::SizedTexture::new(logo.id(), size))
-                            .fit_to_exact_size(size),
-                    );
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(23, 27, 34))
+                        .corner_radius(10)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Image::new(egui::load::SizedTexture::new(logo.id(), size))
+                                    .fit_to_exact_size(size),
+                            );
+                        });
                 } else {
                     ui.heading(RichText::new("SliceBear").size(28.0).strong());
                 }
+                let brand_palette = UiPalette::from_visuals(ui.visuals());
                 ui.label(
-                    RichText::new("Native desktop slicer  |  deterministic G-code").small().color(Color32::from_gray(150)),
+                    RichText::new("Native desktop slicer  |  deterministic G-code")
+                        .small()
+                        .color(brand_palette.muted_text),
                 );
                 ui.add_space(10.0);
                 ui.separator();
@@ -2571,10 +2675,12 @@ impl SliceBearApp {
                     .changed()
                 {
                     self.print_edits.dirty = true;
+                    self.print_edits.differs = true;
                     self.mark_settings_stale();
                 }
                 if ui.checkbox(&mut self.supports, "Tree supports").changed() {
                     self.print_edits.dirty = true;
+                    self.print_edits.differs = true;
                     self.mark_settings_stale();
                 }
                 if ui
@@ -2587,6 +2693,7 @@ impl SliceBearApp {
                     .changed()
                 {
                     self.print_edits.dirty = true;
+                    self.print_edits.differs = true;
                     self.mark_settings_stale();
                 }
                 ui.horizontal(|ui| {
@@ -2656,13 +2763,28 @@ impl SliceBearApp {
                         {
                             remove_part = self.selected;
                         }
-                        if ui
-                            .add_enabled(!self.slicing, egui::Button::new("Clear plate"))
-                            .clicked()
-                        {
-                            clear = true;
-                        }
-                    });
+                                                    // Clearing the plate throws away imported parts, so ask first.
+                            if self.confirm_clear {
+                                if ui
+                                    .add_enabled(
+                                        !self.slicing,
+                                        egui::Button::new("Yes, clear the plate"),
+                                    )
+                                    .clicked()
+                                {
+                                    clear = true;
+                                    self.confirm_clear = false;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.confirm_clear = false;
+                                }
+                            } else if ui
+                                .add_enabled(!self.slicing, egui::Button::new("Clear plate"))
+                                .clicked()
+                            {
+                                self.confirm_clear = true;
+                            }
+                        });
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -2937,47 +3059,6 @@ impl SliceBearApp {
                     }
                 });
             });
-            let notice = self.notice.as_ref().map(|notice| match notice {
-                Notice::Info(text) => (text.clone(), false),
-                Notice::Error(text) => (text.clone(), true),
-            });
-            let mut dismiss_notice = false;
-            let mut undo_clicked = false;
-            if notice.is_some()
-                || self.undo.is_some()
-                || self.pending_loads > 0
-                || self.pack_error.is_some()
-            {
-                ui.horizontal_wrapped(|ui| {
-                    if let Some((text, is_error)) = &notice {
-                        let color = if *is_error {
-                            Color32::from_rgb(255, 125, 125)
-                        } else {
-                            Color32::from_rgb(139, 196, 148)
-                        };
-                        ui.colored_label(color, text);
-                        if ui.small_button("Dismiss").clicked() {
-                            dismiss_notice = true;
-                        }
-                    } else if let Some(error) = &self.pack_error {
-                        ui.colored_label(Color32::from_rgb(255, 125, 125), error);
-                    }
-                    if self.undo.is_some() && ui.small_button("Undo").clicked() {
-                        undo_clicked = true;
-                    }
-                    if self.pending_loads > 0 {
-                        ui.spinner();
-                        ui.label(format!("Importing {} file(s)", self.pending_loads));
-                    }
-                });
-                ui.separator();
-            }
-            if dismiss_notice {
-                self.notice = None;
-            }
-            if undo_clicked {
-                self.apply_undo();
-            }
             ui.add_space(4.0);
             let bed = self.bed();
             let layers_available = self.preview.is_some();
@@ -3219,6 +3300,12 @@ impl SliceBearApp {
                         self.clear_selected_paint();
                     }
                 });
+                let paint_palette = UiPalette::from_visuals(ui.visuals());
+                ui.label(
+                    RichText::new("Marked faces: green = support, red = blocker.")
+                        .small()
+                        .color(paint_palette.subtle_text),
+                );
             }
             if show_model && self.show_layers {
                 self.show_layers = false;
@@ -3860,7 +3947,10 @@ impl SliceBearApp {
                             preview.layers[layer].z,
                             preview.layers[layer].segments.len()
                         ));
-                        ui.separator();
+                    });
+                    // The colour modes get their own row: in one row they were clipped
+                    // off the right edge of a 1280 px window.
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("View").small());
                         for mode in PreviewColor::ALL {
                             if ui
@@ -3876,6 +3966,47 @@ impl SliceBearApp {
         });
     }
 
+    /// Draw the shortcut sheet. It lists every key the app handles, so the user never has
+    /// to read the source or the README to find one.
+    fn shortcuts_window(&mut self, ctx: &egui::Context) {
+        if !self.shortcuts_open {
+            return;
+        }
+        let mut open = self.shortcuts_open;
+        let visuals = ctx.style().visuals.clone();
+        let sheet_fill = if visuals.dark_mode {
+            Color32::from_rgb(23, 27, 34)
+        } else {
+            Color32::from_rgb(250, 250, 252)
+        };
+        egui::Window::new("Keyboard shortcuts")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .frame(egui::Frame::window(&ctx.style()).fill(sheet_fill))
+            .default_pos(egui::pos2(240.0, 140.0))
+            .show(ctx, |ui| {
+                egui::Grid::new("shortcut-grid")
+                    .num_columns(2)
+                    .spacing([18.0, 6.0])
+                    .show(ui, |ui| {
+                        for (keys, action) in SHORTCUTS {
+                            ui.label(RichText::new(*keys).strong().monospace());
+                            ui.label(*action);
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(6.0);
+                let palette = UiPalette::from_visuals(ui.visuals());
+                ui.label(
+                    RichText::new("Drag to orbit, wheel to zoom, right-drag to pan.")
+                        .small()
+                        .color(palette.muted_text),
+                );
+            });
+        self.shortcuts_open = open;
+    }
+
     fn process_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) && self.browse_open {
             self.browse_open = false;
@@ -3885,6 +4016,16 @@ impl SliceBearApp {
             if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
                 self.save_prompt = None;
             }
+            return;
+        }
+        if self.shortcuts_open {
+            if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.shortcuts_open = false;
+            }
+            return;
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::F1)) {
+            self.shortcuts_open = true;
             return;
         }
         if ctx.wants_keyboard_input() {
@@ -4081,8 +4222,15 @@ impl SliceBearApp {
                 ui.colored_label(palette.ok_text, status_text(status));
             }
             (None, Some(error)) => {
-                ui.colored_label(palette.warn_text, "Offline (hover for details)")
-                    .on_hover_text(error);
+                // Show the reason inline, not only on hover: a tooltip cannot be reached
+                // from the keyboard and it is the one line the user needs.
+                ui.colored_label(palette.warn_text, "Offline");
+                ui.label(
+                    RichText::new(short_message(error, 120))
+                        .small()
+                        .color(palette.subtle_text),
+                )
+                .on_hover_text(error);
             }
             (None, None) => {
                 ui.label(
@@ -4443,9 +4591,16 @@ impl SliceBearApp {
             legend_open: self.legend_open,
             preview_color: self.preview_color.as_key().to_string(),
             active_tab: self.active_tab.as_key().to_string(),
+            ui_scale: self.ui_scale,
             // Unmodified settings come from the profile again, so an external profile
             // edit stays visible. Only overrides need to survive the restart.
-            print: self.print_edits.dirty.then(|| self.print_edits.clone()),
+            // `differs` keeps sending them to the slicer; `dirty` would bring back the
+            // unsaved marker on every launch, so it is cleared in the saved copy.
+            print: self.print_edits.differs.then(|| PrintEdits {
+                dirty: false,
+                differs: true,
+                ..self.print_edits.clone()
+            }),
         }
     }
 
@@ -4540,10 +4695,74 @@ impl SliceBearApp {
                         if self.theme_mode != previous {
                             self.theme_mode.apply(ctx);
                         }
+                        if ui
+                            .button("A-")
+                            .on_hover_text("Smaller interface text")
+                            .clicked()
+                        {
+                            self.ui_scale = (self.ui_scale - 0.1).max(0.8);
+                            ctx.set_zoom_factor(self.ui_scale);
+                        }
+                        if ui
+                            .button("A+")
+                            .on_hover_text("Larger interface text")
+                            .clicked()
+                        {
+                            self.ui_scale = (self.ui_scale + 0.1).min(2.0);
+                            ctx.set_zoom_factor(self.ui_scale);
+                        }
                         ui.label(RichText::new("Theme").small());
                     });
                 });
+                self.notice_row(ui);
             });
+    }
+
+    /// The one message row, drawn under the tab bar so every tab shows it: the last
+    /// notice, a packing error, the undo offer, and imports in flight.
+    fn notice_row(&mut self, ui: &mut egui::Ui) {
+        let palette = UiPalette::from_visuals(ui.visuals());
+        let notice = self.notice.as_ref().map(|notice| match notice {
+            Notice::Info(text) => (text.clone(), false),
+            Notice::Error(text) => (text.clone(), true),
+        });
+        let mut dismiss_notice = false;
+        let mut undo_clicked = false;
+        if notice.is_some()
+            || self.undo.is_some()
+            || self.pending_loads > 0
+            || self.pack_error.is_some()
+        {
+            ui.horizontal_wrapped(|ui| {
+                if let Some((text, is_error)) = &notice {
+                    let color = if *is_error {
+                        palette.error_text
+                    } else {
+                        palette.ok_text
+                    };
+                    ui.colored_label(color, text);
+                    if ui.small_button("Dismiss").clicked() {
+                        dismiss_notice = true;
+                    }
+                } else if let Some(error) = &self.pack_error {
+                    ui.colored_label(palette.error_text, error);
+                }
+                if self.undo.is_some() && ui.small_button("Undo").clicked() {
+                    undo_clicked = true;
+                }
+                if self.pending_loads > 0 {
+                    ui.spinner();
+                    ui.label(format!("Importing {} file(s)", self.pending_loads));
+                }
+            });
+            ui.separator();
+        }
+        if dismiss_notice {
+            self.notice = None;
+        }
+        if undo_clicked {
+            self.apply_undo();
+        }
     }
 
     fn draw_drop_overlay(&self, ctx: &egui::Context) {
@@ -4581,6 +4800,7 @@ impl eframe::App for SliceBearApp {
         self.handle_drop(ctx);
         self.process_shortcuts(ctx);
         self.top_tab_bar(ctx);
+        self.shortcuts_window(ctx);
         match self.active_tab {
             WorkspaceTab::Plater => {
                 let (repack, slice, _, _) = self.side_panel(ctx);

@@ -63,6 +63,23 @@ impl Default for ModWizardState {
     }
 }
 
+/// Keep the old profile as `<name>.toml.bak`, write the new text beside it, then rename it
+/// into place. A failed write leaves the original file untouched.
+fn write_with_backup(path: &Path, text: &str) -> Result<(), String> {
+    if path.exists() {
+        let backup = path.with_extension("toml.bak");
+        fs::copy(path, &backup)
+            .map_err(|e| format!("Failed to back up {}: {e}", path.display()))?;
+    }
+    let temporary = path.with_extension("toml.tmp");
+    fs::write(&temporary, text)
+        .map_err(|e| format!("Failed to write {}: {e}", temporary.display()))?;
+    fs::rename(&temporary, path).map_err(|e| {
+        let _ = fs::remove_file(&temporary);
+        format!("Failed to write {}: {e}", path.display())
+    })
+}
+
 impl ModWizardState {
     pub fn seed_from_profile(&mut self, profile: &MachineProfile) {
         if self.seeded_machine == profile.machine.id {
@@ -191,8 +208,14 @@ impl ModWizardState {
             "duct_spread_deg",
             &format!("{:.1}", self.duct_spread_deg),
         );
-        fs::write(toml_path, text)
-            .map_err(|e| format!("Failed to write {}: {e}", toml_path.display()))?;
+        // Refuse to write a profile that would no longer load: the machine would vanish
+        // from every picker with no message.
+        let profile: MachineProfile = toml::from_str(&text)
+            .map_err(|e| format!("Updated profile would be invalid; nothing was written: {e}"))?;
+        profile
+            .validate()
+            .map_err(|e| format!("Updated profile would be invalid; nothing was written: {e}"))?;
+        write_with_backup(toml_path, &text)?;
 
         self.error_msg = None;
         self.status_msg = Some(format!(

@@ -3,7 +3,7 @@ members = ["crates/slicebear-core", "crates/slicebear-cli", "crates/slicebear-ui
 resolver = "2"
 
 [workspace.package]
-version = "1.12.1"
+version = "1.13.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -20,6 +20,6 @@ anyhow = "1"
 ureq = "2.12"
 zip = "2.2"
 quick-xml = "0.37"
-eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "accesskit"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 winit = "0.30.13"

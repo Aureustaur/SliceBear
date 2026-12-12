@@ -434,11 +434,16 @@ fn rotations() -> Vec<[[f64; 3]; 3]> {
             matrices.push(matrix);
         }
     }
+    // Row-major lexicographic order with `total_cmp`: every candidate has a fixed place,
+    // so `orient` breaks ties the same way on every run and on every platform.
     matrices.sort_by(|a, b| {
         a.iter()
             .flatten()
             .zip(b.iter().flatten())
-            .find_map(|(left, right)| left.partial_cmp(right).filter(|order| order.is_ne()))
+            .find_map(|(left, right)| {
+                let order = left.total_cmp(right);
+                order.is_ne().then_some(order)
+            })
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     matrices
@@ -706,6 +711,18 @@ mod tests {
     fn rotations_are_proper_and_unique() {
         let rotations = rotations();
         assert_eq!(rotations.len(), 24);
+        // The candidate order is part of the result: `orient` takes the last best score.
+        assert_eq!(
+            rotations[0],
+            [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]],
+            "the first candidate is fixed"
+        );
+        assert_eq!(
+            rotations[23],
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            "identity sorts last, so a tie keeps the unrotated part"
+        );
+        assert_eq!(rotations, super::rotations(), "the order repeats");
         for matrix in rotations {
             let determinant = matrix[0][0]
                 * (matrix[1][1] * matrix[2][2] - matrix[1][2] * matrix[2][1])

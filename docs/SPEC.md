@@ -62,15 +62,15 @@ All filament calibrations are deeply integrated into the slicing engine, mapping
 | :---- | :---- | :---- | :---- | :---- |
 | PLA | High speed; maximum volumetric baseline up to hotend limits | Standard bed adhesion; 60C bed, 205-215C nozzle | 100% active cooling; CPAP dynamic overhang boost | Standard retraction; rapid non-print traversals |
 | PLA+ | Tuned high-flow; optimized for inter-layer shear strength | Elevated thermal targets; 60C bed, 215-225C nozzle | High cooling; dynamically throttled on narrow cross-sections | Standard retraction; prioritized outer-wall surface finish |
-| PETG | Moderate flow; speed capped to prevent shear thinning | Moderate bed temperature; 75-85C bed; compensated Z-squish | Minimal to 30% fan; bridge-triggered cooling bursts | 0.6mm retraction; avoid crossing perimeters strictly enforced |
-| ASA | High flow; continuous thermal delivery | High bed temperature; 100-110C bed; chamber heat soak | Zero fan baseline; micro-cooling (5-10%) on overhangs \>60 deg | Auto-enables brim or draft shield based on footprint size |
+| PETG | Moderate flow; speed capped to prevent shear thinning | Moderate bed temperature; 75C bed; compensated Z-squish | Minimal to 30% fan; bridge-triggered cooling bursts | 0.6mm retraction; avoid crossing perimeters strictly enforced |
+| ASA | High flow; continuous thermal delivery | High bed temperature; 95C bed; chamber heat soak | Low fan baseline; 0-20% fan band on overhangs \>60 deg | Auto-brim from the material (`auto_brim_mm = 5.0`); there is no draft shield |
 | TPU | Low volumetric cap (\<4 mm3/s); uniform linear speed | Standard cold/warm bed; 35-50C bed; zero first-layer squish | Moderate, continuous cooling to maintain sharp corners | Zero or 0.2mm micro-retraction; zero perimeter crossings |
 
 # **4\. User Interface & Ease-of-Use Features**
 
 ## **Drag-and-Drop Mesh Import**
 
-Users can drag single or multiple mesh files (STL, 3MF, OBJ) directly into the native Wayland viewport. The engine ingests files asynchronously, performing instant topological verification, non-manifold repair, and automatic planar alignment.
+Users can drag single or multiple mesh files (STL, 3MF, OBJ) directly into the native Wayland viewport. The engine ingests files asynchronously, performs instant geometry validation (finite coordinates, a bounded package, a non-empty model), and aligns the part to the plate. It does not repair a non-manifold mesh; a damaged mesh is reported.
 
 ## **Streamlined Controls**
 
@@ -79,12 +79,12 @@ The primary control panel avoids deep menus. It keeps four mission-critical sele
 * Machine Selector: any machine profile in the config directory (the reference fleet ships Bearpole, Klipper delta, and 3DLS, Marlin Cartesian).  
 * Material Selector: PLA, PLA+, PETG, ASA, or TPU.  
 * Preset Selector: Fast Draft, Functional, Strong, or Fine Detail.  
-* Smart Auto-Prepare: Toggle switch activating automated part placement, orientation optimization, dynamic infill allocation, and tree support synthesis.
+* Smart Auto-Prepare: Toggle switch that scores the 24 proper orientations and packs the plate. It does not choose infill or make supports; infill follows the material and the preset, and supports follow the **Tree supports** switch.
 
 ## **Direct Upload to Machine**
 
 * Moonraker Integration: Fully integrated network pipeline for Bearpole. Provides a one-click "Slice & Send" action with selectable triggers for immediate print execution, pre-flight bed meshing, or upload-only operations.  
-* 3DLS Dispatch: Streamlined export system with direct targets for local media mounting, serial connection, or network print servers (OctoPrint).
+* 3DLS Dispatch: streamlined export with three targets only: a local folder (`local_export`), Moonraker, or OctoPrint. There is no serial transport.
 
 ## **Live Preview Pipeline**
 
@@ -142,8 +142,8 @@ The application is strictly divided into two discrete components:
 
 1. Mesh Loader: Parsing via `stl_io`, a custom OBJ triangulator, and a custom 3MF ZIP/XML extractor with unit, build-item and component-transform handling.  
 2. Geometry Automation: Auto-orientation analysis and circular/rectangular build plate nesting.  
-3. Adaptive Z-Slicer: Ray-plane intersection producing raw polygonal layer slices with adaptive Z-spacing.  
-4. 2D Boolean & Offset Engine: Perimeter generation, gap filling, and inset operations using `i_overlay` and `clipper2`.  
+3. Adaptive Z-Slicer: Triangle-plane intersection producing raw polygonal layer slices with adaptive Z-spacing.  
+4. 2D Boolean & Offset Engine: Perimeter generation, gap filling, and inset operations using `i_overlay` only.  
 5. Support Routing: Collision-aware 2D tree regions generating organic trunks, contact pads and interface nodes.
 6. Infill & Path Synthesis: Domain-specific infill generation, travel path optimization, and seam placement.  
 7. Machine-Aware Emitter: Dynamic velocity, acceleration, CPAP cooling, extrusion formatting, and a Klipper/Marlin-labelled header for any profile.  

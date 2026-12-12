@@ -6,7 +6,7 @@
 
   **Fast, deterministic, zero-bloat 3D slicing in Rust. Drop, Pick, Print — no account, no AI, no nonsense.**
 
-  [![Version: v1.11.0](https://img.shields.io/badge/Version-v1.11.0-success.svg)](https://github.com/Aureustaur/SliceBear/releases)
+  [![Version: v1.13.0](https://img.shields.io/badge/Version-v1.13.0-success.svg)](https://github.com/Aureustaur/SliceBear/releases)
   [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](#license--acknowledgements)
   [![Platform: Linux | macOS | Windows](https://img.shields.io/badge/Platform-Linux_%7C_macOS_%7C_Windows-orange.svg)](#build-from-source)
   [![Stack: Rust | i_overlay](https://img.shields.io/badge/Stack-Rust_%7C_i__overlay-red.svg)](#architecture)
@@ -21,9 +21,9 @@
 
 ---
 
-SliceBear (`v1.11.0`) is a fast, deterministic 3D slicer written in Rust for **any printer you can describe in TOML**: delta or Cartesian, Klipper or Marlin. Every kinematic limit, thermal curve, retraction setting, and start/end G-code macro lives in a machine profile rather than a buried UI dialogue, so adding a printer is a new file, not a new build. Two fully reconciled profiles ship as worked examples: **Bearpole** (a modified FLSUN Super Racer delta running Klipper) and **3DLS** (a leadscrew Cartesian machine running Marlin).
+SliceBear (`v1.13.0`) is a fast, deterministic 3D slicer written in Rust for **any printer you can describe in TOML**: delta or Cartesian, Klipper or Marlin. Every kinematic limit, thermal curve, retraction setting, and start/end G-code macro lives in a machine profile rather than a buried UI dialogue, so adding a printer is a new file, not a new build. Two fully reconciled profiles ship as worked examples: **Bearpole** (a modified FLSUN Super Racer delta running Klipper) and **3DLS** (a leadscrew Cartesian machine running Marlin).
 
-SliceBear is completely local by default: no account, no cloud slicer, no AI/ML inference in the shipped software, and no telemetry. **Phase 1 (Headless Core MVP & CLI)**, **Phase 2 (Adaptive Slicing & Dispatch)** and **Phase 3 (Native Desktop UI & Smart Placement)** are implemented and test-verified. Phase 3 adds `slicebear-ui`, a native `eframe`/`egui` desktop application with drag-and-drop STL/OBJ/3MF import, asynchronous slicing, a layer-by-layer audited toolpath preview, auto-orientation scoring and circular/rectangular plate packing. Phase 4 adds organic tree supports, paint support enforcers and blockers, material-tuned contact gaps and dense support interfaces; its core is implemented, with physical print validation still in progress. Recent work adds G-code thumbnails, calibration towers with profile write-back, a re-launchable Printer Setup Wizard with Bed-Slinger / CoreXY / Delta starter profiles, nearest-neighbor toolpath optimization, 1-wall organic tree supports, estimated time, mass and cost, and sequential printing. See the [Goals and Features Specification](docs/SPEC.md) and [Agent Build Instructions](INSTRUCTIONS.md) for the full design.
+SliceBear is completely local by default: no account, no cloud slicer, no AI/ML inference in the shipped software, and no telemetry. **Phase 1 (Headless Core MVP & CLI)**, **Phase 2 (Adaptive Slicing & Dispatch)** and **Phase 3 (Native Desktop UI & Smart Placement)** are implemented and test-verified. Phase 3 adds `slicebear-ui`, a native `eframe`/`egui` desktop application with drag-and-drop STL/OBJ/3MF import, asynchronous slicing, a layer-by-layer audited toolpath preview, auto-orientation scoring and circular/rectangular plate packing. Phase 4 adds organic tree supports, paint support enforcers and blockers, material-tuned contact gaps and dense support interfaces; its core is implemented, with physical print validation still in progress. Recent work adds G-code thumbnails, calibration towers with profile write-back, a re-launchable Printer Setup Wizard with Bed-Slinger / CoreXY / Delta starter profiles, nearest-neighbor toolpath optimization, 1-wall organic tree supports, estimated time, mass and cost, and sequential printing. The Stage 9-12 work adds firmware drift checking, the optional `[traits.*]` hardware schema, the physics solvers and the analytics preview maps. v1.13.0 adds a desktop usability and accessibility pass: a readable light theme, basic and advanced settings with search, an in-app shortcut sheet, and profile writes that cannot overwrite a file silently. See the [Goals and Features Specification](docs/SPEC.md) and [Agent Build Instructions](INSTRUCTIONS.md) for the full design.
 
 ## Bear Built Ecosystem
 
@@ -85,10 +85,11 @@ flowchart TD
 | `crates/slicebear-core` | Pure-Rust slicing engine, config loader, polygon planner, kinematics guards, G-code emitter, and test suite |
 | `crates/slicebear-cli` | Thin CLI binary (`slicebear`) exposing `slicebear slice` with preset and override flags |
 | `crates/slicebear-ui` | Native desktop application (`slicebear-ui`) with drag-and-drop import, auto-orientation, plate packing and toolpath preview |
+| `crates/slicebear-import` | Preset-import prototype (PrusaSlicer, Orca, Cura, Simplify3D and Klipper sources). It declares its own workspace, is **not** part of the build, and is not covered by CI |
 | `configs/` | Hardware-tuned reference profiles (`bearpole.toml`, `3dls.toml`, `materials.toml`) for the two machines this project was built on |
 | `examples/` | Generic Cartesian and delta profiles (either Marlin or Klipper) plus a starter material library — copy and adapt for your own printer |
 | `reference/` | **Local only, git-ignored** — ground-truth hardware configs and vendor exports (`printer_updated-v2.cfg`, `moonraker_updated-v2.conf`, `PrusaSlicer_config_bundle_wake-v2.ini`). Credentials never belong in TOML or in the repository; `configs/` is the distilled, shareable copy. |
-| `docs/PRINTERS.md` | Schema reference for writing your own machine profile: bounds, delta cone math, presets, materials |
+| `docs/PRINTERS.md` | Schema reference for writing your own machine profile: bounds, delta cone math, `[seam]`, `[probe]`, `[traits]`, presets, materials |
 | `docs/SPEC.md` | Long-term architecture, smart automation design, and 4-phase roadmap |
 | `tests/` | Bundled `100mm_test_cube.stl` fixture and workspace integration tests |
 
@@ -111,6 +112,12 @@ flowchart TD
 * `paint.rs` — Painted support faces in model space, including the force and blocker tags.
 * `calibration.rs` — Temperature, pressure-advance and maximum-flow towers, plus validated profile write-back.
 * `thumbnail.rs` — PNG thumbnails for the G-code header.
+* `objects.rs` — Per-part identity, convex hulls and the Klipper `EXCLUDE_OBJECT` / Marlin `M486` object tags.
+* `thermal/volumetric.rs` — One bead-area function shared by the extrusion volume and the flow cap, so the two can never disagree.
+* `physics/traits.rs` — The optional `[traits.*]` hardware schema: hotend melt zone, extruder topology, moving mass and VFA bands, blower spin-up and duct angles.
+* `physics/hotend_model.rs`, `cooling_model.rs`, `motion_model.rs` — Melt capacity, airflow and inertia models used by the solver passes; `physics/traits.rs` also holds the shared bounds.
+* `introspect/` — `klipper.rs` (Moonraker `printer.cfg`), `marlin.rs` (`M503`), `diff.rs` (profile drift comparison) and `mod.rs`.
+* `solver/` — The Stage 11-12 passes: `dynamic_temp.rs`, `weld_time.rs`, `thermal_reservoir.rs`, `vfa_dodge.rs`, `directional_cooling.rs`, `layer_balance.rs`, `curvature_accel.rs`, `kinematics_guard.rs`, `fingerprint.rs`, `slope_smooth.rs`, ordered by `pipeline.rs`. The pipeline runs only when a profile sets `[traits]`.
 * `roof.rs` — Contact-roof paths for the support interface.
 * `dispatch.rs` — Opt-in local-folder copy, Moonraker upload/wake/start, and OctoPrint upload; API keys come from the environment only.
 * `error.rs` — Typed `Error` variants (`Config`, `Bounds`, `Io`, etc.) via `thiserror`.
@@ -264,13 +271,15 @@ cargo run --release -p slicebear-ui
 cargo run --release -p slicebear-ui -- part.stl other.obj
 ```
 
-The application reads machine profiles from `configs/` (or `SLICEBEAR_CONFIG_DIR`), accepts STL, OBJ and 3MF files by drag-and-drop or command-line path, and packs and slices in background workers. The output path, its file browser, and **Slice plate** stay in a fixed footer. **Slice plate** uses the first part name by default and replaces an existing file without a warning. After the slice, a **Save slice** window can save under another name or folder, open the folder, or copy the path. Clicking **Keep this name** keeps the part-name file. A slice shows its elapsed time and can be canceled; the old output stays in place.
+The application reads machine profiles from `configs/` (or `SLICEBEAR_CONFIG_DIR`), accepts STL, OBJ and 3MF files by drag-and-drop or command-line path, and packs and slices in background workers. The primary action stays in a fixed footer: **Slice now** before a slice, **Slice again** after one, and **Slice & Send** when the profile has a network destination. **Export G-code...** opens the save window, which can save under another name or folder, open the folder, or copy the path. **Send to printer** is disabled while the printer is offline. A slice shows its elapsed time and can be canceled; the old output stays in place.
+
+The settings tabs (**Print Settings**, **Filaments**, **Printers**) show the common rows first. **Advanced** unfolds the rest, each card has **Reset**, and the search box filters the visible rows. Each page names the file and section it writes, and a save keeps a `.bak` copy of the profile it replaces.
 
 A **Paint** row adds **Support**, **Blocker** and **Erase** brushes. Painted faces are tinted green or red; a support mark forces a tree under the face and a blocker removes support below it. Painting support turns the support pass on. **Calibrate** opens the tower generator for the selected profile, and **Write result to profile** saves the measured value. The footer reports the estimated print time, filament mass and cost; a price appears when the material sets `cost_per_kg`. The print settings also include **Print one object at a time** for sequential printing.
 
-Use **Model** and **Layers** to switch between the packed plate and the last toolpath. **Fit** shows the whole plate or toolpath, while **Fit selected** zooms and centres the model selected in the Models list. **Iso**, **Top** and **Front** set the camera. Drag to orbit, use the wheel to zoom around the pointer, shift-drag, right-drag or middle-drag to pan, or double-click to reset the camera and fit the view. **Iso**, **Top** and **Front** also work in the 3D layer view. **Layers** opens a 3D stack of the sliced model by default; the current layer is orange while the other layers are dim. Drag to orbit the stack, or click **3D** to switch to one flat layer that pans with a drag. The layer view has a colour legend, a travel switch, a layer counter, and Left/Right arrow keys. A warning shows when slice settings have changed. Errors stay in the status bar until dismissed, and removing a model or clearing the plate can be undone.
+Use **Model** and **Layers** to switch between the packed plate and the last toolpath. **Fit** shows the whole plate or toolpath, while **Fit selected** zooms and centres the model selected in the Models list. **Iso**, **Top**, **Front** and **Side** set the camera. Drag to orbit, use the wheel to zoom around the pointer, shift-drag, right-drag or middle-drag to pan, or double-click to reset the camera and fit the view. **Iso**, **Top**, **Front** and **Side** also work in the 3D layer view. **Layers** opens a 3D stack of the sliced model by default; the current layer is orange while the other layers are dim. Drag to orbit the stack, or click **3D** to switch to one flat layer that pans with a drag. The layer view has a colour legend, a travel switch, a layer counter, and Left/Right arrow keys. A warning shows when slice settings have changed. Errors stay in the status bar until dismissed, and removing a model or clearing the plate can be undone.
 
-Keyboard shortcuts: **F** fits the view, **Ctrl+O** focuses the mesh path field, **Ctrl+Enter** slices the plate, **Delete** removes the selected model, and **Esc** dismisses the status message or closes the file browser.
+Keyboard shortcuts: **F1** opens the shortcut sheet. **F** fits the view, **Ctrl+O** focuses the mesh path field, **Ctrl+Enter** slices the plate, **Ctrl+Shift+Enter** slices and sends it, **Delete** or **Backspace** removes the selected model, and **Esc** dismisses the status message or closes the file browser. Camera keys **0**, **1**, **3**, **4** and **5** set Iso, Top, Front, Right and Bottom; **Z** fits the selected part. Editing keys **M**, **R** and **S** set Move, Rotate and Scale, **A** auto-arranges, **Shift+F** places a face on the bed, and **Ctrl+Z** / **Ctrl+Y** undo and redo a transform.
 
 > The UI is a presentation layer only. The slicer and all envelope/feedrate auditing remain in `slicebear-core`, so the CLI and desktop application produce the same G-code for the same model and settings.
 
@@ -372,6 +381,14 @@ filament mass and material cost.
 | **Phase 4: Organic Supports** | Overhang & bridge analysis, collision-aware organic tree supports, paint enforcers and blockers, material Z-gap and dense interface controls | **Implemented** (print validation pending) |
 
 Calibration towers, G-code thumbnails, print estimates and sequential printing are also implemented; they sit outside the four phases. See [docs/SPEC.md](docs/SPEC.md) for detailed architecture notes across all four phases.
+
+| Stage 9-12 (implemented, opt-in) | Scope |
+| :--- | :--- |
+| **Stage 9: Firmware drift guard** | Moonraker `printer.cfg` and Marlin `M503` parsers, plus a **Firmware Sync & Drift Guard** panel in the Printers tab |
+| **Stage 10: Hardware traits** | The optional `[traits.*]` schema and the **Mod & Hardware Physics Wizard** |
+| **Stage 11-12: Physics solvers** | Dynamic temperature, weld-time flow, thermal reservoir, VFA dodging, curvature acceleration, layer balancing, envelope guards, slope smoothing, the hardware fingerprint, and the Curvature and Thermal Load preview maps |
+
+No shipped profile sets `[traits]`, so the solver passes stay off for Bearpole and 3DLS until a profile asks for them.
 
 ---
 

@@ -286,6 +286,40 @@ the path before the overhang lasts at least this long, the command is issued at
 the start of that path instead. Bearpole sets `80` (VESC CPAP turbine) and 3DLS
 sets `350` (dual 4010 radial fans). A drop in speed is never early.
 
+## `[seam]` (optional)
+
+Controls the seam on closed external perimeters. Every key has a default, so the
+whole table can be left out.
+
+| Key | Rule |
+| :--- | :--- |
+| `enabled` | bool, default `false`; turns on scarf seams (also `--scarf-seams` or `--scarf`) |
+| `position` | `"nearest"`, `"aligned"` or `"rear"`; default `"nearest"` (also `--seam-position`) |
+| `scarf_length_mm` | `1 .. 30`, default `12.0` (also `--scarf-length`) |
+| `scarf_steps` | `4 .. 64`, default `14` (also `--scarf-steps`) |
+| `z_ramp_start_ratio` | `0 .. 1`, default `0.5`; where along the scarf the Z ramp starts |
+
+A scarf seam ramps the Z height over the last part of the loop, so the seam is a
+slope instead of a bump. It is experimental and off by default.
+
+## `[probe]` (optional)
+
+The bed probe and the bed mesh. The defaults are all off, so a profile without a
+probe keeps the mesh in its start macro.
+
+| Key | Rule |
+| :--- | :--- |
+| `type` | `"none"`, `"bltouch"` or `"eddy"`; default `"none"`. `eddy` is the BTT Eddy V2/Duo scanner |
+| `adaptive_mesh` | bool, default `false`; probe only the area of the defined objects |
+| `mesh_in_gcode` | bool, default `false`; needs `type` other than `none` |
+| `adaptive_margin_mm` | `0 .. 50`, default `5.0`; margin around the objects |
+
+`mesh_in_gcode = true` writes `BED_MESH_CALIBRATE ADAPTIVE=1` on Klipper or `G29`
+on Marlin after the start macro. The start macro must then not mesh the bed, or
+the bed is probed twice. Bearpole sets `type = "eddy"`, `adaptive_mesh = true`
+and `mesh_in_gcode = true`; 3DLS sets `type = "bltouch"` and leaves the mesh to
+its start macro.
+
 ## `[print]` and the preset/material blocks
 
 `[print]` holds the machine-wide base: `top_solid_layers` and
@@ -450,6 +484,80 @@ works.
 brace expression is a configuration error. The templates are audited like
 generated code, so a `G1 Z…` in a start macro must respect the machine's Z
 ceiling (see `[motion]`).
+
+## `[traits]` (optional)
+
+The optional hardware traits table. **It is the switch for the Stage 9-12 solver
+passes.** `slicebear-core` builds the solver pipeline only when a profile sets
+`[traits]`. With no `[traits]` table the slicer runs the fixed pipeline and the
+G-code is the same as a 1.2.0 slice. No shipped profile sets it yet, so Bearpole
+and 3DLS keep the plain pipeline until you add the table.
+
+Every sub-table is optional, and every key inside it has a default unless the
+table below says otherwise. Unknown keys are an error.
+
+### `[traits.hotend]`
+
+| Key | Rule |
+| :--- | :--- |
+| `melt_zone_mm` | required; heated melt-zone length (11.5 V6, 20.0 Volcano, 23.0 K1/UHF) |
+| `heater_watts` | required; heater cartridge or ceramic ring power |
+| `nozzle_material` | `brass`, `copper`, `hardened_steel`, `tungsten_carbide`, `cht_brass`, `cht_hardened`; default `brass` |
+| `thermal_mass_j_per_k` | default `12.0`; heat-block thermal mass |
+| `max_temp_c` | default `300` |
+
+### `[traits.extruder]`
+
+| Key | Rule |
+| :--- | :--- |
+| `topology` | `direct_drive`, `bowden` or `remote_direct`; default `direct_drive` |
+| `gear_ratio` | default `3.5` (7.0 for a BIQU H2 V2S, 3.0 for BMG) |
+| `filament_path_mm` | default `45`; drive gears to melt zone |
+| `max_push_force_n` | default `45`; push force before the gear skips |
+
+### `[traits.motion]`
+
+| Key | Rule |
+| :--- | :--- |
+| `moving_mass_g` | required; toolhead mass in grams |
+| `leadscrew_pitch_mm` | optional; pitch for a leadscrew Z axis |
+| `shaper_freq_x_hz`, `shaper_freq_y_hz` | optional; measured input-shaper frequencies |
+| `avoid_speed_bands` | optional list of `[low, high]` mm/s ranges, for example `[[65.0, 85.0]]` |
+
+### `[traits.cooling]`
+
+| Key | Rule |
+| :--- | :--- |
+| `blower_type` | `axial`, `radial_5015`, `dual_5015` or `cpap_esc`; default `radial_5015` |
+| `spinup_ms`, `spindown_ms` | default `350` and `500`; time to reach speed and to coast down |
+| `min_pwm_pct` | default `15`; lowest PWM that still turns the blower |
+| `max_cfm` | default `4.5`; peak airflow |
+| `duct_angles_deg` | list of angles the ducts blow from (0 = +X, 90 = +Y); empty means a full ring |
+| `duct_spread_deg` | default `65`; half-angle of each duct cone |
+
+```toml
+[traits.hotend]
+melt_zone_mm = 22.0
+heater_watts = 60.0
+nozzle_material = "cht_brass"
+
+[traits.extruder]
+topology = "direct_drive"
+gear_ratio = 7.0
+
+[traits.motion]
+moving_mass_g = 240.0
+avoid_speed_bands = [[65.0, 85.0]]
+
+[traits.cooling]
+blower_type = "cpap_esc"
+spinup_ms = 650
+min_pwm_pct = 12.0
+```
+
+The **Mod & Hardware Physics Wizard** in the Printers tab writes these blocks for
+you. The **Firmware Sync & Drift Guard** panel compares them with a printer that
+is running, and the **Hardware Fingerprint** run fills in a measured spin-up time.
 
 ## Thumbnails
 

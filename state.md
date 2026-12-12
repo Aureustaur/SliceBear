@@ -1,9 +1,10 @@
 # SliceBear project state
 
 Date: 2026-12-12 (UTC)
-Branch: `main`, 2 commits ahead of `origin/main` (not pushed)
-Version: 1.11.0
-Last release commit: `770602f fix(support): drop contact pads that print on the part`
+Branch: `main`, the v1.13.0 batch is committed on top and pushed
+Version: 1.13.0 (tag `v1.13.0`)
+Last work before the batch: `6d14132 feat(core): pass InfillPattern::Auto to planner and
+record per-layer summary`
 
 ## What the project is
 
@@ -16,50 +17,36 @@ account, no network call and no telemetry.
 Phases 1 to 3 are done: core and CLI, adaptive slicing and dispatch, and the native
 desktop app with placement. Phase 4 supports are implemented: overhang
 classification, collision-aware tree regions, contact pads, contact roofs, and paint
-enforcers and blockers. Physical print validation remains.
+enforcers and blockers. Stages 9 to 12 are implemented and opt-in: firmware
+introspection and drift, the `[traits.*]` hardware schema, and the physics solver
+pipeline. Physical print validation remains.
 
-## The feature batch in this commit
+## The v1.13.0 batch
 
-- **Contact pads** (`770602f`). A tree with no room for a trunk is dropped unless it
-  stands on the bed or a painted mark forces it. This removes the dense pads that
-  printed on the part under a small ledge. The fix was checked on the Lion part
-  (0 pad points, down from 7 009) and the CPAP motor mount (0, down from 338).
-- **Paint support.** The 3D view has a Paint row with Support, Blocker and Erase
-  brushes. Painted faces are tinted green or red. A support mark forces a tree under
-  the face, even over a bridge, and turns the support pass on. A blocker removes
-  support from the column below the face. Paint and place-on-face modes are mutually
-  exclusive.
-- **G-code thumbnails.** Every slice and calibration tower writes 32x32, 48x48 and
-  300x300 PNG thumbnails in the PrusaSlicer `; thumbnail begin WxH <length>` block.
-  The picture is an isometric render of the planned toolpaths.
-- **Calibration towers.** `slicebear calibrate temp|pa|flow` uses the selected
-  machine, material and preset: bed centre, temperatures, fan curve, pressure
-  advance, speed and flow limits, and start/end macros. Temperature bands wait with
-  `M104` and `M109`. The max-flow tower widens the test bead so the sweep can reach
-  the flow limit at the machine's maximum print speed. `--result` and **Write result
-  to profile** save the measured value: temperature to the material, max flow to the
-  material override, Klipper PA to `[extruder.pressure_advance].outer_wall`, Marlin
-  linear advance to `linear_advance_k`. The writer keeps comments and restores the
-  old file if validation fails.
-- **Sequential printing.** `[print].sequential = true` or `--sequential` prints each
-  packed part to full height before the next one. Parts are sorted shortest first.
-  Every part except the tallest must fit under `motion.gantry_clearance_mm`; the
-  slicer rejects the plate otherwise. Tree supports are rejected in this mode.
-- **Estimates.** The G-code header, CLI summary and desktop app report estimated
-  time, filament mass and rough cost. Every move gets one acceleration ramp at each
-  end; sloped and spiral hop segments run at cruise. Start/end macros and heating are
-  excluded. Material keys: `density_g_cm3`, `cost_per_kg`, `currency`.
-- **Ironing.** `[print].ironing = true` or `--ironing` adds a 0.1 mm, 10 % flow pass
-  over exposed top skins.
-- **Kept settings.** The app writes the machine, material, preset, Quick settings,
-  preview options and modified Print Settings to `$XDG_CONFIG_HOME/slicebear/ui.toml`,
-  and restores them on the next start. A removed profile falls back to the default; a
-  failed catalog load keeps the saved choice.
-- **App and infrastructure.** The desktop app is split into `app/settings.rs` and
-  `app/calibration.rs`. CI checks release metadata and the workspace on macOS and
-  Windows. The release workflow keeps the tag checks.
-- **Docs.** README, SPEC, PRINTERS and CHANGELOG describe the new features and
-  profile keys.
+A usability and accessibility pass over the desktop app, plus the core fixes found
+in the review of v1.12.1.
+
+- **Light theme.** The logo wordmark, muted text and disabled labels follow the
+  theme palette, so the light theme is readable. The logo has a light variant.
+- **Accessibility.** Screen-reader bridge, a text scale, a second cue on painted
+  faces, and the printer error shown inline instead of only in a tooltip.
+- **Save scope.** Each settings page names the file and section it writes, keeps a
+  `.bak` copy and validates the profile. A new profile refuses an id that exists.
+- **Settings.** Each card shows the common rows first, folds the rest behind
+  **Advanced**, has **Reset**, and the pages can be searched.
+- **Shortcut sheet.** **F1** lists every shortcut, from the same table the key
+  handler reads.
+- **Slice again.** The primary footer action stays after a slice. Export and Send
+  are secondary, and Send is disabled while the printer is offline.
+- **Wording and units.** One save verb, `°C`, `mm³/s`, `°` and `mm²`, and save or
+  error messages on all four tabs.
+- **Clean start.** A restored session no longer shows an unsaved marker before an
+  edit.
+- **Core.** Weld-time flow reaches the extrusion or is removed, preset blocks are
+  validated even when the base profile is not, a broken profile is reported instead
+  of dropped, and the orientation order is deterministic.
+- **Docs.** README, SPEC, PRINTERS and CHANGELOG describe the real shortcuts, the
+  real schema (`[seam]`, `[probe]`, `[traits]`) and the real dispatch targets.
 
 ## Checks
 
@@ -70,13 +57,14 @@ cargo test --locked --workspace
 bash scripts/check-release-metadata.sh
 ```
 
-Last run on this tree: fmt clean, clippy clean, 365 tests pass in 7 suites
-(226 core library, 53 pipeline, 61 UI, 8 CLI, 11 config reconciliation, 4 examples,
-2 repository; no doc tests). The release metadata check agrees on v1.11.0.
+Last full run before this batch (v1.12.1 tree): fmt clean, clippy clean, 397 tests
+pass in 7 suites (8, 258, 11, 4, 53, 2, 61; no doc tests). The release metadata
+check failed on that tree because it had no `## v1.12.1` section.
 
-Earlier support work measured the Lion part at 71.0 % rim cover in the first
-0.15 mm, 7.5 % bare area and 105.6 m of contact line. Those numbers predate the
-contact-pad fix; measure again before comparing.
+Test count for the v1.13.0 tree: **408**. This file was written while other edits to
+the same tree were still in progress, so no test run from that moment describes the
+finished batch. The final run is recorded in the commit message and the release
+notes.
 
 ## Install on this machine
 
@@ -105,14 +93,26 @@ contact-pad fix; measure again before comparing.
 3. Narrow strips. Per-point widths cut the under-0.15 mm bare share from 37.8 % to
    17.5 %. A bead thinner than 0.12 mm is not printable, so some strips cannot be
    covered.
-4. Import cycle. `roof.rs` imports `chain_segments` and `infill_path` from
-   `planner.rs`, and `planner.rs` calls `roof_paths`. Move `chain_segments` to
-   `infill.rs` and put `infill_path` beside `PlannedPath`.
-5. Two test homes. Four roof tests drive `plan()` and stay in `planner.rs`; four
+4. `[traits]` is never enabled. No profile in `configs/` or `examples/` sets it, so
+   the Stage 11-12 solver passes never run for Bearpole or 3DLS. The table is also
+   the master switch: adding `[traits.cooling]` for one measured value turns the
+   whole pipeline on, and the melt model uses PLA constants whatever the material.
+   Decide whether to ship traits in the reference profiles, and take the polymer
+   from the material before that happens.
+5. Model view artifact. A plain 100 mm cube shows dark jagged lines across its
+   faces in the 3D preview, in both themes. It looks like damage on the part. The
+   cause is not found yet; check the depth and edge drawing path.
+6. `slicebear-import` is not built. The crate declares its own workspace, so the
+   root workspace commands skip it, and it does not compile against the current
+   schema. Either bring it into the workspace and fix it, or remove it.
+7. Two test homes. Four roof tests drive `plan()` and stay in `planner.rs`; four
    call the roof functions and live in `roof.rs`. Decide which file owns roof
    behaviour before the next roof change.
-6. Old status file. `status.md` describes v1.8.0 and stays untracked and ignored;
+8. Old status file. `status.md` describes v1.8.0 and stays untracked and ignored;
    this file is the current record.
+
+Resolved: the `roof.rs` to `planner.rs` import cycle. `roof.rs` now takes
+`chain_segments` from `infill.rs`.
 
 ## Next steps, in order
 
@@ -124,6 +124,8 @@ contact-pad fix; measure again before comparing.
    advance on Bearpole and Marlin linear advance on the 3DLS.
 4. Slice a second support model and record the rim and bare numbers next to the
    Lion part.
+5. Decide the `[traits]` question in open issue 4 before any solver pass is called
+   finished.
 
 ## Standing rules
 

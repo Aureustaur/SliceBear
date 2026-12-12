@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use eframe::egui::{self, Color32, RichText};
-use slicebear_core::{config, Machine};
+use slicebear_core::{Machine, MachineProfile};
 
 use super::{Notice, SliceBearApp};
 use crate::theme::UiPalette;
@@ -216,19 +216,39 @@ impl WizardState {
             return Err("Display name cannot be empty.".to_string());
         }
         let toml_text = self.render_toml(&clean_id)?;
+        // Validate the generated profile in memory. Nothing reaches the disk unless the
+        // parser, the profile rules and the kinematics envelope all accept it.
+        let profile: MachineProfile =
+            toml::from_str(&toml_text).map_err(|e| format!("Invalid profile: {e}"))?;
+        profile
+            .validate()
+            .map_err(|e| format!("Invalid profile: {e}"))?;
+        Machine::new(profile).map_err(|e| format!("Invalid profile: {e}"))?;
         std::fs::create_dir_all(config_dir)
             .map_err(|e| format!("Cannot create config directory: {e}"))?;
         let target = config_dir.join(format!("{clean_id}.toml"));
-        std::fs::write(&target, &toml_text)
-            .map_err(|e| format!("Cannot write {}: {e}", target.display()))?;
-        match config::load_machine(&target).and_then(Machine::new) {
-            Ok(_) => Ok(clean_id),
-            Err(e) => {
-                let _ = std::fs::remove_file(&target);
-                Err(format!("Invalid profile: {e}"))
-            }
+        // Never replace a profile that already exists: it may be a tuned machine.
+        if target.exists() {
+            return Err(format!(
+                "{} already exists. Choose another Profile ID; the existing file was not changed.",
+                target.display()
+            ));
         }
+        write_new_profile(&target, &toml_text)?;
+        Ok(clean_id)
     }
+}
+
+/// Write a brand-new profile through a temporary file, so a failed write never leaves a
+/// half-written `.toml` behind. The caller checks that `path` does not exist yet.
+fn write_new_profile(path: &Path, text: &str) -> Result<(), String> {
+    let temporary = path.with_extension("toml.tmp");
+    std::fs::write(&temporary, text)
+        .map_err(|e| format!("Cannot write {}: {e}", temporary.display()))?;
+    std::fs::rename(&temporary, path).map_err(|e| {
+        let _ = std::fs::remove_file(&temporary);
+        format!("Cannot write {}: {e}", path.display())
+    })
 }
 
 impl SliceBearApp {
@@ -366,5 +386,58 @@ impl SliceBearApp {
             self.mark_settings_stale();
             self.set_notice(Notice::Info(format!("Created and selected {id}.toml")));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("slicebear-wizard-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn saving_writes_a_profile_that_loads() {
+        let dir = temp_dir("create");
+        let wizard = WizardState::default();
+        let id = wizard
+            .save_profile(&dir)
+            .expect("the starter profile saves");
+        let path = dir.join(format!("{id}.toml"));
+        let loaded = slicebear_core::config::load_machine(&path).expect("the profile loads back");
+        assert_eq!(loaded.machine.id, id);
+        assert!(
+            !dir.join(format!("{id}.toml.tmp")).exists(),
+            "the temporary file is renamed away"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_refuses_to_replace_an_existing_profile() {
+        let dir = temp_dir("replace");
+        let wizard = WizardState::default();
+        let id = wizard.save_profile(&dir).expect("the first save works");
+        let path = dir.join(format!("{id}.toml"));
+        let edited = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("Generic ", "Tuned ");
+        std::fs::write(&path, &edited).unwrap();
+
+        let error = wizard
+            .save_profile(&dir)
+            .expect_err("a second save must be refused");
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            edited,
+            "the existing profile must not change"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
