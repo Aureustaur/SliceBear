@@ -2,3 +2,5 @@
 
 pub mod traits;
 pub mod hotend_model;
+pub mod motion_model;
+pub mod cooling_model;
