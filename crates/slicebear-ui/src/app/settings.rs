@@ -1440,6 +1440,9 @@ impl SliceBearApp {
                         section_card(ui, palette, "Firmware Sync & Drift Guard", |ui| {
                             fw_updated = self.firmware_sync.show(ui, &profile, &toml_path);
                         });
+                        section_card(ui, palette, "Mod & Hardware Physics Wizard", |ui| {
+                            fw_updated |= self.mod_wizard.show(ui, &profile, &toml_path);
+                        });
                     }
                     if fw_updated {
                         self.reload_catalog();
