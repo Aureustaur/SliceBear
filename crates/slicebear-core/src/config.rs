@@ -417,11 +417,11 @@ pub struct PrintConfig {
     pub infill_density_pct: Option<f64>,
     #[serde(default)]
     pub infill_pattern: Option<String>,
-    /// Resolved layer height and wall count: only a `[print.presets.*]` or
-    /// `[print.materials.*]` block sets these, so they are not readable from `[print]`.
-    #[serde(skip)]
+    /// Machine-level default layer height and wall count under `[print]`;
+    /// `[print.presets.*]` and `[print.materials.*]` blocks override these when set.
+    #[serde(default)]
     pub layer_height_mm: Option<f64>,
-    #[serde(skip)]
+    #[serde(default)]
     pub perimeters: Option<u32>,
     /// Proven print values this machine uses for one of the four presets, keyed by
     /// `draft`, `functional`, `strong` or `fine`. Carries the same fields as a material
