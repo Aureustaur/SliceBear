@@ -149,23 +149,34 @@ pub fn classify_overhangs(layers: &[RawLayer], settings: &SupportSettings) -> Ve
     // The new material of every layer, so a step can be compared with the steps just above
     // it: a dome adds a thin band layer after layer, and a single step does not.
     let tan_crit = settings.critical_overhang_deg.clamp(1.0, 89.0).to_radians().tan();
-    let steps: Vec<Shapes> = crate::geom::par_map(&indices, |_, &index| {
+    let raw_steps: Vec<Shapes> = crate::geom::par_map(&indices, |_, &index| {
+        difference(&layers[index].shapes, &layers[index - 1].shapes)
+    });
+    let steep_steps: Vec<Shapes> = crate::geom::par_map(&indices, |_, &index| {
         let dz_prev = (layers[index].z - layers[index - 1].z).max(0.0);
         let allowed = if dz_prev > 1e-6 && !layers[index - 1].shapes.is_empty() {
-            crate::geom::outset(&layers[index - 1].shapes, dz_prev * tan_crit + 0.02)
+            crate::geom::outset(&layers[index - 1].shapes, dz_prev * tan_crit + 0.005)
         } else {
             layers[index - 1].shapes.clone()
         };
         difference(&layers[index].shapes, &allowed)
     });
     crate::geom::par_map(&indices, |_, &index| {
-        let mut over = layer_overhangs(layers, &steps, index, settings.bridge_span_mm, gap_planes, tan_crit);
+        let mut over = layer_overhangs(
+            layers,
+            &raw_steps,
+            &steep_steps,
+            index,
+            settings.bridge_span_mm,
+            gap_planes,
+            tan_crit,
+        );
         // The probes round the overhang out by their radius, and the rounded part reaches
         // over material that is already there on the layer below. Trim the region back to
         // the material that really appears on this layer, so the contact roof and the
         // coverage it gives are measured against the overhang itself.
         if !over.shapes.is_empty() {
-            over.shapes = crate::geom::intersection(&over.shapes, &steps[index - 1]);
+            over.shapes = crate::geom::intersection(&over.shapes, &raw_steps[index - 1]);
         }
         over
     })
@@ -173,6 +184,7 @@ pub fn classify_overhangs(layers: &[RawLayer], settings: &SupportSettings) -> Ve
 
 fn layer_overhangs(
     layers: &[RawLayer],
+    raw_steps: &[Shapes],
     steps: &[Shapes],
     index: usize,
     bridge_span_mm: f64,
@@ -190,17 +202,17 @@ fn layer_overhangs(
         return out;
     }
     let prev = &layers[index - 1].shapes;
-    let immediate = steps[index - 1].clone();
-    // If every point of this layer rests within the printable overhang angle, it has no overhang.
-    if immediate.is_empty() {
+    let raw_immediate = &raw_steps[index - 1];
+    if raw_immediate.is_empty() {
         return out;
     }
+    let immediate = steps[index - 1].clone();
 
     // 1. Floating islands: overhang shapes completely disconnected from the previous layer
     //    always need support, even if narrower than `bridge_span_mm`.
     let indexed_prev = crate::geom::IndexedShapes::build(prev);
     let mut floating: Shapes = Vec::new();
-    for shape in &immediate {
+    for shape in raw_immediate {
         let touches_prev = shape
             .iter()
             .flatten()
@@ -225,7 +237,7 @@ fn layer_overhangs(
         if flare.is_empty() {
             Vec::new()
         } else {
-            let expanded_immediate = crate::geom::outset(&immediate, 1.0);
+            let expanded_immediate = crate::geom::outset(raw_immediate, 1.0);
             crate::geom::intersection(&flare, &expanded_immediate)
         }
     } else {
@@ -234,9 +246,14 @@ fn layer_overhangs(
 
     let over = if steep_flare.is_empty() {
         immediate
+    } else if immediate.is_empty() {
+        steep_flare
     } else {
         union(&immediate, &steep_flare)
     };
+    if over.is_empty() && floating.is_empty() {
+        return out;
+    }
     let Some((min, max)) = bounds(&over) else {
         return out;
     };
@@ -362,6 +379,9 @@ fn needs_support(
     if anc_py && anc_ny && run_y <= bridge_span_mm {
         return false;
     }
+    if run_x > bridge_span_mm || run_y > bridge_span_mm {
+        return true;
+    }
     run_x.min(run_y) > CANTILEVER_LIMIT_MM
 }
 
@@ -374,7 +394,7 @@ fn free_run_anchored(
     limit: f64,
 ) -> (f64, bool) {
     let mut t = 0.0;
-    let step = 0.5;
+    let step = 0.25;
     let max_steps = ((limit / step).ceil() as usize).clamp(1, 400);
     for _ in 0..max_steps {
         let q = [p[0] + dir[0] * t, p[1] + dir[1] * t];
@@ -1625,6 +1645,26 @@ mod tests {
             } else {
                 plate.clone()
             };
+            layers.push(RawLayer {
+                z: i as f64 * 0.2 + 0.2,
+                shapes,
+                open_chains: 0,
+            });
+        }
+        let overhangs = classify_overhangs(&layers, &settings(6.0));
+        assert!(overhangs.iter().any(|o| !o.shapes.is_empty()));
+    }
+
+    #[test]
+    fn long_narrow_overhang_span_gets_support() {
+        // A 10 mm x 1.2 mm span exceeds BRIDGE_SPAN_MM along X and must be supported.
+        let mut layers = Vec::new();
+        let left = normalize(&[vec![[-20.0, -5.0], [-5.0, -5.0], [-5.0, 5.0], [-20.0, 5.0]]]);
+        let right = normalize(&[vec![[5.0, -5.0], [20.0, -5.0], [20.0, 5.0], [5.0, 5.0]]]);
+        let piers = union(&left, &right);
+        let bar = normalize(&[vec![[-5.0, -0.6], [5.0, -0.6], [5.0, 0.6], [-5.0, 0.6]]]);
+        for i in 0..6 {
+            let shapes = if i >= 3 { union(&piers, &bar) } else { piers.clone() };
             layers.push(RawLayer {
                 z: i as f64 * 0.2 + 0.2,
                 shapes,
