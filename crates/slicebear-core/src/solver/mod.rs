@@ -5,3 +5,4 @@ pub mod thermal_reservoir;
 pub mod layer_balance;
 pub mod dynamic_temp;
 pub mod vfa_dodge;
+pub mod directional_cooling;

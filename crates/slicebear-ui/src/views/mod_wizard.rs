@@ -30,6 +30,9 @@ pub struct ModWizardState {
     pub spinup_ms: u32,
     pub min_pwm_pct: f64,
     pub max_cfm: f64,
+    pub duct_mode: u8, // 0=360 ring, 1=single, 2=dual opposing
+    pub duct_angle_deg: f64,
+    pub duct_spread_deg: f64,
     pub status_msg: Option<String>,
     pub error_msg: Option<String>,
 }
@@ -51,6 +54,9 @@ impl Default for ModWizardState {
             spinup_ms: 350,
             min_pwm_pct: 15.0,
             max_cfm: 4.5,
+            duct_mode: 0,
+            duct_angle_deg: 270.0,
+            duct_spread_deg: 65.0,
             status_msg: None,
             error_msg: None,
         }
@@ -84,6 +90,16 @@ impl ModWizardState {
                 self.spinup_ms = c.spinup_ms;
                 self.min_pwm_pct = c.min_pwm_pct;
                 self.max_cfm = c.max_cfm;
+                self.duct_spread_deg = c.duct_spread_deg;
+                if c.duct_angles_deg.is_empty() {
+                    self.duct_mode = 0;
+                } else if c.duct_angles_deg.len() == 1 {
+                    self.duct_mode = 1;
+                    self.duct_angle_deg = c.duct_angles_deg[0];
+                } else {
+                    self.duct_mode = 2;
+                    self.duct_angle_deg = c.duct_angles_deg[0];
+                }
             }
         }
     }
@@ -140,6 +156,26 @@ impl ModWizardState {
             "max_accel_mm_s2",
             &format!("{:.1}", mot_lim.recommended_accel_mm_s2),
         );
+        let angles_toml = match self.duct_mode {
+            1 => format!("[{:.1}]", self.duct_angle_deg.rem_euclid(360.0)),
+            2 => format!(
+                "[{:.1}, {:.1}]",
+                self.duct_angle_deg.rem_euclid(360.0),
+                (self.duct_angle_deg + 180.0).rem_euclid(360.0)
+            ),
+            _ => "[]".to_string(),
+        };
+        let blower_str = match self.blower_type {
+            BlowerType::Axial => r#""axial""#,
+            BlowerType::Radial5015 => r#""radial5015""#,
+            BlowerType::Dual5015 => r#""dual5015""#,
+            BlowerType::CpapEsc => r#""cpap_esc""#,
+        };
+        text = upsert_toml_key(&text, "traits.cooling", "blower_type", blower_str);
+        text = upsert_toml_key(&text, "traits.cooling", "max_cfm", &format!("{:.1}", self.max_cfm));
+        text = upsert_toml_key(&text, "traits.cooling", "spinup_ms", &format!("{}", self.spinup_ms));
+        text = upsert_toml_key(&text, "traits.cooling", "duct_angles_deg", &angles_toml);
+        text = upsert_toml_key(&text, "traits.cooling", "duct_spread_deg", &format!("{:.1}", self.duct_spread_deg));
         fs::write(toml_path, text)
             .map_err(|e| format!("Failed to write {}: {e}", toml_path.display()))?;
 
@@ -179,10 +215,85 @@ impl ModWizardState {
                 ui.add(egui::DragValue::new(&mut self.shaper_freq_hz).speed(0.5).range(0.0..=120.0));
                 ui.end_row();
 
+                ui.label("Blower type:");
+                egui::ComboBox::from_id_salt("mod_wizard_blower")
+                    .selected_text(match self.blower_type {
+                        BlowerType::Axial => "Axial (4010/4020)",
+                        BlowerType::Radial5015 => "Single 5015",
+                        BlowerType::Dual5015 => "Dual 5015",
+                        BlowerType::CpapEsc => "CPAP ESC",
+                    })
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_value(&mut self.blower_type, BlowerType::Axial, "Axial (4010/4020)").clicked() {
+                            self.max_cfm = 2.5; self.spinup_ms = 250;
+                        }
+                        if ui.selectable_value(&mut self.blower_type, BlowerType::Radial5015, "Single 5015").clicked() {
+                            self.max_cfm = 4.5; self.spinup_ms = 350;
+                        }
+                        if ui.selectable_value(&mut self.blower_type, BlowerType::Dual5015, "Dual 5015").clicked() {
+                            self.max_cfm = 9.0; self.spinup_ms = 350;
+                        }
+                        if ui.selectable_value(&mut self.blower_type, BlowerType::CpapEsc, "CPAP ESC").clicked() {
+                            self.max_cfm = 14.0; self.spinup_ms = 650;
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Max airflow (CFM):");
+                ui.add(egui::DragValue::new(&mut self.max_cfm).speed(0.5).range(1.0..=30.0));
+                ui.end_row();
+
                 ui.label("Blower spinup (ms):");
                 ui.add(egui::DragValue::new(&mut self.spinup_ms).speed(10).range(50..=1500));
                 ui.end_row();
+
+                ui.label("Duct layout:");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.duct_mode, 0, "360 Ring");
+                    ui.selectable_value(&mut self.duct_mode, 1, "Single");
+                    ui.selectable_value(&mut self.duct_mode, 2, "Dual");
+                });
+                ui.end_row();
+
+                if self.duct_mode > 0 {
+                    ui.label("Duct angle (deg):");
+                    ui.add(egui::DragValue::new(&mut self.duct_angle_deg).speed(5.0).range(0.0..=359.0).suffix("°"));
+                    ui.end_row();
+
+                    ui.label("Cone spread (deg):");
+                    ui.add(egui::DragValue::new(&mut self.duct_spread_deg).speed(2.0).range(20.0..=150.0).suffix("°"));
+                    ui.end_row();
+                }
             });
+
+        // Live 2D nozzle airflow preview
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(72.0, 72.0), egui::Sense::hover());
+        let p = ui.painter();
+        let c = rect.center();
+        let r = 28.0_f32;
+        p.circle_stroke(c, r, egui::Stroke::new(1.0_f32, Color32::from_gray(90)));
+        if self.duct_mode == 0 {
+            p.circle_filled(c, r - 2.0, Color32::from_rgba_unmultiplied(70, 200, 140, 55));
+        } else {
+            let angles: Vec<f64> = if self.duct_mode == 1 {
+                vec![self.duct_angle_deg]
+            } else {
+                vec![self.duct_angle_deg, (self.duct_angle_deg + 180.0) % 360.0]
+            };
+            for deg in angles {
+                let rad = (deg as f32).to_radians();
+                let spread = (self.duct_spread_deg as f32).to_radians();
+                let a1 = rad - spread;
+                let a2 = rad + spread;
+                let p1 = egui::pos2(c.x + r * a1.cos(), c.y - r * a1.sin());
+                let p2 = egui::pos2(c.x + r * a2.cos(), c.y - r * a2.sin());
+                p.line_segment([c, p1], egui::Stroke::new(1.5_f32, Color32::from_rgb(70, 210, 140)));
+                p.line_segment([c, p2], egui::Stroke::new(1.5_f32, Color32::from_rgb(70, 210, 140)));
+                let mid = egui::pos2(c.x + r * rad.cos(), c.y - r * rad.sin());
+                p.line_segment([mid, c], egui::Stroke::new(2.0_f32, Color32::from_rgb(90, 230, 160)));
+            }
+        }
+        p.circle_filled(c, 3.5, Color32::from_rgb(240, 190, 70));
 
         let hotend = HotendTrait {
             melt_zone_mm: self.melt_zone_mm,
@@ -210,6 +321,12 @@ impl ModWizardState {
             spindown_ms: 500,
             min_pwm_pct: self.min_pwm_pct,
             max_cfm: self.max_cfm,
+            duct_angles_deg: match self.duct_mode {
+                1 => vec![self.duct_angle_deg],
+                2 => vec![self.duct_angle_deg, (self.duct_angle_deg + 180.0) % 360.0],
+                _ => Vec::new(),
+            },
+            duct_spread_deg: self.duct_spread_deg,
         };
 
         let melt = estimate_melt_capacity(&hotend, &PolymerThermalProps::pla(210.0));

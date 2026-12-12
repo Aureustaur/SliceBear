@@ -56,6 +56,8 @@ mod tests {
             spindown_ms: 900,
             min_pwm_pct: 20.0,
             max_cfm: 14.0,
+            duct_angles_deg: Vec::new(),
+            duct_spread_deg: 65.0,
         };
         let dyn_cpap = estimate_cooling_dynamics(&cpap);
         assert!(dyn_cpap.cooling_authority > 2.5);

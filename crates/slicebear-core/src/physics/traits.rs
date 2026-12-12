@@ -136,7 +136,15 @@ pub struct CoolingTrait {
     /// Peak airflow rating in CFM.
     #[serde(default = "default_cfm")]
     pub max_cfm: f64,
+    /// Angles (deg, 0=+X right, 90=+Y rear, 270=-Y front) that ducts blow FROM. Empty = 360 ring.
+    #[serde(default)]
+    pub duct_angles_deg: Vec<f64>,
+    /// Half-angle (deg) of each duct's effective airflow cone.
+    #[serde(default = "default_duct_spread")]
+    pub duct_spread_deg: f64,
 }
+
+fn default_duct_spread() -> f64 { 65.0 }
 
 fn default_spinup() -> u32 { 350 }
 fn default_spindown() -> u32 { 500 }
