@@ -6,3 +6,4 @@ pub mod layer_balance;
 pub mod dynamic_temp;
 pub mod vfa_dodge;
 pub mod directional_cooling;
+pub mod kinematics_guard;
