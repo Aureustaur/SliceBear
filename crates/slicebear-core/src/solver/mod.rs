@@ -1,3 +1,5 @@
 //! Stage 11: Geometry-Aware Dynamic Lookahead Solver.
 
 pub mod curvature_accel;
+pub mod thermal_reservoir;
+pub mod layer_balance;
