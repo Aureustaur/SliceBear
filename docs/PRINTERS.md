@@ -453,6 +453,12 @@ straight line would cross a printed wall; and `bridge_fan_pct` sets the
 part-cooling fan while a bridge prints. The three support values can also
 appear in a per-machine override.
 
+A bridge is a solid infill path that crosses at least 0.4 mm of open air, and it
+must touch supported material. Sparse infill is never a bridge. A 1 mm roof over
+a tunnel prints no bridge spans, because its lowest solid layer turns sparse. A
+vendor `bridge_fan_speed = 0` means "no separate bridge speed", so the importer
+writes `fan_max_pct` as the bridge fan.
+
 `polymer` (`pla`, `petg`, `abs_asa` or `tpu`; default `pla`) tells the melt model
 which thermal constants to use. The heater-limited flow estimate and the dynamic
 temperature window both read it, so PETG is not modelled as PLA. An imported
