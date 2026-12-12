@@ -1014,6 +1014,8 @@ fn linear_advance_is_emitted_only_when_the_material_sets_it() {
     std::fs::copy(paths::config_file("3dls.toml"), configs.join("3dls.toml")).unwrap();
     // The shipped library leaves the key unset; this copy sets it as a calibration would.
     let materials = std::fs::read_to_string(paths::config_file("materials.toml")).unwrap();
+    // A checkout with CRLF must still match the injected key.
+    let materials = materials.replace("\r\n", "\n");
     let materials = materials.replace(
         "[materials.pla.overrides.3dls]\n",
         "[materials.pla.overrides.3dls]\nlinear_advance_k = 0.05\n",
@@ -1224,6 +1226,8 @@ fn arachne_emits_toolpaths_for_a_sub_nozzle_thin_wall() {
     std::fs::create_dir_all(&config_dir).unwrap();
     let source_configs = paths::config_dir();
     let mut profile = std::fs::read_to_string(source_configs.join("bearpole.toml")).unwrap();
+    // A checkout with CRLF must still match the injected key.
+    profile = profile.replace("\r\n", "\n");
     profile = profile.replacen("[print]\n", "[print]\nperimeter_engine = \"arachne\"\n", 1);
     std::fs::write(config_dir.join("bearpole.toml"), profile).unwrap();
     std::fs::copy(
@@ -1284,6 +1288,8 @@ fn arachne_emits_multiple_width_adjusted_beads_for_a_wider_thin_wall() {
     std::fs::create_dir_all(&config_dir).unwrap();
     let source_configs = paths::config_dir();
     let mut profile = std::fs::read_to_string(source_configs.join("bearpole.toml")).unwrap();
+    // A checkout with CRLF must still match the injected key.
+    profile = profile.replace("\r\n", "\n");
     profile = profile.replacen("[print]\n", "[print]\nperimeter_engine = \"arachne\"\n", 1);
     std::fs::write(config_dir.join("bearpole.toml"), profile).unwrap();
     std::fs::copy(

@@ -1,0 +1,11 @@
+# Keep every text file on LF in every checkout. A Windows checkout that turns the
+# TOML profiles into CRLF makes the tests that inject a key by string match miss.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.ico binary
+*.stl binary
+*.3mf binary
+*.zip binary
+*.gcode binary
