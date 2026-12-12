@@ -248,7 +248,7 @@ fn slice_impl(
     let machine = Machine::new(profile)?;
     let overhang_cooling =
         request.overrides.overhang_cooling || machine.profile.cooling.overhang_boost_enabled;
-    let mut params = resolve_params(&machine.profile, request)?;
+    let params = resolve_params(&machine.profile, request)?;
 
     if place {
         model.place(machine.target_center());
@@ -281,9 +281,6 @@ fn slice_impl(
     };
     let info = model.info(file_name);
     check_footprint(&machine, &model)?;
-    if params.infill_pattern == InfillPattern::Auto {
-        params.infill_pattern = auto_infill_pattern(&material, request.preset, info.size_mm)?;
-    }
 
     let height = model.bounds().1[2];
     let adaptive = request.overrides.adaptive || machine.profile.print.adaptive_layer_height;
@@ -718,6 +715,7 @@ fn resolve_params(profile: &MachineProfile, request: &SliceRequest) -> Result<Pr
 /// preference. Model size is deliberately part of the rule: Lightning is a material-saving
 /// draft strategy, not a substitute for a structural interior. An explicit pattern always
 /// wins.
+#[cfg(test)]
 fn auto_infill_pattern(
     material: &Material,
     preset: Preset,

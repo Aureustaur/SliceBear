@@ -376,6 +376,7 @@ mod tests {
                 walls: Vec::new(),
                 print_index: index,
                 safe_travel_z_mm: None,
+                auto_infill_summary: None,
             });
         }
         layers

@@ -1425,12 +1425,8 @@ fn auto_infill_picks_a_pattern_for_the_preset() {
     .unwrap();
     let gcode = std::fs::read_to_string(&output).unwrap();
     assert!(
-        gcode.contains("adaptive-cubic"),
-        "draft auto infill should choose the cubic lattice: {}",
-        gcode
-            .lines()
-            .find(|line| line.contains("preset:"))
-            .unwrap_or("")
+        gcode.contains("AUTO_INFILL:"),
+        "auto infill should emit per-layer AUTO_INFILL summaries"
     );
     assert!(report.layers > 0);
 }

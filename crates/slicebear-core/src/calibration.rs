@@ -431,6 +431,7 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
             walls: Vec::new(),
             print_index: layer,
             safe_travel_z_mm: None,
+            auto_infill_summary: None,
         });
     }
     crate::thumbnail::append_gcode(&mut out, &thumbnail_layers);

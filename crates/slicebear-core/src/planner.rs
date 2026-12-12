@@ -206,6 +206,8 @@ pub struct PlannedLayer {
     /// descends to this layer. Sequential printing sets it for the first layer of each
     /// object after the first.
     pub safe_travel_z_mm: Option<f64>,
+    /// Per-layer summary of patterns chosen by InfillPattern::Auto, if used.
+    pub auto_infill_summary: Option<String>,
 }
 
 /// Build the ordered toolpaths for every sliced layer.
@@ -240,6 +242,7 @@ pub fn plan(
         thin_wall_paths: Vec<PlannedPath>,
         solid_infill_group: Vec<PlannedPath>,
         sparse_infill_group: Vec<PlannedPath>,
+        auto_infill_summary: Option<String>,
         support_groups: Vec<Vec<PlannedPath>>,
         walls: Vec<Vec<Point>>,
         indexed_shapes: geom::IndexedShapes,
@@ -434,6 +437,7 @@ pub fn plan(
 
         let solid_infill_group: Vec<PlannedPath>;
         let sparse_infill_group: Vec<PlannedPath>;
+        let mut auto_infill_summary: Option<String> = None;
         let mut ironing_group: Vec<PlannedPath> = Vec::new();
         if area(&region) > 0.01 {
             let (solid_region, sparse_region) =
@@ -484,7 +488,10 @@ pub fn plan(
             sparse_infill_group = if area(&sparse_region) > 0.01 && density > 0.0 {
                 match settings.infill_pattern {
                     InfillPattern::Auto => {
-                        plan_auto_infill(&sparse_region, layer.z, index, width, density)
+                        let (paths, summary) =
+                            plan_auto_infill(&sparse_region, layer.z, index, width, density);
+                        auto_infill_summary = summary;
+                        paths
                     }
                     InfillPattern::Rectilinear => {
                         let spacing = (width / density).max(width * 0.5);
@@ -716,6 +723,7 @@ pub fn plan(
             thin_wall_paths,
             solid_infill_group,
             sparse_infill_group,
+            auto_infill_summary,
             support_groups,
             walls,
             indexed_shapes,
@@ -811,6 +819,7 @@ pub fn plan(
                 walls: draft.walls,
                 print_index,
                 safe_travel_z_mm: None,
+                auto_infill_summary: draft.auto_infill_summary,
             });
         }
     }
@@ -1593,8 +1602,9 @@ fn plan_auto_infill(
     layer_index: usize,
     width: f64,
     density: f64,
-) -> Vec<PlannedPath> {
+) -> (Vec<PlannedPath>, Option<String>) {
     let mut out = Vec::new();
+    let (mut n_rect, mut n_cross, mut n_gyroid, mut n_cubic) = (0usize, 0usize, 0usize, 0usize);
     for shape in sparse_region {
         let island = vec![shape.clone()];
         let island_area = area(&island);
@@ -1606,7 +1616,14 @@ fn plan_auto_infill(
         } else {
             metrics.principal_angle_rad + std::f64::consts::FRAC_PI_4
         };
-        match choose_auto_island_pattern(metrics, width) {
+        let choice = choose_auto_island_pattern(metrics, width);
+        match choice {
+            AutoIslandChoice::TiltedRectilinear => n_rect += 1,
+            AutoIslandChoice::TiltedCrossHatch => n_cross += 1,
+            AutoIslandChoice::Gyroid => n_gyroid += 1,
+            AutoIslandChoice::AdaptiveCubic => n_cubic += 1,
+        }
+        match choice {
             AutoIslandChoice::TiltedRectilinear => {
                 let spacing = (width / density).max(width * 0.5);
                 let segments = infill::scanlines(&island, tilt, spacing, width * 0.2);
@@ -1658,7 +1675,21 @@ fn plan_auto_infill(
             }
         }
     }
-    out
+    let mut parts = Vec::new();
+    if n_rect > 0 {
+        parts.push(format!("rectilinear={n_rect}"));
+    }
+    if n_cross > 0 {
+        parts.push(format!("crosshatch={n_cross}"));
+    }
+    if n_gyroid > 0 {
+        parts.push(format!("gyroid={n_gyroid}"));
+    }
+    if n_cubic > 0 {
+        parts.push(format!("cubic={n_cubic}"));
+    }
+    let summary = (!parts.is_empty()).then(|| parts.join(" "));
+    (out, summary)
 }
 
 #[cfg(test)]
