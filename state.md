@@ -1,13 +1,14 @@
 # SliceBear project state
 
 Date: 2026-12-13 (UTC)
-Branch: `main` is level with `origin/main` at `7c886cc`; v1.18.2 is released
-Version: 1.18.2 (tag `v1.18.2` pushed; release workflow runs from the tag)
-Last batch commit: `7c886cc docs(profiles): mark the shipped machines as examples`
-Local install: `~/.local/bin/{slicebear,slicebear-ui,slicebear-import}` are 1.18.2,
+Branch: `main` at `a66d91d` for the tag; v1.19.0 is released
+Version: 1.19.0 (tag `v1.19.0` pushed; the release workflow published from the tag)
+Last batch commit: `a66d91d chore(release): prepare v1.19.0`
+Local install: `~/.local/bin/{slicebear,slicebear-ui,slicebear-import}` are 1.19.0,
 their hashes match `target/release`, and the UI build carries this batch
-Since v1.18.2: roadmap items 5 to 10 are done. `7c886cc` adds the Bearpole
-calibration sync, the example-profile labels and the config-folder docs.
+Since v1.18.2 (now in v1.19.0): roadmap items 5 to 10 are done. `7c886cc` adds
+the Bearpole calibration sync, the example-profile labels and the config-folder
+docs.
 Since v1.16.0: four follow-ups from `ROADMAP.md` (bridge fan test, bridge
 fan hold, importer cooling warning, bridge docs) plus tree-support and Mod Wizard
 fixes (`ee0b68f`, `cd53c9e`, `33999b1`) are committed and installed in
@@ -15,6 +16,17 @@ fixes (`ee0b68f`, `cd53c9e`, `33999b1`) are committed and installed in
 filtering, anchored-bridge vs. cantilever/long-span/steep-flare detection,
 slender tips with top-body wall escape, floating-island retention, and click/drag
 aiming on the Mod Wizard fan-duct preview.
+
+## Release v1.19.0
+
+Tag `v1.19.0` is on `a66d91d` and pushed. The release workflow run
+[49072332694](https://github.com/Aureustaur/SliceBear/actions/runs/49072332694)
+passed tests on Rust 1.88 and stable, built Linux x86_64, macOS aarch64 and
+Windows x86_64, and published
+[v1.19.0](https://github.com/Aureustaur/SliceBear/releases/tag/v1.19.0).
+The page has the three archives and their SHA256 files. The release adds the
+Setup & Tune guide, labels the shipped profiles as examples, and syncs the
+Bearpole calibration.
 
 ## This batch: roadmap done, example profiles and the Bearpole sync
 
