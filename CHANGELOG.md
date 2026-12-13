@@ -4,6 +4,16 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## v1.18.1 — 2026-12-12
+
+Adds a Plater brim toggle and width slider with persisted preferences, plus desktop screenshots in the README.
+
+### Desktop app
+- **Plater brim control.** Added a **Brim** toggle and width slider (`1.0–20.0 mm`) to the Plater quick settings, persisted in `ui.toml` and passed through `slicebear_core::Overrides`.
+
+### Docs
+- **README screenshots.** Added a desktop screenshot gallery under `docs/screenshots/` and a `scripts/capture-screenshots.fish` helper.
+
 ## v1.18.0 — 2026-12-12
 
 Adds an About page, top-bar version numbering, and an opt-in GitHub Releases updater with in-place binary installation.
