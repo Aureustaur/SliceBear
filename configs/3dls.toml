@@ -1,15 +1,16 @@
-# 3DLS - leadscrew Cartesian, Marlin + OctoPrint.
+# EXAMPLE PROFILE - leadscrew Cartesian, Marlin + OctoPrint.
 #
-# 3DLS is one of two independent printers. It is a leadscrew Cartesian machine; the other
-# is Bearpole, an FLSun Super Racer delta (configs/bearpole.toml, Klipper + Moonraker).
-# They share no hardware, kinematics, firmware or tuning, so nothing in this file is
-# derived from Bearpole and no Bearpole value may be copied here. Each machine has its own
-# print profiles too, selected by material, because a filament is tuned on one machine and
-# not the other.
+# This is one of two example profiles. It describes the leadscrew Cartesian machine used
+# to develop and test SliceBear; the other is Bearpole, an FLSun Super Racer delta
+# (configs/bearpole.toml, Klipper + Moonraker). They are examples only, not a description
+# of your printer. They share no hardware, kinematics, firmware or tuning, so nothing in
+# this file is derived from Bearpole and no Bearpole value may be copied here. Each
+# example keeps its own print profiles, selected by material, because a filament is tuned
+# on one machine and not the other.
 #
-# Reconciled against:
+# The example values were reconciled against:
 #   reference/PrusaSlicer_config_bundle_wake-v2.ini   ([printer:3DLS Bondtech], [print:3DLS], [print:3DLS PETG])
-#   The physical printer is [physical_printer:3DLS]: octoprint, on the local network.
+#   The example machine is [physical_printer:3DLS]: octoprint, on a local network.
 #
 # The preset names are user intents; this printer supplies its own proven values for them
 # in [print.presets.*] (strong from [print:3DLS Strong]) and a preset without a block keeps
@@ -26,8 +27,8 @@
 #
 # All units are millimetres, seconds and degrees Celsius unless a unit is in the key name.
 #
-# This is a reference profile for one real machine. docs/PRINTERS.md documents the schema,
-# and examples/ ships generic templates when writing a profile for your own printer.
+# This is an example profile for one real machine. Replace its values with those of your
+# own printer; docs/PRINTERS.md documents the schema, and examples/ ships generic templates.
 
 [machine]
 id = "3dls"

@@ -1,6 +1,6 @@
 //! SliceBear core: a deterministic, headless slicing engine for 3D printers described by
 //! TOML machine profiles — delta and Cartesian kinematics, Klipper and Marlin G-code.
-//! The `configs/` profiles are the reference machines; `examples/` ships generics.
+//! The `configs/` profiles are example machines; `examples/` ships generic templates.
 //!
 //! Pipeline: TOML profiles -> STL import -> fixed-height slicing -> perimeter and
 //! infill planning with `i_overlay` -> envelope-checked G-code -> audit.
@@ -779,7 +779,7 @@ pub fn adaptive_layer_planes(
 ) -> Vec<f64> {
     const TOP_EPS: f64 = 1e-3;
     // A horizontal face is read at the finest layer the machine supports (0.08 mm on
-    // the reference profiles). A machine with a coarser minimum simply clamps here.
+    // the example profiles). A machine with a coarser minimum simply clamps here.
     const CUSP_MM: f64 = 0.08;
     let mut planes = Vec::new();
     if height <= 1e-9 || min_layer_height <= 0.0 {

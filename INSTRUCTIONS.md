@@ -1,7 +1,7 @@
 # SliceBear — Agent Build Instructions
 
 ## 1. Project Context
-You are building **SliceBear**, a fast, deterministic, zero-bloat 3D slicer written in Rust. It slices for any machine described by a TOML profile; **Bearpole** (Klipper delta) and **3DLS** (Marlin leadscrew Cartesian) are the two reference machines the profiles were reconciled against, and the repository also ships generic templates in `examples/`.
+You are building **SliceBear**, a fast, deterministic, zero-bloat 3D slicer written in Rust. It slices for any machine described by a TOML profile; **Bearpole** (Klipper delta) and **3DLS** (Marlin leadscrew Cartesian) are the two example machines the profiles were reconciled against, and the repository also ships generic templates in `examples/`.
 
 Read [docs/SPEC.md](docs/SPEC.md) first for the full architecture and long-term roadmap.
 
@@ -95,4 +95,4 @@ The default config directory is `configs/`; `SLICEBEAR_CONFIG_DIR` overrides it.
   * Each new infill pattern producing non-empty, in-part paths.
   * Overhang detection and CPAP fan boosts on a stepped model.
   * Local-export copy, plus Moonraker and OctoPrint requests against a local TCP mock (never a real printer).
-* **Definition of Done (through Phase 3):** `cargo test --locked --workspace` passes, `cargo fmt --all --check` is clean, `cargo clippy --locked --all-targets -- -D warnings` is clean, fixed-layer layer counts are unchanged, a 20mm cube slices cleanly on both reference machines with and without Phase 2 flags, and a packed two-part plate slices through the UI-facing core path. Launch the native application in a bounded harness (not the user's live desktop) or report that runtime launch could not be verified. Report the checks actually run and any limitations.
+* **Definition of Done (through Phase 3):** `cargo test --locked --workspace` passes, `cargo fmt --all --check` is clean, `cargo clippy --locked --all-targets -- -D warnings` is clean, fixed-layer layer counts are unchanged, a 20mm cube slices cleanly on both example machines with and without Phase 2 flags, and a packed two-part plate slices through the UI-facing core path. Launch the native application in a bounded harness (not the user's live desktop) or report that runtime launch could not be verified. Report the checks actually run and any limitations.

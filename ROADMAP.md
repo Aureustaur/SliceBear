@@ -30,7 +30,7 @@ Updated: 2026-12-12, after the v1.16.0 release and the first follow-ups.
 ## Next, ranked by value
 
 Updated 2026-12-13. Ranked by risk to a real print, then release safety, then
-clarity. Items 1 to 10 are done in the working tree.
+clarity. Items 1 to 10 are done and committed.
 
 1. **Make adaptive layers and overhang cooling two-way too.** Done. `Overrides`
    takes `Option<bool>` for both, so an unticked box wins, with a test.

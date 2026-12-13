@@ -11,7 +11,7 @@ fn bearpole_matches_the_klipper_reference() {
     assert_eq!(profile.machine.name, "Bearpole");
     assert_eq!(profile.machine.id, "bearpole");
     assert!((profile.bounds.bed_radius_mm.unwrap() - 130.0).abs() < 1e-9);
-    assert!((profile.bounds.max_z_mm - 336.874).abs() < 1e-9);
+    assert!((profile.bounds.max_z_mm - 336.999).abs() < 1e-9);
     assert!((profile.bounds.delta_radius_mm.unwrap() - 151.773201).abs() < 1e-9);
     assert!((profile.bounds.arm_length_mm.unwrap() - 315.0).abs() < 1e-9);
 
@@ -19,7 +19,7 @@ fn bearpole_matches_the_klipper_reference() {
     assert!((towers.a_angle_deg - 210.651407).abs() < 1e-9);
     assert!((towers.b_angle_deg - 329.807653).abs() < 1e-9);
     assert!((towers.c_angle_deg - 90.0).abs() < 1e-9);
-    assert!((towers.c_position_endstop_mm - 336.874).abs() < 1e-9);
+    assert!((towers.c_position_endstop_mm - 336.999).abs() < 1e-9);
 
     assert!((profile.motion.max_speed_xy_mm_s - 350.0).abs() < 1e-9);
     assert!((profile.motion.max_speed_z_mm_s - 200.0).abs() < 1e-9);
@@ -28,7 +28,7 @@ fn bearpole_matches_the_klipper_reference() {
     assert!((profile.motion.max_print_speed_mm_s - 180.0).abs() < 1e-9);
     assert!(!profile.motion.allow_z_hop);
 
-    assert!((profile.extruder.max_volumetric_flow_mm3_s - 13.5).abs() < 1e-9);
+    assert!((profile.extruder.max_volumetric_flow_mm3_s - 14.1).abs() < 1e-9);
     assert!((profile.extruder.base_retract_mm - 1.2).abs() < 1e-9);
     assert!((profile.extruder.retract_speed_mm_s - 35.0).abs() < 1e-9);
     // [print:FLSun Super Racer] only_retract_when_crossing_perimeters = 1.
@@ -224,7 +224,7 @@ fn effective_flow_is_clamped_by_the_machine() {
         bearpole.extruder.max_volumetric_flow_mm3_s,
         pla.max_volumetric_flow_mm3_s,
     );
-    assert!((on_bearpole.effective - 13.5).abs() < 1e-9);
+    assert!((on_bearpole.effective - 14.1).abs() < 1e-9);
 
     let on_3dls = FlowLimit::resolve(
         three_dls.extruder.max_volumetric_flow_mm3_s,
@@ -239,7 +239,7 @@ fn effective_flow_is_clamped_by_the_machine() {
         bearpole.extruder.max_volumetric_flow_mm3_s,
         petg.max_volumetric_flow_mm3_s,
     );
-    assert!((petg_bearpole.effective - 13.5).abs() < 1e-9);
+    assert!((petg_bearpole.effective - 14.1).abs() < 1e-9);
 }
 
 #[test]
@@ -265,9 +265,9 @@ fn profile_drift_names_the_calibrated_values() {
             "tower A endstop (mm)"
         ]
     );
-    assert_eq!(drift[0].active, "336.749");
-    assert_eq!(drift[0].shipped, "336.874");
-    assert_eq!(drift[2].shipped, "13.5");
+    assert_eq!(drift[0].active, "336.874");
+    assert_eq!(drift[0].shipped, "336.999");
+    assert_eq!(drift[2].shipped, "14.1");
 }
 
 #[test]

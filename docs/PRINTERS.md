@@ -1,10 +1,10 @@
 # Adding your own printer
 
 SliceBear slices for any machine described by a TOML profile. The two profiles in
-`configs/` are the reference machines this project was built against; they are
-worked examples, not a requirement. `examples/` ships a generic Marlin Cartesian
-and a generic Klipper delta that already load and slice, so the fastest path is to
-copy one of those and replace its values.
+`configs/` are examples taken from the machines this project was built against;
+they are not a requirement, and they do not describe your printer. `examples/`
+ships a generic Marlin Cartesian and a generic Klipper delta that already load and
+slice, so the fastest path is to copy one of those and replace its values.
 
 ## How a machine is chosen
 
@@ -505,7 +505,7 @@ optional booleans; for Moonraker, `power_device` names the device switched on
 before the upload (for example `"Printer"`). OctoPrint wake uses `M80`.
 
 API keys never belong in TOML. The dispatcher reads
-`<MACHINE>_<PROTOCOL>_KEY` from the environment: the reference machines use
+`<MACHINE>_<PROTOCOL>_KEY` from the environment: the example machines use
 `BEARPOLE_MOONRAKER_KEY` and `3DLS_OCTOPRINT_KEY`. A missing key simply sends no
 `X-Api-Key` header, so a local Moonraker/OctoPrint without authentication still
 works.

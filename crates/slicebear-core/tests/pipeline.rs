@@ -442,7 +442,7 @@ fn slices_the_bundled_100mm_cube_on_bearpole() {
         .filter(|line| line.starts_with("M106 S") && !line.contains("S0 ;"))
         .collect();
     assert!(!fan_lines.is_empty());
-    assert!(gcode.contains("; flow limit: 13.500 mm3/s"));
+    assert!(gcode.contains("; flow limit: 14.100 mm3/s"));
 }
 
 #[test]

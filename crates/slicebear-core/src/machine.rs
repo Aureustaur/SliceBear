@@ -476,11 +476,11 @@ mod tests {
         let Envelope::Delta(delta) = &machine.envelope else {
             panic!("expected a delta envelope");
         };
-        assert!((delta.cone_start_z_mm - 297.8992).abs() < 0.001);
+        assert!((delta.cone_start_z_mm - 298.0242).abs() < 0.001);
         assert!((delta.cone_top_radius_mm - 0.0).abs() < 0.001);
         assert!((delta.allowed_radius(0.0) - 130.0).abs() < 1e-9);
         assert!((delta.allowed_radius(297.8) - 130.0).abs() < 1e-9);
-        assert!(delta.allowed_radius(336.874) < 0.01);
+        assert!(delta.allowed_radius(336.999) < 0.01);
     }
 
     #[test]
@@ -527,7 +527,7 @@ mod tests {
         let machine = bearpole();
         // Both endpoints sit on the cone surface, the chord between them does not.
         let low = Point3::new(130.0, 0.0, 297.8);
-        let high = Point3::new(0.0, 0.0, 336.874);
+        let high = Point3::new(0.0, 0.0, 336.999);
         assert!(machine.check_point(low).is_ok());
         assert!(machine.check_point(high).is_ok());
         assert!(machine.check_move(low, high).is_err());

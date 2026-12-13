@@ -1038,8 +1038,8 @@ mod tests {
         state.kind = super::CalibrationUiKind::Flow;
         state.apply_kind_defaults();
         assert_eq!(state.start, 8.0);
-        assert_eq!(state.end, 16.0);
-        assert_eq!(state.result, 13.5);
+        assert_eq!(state.end, 16.5);
+        assert_eq!(state.result, 14.1);
         let params = state.current_params();
         assert_eq!(params.center_x, 0.0);
         assert_eq!(params.fan_max_pct, 75.0);

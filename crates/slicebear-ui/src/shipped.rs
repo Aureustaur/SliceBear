@@ -4,6 +4,8 @@
 //! Embedding the shipped text lets the app compare the two and warn without
 //! touching the file, which may hold calibration.
 
+use std::path::Path;
+
 /// The shipped TOML for a machine id, if this build knows it.
 pub fn profile(machine_id: &str) -> Option<&'static str> {
     match machine_id {
@@ -11,6 +13,15 @@ pub fn profile(machine_id: &str) -> Option<&'static str> {
         "3dls" => Some(include_str!("../../../configs/3dls.toml")),
         _ => None,
     }
+}
+
+/// True when `path` holds exactly the profile this build ships, so the UI can call it an
+/// example. A saved edit makes the file the user's own copy.
+pub fn is_shipped_copy(path: &Path, machine_id: &str) -> bool {
+    let Some(text) = profile(machine_id) else {
+        return false;
+    };
+    std::fs::read_to_string(path).is_ok_and(|active| active == text)
 }
 
 /// One sentence for the values where the active profile differs from the shipped copy,
@@ -50,24 +61,44 @@ mod tests {
     }
 
     #[test]
+    fn only_an_unchanged_shipped_file_is_an_example() {
+        let shipped = slicebear_core::paths::config_file("bearpole.toml");
+        assert!(is_shipped_copy(&shipped, "bearpole"));
+        assert!(!is_shipped_copy(&shipped, "3dls"));
+        assert!(!is_shipped_copy(&shipped, "unknown"));
+
+        let dir = std::env::temp_dir().join(format!("slicebear-example-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let edited = dir.join("bearpole.toml");
+        let text = std::fs::read_to_string(&shipped).unwrap().replacen(
+            "name = \"Bearpole\"",
+            "name = \"Mine\"",
+            1,
+        );
+        std::fs::write(&edited, text).unwrap();
+        assert!(!is_shipped_copy(&edited, "bearpole"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_stale_profile_gets_a_note() {
         let path = slicebear_core::paths::config_file("bearpole.toml");
         let shipped = slicebear_core::config::load_machine(&path).unwrap();
         assert!(drift_note(&shipped).is_none());
 
         let mut stale = shipped.clone();
-        stale.bounds.max_z_mm = 336.999;
+        stale.bounds.max_z_mm = 336.749;
         stale.extruder.max_volumetric_flow_mm3_s = 14.3;
         if let Some(towers) = stale.bounds.towers.as_mut() {
             towers.a_position_endstop_mm += 0.125;
         }
         let note = drift_note(&stale).expect("a stale profile must be named");
         assert!(
-            note.contains("max Z (mm) 336.999 (shipped 336.874)"),
+            note.contains("max Z (mm) 336.749 (shipped 336.999)"),
             "{note}"
         );
         assert!(
-            note.contains("flow limit (mm3/s) 14.3 (shipped 13.5)"),
+            note.contains("flow limit (mm3/s) 14.3 (shipped 14.1)"),
             "{note}"
         );
         assert!(note.contains("tower A endstop (mm)"), "{note}");

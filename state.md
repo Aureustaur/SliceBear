@@ -228,8 +228,7 @@ Resolved: the `roof.rs` to `planner.rs` import cycle. `roof.rs` now takes
 
 ## Next steps
 
-`ROADMAP.md` holds the ranked list. All ten ranked items are done in the working
-tree.
+`ROADMAP.md` holds the ranked list. All ten ranked items are done and committed.
 
 The hardware validation work (painted support print, sequential print on the
 3DLS, calibration write-back) stays in the "Later" part of `ROADMAP.md` and in

@@ -6,7 +6,7 @@ High-performance, profile-driven 3D slicing engine and native desktop interface.
 
 ## **Purpose**
 
-SliceBear is a fast, deterministic, zero-bloat desktop 3D slicer written entirely in Rust. Unlike general-purpose slicers designed to loosely accommodate hundreds of third-party machines, every SliceBear printer is a strict TOML profile that is validated and cross-checked against its declared geometry, so an unseen machine still slices through the same fail-closed pipeline. The reference fleet the engine was developed against is the custom Bearpole delta and the 3DLS leadscrew Cartesian; any other printer joins as another profile ([PRINTERS.md](PRINTERS.md)).
+SliceBear is a fast, deterministic, zero-bloat desktop 3D slicer written entirely in Rust. Unlike general-purpose slicers designed to loosely accommodate hundreds of third-party machines, every SliceBear printer is a strict TOML profile that is validated and cross-checked against its declared geometry, so an unseen machine still slices through the same fail-closed pipeline. The example machines the engine was developed against are the custom Bearpole delta and the 3DLS leadscrew Cartesian; they are examples only, and any other printer joins as another profile ([PRINTERS.md](PRINTERS.md)).
 
 ## **Design Philosophy: "Drop, Pick, Print"**
 
@@ -24,7 +24,7 @@ Mainstream slicing suites suffer from feature sprawl, exposing hundreds of overl
 
 # **2\. Target Hardware Profiles**
 
-The two machines below are the reference profiles the engine and its guards were reconciled against. They demonstrate the full machine schema; they are not a whitelist. A new printer is a new TOML profile (see [PRINTERS.md](PRINTERS.md)).
+The two machines below are example profiles taken from the machines the engine and its guards were reconciled against. They demonstrate the full machine schema; they are examples only, not a whitelist. A new printer is a new TOML profile (see [PRINTERS.md](PRINTERS.md)).
 
 ## **Bearpole (Modified FLSUN Super Racer Delta — Klipper)**
 
@@ -76,7 +76,7 @@ Users can drag single or multiple mesh files (STL, 3MF, OBJ) directly into the n
 
 The primary control panel avoids deep menus. It keeps four mission-critical selectors and one global automation switch visible, and adds a Paint row and a Calibrate dialog for targeted work:
 
-* Machine Selector: any machine profile in the config directory (the reference fleet ships Bearpole, Klipper delta, and 3DLS, Marlin Cartesian).  
+* Machine Selector: any machine profile in the config directory (the examples ship Bearpole, Klipper delta, and 3DLS, Marlin Cartesian).
 * Material Selector: PLA, PLA+, PETG, ASA, or TPU.  
 * Preset Selector: Fast Draft, Functional, Strong, or Fine Detail.  
 * Smart Auto-Prepare: Toggle switch that scores the 24 proper orientations and packs the plate. It does not choose infill or make supports; infill follows the material and the preset, and supports follow the **Tree supports** switch.
@@ -161,7 +161,7 @@ The application is strictly divided into two discrete components:
 * Implement STL and 3MF import pipelines.  
 * Deliver fixed layer slicing, perimeter offsetting, and standard infill patterns.  
 * Structure baseline TOML engine profiles for the five core materials.  
-* Build G-code emission for Cartesian and delta machines on either Klipper or Marlin (the reference fleet is Bearpole and 3DLS), including the delta cone envelope check.
+* Build G-code emission for Cartesian and delta machines on either Klipper or Marlin (the examples are Bearpole and 3DLS), including the delta cone envelope check.
 
 ### **Phase 2: Adaptive Slicing & Machine Integration (Implemented)**
 
@@ -195,8 +195,7 @@ the desktop controls. The material
 `support-interface` toolpath role. A tree with no room for a trunk is dropped unless it
 stands on the bed or a painted mark forces it. The desktop viewport adds Support, Blocker
 and Erase brushes: a support mark forces a tree under the face and turns supports on, and a
-blocker removes support from the column below. Remaining work is physical print validation
-on the reference machines.
+blocker removes support from the column below. Remaining work is physical print validation on the example machines.
 
 ### **Additional Implemented Features**
 

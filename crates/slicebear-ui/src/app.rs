@@ -349,6 +349,8 @@ pub struct SliceBearApp {
     catalog_error: Option<String>,
     /// Values that differ from the shipped profile, shown until dismissed.
     profile_drift: Option<String>,
+    /// True while the active file is byte-for-byte the shipped example.
+    profile_is_example: bool,
     machine_id: String,
     material_id: String,
     preset: Preset,
@@ -614,6 +616,7 @@ impl SliceBearApp {
             catalog,
             catalog_error,
             profile_drift: None,
+            profile_is_example: false,
             machine_id,
             material_id,
             preset,
@@ -1775,6 +1778,8 @@ impl SliceBearApp {
             .as_ref()
             .and_then(|catalog| catalog.machine(&self.machine_id))
             .and_then(|machine| crate::shipped::drift_note(&machine.profile));
+        let path = self.config_dir.join(format!("{}.toml", self.machine_id));
+        self.profile_is_example = crate::shipped::is_shipped_copy(&path, &self.machine_id);
     }
 
     fn reload_catalog(&mut self) {
@@ -2658,6 +2663,13 @@ impl SliceBearApp {
                                 }
                             }
                         }).response.on_hover_text("Choose the active printer profile (bed size, kinematics, firmware, and Moonraker target).");
+                    if self.profile_is_example {
+                        ui.label(
+                            RichText::new("Shipped example profile")
+                                .small()
+                                .color(Color32::from_gray(145)),
+                        );
+                    }
                     ui.add_space(6.0);
                     ui.label(RichText::new("Material").strong());
                     let previous_material = self.material_id.clone();

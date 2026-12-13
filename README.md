@@ -74,7 +74,7 @@ General-purpose 3D slicers accumulate hundreds of overlapping checkboxes to loos
 
 ```mermaid
 flowchart TD
-    Cfg["TOML Configs<br/>(one .toml per machine + materials.toml;<br/>reference fleet in configs/, templates in examples/)"] --> Core["slicebear-core<br/>(Zero GUI Deps)"]
+    Cfg["TOML Configs<br/>(one .toml per machine + materials.toml;<br/>examples in configs/, templates in examples/)"] --> Core["slicebear-core<br/>(Zero GUI Deps)"]
     Stl["STL / OBJ / 3MF Mesh"] --> Core
 
     subgraph Pipeline["Headless Slicing & Audit Pipeline"]
@@ -100,7 +100,7 @@ flowchart TD
 | `crates/slicebear-cli` | Thin CLI binary (`slicebear`) exposing `slicebear slice` with preset and override flags |
 | `crates/slicebear-ui` | Native desktop application (`slicebear-ui`) with drag-and-drop import, auto-orientation, plate packing and toolpath preview |
 | `crates/slicebear-import` | Config importer (`slicebear-import`) for PrusaSlicer, Orca, Cura, Simplify3D, Klipper and Moonraker sources; writes validated SliceBear TOML. A workspace member, built and tested by CI, and shipped in the release archives |
-| `configs/` | Hardware-tuned reference profiles (`bearpole.toml`, `3dls.toml`, `materials.toml`) for the two machines this project was built on |
+| `configs/` | Hardware-tuned example profiles (`bearpole.toml`, `3dls.toml`, `materials.toml`) taken from the two machines this project was built on |
 | `examples/` | Generic Cartesian and delta profiles (either Marlin or Klipper) plus a starter material library — copy and adapt for your own printer |
 | `reference/` | **Local only, git-ignored** — ground-truth hardware configs and vendor exports (`printer_updated-v2.cfg`, `moonraker_updated-v2.conf`, `PrusaSlicer_config_bundle_wake-v2.ini`). Credentials never belong in TOML or in the repository; `configs/` is the distilled, shareable copy. |
 | `docs/PRINTERS.md` | Schema reference for writing your own machine profile: bounds, delta cone math, `[seam]`, `[probe]`, `[traits]`, presets, materials |
@@ -142,23 +142,24 @@ flowchart TD
 
 ---
 
-## Reference Profiles & Materials
+## Example Profiles & Materials
 
-### Reference Printer Profiles
+### Example Printer Profiles
 
-The two profiles below are the real machines this project was developed and
-reconciled against. They are complete, fully tuned examples of the machine
-description format — not a requirement: any other printer joins as another TOML
-profile (see [Bring Your Own Printer](#bring-your-own-printer)).
+The two profiles below are examples taken from the real machines this project was
+developed and reconciled against. They are complete, fully tuned examples of the
+machine description format — not a requirement, and not a description of your
+printer: any other printer joins as another TOML profile (see
+[Bring Your Own Printer](#bring-your-own-printer)).
 
 | Machine | Profile | Kinematics & Firmware | Extruder & Cooling | Envelope & Safety Limits |
 | :--- | :--- | :--- | :--- | :--- |
-| **Bearpole** (`bearpole`) | [configs/bearpole.toml](configs/bearpole.toml) | FLSUN Super Racer Delta · Klipper + Moonraker | BIQU H2 V2S direct-drive (`0.4 mm` nozzle, `1.2 mm` retract @ `35 mm/s`) + EBB36 Gen2 + BTT Eddy + CPAP blower (`12%..40%` ESC band) | `r = 130.0 mm` bed (`delta_radius = 151.773 mm`, `arm_length = 315.0 mm`), conical taper `Z = 298.024..336.999 mm`, `15.0 mm3/s` flow cap, `0.008 mm` arc fitting, spiral Z-hop |
-| **3DLS** (`3dls`) | [configs/3dls.toml](configs/3dls.toml) | Leadscrew Cartesian · Marlin + OctoPrint | Bondtech dual-drive + Creality K1 ceramic hotend (`0.4 mm` nozzle, `0.8 mm` retract @ `40 mm/s`) + `70 mm` axial fan (`0%..100%`) | `235.0 x 235.0 x 210.0 mm` box, hard `12.0 mm/s` Z-leadscrew feed cap, `0.04 mm` Z quantization, `22.0 mm3/s` flow cap, sloped Z-hop |
+| **Bearpole** (example, `bearpole`) | [configs/bearpole.toml](configs/bearpole.toml) | FLSUN Super Racer Delta · Klipper + Moonraker | BIQU H2 V2S direct-drive (`0.4 mm` nozzle, `1.2 mm` retract @ `35 mm/s`) + EBB36 Gen2 + BTT Eddy + CPAP blower (`12%..40%` ESC band) | `r = 130.0 mm` bed (`delta_radius = 151.773 mm`, `arm_length = 315.0 mm`), conical taper `Z = 298.024..336.999 mm`, `14.1 mm3/s` flow cap, `0.008 mm` arc fitting, spiral Z-hop |
+| **3DLS** (example, `3dls`) | [configs/3dls.toml](configs/3dls.toml) | Leadscrew Cartesian · Marlin + OctoPrint | Bondtech dual-drive + Creality K1 ceramic hotend (`0.4 mm` nozzle, `0.8 mm` retract @ `40 mm/s`) + `70 mm` axial fan (`0%..100%`) | `235.0 x 235.0 x 210.0 mm` box, hard `12.0 mm/s` Z-leadscrew feed cap, `0.04 mm` Z quantization, `22.0 mm3/s` flow cap, sloped Z-hop |
 
-### Built-In Material Profiles
+### Example Material Profiles
 
-Defined in [configs/materials.toml](configs/materials.toml) with per-machine overrides and machine-specific `[print.materials.*]` tuning:
+Defined in [configs/materials.toml](configs/materials.toml) as examples, with per-machine overrides and machine-specific `[print.materials.*]` tuning:
 
 | Material ID | Nozzle (L1 / Print) | Bed (Base) | Flow Cap | Fan Band (Base) | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -171,7 +172,7 @@ Defined in [configs/materials.toml](configs/materials.toml) with per-machine ove
 Every material names its `polymer` (`pla`, `petg`, `abs_asa` or `tpu`). The melt model
 uses that polymer's thermal constants and temperature window, so a PETG flow limit is
 not worked out as PLA. An imported profile takes the polymer from the vendor filament
-type. The two reference machines ship without `[traits]`, so the Stage 11-12 physics
+type. The two example machines ship without `[traits]`, so the Stage 11-12 physics
 passes stay off until the Mod & Hardware Physics Wizard measures the hardware.
 
 <details>
@@ -291,7 +292,28 @@ cargo run --release -p slicebear-ui
 cargo run --release -p slicebear-ui -- part.stl other.obj
 ```
 
-The application reads machine profiles from `configs/` (or `SLICEBEAR_CONFIG_DIR`), accepts STL, OBJ and 3MF files by drag-and-drop or command-line path, and packs and slices in background workers. The primary action stays in a fixed footer: **Slice now** before a slice, **Slice again** after one, and **Slice & Send** when the profile has a network destination. **Export G-code...** opens the save window, which can save under another name or folder, open the folder, or copy the path. **Send to printer** is disabled while the printer is offline. A slice shows its elapsed time and can be canceled; the old output stays in place.
+### Where the app finds profiles
+
+The app picks its config folder in this order:
+
+1. `SLICEBEAR_CONFIG_DIR`, if set. The app uses it as given.
+2. `./configs` in the folder the app starts from.
+3. `configs` next to the `slicebear-ui` binary.
+4. `$XDG_DATA_HOME/slicebear/configs`, or `~/.local/share/slicebear/configs`
+   when `XDG_DATA_HOME` is not set.
+5. The `configs/` folder of the tree the app was built from.
+
+For steps 2 to 4, the app skips a folder that holds no machine profile. Step 5
+is the last fallback and may point to the build machine. A machine profile is a
+`<id>.toml` file with a `[machine]` table.
+
+If two folders hold a profile with the same id, the app opens only the first
+one. Start the app from the same folder each time, or set
+`SLICEBEAR_CONFIG_DIR`, so it does not open a different copy of the same
+profile. The Plater panel shows the active folder next to **Profiles:**.
+
+The application accepts STL, OBJ and 3MF files by drag-and-drop or command-line
+path, and packs and slices in background workers. The primary action stays in a fixed footer: **Slice now** before a slice, **Slice again** after one, and **Slice & Send** when the profile has a network destination. **Export G-code...** opens the save window, which can save under another name or folder, open the folder, or copy the path. **Send to printer** is disabled while the printer is offline. A slice shows its elapsed time and can be canceled; the old output stays in place.
 
 The settings tabs (**Print Settings**, **Filaments**, **Printers**) show the common rows first. **Advanced** unfolds the rest, each card has **Reset**, and the search box filters the visible rows. Each page names the file and section it writes, and a save keeps a `.bak` copy of the profile it replaces.
 
@@ -438,7 +460,7 @@ No shipped profile sets `[traits]`, so the solver passes stay off for Bearpole a
 <summary><strong>Does SliceBear make any network requests or store printer API keys?</strong></summary>
 <br />
 
-A slice is offline unless you pass `--dispatch` (or `--upload`). Plain slicing reads local STL and TOML files and writes one local G-code file. Dispatch is an explicit post-slice step: `local_export` copies to `output_dir`, `moonraker` uploads (and optionally wakes/starts), and `octoprint` uploads (and optionally wakes/starts). API keys are never stored in TOML — they are read from `BEARPOLE_MOONRAKER_KEY` and `3DLS_OCTOPRINT_KEY` in the environment for the reference profiles, or `<MACHINE>_<PROTOCOL>_KEY` for your own profiles.
+A slice is offline unless you pass `--dispatch` (or `--upload`). Plain slicing reads local STL and TOML files and writes one local G-code file. Dispatch is an explicit post-slice step: `local_export` copies to `output_dir`, `moonraker` uploads (and optionally wakes/starts), and `octoprint` uploads (and optionally wakes/starts). API keys are never stored in TOML — they are read from `BEARPOLE_MOONRAKER_KEY` and `3DLS_OCTOPRINT_KEY` in the environment for the example profiles, or `<MACHINE>_<PROTOCOL>_KEY` for your own profiles.
 
 </details>
 
