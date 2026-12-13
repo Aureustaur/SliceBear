@@ -324,12 +324,18 @@ its start macro.
 
 `[print]` holds the machine-wide base: `top_solid_layers` and
 `bottom_solid_layers` (`1 .. 50`), `infill_overlap_pct` (`0 .. 90`), optionally
-`infill_density_pct` (`0 .. 100`), optionally `infill_pattern`, and optionally
-`adaptive_layer_height = true`. Patterns are `"rectilinear"`, `"grid"`,
-`"gyroid"`, `"adaptive-cubic"`, `"lightning"` and `"auto"`; `auto` resolves from
+`infill_density_pct` (`0 .. 100`), optionally `infill_pattern`, optionally
+`adaptive_layer_height = true`, and optionally `tree_supports = true`. The
+patterns are `"rectilinear"`, `"grid"`, `"gyroid"`, `"adaptive-cubic"`,
+`"lightning"` and `"auto"`; `auto` resolves from
 the material's `preferred_infill` and the selected preset before planning.
 Adaptive layers are opt-in because they change the output of an existing
 profile; `--adaptive` enables them for one run.
+
+Tree supports are off by default in a profile. Set `tree_supports = true` in
+`[print]`, pass `--supports`, or tick **Tree supports** in the app. The app's
+checkbox decides in both directions: an unticked box turns the profile's supports
+off for that slice.
 
 Ironing is off by default. Set `ironing = true` in `[print]` or pass `--ironing` to
 run a low-flow pass over each exposed top skin. The pass uses 0.1 mm lines at 10 %
