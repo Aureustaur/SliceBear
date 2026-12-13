@@ -17,6 +17,15 @@ pub(super) enum CalibrationUiKind {
 }
 
 impl CalibrationUiKind {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Temp => "Temperature",
+            Self::Pa => "Pressure advance",
+            Self::Flow => "Max flow",
+            Self::Fingerprint => "Hardware fingerprint",
+        }
+    }
+
     fn slug(self) -> &'static str {
         match self {
             Self::Temp => "temp",
@@ -213,6 +222,57 @@ impl CalibrationState {
 }
 
 impl SliceBearApp {
+    /// Prepare one test for the guided setup and generate its G-code. Returns the status
+    /// message that the wizard shows.
+    pub(super) fn start_setup_test(
+        &mut self,
+        ctx: &egui::Context,
+        kind: CalibrationUiKind,
+        send: bool,
+    ) -> String {
+        let ready = self.catalog.as_ref().is_some_and(|catalog| {
+            catalog.machine(&self.machine_id).is_some()
+                && catalog.material(&self.material_id).is_some()
+        });
+        if !ready {
+            return "Select a machine and a filament first.".to_string();
+        }
+        self.load_calibration_profile();
+        self.calibration.kind = kind;
+        self.calibration.apply_kind_defaults();
+        self.generate_calibration_tower(ctx, false, send);
+        self.calibration.status.clone().unwrap_or_default()
+    }
+
+    pub(super) fn calibration_output_path(&self) -> &str {
+        &self.calibration.output_path
+    }
+
+    /// Write one measured result from the guided setup into the active profiles.
+    pub(super) fn write_setup_result(
+        &mut self,
+        kind: CalibrationUiKind,
+        value: f64,
+        fingerprint: Option<(f64, f64, usize)>,
+    ) -> String {
+        self.load_calibration_profile();
+        self.calibration.kind = kind;
+        if kind == CalibrationUiKind::Fingerprint {
+            if let Some((flow_z, accel_z, fan_band)) = fingerprint {
+                self.calibration.fp_flow_z = flow_z;
+                self.calibration.fp_accel_z = accel_z;
+                self.calibration.fp_fan_band = fan_band;
+            }
+        } else {
+            self.calibration.result = value;
+        }
+        self.write_calibration_result();
+        self.calibration
+            .status
+            .clone()
+            .unwrap_or_else(|| "No result was written.".to_string())
+    }
+
     fn generate_calibration_tower(
         &mut self,
         ctx: &egui::Context,

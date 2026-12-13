@@ -5,6 +5,7 @@ mod about;
 mod calibration;
 mod import;
 mod settings;
+mod setup;
 mod wizard;
 
 use std::path::{Path, PathBuf};
@@ -33,6 +34,7 @@ use crate::transform::{
 };
 use calibration::CalibrationState;
 use import::ImportPanel;
+use setup::SetupState;
 use wizard::WizardState;
 
 /// What a left-drag on a part does.
@@ -349,8 +351,8 @@ pub struct SliceBearApp {
     catalog_error: Option<String>,
     /// Values that differ from the shipped profile, shown until dismissed.
     profile_drift: Option<String>,
-    /// True while the active file is byte-for-byte the shipped example.
-    profile_is_example: bool,
+    /// The machine-picker label while the active file is the shipped example.
+    profile_example: Option<&'static str>,
     machine_id: String,
     material_id: String,
     preset: Preset,
@@ -424,6 +426,10 @@ pub struct SliceBearApp {
     calibration: CalibrationState,
     wizard_open: bool,
     wizard: WizardState,
+    /// True while the guided Setup & Tune window is open.
+    setup_open: bool,
+    /// Page and entered results for the guided setup.
+    setup: SetupState,
     save_prompt: Option<SavePrompt>,
     dispatch_rx: Option<Receiver<DispatchMessage>>,
     dispatch_saved: Option<PathBuf>,
@@ -616,7 +622,7 @@ impl SliceBearApp {
             catalog,
             catalog_error,
             profile_drift: None,
-            profile_is_example: false,
+            profile_example: None,
             machine_id,
             material_id,
             preset,
@@ -687,8 +693,10 @@ impl SliceBearApp {
             send_after_slice: false,
             slice_seq: 0,
             calibration: CalibrationState::default(),
-            wizard_open: prefs.machine.is_empty(),
+            wizard_open: false,
             wizard: WizardState::default(),
+            setup_open: prefs.machine.is_empty(),
+            setup: SetupState::default(),
             save_prompt: None,
             dispatch_rx: None,
             dispatch_saved: None,
@@ -1779,7 +1787,7 @@ impl SliceBearApp {
             .and_then(|catalog| catalog.machine(&self.machine_id))
             .and_then(|machine| crate::shipped::drift_note(&machine.profile));
         let path = self.config_dir.join(format!("{}.toml", self.machine_id));
-        self.profile_is_example = crate::shipped::is_shipped_copy(&path, &self.machine_id);
+        self.profile_example = crate::shipped::example_label(&path, &self.machine_id);
     }
 
     fn reload_catalog(&mut self) {
@@ -2663,9 +2671,9 @@ impl SliceBearApp {
                                 }
                             }
                         }).response.on_hover_text("Choose the active printer profile (bed size, kinematics, firmware, and Moonraker target).");
-                    if self.profile_is_example {
+                    if let Some(label) = self.profile_example {
                         let muted = UiPalette::from_visuals(ui.visuals()).muted_text;
-                        ui.label(RichText::new("Shipped example profile").small().color(muted));
+                        ui.label(RichText::new(label).small().color(muted));
                     }
                     ui.add_space(6.0);
                     ui.label(RichText::new("Material").strong());
@@ -4952,6 +4960,7 @@ impl eframe::App for SliceBearApp {
         }
         self.draw_output_browser(ctx);
         self.draw_save_window(ctx);
+        self.draw_setup_window(ctx);
         self.draw_wizard_window(ctx);
         self.draw_drop_overlay(ctx);
         if self.pending_loads > 0 || self.packing || self.slicing || self.update_rx.is_some() {

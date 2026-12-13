@@ -384,7 +384,9 @@ impl SliceBearApp {
             self.reload_catalog();
             self.sync_edits_from_catalog();
             self.mark_settings_stale();
-            self.set_notice(Notice::Info(format!("Created and selected {id}.toml")));
+            self.set_notice(Notice::Info(format!(
+                "Created and selected {id}.toml. Setup & tune is in the Printers tab."
+            )));
         }
     }
 }

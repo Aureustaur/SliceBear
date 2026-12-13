@@ -24,6 +24,11 @@ pub fn is_shipped_copy(path: &Path, machine_id: &str) -> bool {
     std::fs::read_to_string(path).is_ok_and(|active| active == text)
 }
 
+/// The label for the machine picker while the active file is the shipped example.
+pub fn example_label(path: &Path, machine_id: &str) -> Option<&'static str> {
+    is_shipped_copy(path, machine_id).then_some("Shipped example profile")
+}
+
 /// One sentence for the values where the active profile differs from the shipped copy,
 /// or `None` when they agree. The file is never changed.
 pub fn drift_note(active: &slicebear_core::config::MachineProfile) -> Option<String> {
@@ -78,6 +83,43 @@ mod tests {
         std::fs::write(&edited, text).unwrap();
         assert!(!is_shipped_copy(&edited, "bearpole"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_example_label_follows_the_file() {
+        let dir = std::env::temp_dir().join(format!("slicebear-label-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bearpole.toml");
+        std::fs::write(&path, profile("bearpole").unwrap()).unwrap();
+        assert_eq!(
+            example_label(&path, "bearpole"),
+            Some("Shipped example profile"),
+            "an exact copy must show the label"
+        );
+
+        let edits = crate::pages::PrintEdits {
+            layer_height_mm: 0.16,
+            perimeters: 4,
+            ..Default::default()
+        };
+        let stage5 = crate::pages::Stage5Settings {
+            wall_ordering: "inner_outer_inner",
+            perimeter_engine: "arachne",
+            reverse_on_odd_overhangs: true,
+            scarf_seams: true,
+            seam_position: "rear",
+            scarf_length_mm: 16.0,
+            scarf_steps: 20,
+        };
+        crate::pages::save_print_edits_to_machine(&dir, "bearpole", &edits, true, true, &stage5)
+            .expect("the example copy must save");
+        assert_eq!(
+            example_label(&path, "bearpole"),
+            None,
+            "a save must hide the label"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

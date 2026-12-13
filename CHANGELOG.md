@@ -4,6 +4,51 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## Unreleased
+
+Adds the optional Setup & Tune guide, labels the shipped profiles as examples, and syncs the Bearpole calibration.
+
+> **Warning:** The shipped **Bearpole** and **3DLS** profiles are examples from
+> one machine each. They are not calibrated for your printer. A new owner must
+> calibrate the profile before the first print.
+
+### Desktop app
+
+- **Setup & Tune guide.** An optional six-page guide opens on a fresh install
+  and from **Printers > Setup & tune**. It walks through the machine and
+  filament profiles, the four test towers, and writing the measured results
+  back to the profiles.
+- **Example labels.** The machine picker shows **Shipped example profile** while
+  the active file is an exact copy of the build's file. The Printers tab shows
+  the same hint, and a save makes the file the user's own copy.
+- **Plater toggles.** The quick toggles no longer mark the printer profile as
+  edited.
+
+### Profiles
+
+- **Bearpole calibration sync.** The example now carries the active calibration:
+  `max_z_mm` 336.999 mm, `cone_start_z_mm` 298.024 mm, tower endstops
+  338.423 / 338.110 / 336.999 mm, and a 14.1 mm3/s flow cap. The machine,
+  calibration, pipeline and UI tests follow.
+- **Example profile headers.** The Bearpole and 3DLS headers, README and docs
+  call both machines examples only.
+
+### Slicer & CLI
+
+- **`--no-supports`.** The CLI can turn tree supports off, even when a profile
+  or preset enables them. An explicit `no` in a profile does the same.
+- **Bridge fan fixes.** A bridge strip that starts on the rim is now marked, so
+  the bridge fan runs. Overhang boosts and bridge raises are counted apart.
+- **Adaptive and cooling toggles.** The two checkboxes now stay in sync with
+  their settings.
+
+### Docs
+
+- **Tree-support keys.** The six `tree_*` tuning keys are documented with their
+  ranges and defaults.
+- **Config folder.** The README lists the order the desktop app searches for
+  machine profiles.
+
 ## v1.18.2 — 2026-12-13
 
 Fixes a dispatch race on Moonraker and syncs the Bearpole profile with the latest printer calibration.

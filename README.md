@@ -152,6 +152,11 @@ machine description format — not a requirement, and not a description of your
 printer: any other printer joins as another TOML profile (see
 [Bring Your Own Printer](#bring-your-own-printer)).
 
+The desktop app shows **Shipped example profile** under the machine picker only
+while the active `.toml` is an exact copy of the file in the build. A comment, a
+space or a different line ending hides the label, so the note is a hint, not a
+lock on the values.
+
 | Machine | Profile | Kinematics & Firmware | Extruder & Cooling | Envelope & Safety Limits |
 | :--- | :--- | :--- | :--- | :--- |
 | **Bearpole** (example, `bearpole`) | [configs/bearpole.toml](configs/bearpole.toml) | FLSUN Super Racer Delta · Klipper + Moonraker | BIQU H2 V2S direct-drive (`0.4 mm` nozzle, `1.2 mm` retract @ `35 mm/s`) + EBB36 Gen2 + BTT Eddy + CPAP blower (`12%..40%` ESC band) | `r = 130.0 mm` bed (`delta_radius = 151.773 mm`, `arm_length = 315.0 mm`), conical taper `Z = 298.024..336.999 mm`, `14.1 mm3/s` flow cap, `0.008 mm` arc fitting, spiral Z-hop |
@@ -316,6 +321,8 @@ The application accepts STL, OBJ and 3MF files by drag-and-drop or command-line
 path, and packs and slices in background workers. The primary action stays in a fixed footer: **Slice now** before a slice, **Slice again** after one, and **Slice & Send** when the profile has a network destination. **Export G-code...** opens the save window, which can save under another name or folder, open the folder, or copy the path. **Send to printer** is disabled while the printer is offline. A slice shows its elapsed time and can be canceled; the old output stays in place.
 
 The settings tabs (**Print Settings**, **Filaments**, **Printers**) show the common rows first. **Advanced** unfolds the rest, each card has **Reset**, and the search box filters the visible rows. Each page names the file and section it writes, and a save keeps a `.bak` copy of the profile it replaces.
+
+**Printers > Setup & tune...** opens a guided path from the machine and filament to the four test towers and the measured results. It opens on a fresh install and can run again at any time.
 
 A **Paint** row adds **Support**, **Blocker** and **Erase** brushes. Painted faces are tinted green or red; a support mark forces a tree under the face and a blocker removes support below it. Painting support turns the support pass on. **Calibrate** opens the tower generator for the selected profile, and **Write result to profile** saves the measured value. The footer reports the estimated print time, filament mass and cost; a price appears when the material sets `cost_per_kg`. The print settings also include **Print one object at a time** for sequential printing.
 

@@ -1,11 +1,13 @@
 # SliceBear project state
 
 Date: 2026-12-13 (UTC)
-Branch: `main`, v1.18.2 is released, pushed and installed
+Branch: `main` is level with `origin/main` at `7c886cc`; v1.18.2 is released
 Version: 1.18.2 (tag `v1.18.2` pushed; release workflow runs from the tag)
-Last batch commit: `c3d877b chore(release): prepare v1.18.2`
-Local install: `~/.local/bin/{slicebear,slicebear-ui,slicebear-import}` are 1.18.2
-and their hashes match `target/release`
+Last batch commit: `7c886cc docs(profiles): mark the shipped machines as examples`
+Local install: `~/.local/bin/{slicebear,slicebear-ui,slicebear-import}` are 1.18.2,
+their hashes match `target/release`, and the UI build carries this batch
+Since v1.18.2: roadmap items 5 to 10 are done. `7c886cc` adds the Bearpole
+calibration sync, the example-profile labels and the config-folder docs.
 Since v1.16.0: four follow-ups from `ROADMAP.md` (bridge fan test, bridge
 fan hold, importer cooling warning, bridge docs) plus tree-support and Mod Wizard
 fixes (`ee0b68f`, `cd53c9e`, `33999b1`) are committed and installed in
@@ -13,6 +15,31 @@ fixes (`ee0b68f`, `cd53c9e`, `33999b1`) are committed and installed in
 filtering, anchored-bridge vs. cantilever/long-span/steep-flare detection,
 slender tips with top-body wall escape, floating-island retention, and click/drag
 aiming on the Mod Wizard fan-duct preview.
+
+## This batch: roadmap done, example profiles and the Bearpole sync
+
+`7c886cc` is on `main` and pushed. The same 15-commit batch finishes roadmap
+items 5 to 10.
+
+- **Bearpole calibration sync.** The shipped profile takes the active
+  calibration: `max_z_mm` 336.999 mm, `cone_start_z_mm` 298.024 mm, tower
+  endstops 338.423 / 338.110 / 336.999 mm and a 14.1 mm3/s flow cap. The
+  machine, calibration, pipeline and UI tests follow the new numbers, and the
+  README flow cap follows too.
+- **Example profiles.** The two shipped profiles, the README and the docs now
+  call Bearpole and 3DLS examples only. The app shows "Shipped example profile"
+  under the machine picker while the active file matches the build; a save
+  removes the line. A headless run on a virtual display checked both states.
+- **Config-folder docs.** The README lists the order the desktop app uses:
+  `SLICEBEAR_CONFIG_DIR`, `./configs`, `configs` next to the binary,
+  `$XDG_DATA_HOME/slicebear/configs` (or `~/.local/share/slicebear/configs`),
+  then the build-tree fallback.
+- **Roadmap finish.** Items 5 to 10: split fan counters, the release metadata
+  check, `--no-supports`, the tree-key table, the `status.md` removal and the
+  shared config test helper.
+
+The push ran GitHub Actions. The installed UI build has the new profile and the
+example marker.
 
 ## This batch: v1.18.2, Moonraker ready wait and the Bearpole sync
 
@@ -178,6 +205,10 @@ v1.18.2 tree: **447** tests in 13 suites; no doc tests. fmt, clippy with
 release build and the install to `~/.local/bin` all passed before the tag. The tag
 and the branch are pushed.
 
+Post-roadmap tree (`7c886cc`): **457** tests in 13 suites; no doc tests. fmt,
+clippy with `-D warnings`, the release metadata check and `git diff --check` all
+passed. The branch is pushed; no tag was made.
+
 ## Install on this machine
 
 - `~/.local/bin/slicebear` is the command line binary; the auto-installer keeps it
@@ -205,7 +236,7 @@ and the branch are pushed.
 3. Narrow strips. Per-point widths cut the under-0.15 mm bare share from 37.8 % to
    17.5 %. A bead thinner than 0.12 mm is not printable, so some strips cannot be
    covered.
-4. (decided) `[traits]` stays out of the reference profiles, so the Stage 11-12
+4. (decided) `[traits]` stays out of the example profiles, so the Stage 11-12
    passes stay off for Bearpole and 3DLS. The values that drive them are not
    measured on either machine, and the table is the master switch, so one guessed
    value would turn the whole pipeline on for every print. The Mod & Hardware

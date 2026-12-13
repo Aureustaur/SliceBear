@@ -1467,7 +1467,20 @@ impl SliceBearApp {
                         self.sync_edits_from_catalog();
                         self.set_notice(Notice::Info("Reverted printer profile".to_string()));
                     }
-                    if ui.button("Setup wizard...").clicked() {
+                    if ui
+                        .button("Setup & tune...")
+                        .on_hover_text(
+                            "Walk through the machine, filament, test prints, and measured results.",
+                        )
+                        .clicked()
+                    {
+                        self.open_setup();
+                    }
+                    if ui
+                        .button("New printer...")
+                        .on_hover_text("Create a new printer profile from a starter template.")
+                        .clicked()
+                    {
                         self.wizard_open = true;
                     }
                     if ui.button("Import from another slicer...").clicked() {
@@ -1515,6 +1528,9 @@ impl SliceBearApp {
                 .small()
                 .color(palette.muted_text),
             );
+            if let Some(label) = self.profile_example {
+                ui.label(RichText::new(label).small().color(palette.muted_text));
+            }
             if self.printer_edits.save_as_open {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
