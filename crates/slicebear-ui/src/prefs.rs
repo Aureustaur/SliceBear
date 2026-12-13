@@ -80,6 +80,11 @@ fn prefs_path() -> Option<PathBuf> {
         })
 }
 
+/// The spool list lives in the same config folder as `ui.toml`.
+pub fn inventory_path() -> Option<PathBuf> {
+    prefs_path().map(|path| path.with_file_name("filament.toml"))
+}
+
 pub fn load_prefs() -> UiPrefs {
     prefs_path()
         .and_then(|path| load_from(&path))

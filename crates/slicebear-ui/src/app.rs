@@ -24,9 +24,11 @@ use slicebear_core::{
     PaintKind, Preset, SliceReport, SliceRequest,
 };
 
+use crate::inventory::{Inventory, Spool};
 use crate::pages::{FilamentEdits, PrintEdits, PrinterEdits, WorkspaceTab};
 use crate::prefs::{load_prefs, save_prefs, UiPrefs};
 use crate::preview::{draw_bed, BedShape, PreviewColor, ToolpathPreview};
+use crate::product_link::{self, ProductInfo};
 use crate::theme::{color_swatch, ThemeMode, UiPalette};
 use crate::transform::{
     bed_drag_delta, clamp_footprint_center, compose, face_normal, footprint_radius,
@@ -398,6 +400,66 @@ enum Notice {
     Error(String),
 }
 
+/// The add/edit form for one spool. `id` is `None` for a new spool.
+struct SpoolEdit {
+    id: Option<u64>,
+    name: String,
+    material: String,
+    color_name: String,
+    color: String,
+    full_g: f64,
+    remaining_g: f64,
+    link: String,
+}
+
+impl SpoolEdit {
+    fn new(material: &str) -> Self {
+        let base = Spool::default();
+        Self {
+            id: None,
+            name: String::new(),
+            material: material.to_string(),
+            color_name: String::new(),
+            color: base.color,
+            full_g: base.full_g,
+            remaining_g: base.remaining_g,
+            link: String::new(),
+        }
+    }
+
+    fn from_spool(spool: &Spool) -> Self {
+        Self {
+            id: Some(spool.id),
+            name: spool.name.clone(),
+            material: spool.material.clone(),
+            color_name: spool.color_name.clone(),
+            color: spool.color.clone(),
+            full_g: spool.full_g,
+            remaining_g: spool.remaining_g,
+            link: spool.link.clone(),
+        }
+    }
+
+    fn into_spool(self) -> Spool {
+        let mut spool = Spool {
+            id: self.id.unwrap_or(0),
+            name: self.name.trim().to_string(),
+            material: self.material.trim().to_string(),
+            color_name: self.color_name.trim().to_string(),
+            color: self.color,
+            full_g: self.full_g,
+            remaining_g: self.remaining_g,
+            link: self.link.trim().to_string(),
+            ..Spool::default()
+        };
+        if spool.name.is_empty() {
+            spool.name = "Unnamed spool".to_string();
+        }
+        spool.normalize();
+        spool
+    }
+}
+
 pub struct SliceBearApp {
     config_dir: PathBuf,
     catalog: Option<Catalog>,
@@ -494,6 +556,8 @@ pub struct SliceBearApp {
     save_prompt: Option<SavePrompt>,
     dispatch_rx: Option<Receiver<DispatchMessage>>,
     dispatch_saved: Option<PathBuf>,
+    /// The spool and grams to subtract when a send starts a print.
+    pending_stock: Option<(u64, f64)>,
     /// What the printer last said it was doing, and when to ask again.
     printer_status: Option<dispatch::PrinterStatus>,
     printer_error: Option<String>,
@@ -519,6 +583,13 @@ pub struct SliceBearApp {
     print_edits: PrintEdits,
     filament_edits: FilamentEdits,
     printer_edits: PrinterEdits,
+    inventory: Inventory,
+    inventory_path: Option<PathBuf>,
+    inventory_open: bool,
+    spool_edit: Option<SpoolEdit>,
+    spool_delete: Option<u64>,
+    link_fetch: Option<Receiver<Result<ProductInfo, String>>>,
+    link_error: Option<String>,
     /// State of the "Import from another slicer" panel on the Printers tab.
     import_panel: ImportPanel,
     firmware_sync: crate::views::firmware_sync::FirmwareSyncState,
@@ -564,6 +635,19 @@ const SHORTCUTS: &[(&str, &str)] = &[
 ];
 
 /// Cut a long message so it fits one line. The full text stays in the tooltip.
+/// A small crisp colour square for a spool. A glyph would show as a missing box
+/// in some fonts, and a black glyph would vanish on the dark window.
+fn spool_swatch(ui: &mut egui::Ui, color: Color32, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    ui.painter().rect_filled(rect, 2.0, color);
+    ui.painter().rect_stroke(
+        rect,
+        2.0,
+        egui::Stroke::new(1.0_f32, Color32::from_gray(120)),
+        egui::StrokeKind::Inside,
+    );
+}
+
 fn short_message(text: &str, max: usize) -> String {
     let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if one_line.chars().count() <= max {
@@ -678,6 +762,11 @@ impl SliceBearApp {
             .and_then(|cat| cat.machine(&machine_id))
             .map(|m| PrinterEdits::from_profile(&m.profile))
             .unwrap_or_default();
+        let inventory_path = crate::prefs::inventory_path();
+        let inventory = inventory_path
+            .as_deref()
+            .map(Inventory::load)
+            .unwrap_or_default();
         let mut app = Self {
             config_dir,
             catalog,
@@ -765,6 +854,7 @@ impl SliceBearApp {
             save_prompt: None,
             dispatch_rx: None,
             dispatch_saved: None,
+            pending_stock: None,
             printer_status: None,
             printer_error: None,
             status_rx: None,
@@ -791,6 +881,13 @@ impl SliceBearApp {
             print_edits,
             filament_edits,
             printer_edits,
+            inventory,
+            inventory_path,
+            inventory_open: false,
+            spool_edit: None,
+            spool_delete: None,
+            link_fetch: None,
+            link_error: None,
             import_panel: ImportPanel::default(),
             firmware_sync: crate::views::firmware_sync::FirmwareSyncState::default(),
             mod_wizard: crate::views::mod_wizard::ModWizardState::default(),
@@ -804,6 +901,23 @@ impl SliceBearApp {
             app.add_files(open_paths, &cc.egui_ctx);
         }
         app.refresh_profile_drift();
+        if let Some(material) = app
+            .inventory
+            .selected()
+            .map(|spool| spool.material.clone())
+            .filter(|material| {
+                !material.is_empty()
+                    && app
+                        .catalog
+                        .as_ref()
+                        .is_some_and(|catalog| catalog.material(material).is_some())
+            })
+        {
+            if material != app.material_id {
+                app.material_id = material;
+                app.sync_edits_from_catalog();
+            }
+        }
         app.seen_prefs = app.snapshot_prefs();
         if app.check_updates_on_launch {
             app.trigger_update_check();
@@ -2582,6 +2696,28 @@ impl SliceBearApp {
                 if report.started {
                     message.push_str("; print started");
                 }
+                if let Some((id, grams)) = self.pending_stock.take() {
+                    if report.started {
+                        if let Some(stock) = self.inventory.take_grams(id, grams) {
+                            message.push_str(&format!(
+                                "; used {:.1} g of {}, {:.0} g left",
+                                stock.used_g, stock.name, stock.left_g
+                            ));
+                            if stock.short {
+                                message.push_str(" (the spool is empty)");
+                            }
+                            if let Some(path) = self.inventory_path.clone() {
+                                if let Err(error) = self.inventory.save(&path) {
+                                    message.push_str(&format!(
+                                        "; cannot save the spool list: {error}"
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        message.push_str("; stock not changed because the print did not start");
+                    }
+                }
                 // Ask for the printer state at once so the panel shows the new job.
                 self.printer_status = None;
                 self.printer_error = None;
@@ -2591,6 +2727,7 @@ impl SliceBearApp {
             }
             Ok(Err(error)) => {
                 self.dispatch_rx = None;
+                self.pending_stock = None;
                 let message = format!("Cannot send: {error}");
                 if prompt_open {
                     if let Some(prompt) = self.save_prompt.as_mut() {
@@ -2602,6 +2739,7 @@ impl SliceBearApp {
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.dispatch_rx = None;
+                self.pending_stock = None;
                 let message = "The send stopped without a result".to_string();
                 if prompt_open {
                     if let Some(prompt) = self.save_prompt.as_mut() {
@@ -2610,6 +2748,378 @@ impl SliceBearApp {
                 }
                 self.set_notice(Notice::Error(message));
             }
+        }
+    }
+
+    /// Save the spool list after a change. A failure keeps the list in memory and
+    /// tells the user, so the current session still works.
+    fn persist_inventory(&mut self) {
+        let Some(path) = self.inventory_path.clone() else {
+            return;
+        };
+        if let Err(error) = self.inventory.save(&path) {
+            self.set_notice(Notice::Error(format!(
+                "Cannot save the filament inventory: {error}"
+            )));
+        }
+    }
+
+    /// The selected spool and the grams the last slice needs. Only a started print
+    /// subtracts this from the stock.
+    fn spool_usage(&self) -> Option<(u64, f64)> {
+        let id = self.inventory.selected?;
+        let grams = self.report.as_ref()?.stats.filament_g;
+        (grams > 0.0 && self.inventory.get(id).is_some()).then_some((id, grams))
+    }
+
+    fn poll_link_fetch(&mut self) {
+        let result = self.link_fetch.as_ref().map(Receiver::try_recv);
+        match result {
+            Some(Ok(Ok(info))) => {
+                self.link_fetch = None;
+                self.apply_product_info(info);
+            }
+            Some(Ok(Err(error))) => {
+                self.link_fetch = None;
+                self.link_error = Some(error);
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.link_fetch = None;
+                self.link_error = Some("The link reader stopped".to_string());
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) | None => {}
+        }
+    }
+
+    fn apply_product_info(&mut self, info: ProductInfo) {
+        let material = self.catalog.as_ref().and_then(|catalog| {
+            if info.material.is_empty() {
+                return None;
+            }
+            catalog
+                .materials
+                .iter()
+                .find(|material| {
+                    material.id == info.material
+                        || material.name.to_ascii_lowercase().contains(&info.material)
+                })
+                .map(|material| material.id.clone())
+        });
+        let Some(draft) = self.spool_edit.as_mut() else {
+            return;
+        };
+        if !info.title.is_empty() {
+            draft.name = info.title;
+        }
+        if !info.color_name.is_empty() {
+            draft.color_name = info.color_name;
+        }
+        if !info.color_hex.is_empty() {
+            draft.color = info.color_hex;
+        }
+        if let Some(id) = material {
+            draft.material = id;
+        }
+        if let Some(weight) = info.weight_g {
+            let was_full = draft.id.is_none() || (draft.remaining_g - draft.full_g).abs() < 0.01;
+            draft.full_g = weight;
+            if was_full {
+                draft.remaining_g = weight;
+            }
+            draft.remaining_g = draft.remaining_g.min(weight);
+        }
+        self.link_error = None;
+    }
+
+    fn draw_inventory(&mut self, ctx: &egui::Context) {
+        if !self.inventory_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Filament inventory")
+            .id(Id::new("filament-inventory"))
+            .open(&mut open)
+            .default_width(500.0)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(560.0)
+                    .show(ui, |ui| self.inventory_body(ui, ctx));
+            });
+        self.inventory_open = open;
+    }
+
+    fn inventory_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let palette = UiPalette::from_visuals(ui.visuals());
+        ui.label(RichText::new("Spools").strong());
+        ui.label(
+            RichText::new("A print subtracts its estimated filament when the printer starts it.")
+                .small()
+                .color(palette.muted_text),
+        );
+        ui.add_space(4.0);
+        let spools = self.inventory.spools.clone();
+        if spools.is_empty() {
+            ui.label("No spools yet. Add one below.");
+        }
+        let mut edit: Option<Spool> = None;
+        let mut delete: Option<u64> = None;
+        let mut use_spool: Option<u64> = None;
+        let mut confirm: Option<u64> = None;
+        let mut cancel_delete = false;
+        for spool in &spools {
+            let material_name = self
+                .catalog
+                .as_ref()
+                .map(|catalog| catalog.material_name(&spool.material).to_string())
+                .unwrap_or_else(|| spool.material.clone());
+            ui.horizontal(|ui| {
+                spool_swatch(ui, spool.color32(), 12.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(short_message(&spool.name, 40)).strong())
+                        .on_hover_text(&spool.name);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {:.0} / {:.0} g",
+                            material_name, spool.remaining_g, spool.full_g
+                        ))
+                        .small()
+                        .color(palette.muted_text),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Delete").clicked() {
+                        delete = Some(spool.id);
+                    }
+                    if ui.small_button("Edit").clicked() {
+                        edit = Some(spool.clone());
+                    }
+                    if ui.small_button("Use").clicked() {
+                        use_spool = Some(spool.id);
+                    }
+                });
+            });
+            ui.add(
+                egui::ProgressBar::new(spool.percent_left())
+                    .text(format!("{:.0}% left", spool.percent_left() * 100.0)),
+            );
+            if !spool.link.is_empty() {
+                ui.hyperlink_to("Product page", &spool.link);
+            }
+            if self.spool_delete == Some(spool.id) {
+                ui.horizontal(|ui| {
+                    ui.colored_label(palette.error_text, "Delete this spool?");
+                    if ui.button("Yes, delete").clicked() {
+                        confirm = Some(spool.id);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel_delete = true;
+                    }
+                });
+            }
+            ui.separator();
+        }
+        if let Some(spool) = edit {
+            self.spool_edit = Some(SpoolEdit::from_spool(&spool));
+            self.link_error = None;
+        }
+        if let Some(id) = delete {
+            self.spool_delete = Some(id);
+        }
+        if let Some(id) = use_spool {
+            self.inventory.selected = Some(id);
+            if let Some(material) = self.inventory.get(id).map(|spool| spool.material.clone()) {
+                if !material.is_empty() && material != self.material_id {
+                    self.material_id = material;
+                    self.mark_settings_stale();
+                }
+            }
+            self.persist_inventory();
+        }
+        if let Some(id) = confirm {
+            self.inventory.remove(id);
+            self.spool_delete = None;
+            self.persist_inventory();
+        }
+        if cancel_delete {
+            self.spool_delete = None;
+        }
+        ui.add_space(4.0);
+        if self.spool_edit.is_none() && ui.button("+ Add spool").clicked() {
+            self.spool_edit = Some(SpoolEdit::new(&self.material_id));
+            self.link_error = None;
+        }
+        if let Some(draft) = self.spool_edit.take() {
+            self.spool_form(ui, ctx, draft);
+        }
+        ui.add_space(12.0);
+    }
+
+    fn spool_form(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, mut draft: SpoolEdit) {
+        let palette = UiPalette::from_visuals(ui.visuals());
+        ui.separator();
+        ui.label(
+            RichText::new(if draft.id.is_some() {
+                "Edit spool"
+            } else {
+                "New spool"
+            })
+            .strong(),
+        );
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.name)
+                    .desired_width((ui.available_width() - 8.0).max(140.0))
+                    .hint_text("e.g. Prusament PLA Galaxy Black"),
+            );
+        });
+        let materials = self
+            .catalog
+            .as_ref()
+            .map(|catalog| {
+                catalog
+                    .materials
+                    .iter()
+                    .map(|material| (material.id.clone(), material.name.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let material_label = materials
+            .iter()
+            .find(|(id, _)| *id == draft.material)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| draft.material.clone());
+        ui.horizontal(|ui| {
+            ui.label("Material");
+            egui::ComboBox::from_id_salt("spool-material")
+                .selected_text(material_label)
+                .show_ui(ui, |ui| {
+                    for (id, name) in &materials {
+                        ui.selectable_value(&mut draft.material, id.clone(), name);
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label("Color");
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.color_name)
+                    .desired_width(110.0)
+                    .hint_text("Black"),
+            );
+            let [r, g, b] = crate::inventory::hex_to_rgb(&draft.color).unwrap_or([201, 205, 212]);
+            spool_swatch(ui, Color32::from_rgb(r, g, b), 12.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.color)
+                    .desired_width(84.0)
+                    .hint_text("#RRGGBB"),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Full");
+            ui.add(
+                egui::DragValue::new(&mut draft.full_g)
+                    .range(1.0..=100_000.0)
+                    .suffix(" g")
+                    .speed(10.0),
+            );
+            ui.label("Remaining");
+            ui.add(
+                egui::DragValue::new(&mut draft.remaining_g)
+                    .range(0.0..=draft.full_g)
+                    .suffix(" g")
+                    .speed(10.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Link");
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.link)
+                    .desired_width((ui.available_width() - 8.0).max(120.0))
+                    .hint_text("https://..."),
+            );
+        });
+        ui.horizontal(|ui| {
+            let fetching = self.link_fetch.is_some();
+            if ui
+                .add_enabled(
+                    !fetching && !draft.link.trim().is_empty(),
+                    egui::Button::new(if fetching {
+                        "Fetching..."
+                    } else {
+                        "Fetch details"
+                    }),
+                )
+                .clicked()
+            {
+                let url = draft.link.trim().to_string();
+                let (tx, rx) = mpsc::channel();
+                self.link_fetch = Some(rx);
+                self.link_error = None;
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let result = product_link::fetch(&url);
+                    let _ = tx.send(result);
+                    ctx.request_repaint();
+                });
+            }
+            if fetching {
+                ui.spinner();
+            }
+            ui.label(
+                RichText::new("Reads the page title. Some shops block it; check the result.")
+                    .small()
+                    .color(palette.muted_text),
+            );
+        });
+        if let Some(error) = &self.link_error {
+            ui.colored_label(palette.error_text, error);
+        }
+        let mut save = false;
+        let mut cancel = false;
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new(RichText::new("Save spool").strong()))
+                .clicked()
+            {
+                save = true;
+            }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
+        // Keep the buttons away from the window edge, so a frame or pause does not
+        // take the click before the button sees it.
+        ui.add_space(12.0);
+        if cancel {
+            self.spool_edit = None;
+            self.link_error = None;
+            return;
+        }
+        if save {
+            let existing = draft.id;
+            let material = draft.material.clone();
+            let spool = draft.into_spool();
+            let id = existing.unwrap_or(0);
+            if existing.is_some() {
+                let mut updated = spool;
+                updated.id = id;
+                self.inventory.update(updated);
+                self.inventory.selected = Some(id);
+            } else {
+                let id = self.inventory.add(spool);
+                self.inventory.selected = Some(id);
+            }
+            self.persist_inventory();
+            if !material.is_empty() && material != self.material_id {
+                self.material_id = material;
+                self.mark_settings_stale();
+            }
+            self.spool_edit = None;
+            self.link_error = None;
+        } else {
+            self.spool_edit = Some(draft);
         }
     }
 
@@ -2864,12 +3374,17 @@ impl SliceBearApp {
                             });
                         } else if self.has_fresh_slice() {
                             if let Some(report) = &self.report {
+                                let filament = format!(
+                                    "{} · {:.0} g",
+                                    format_filament(report.stats.filament_mm),
+                                    report.stats.filament_g
+                                );
                                 ui.label(
                                     RichText::new(format!(
                                         "{} layers  |  {} print  |  {}  |  {}",
                                         report.layers,
                                         format_duration(report.stats.print_seconds),
-                                        format_filament(report.stats.filament_mm),
+                                        filament,
                                         format_bytes(report.output_bytes),
                                     ))
                                     .small()
@@ -3147,6 +3662,86 @@ impl SliceBearApp {
                             }
                         }).response.on_hover_text("Choose the loaded filament profile (temps, fan curve, retraction, and max melt flow).");
                     material_changed = self.material_id != previous_material;
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Filament spool").small().strong());
+                    let selected_label = match self.inventory.selected() {
+                        Some(spool) => RichText::new(format!(
+                            "{} · {:.0} g",
+                            short_message(&spool.name, 24),
+                            spool.remaining_g
+                        )),
+                        None => RichText::new("No spool (stock not tracked)"),
+                    };
+                    let selected_hover = self
+                        .inventory
+                        .selected()
+                        .map(|spool| format!("{} · {:.0} g", spool.name, spool.remaining_g))
+                        .unwrap_or_else(|| "No spool (stock not tracked)".to_string());
+                    let selected_color = self.inventory.selected().map(Spool::color32);
+                    let spools = self.inventory.spools.clone();
+                    let mut choice = self.inventory.selected;
+                    ui.horizontal(|ui| {
+                        if let Some(color) = selected_color {
+                            spool_swatch(ui, color, 12.0);
+                        }
+                        egui::ComboBox::from_id_salt("spool-select")
+                            .width((ui.available_width() - 100.0).max(110.0))
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(choice.is_none(), "No spool (stock not tracked)")
+                                    .clicked()
+                                {
+                                    choice = None;
+                                }
+                                for spool in &spools {
+                                    ui.horizontal(|ui| {
+                                        spool_swatch(ui, spool.color32(), 10.0);
+                                        let label = RichText::new(format!(
+                                            "{}  ({:.0} g)",
+                                            short_message(&spool.name, 32),
+                                            spool.remaining_g
+                                        ));
+                                        let full = format!(
+                                            "{}  ({:.0} g)",
+                                            spool.name, spool.remaining_g
+                                        );
+                                        if ui
+                                            .selectable_label(choice == Some(spool.id), label)
+                                            .on_hover_text(full)
+                                            .clicked()
+                                        {
+                                            choice = Some(spool.id);
+                                        }
+                                    });
+                                }
+                            })
+                            .response
+                            .on_hover_text(format!(
+                                "{selected_hover}\nPick the spool in stock. Its material profile becomes active, and a started print subtracts the estimated filament use."
+                            ));
+                        if ui.small_button("Manage").clicked() {
+                            self.inventory_open = true;
+                        }
+                    });
+                    if choice != self.inventory.selected {
+                        self.inventory.selected = choice;
+                        if let Some(material) = choice
+                            .and_then(|id| self.inventory.get(id))
+                            .map(|spool| spool.material.clone())
+                            .filter(|material| !material.is_empty() && *material != self.material_id)
+                        {
+                            self.material_id = material;
+                            material_changed = true;
+                        }
+                        if let Some(path) = &self.inventory_path {
+                            if let Err(error) = self.inventory.save(path) {
+                                self.notice = Some(Notice::Error(format!(
+                                    "Cannot save the filament inventory: {error}"
+                                )));
+                            }
+                        }
+                    }
                 } else if let Some(error) = &self.catalog_error {
                     let palette = UiPalette::from_visuals(ui.visuals());
                     ui.colored_label(palette.error_text, error);
@@ -3159,6 +3754,16 @@ impl SliceBearApp {
                 if material_changed {
                     self.sync_edits_from_catalog();
                     self.mark_settings_stale();
+                    if self
+                        .inventory
+                        .selected()
+                        .is_some_and(|spool| spool.material != self.material_id)
+                    {
+                        self.inventory.selected = None;
+                        if let Some(path) = &self.inventory_path {
+                            let _ = self.inventory.save(path);
+                        }
+                    }
                 }
 
                 ui.add_space(6.0);
@@ -3397,12 +4002,28 @@ impl SliceBearApp {
                         if report.adaptive { " (adaptive)" } else { "" }
                     ));
                     ui.label(format!(
-                        "{} print, {} filament ({:.1} g), {} travel",
+                        "{} print, {} travel",
                         format_duration(report.stats.print_seconds),
-                        format_filament(report.stats.filament_mm),
-                        report.stats.filament_g,
                         format_travel(report.stats.travel_mm)
                     ));
+                    ui.label(format!(
+                        "Filament {} · {} · {:.1} g",
+                        format_filament(report.stats.filament_mm),
+                        format_volume(report.stats.volume_mm3),
+                        report.stats.filament_g
+                    ));
+                    if let Some(spool) = self.inventory.selected() {
+                        ui.label(format!(
+                            "Spool {}: {:.0} g left; this print needs {:.1} g",
+                            spool.name, spool.remaining_g, report.stats.filament_g
+                        ));
+                        if spool.remaining_g + 0.01 < report.stats.filament_g {
+                            ui.colored_label(
+                                UiPalette::from_visuals(ui.visuals()).warn_text,
+                                "Not enough filament on this spool for this print.",
+                            );
+                        }
+                    }
                     if report.stats.cost > 0.0 {
                         ui.label(format!(
                             "Material cost about {}",
@@ -4939,6 +5560,7 @@ impl SliceBearApp {
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| target.display().to_string());
+        self.pending_stock = self.spool_usage();
         let (tx, rx) = mpsc::channel();
         self.dispatch_rx = Some(rx);
         self.dispatch_saved = Some(target.clone());
@@ -5083,6 +5705,7 @@ impl SliceBearApp {
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| target.display().to_string());
+        self.pending_stock = self.spool_usage();
         let (tx, rx) = mpsc::channel();
         prompt.error = None;
         self.dispatch_rx = Some(rx);
@@ -5513,6 +6136,7 @@ impl eframe::App for SliceBearApp {
         }
         self.draw_output_browser(ctx);
         self.draw_save_window(ctx);
+        self.draw_inventory(ctx);
         self.draw_setup_window(ctx);
         self.draw_wizard_window(ctx);
         self.draw_drop_overlay(ctx);
@@ -5530,6 +6154,9 @@ impl eframe::App for SliceBearApp {
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         save_prefs(&self.snapshot_prefs());
+        if let Some(path) = &self.inventory_path {
+            let _ = self.inventory.save(path);
+        }
         if let (Some(renderer), Some(gl)) = (&self.gl_renderer, gl) {
             renderer.destroy(gl);
         }
@@ -5738,6 +6365,14 @@ fn format_filament(millimetres: f64) -> String {
     }
 }
 
+fn format_volume(cubic_millimetres: f64) -> String {
+    if cubic_millimetres >= 1_000.0 {
+        format!("{:.1} cm³", cubic_millimetres / 1_000.0)
+    } else {
+        format!("{cubic_millimetres:.0} mm³")
+    }
+}
+
 fn format_travel(millimetres: f64) -> String {
     if millimetres >= 1_000_000.0 {
         format!("{:.2} km", millimetres / 1_000_000.0)
@@ -5773,12 +6408,12 @@ fn preset_label(preset: Preset) -> &'static str {
 mod tests {
     use super::{
         camera_screen_offset, fit_transform, format_bytes, format_filament, format_slice_time,
-        format_travel, network_destination, orbit_focus_from_pan, orbit_pan_for_focus,
-        orientation_lines, prepare_saved_target, resolve_machine, resolve_material,
-        resolve_save_target, saved_print_settings, status_text, trim_stored_previews,
-        view_preset_for_key, Catalog, Plate, PlateSlice, Preset, PrintEdits, SavePrompt, UiPrefs,
-        ViewPreset, BOTTOM_PITCH, FRONT_PITCH, MAX_STORED_PREVIEWS, PITCH_MAX, PITCH_MIN, SIDE_YAW,
-        TOP_PITCH,
+        format_travel, format_volume, network_destination, orbit_focus_from_pan,
+        orbit_pan_for_focus, orientation_lines, prepare_saved_target, resolve_machine,
+        resolve_material, resolve_save_target, saved_print_settings, status_text,
+        trim_stored_previews, view_preset_for_key, Catalog, Plate, PlateSlice, Preset, PrintEdits,
+        SavePrompt, UiPrefs, ViewPreset, BOTTOM_PITCH, FRONT_PITCH, MAX_STORED_PREVIEWS, PITCH_MAX,
+        PITCH_MIN, SIDE_YAW, TOP_PITCH,
     };
     use eframe::egui;
     use slicebear_core::dispatch::PrinterStatus;
@@ -6114,6 +6749,8 @@ mod tests {
         assert_eq!(format_slice_time(9.0), "9 s");
         assert_eq!(format_bytes(28_838_915), "28.8 MB");
         assert_eq!(format_filament(269_608.8), "269.6 m");
+        assert_eq!(format_volume(68_300.0), "68.3 cm³");
+        assert_eq!(format_volume(500.0), "500 mm³");
         assert_eq!(format_travel(5_466_974.4), "5.47 km");
         assert_eq!(format_travel(1_500.0), "1.50 m");
     }

@@ -6,9 +6,11 @@
 mod app;
 mod branding;
 mod gl_view;
+mod inventory;
 mod pages;
 mod prefs;
 mod preview;
+mod product_link;
 mod shipped;
 mod theme;
 mod transform;
