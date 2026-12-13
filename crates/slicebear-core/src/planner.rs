@@ -1319,6 +1319,21 @@ fn mark_bridges_indexed(paths: &mut [PlannedPath], open: &geom::IndexedShapes) {
                 }
             }
         }
+        // A solid strip that fills only the gap has no point off the air: its lines start
+        // and end on the rim, and chaining joins them into one path, so the path ends say
+        // nothing. A point within half the minimum air width of supported material is an
+        // anchor, so probe around each point.
+        if !supported {
+            'anchors: for point in &path.points {
+                for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                    let probe = [point[0] + dx * half_air, point[1] + dy * half_air];
+                    if !open.contains(probe) {
+                        supported = true;
+                        break 'anchors;
+                    }
+                }
+            }
+        }
         path.bridge = supported && over_air;
     }
 }

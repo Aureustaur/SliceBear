@@ -1690,7 +1690,7 @@ fn fixed_slice_keeps_cpap_overhang_cooling_off_without_opt_in() {
         report.stats.overhang_paths, 0,
         "overhang cooling must be opt-in"
     );
-    assert_eq!(report.stats.fan_boosts, 0);
+    // Bridges raise the fan on their own, so fan_boosts is not an overhang signal here.
     let gcode = std::fs::read_to_string(&output).unwrap();
     assert!(!gcode.contains("; cooling:"));
 }
@@ -2248,6 +2248,43 @@ fn overhang_cooling_raises_the_fan_before_the_overhang_run() {
     );
     // The lead-time placement itself is unit-tested in plan_fan_commands, because the
     // first cap layer is overhang from its first path and has nothing to look ahead at.
+}
+
+#[test]
+fn a_one_millimetre_roof_gets_bridge_spans() {
+    let dir = work_dir("thick-roof");
+    // Two walls with a 10 mm gap and a 1 mm roof. The lowest roof layer sits outside the
+    // top-solid band, so only the strip over the gap is solid, and its lines end on the
+    // rim. They must still count as bridges.
+    let mesh = offset_boxes_mesh(&[
+        (0.0, 0.0, 30.0, 10.0, 10.0, 0.0),
+        (0.0, 20.0, 30.0, 10.0, 10.0, 0.0),
+        (0.0, 0.0, 30.0, 30.0, 1.0, 10.0),
+    ]);
+    let machine =
+        Machine::new(load_machine(&paths::config_file("bearpole.toml")).unwrap()).unwrap();
+    let parts = pack_parts(vec![("tunnel".to_string(), mesh)], &machine, 2.0, false).unwrap();
+    let output = dir.join("tunnel.gcode");
+    let request = SliceRequest {
+        model: dir.join("tunnel.stl"),
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Functional,
+        output: output.clone(),
+        overrides: Overrides::default(),
+        dispatch: false,
+    };
+    slice_plate(&request, &parts, "tunnel").expect("the tunnel must slice");
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    let spans = gcode
+        .lines()
+        .filter(|line| line.trim() == "; TYPE:bridge")
+        .count();
+    assert!(
+        spans > 0,
+        "the 1 mm roof over the tunnel printed no bridge spans"
+    );
 }
 
 #[test]
