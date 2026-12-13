@@ -23,6 +23,111 @@ macro_rules! row {
     };
 }
 
+/// Plain-English hover help for settings rows and combo boxes.
+fn setting_tooltip(key: &str) -> Option<&'static str> {
+    let tip = match key {
+        "Adaptive Pressure Advance" => "Varies Klipper Pressure Advance per feature role (outer walls, inner walls, overhangs, infill) for sharper corners without over-thinning fast infill.",
+        "Adaptive bed mesh" => "Probes only the print footprint bounding box instead of the full build plate before starting.",
+        "Adaptive layer height" => "Automatically uses thinner layers on shallow slopes/curves and thicker layers on vertical walls to balance quality and speed.",
+        "Adaptive mesh margin" => "Extra padding in mm added around the part footprint when running an adaptive bed mesh.",
+        "Arc chordal tolerance" => "Maximum geometric deviation in mm allowed when replacing segmented curves with true G2/G3 arcs.",
+        "Auto model brim" => "Automatically generates a first-layer anchor brim around narrow or tall footprints that risk detaching.",
+        "Auto-arrange part gap" => "Minimum XY spacing in mm kept between parts when auto-packing the build plate.",
+        "Auto-start print after upload" => "Automatically starts printing immediately after Moonraker or OctoPrint finishes receiving the G-code.",
+        "Avoid crossing perimeters" => "Routes travel moves inside the part interior where possible to reduce exterior stringing and zits.",
+        "Base retraction" => "Baseline filament pull-back distance in mm before travel moves to prevent oozing.",
+        "Bed temperature" => "Steady heated bed temperature in C for layers above layer 0.",
+        "Bottom solid layers" => "Number of fully solid bottom shell layers printed before sparse infill begins.",
+        "Branch spacing" => "Target horizontal spacing in mm between organic tree support tips touching the overhang.",
+        "Bridge fan speed" => "Part-cooling fan percentage used specifically while spanning unsupported horizontal bridges.",
+        "Build plate only" => "Restricts tree supports to start on the build plate rather than growing on top of model surfaces.",
+        "CPAP overhang fan boost" => "Temporarily spikes blower speed when printing steep overhangs to freeze molten plastic before it curls.",
+        "Disable fan for first N layers" => "Keeps the part-cooling fan off for the first N layers so the base fuses tightly to the bed.",
+        "Elephant-foot compensation" => "Insets the first layer perimeter slightly in mm to counter bottom-layer squish.",
+        "Emit Marlin Linear Advance" => "Writes Marlin M900 K commands into G-code using the filament Linear Advance K factor.",
+        "Emit mesh command in G-code" => "Inserts the firmware bed-mesh calibration command directly into the generated start G-code.",
+        "Enable G2/G3 arc fitting" => "Converts dense collinear curve segments into smooth G2/G3 arc moves for cleaner walls and smaller G-code.",
+        "External perimeters" => "Print speed in mm/s for the outermost visible wall. Lower values improve gloss and dimensional accuracy.",
+        "Extra perimeters on overhangs" => "Adds extra wall passes under steep overhangs so each layer has more overlap to grab onto.",
+        "Extrusion width" => "Nominal line width in mm for extruded tracks (typically 105% to 120% of nozzle diameter).",
+        "Fan lead time" => "How many milliseconds ahead of an overhang or bridge to spin up the fan so airflow arrives on time (key for CPAP blowers).",
+        "Fill density" => "Percentage of internal volume filled by sparse infill. Higher values add strength and weight.",
+        "First layer" => "Print speed in mm/s for layer 0. Keeping this slow (20 to 35 mm/s) dramatically improves bed adhesion.",
+        "First layer Z offset" => "Software Z-height tweak in mm applied to the print (positive raises nozzle, negative squishes closer to bed).",
+        "First layer bed" => "Heated bed temperature in C on layer 0. Often set 5 C hotter than upper layers to lock the base down.",
+        "First layer extrusion width" => "Line width in mm on layer 0. Slightly wider lines press down harder for stronger bed grip.",
+        "First layer height" => "Thickness in mm of layer 0. Usually 0.20 to 0.28 mm to absorb minor bed unevenness.",
+        "First layer nozzle" => "Nozzle temperature in C on layer 0. Slightly hotter than steady temp improves initial bed bonding.",
+        "Full fan speed at layer" => "Layer index where the fan finishes ramping from minimum to full operating speed.",
+        "Generate organic tree supports" => "Creates branching tree-style supports under overhangs that exceed the threshold angle.",
+        "Graduated overhang slowdown" => "Progressively slows down perimeter speed as overhang steepness increases so filament cools cleanly.",
+        "Hotend max flow" => "Hardware melt-rate ceiling of the hotend in mm3/s. Caps print speeds to prevent under-extrusion.",
+        "Infill / perimeter overlap" => "Percentage that infill lines penetrate into the inner perimeter to bond the core to the walls.",
+        "Iron top surfaces" => "Runs a slow, low-flow pass over flat top surfaces with the hot nozzle to smooth out layer lines.",
+        "Layer height" => "Standard vertical thickness of each slice in mm. Thinner gives finer detail; thicker prints faster.",
+        "Leadscrew step" => "Full-step Z increment in mm of the Z leadscrew (e.g., 0.04 mm) used for Z quantization.",
+        "Linear Advance K" => "Marlin M900 K factor compensating for nozzle pressure lag at corners and speed changes.",
+        "Max XY velocity" => "Hard hardware velocity limit in mm/s for XY moves.",
+        "Max Z velocity" => "Hard hardware velocity limit in mm/s for Z lifts and hops.",
+        "Max acceleration" => "Maximum XY acceleration in mm/s2 emitted when slicing for this machine.",
+        "Max adaptive layer height" => "Thickest layer in mm that adaptive slicing is allowed to use on vertical sections.",
+        "Max branch lean drift" => "Maximum horizontal angle/drift tree support branches can lean while reaching around the part.",
+        "Max fan speed" => "Upper part-cooling fan percentage used on short layers and steep overhangs.",
+        "Max power cap" => "Hardware ceiling percentage applied to CPAP/blower fan commands so high-output blowers do not over-cool or detach parts.",
+        "Max print speed" => "Overall speed ceiling in mm/s across all extruding features.",
+        "Max volumetric flow" => "Maximum melt rate in mm3/s for this filament. Automatically slows fast moves before the hotend falls behind.",
+        "Min adaptive layer height" => "Thinnest layer in mm that adaptive slicing is allowed to use on shallow curves.",
+        "Min fan speed" => "Baseline part-cooling fan percentage used during normal printing layers.",
+        "Min layer time" => "Target minimum seconds per layer. Layers faster than this slow down so plastic cools before the next pass.",
+        "Min overhang area" => "Smallest overhang patch in mm2 that triggers support generation, ignoring tiny harmless lips.",
+        "Min slowdown speed" => "Lowest speed in mm/s that minimum-layer-time cooling is allowed to throttle a layer down to.",
+        "Min spin floor" => "Minimum fan percentage needed to keep the blower/ESC spinning reliably without stalling.",
+        "Minimum travel for retract" => "Shortest non-print travel distance in mm that triggers a filament retraction.",
+        "Nozzle diameter" => "Physical orifice diameter of the installed nozzle in mm (e.g., 0.40 mm).",
+        "Nozzle temperature" => "Steady hotend temperature in C used from layer 1 onward.",
+        "Only retract when crossing perimeters" => "Skips retractions during travels that stay completely inside infill to save time and reduce grinding.",
+        "Overhang angle threshold" => "Degrees measured from horizontal below which overhangs receive support (or overhang slowdown).",
+        "Overhang boost" => "Extra fan percentage added on overhang segments to prevent edge curling.",
+        "Override retraction distance" => "Replaces the printer base retraction distance with a filament-specific distance.",
+        "PA smooth time" => "Klipper pressure_advance_smooth_time in seconds. Smaller values react crisper; larger values smooth extruder jerks.",
+        "Per-feature acceleration" => "Emits distinct acceleration limits for outer walls, inner walls, infill, and travels.",
+        "Perimeters" => "Print speed in mm/s for inner perimeter walls.",
+        "Perimeters (walls)" => "Number of outer contour loops per layer. More walls increase part strength more than extra infill.",
+        "Polymer" | "polymer" | "filament-polymer" => "Base resin chemistry (PLA, PETG, ASA, TPU). Drives thermal melt models and default calibration ranges.",
+        "Print one object at a time" => "Sequential printing: completes each part fully before moving to the next (requires gantry clearance).",
+        "Quantize Z to leadscrew step" => "Snaps layer Z heights to exact full-step multiples of the Z leadscrew to prevent Z-banding.",
+        "Retract speed" => "Filament retraction speed in mm/s.",
+        "Retraction multiplier" => "Scales the machine base retraction distance for this specific material (e.g., lower for TPU).",
+        "Retraction override" => "Custom retraction distance in mm used when Override retraction distance is enabled.",
+        "Reverse odd-layer overhang walls" => "Alternates perimeter direction on odd layers over overhangs to stop curled edges from compounding.",
+        "Scarf length" => "Horizontal ramp distance in mm over which a scarf seam blends layer start and end heights.",
+        "Scarf seams" => "Replaces a vertical Z-seam bump with a tapered overlapping ramp for nearly invisible outer seams.",
+        "Scarf steps" => "Number of short sub-segments used to subdivide the tapered scarf seam ramp.",
+        "Small perimeter radius" => "Radius threshold in mm below which holes and bosses are printed at the slower small-perimeter speed.",
+        "Small perimeter speed" => "Reduced print speed in mm/s for tiny holes and pins so they stay round and stick cleanly.",
+        "Solid infill" => "Print speed in mm/s for top and bottom solid skins.",
+        "Sparse infill" => "Print speed in mm/s for internal infill structures.",
+        "Spiral hop radius" => "Radius in mm of the corkscrew lift path used during Z-hop to shear off filament strings.",
+        "Support Z contact gap" => "Vertical air gap in mm between the top of support interface and the bottom of the part. Larger peels easier; smaller looks cleaner.",
+        "Support interface layers" => "Number of dense roof layers printed right below the part to give overhangs a smooth landing surface.",
+        "Support interface spacing" => "Line spacing in mm on the support roof interface. Tighter supports better; wider detaches easier.",
+        "Top solid layers" => "Number of fully solid roof layers printed over sparse infill to prevent pillowing.",
+        "Travel speed" => "Non-extruding rapid move speed in mm/s between print segments.",
+        "Trunk diameter" => "Base thickness in mm of organic tree support trunks on the build plate.",
+        "Wake printer on upload" => "Sends a Moonraker/firmware wake or pre-upload check before transferring G-code.",
+        "XY model clearance" => "Horizontal safety gap in mm kept between tree support walls and vertical faces of the model.",
+        "Z-hop height" => "Vertical lift in mm during travel moves to avoid knocking over tall parts or curled overhangs.",
+        "ps-wall-ordering" => "Order perimeter loops are printed. Inner-to-outer handles overhangs better; outer-to-inner maximizes external dimensional accuracy.",
+        "ps-perimeter-engine" => "Classic uses fixed extrusion widths; Arachne dynamically varies line width to fill thin walls cleanly without gaps.",
+        "ps-seam-pos" => "Where each layer starts and stops. Aligned puts seams in one vertical line; Rear hides them on the back; Nearest minimizes travel.",
+        "fl-polymer" => "Base resin chemistry (PLA, PETG, ABS/ASA, TPU). Drives thermal melt models and default calibration ranges.",
+        "pr-zhop-type" => "Shape of travel lift: Normal lifts straight up; Slope ramps diagonally; Spiral lifts in a corkscrew to shear filament strings.",
+        "pr-probe-type" => "Bed leveling sensor hardware (e.g., Eddy, BLTouch, inductive). Controls mesh probing speed and clearance behavior.",
+        _ => return None,
+    };
+    Some(tip)
+}
+
 /// A float slider row.
 fn num(
     ui: &mut egui::Ui,
@@ -32,13 +137,16 @@ fn num(
     decimals: usize,
     suffix: &str,
 ) -> bool {
-    ui.add(
+    let mut resp = ui.add(
         egui::Slider::new(value, range)
             .fixed_decimals(decimals)
             .suffix(suffix)
             .text(label),
-    )
-    .changed()
+    );
+    if let Some(tip) = setting_tooltip(label) {
+        resp = resp.on_hover_text(tip);
+    }
+    resp.changed()
 }
 
 /// A whole-number slider row.
@@ -48,13 +156,20 @@ fn count(
     value: &mut u32,
     range: std::ops::RangeInclusive<u32>,
 ) -> bool {
-    ui.add(egui::Slider::new(value, range).text(label))
-        .changed()
+    let mut resp = ui.add(egui::Slider::new(value, range).text(label));
+    if let Some(tip) = setting_tooltip(label) {
+        resp = resp.on_hover_text(tip);
+    }
+    resp.changed()
 }
 
 /// A checkbox row.
 fn check(ui: &mut egui::Ui, label: &str, value: &mut bool) -> bool {
-    ui.checkbox(value, label).changed()
+    let mut resp = ui.checkbox(value, label);
+    if let Some(tip) = setting_tooltip(label) {
+        resp = resp.on_hover_text(tip);
+    }
+    resp.changed()
 }
 
 /// A combo box row over `(stored value, shown label)` pairs.
@@ -65,13 +180,16 @@ fn choice(ui: &mut egui::Ui, id: &str, value: &mut String, options: &[(&str, &st
         .map(|(_, label)| label.to_string())
         .unwrap_or_else(|| value.clone());
     let previous = value.clone();
-    egui::ComboBox::from_id_salt(id)
+    let inner = egui::ComboBox::from_id_salt(id)
         .selected_text(selected)
         .show_ui(ui, |ui| {
             for (key, label) in options {
                 ui.selectable_value(value, key.to_string(), *label);
             }
         });
+    if let Some(tip) = setting_tooltip(id) {
+        let _ = inner.response.on_hover_text(tip);
+    }
     *value != previous
 }
 

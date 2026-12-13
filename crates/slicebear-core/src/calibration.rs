@@ -720,8 +720,31 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
             }
         }
 
+        let band_layer = layer % layers_per_band;
+        let groove_inset = if band_idx > 0 {
+            if layers_per_band >= 6 {
+                match band_layer {
+                    0 | 2 => (width * 0.45).clamp(0.18, 0.30),
+                    1 => (width * 0.90).clamp(0.36, 0.55),
+                    _ => 0.0,
+                }
+            } else if layers_per_band >= 3 && band_layer == 0 {
+                (width * 0.55).clamp(0.22, 0.35)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        if groove_inset > 0.0 {
+            let _ = writeln!(
+                out,
+                "; band groove: band {band_idx} inset {groove_inset:.2} mm"
+            );
+        }
+
         for ring in 0..2 {
-            let inset = ring as f64 * width;
+            let inset = groove_inset + ring as f64 * width;
             let x0 = params.center_x - half_x + inset;
             let x1 = params.center_x + half_x - inset;
             let y0 = params.center_y - half_y + inset;
@@ -1398,5 +1421,20 @@ mod tests {
         params.brim_width_mm = 0.0;
         let no_brim = generate(&kind, &params);
         assert!(!no_brim.gcode.contains("; brim:"));
+    }
+
+    #[test]
+    fn calibration_tower_emits_tactile_band_grooves() {
+        let params = bear_params();
+        let kind = CalibrationKind::MaxFlowTower {
+            start_mm3_s: 10.0,
+            end_mm3_s: 15.0,
+            step_mm3_s: 5.0,
+            step_height_mm: 2.0,
+        };
+        let out = generate(&kind, &params);
+        let b1 = out.gcode.find("BAND=1").expect("band 1 marker");
+        assert!(!out.gcode[..b1].contains("; band groove:"));
+        assert!(out.gcode[b1..].contains("; band groove: band 1"));
     }
 }

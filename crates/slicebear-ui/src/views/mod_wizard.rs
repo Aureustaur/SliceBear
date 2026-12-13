@@ -320,7 +320,7 @@ impl ModWizardState {
                     egui::DragValue::new(&mut self.melt_zone_mm)
                         .speed(0.5)
                         .range(8.0..=35.0),
-                );
+                ).on_hover_text("Heated melt-zone length of the hotend in mm (e.g., 12 mm standard, 21 mm Volcano). Longer zones melt more mm3/s.");
                 ui.end_row();
 
                 ui.label("Heater power (W):");
@@ -328,7 +328,7 @@ impl ModWizardState {
                     egui::DragValue::new(&mut self.heater_watts)
                         .speed(1.0)
                         .range(20.0..=120.0),
-                );
+                ).on_hover_text("Hotend heater cartridge wattage (e.g., 40 W to 70 W). Caps sustained volumetric melt rate.");
                 ui.end_row();
 
                 ui.label("Filament path (mm):");
@@ -336,7 +336,7 @@ impl ModWizardState {
                     egui::DragValue::new(&mut self.filament_path_mm)
                         .speed(2.0)
                         .range(15.0..=700.0),
-                );
+                ).on_hover_text("Distance in mm from extruder gears to the nozzle tip. Shorter paths need less retraction and lower Pressure Advance.");
                 ui.end_row();
 
                 ui.label("Moving mass (g):");
@@ -344,7 +344,7 @@ impl ModWizardState {
                     egui::DragValue::new(&mut self.moving_mass_g)
                         .speed(5.0)
                         .range(60.0..=1200.0),
-                );
+                ).on_hover_text("Total moving toolhead/effector mass in grams. Lighter toolheads sustain higher acceleration without ringing.");
                 ui.end_row();
 
                 ui.label("Shaper freq (Hz):");
@@ -352,7 +352,7 @@ impl ModWizardState {
                     egui::DragValue::new(&mut self.shaper_freq_hz)
                         .speed(0.5)
                         .range(0.0..=120.0),
-                );
+                ).on_hover_text("Measured Klipper Input Shaper resonance frequency in Hz (0 if unmeasured). Higher frequency allows cleaner high accel.");
                 ui.end_row();
 
                 ui.label("Blower type:");
@@ -408,7 +408,7 @@ impl ModWizardState {
                             self.max_cfm = 14.0;
                             self.spinup_ms = 650;
                         }
-                    });
+                    }).response.on_hover_text("Select your part-cooling fan or CPAP blower hardware. Sets airflow capacity and spin-up lead time.");
                 ui.end_row();
 
                 ui.label("Max airflow (CFM):");
@@ -416,7 +416,7 @@ impl ModWizardState {
                     egui::DragValue::new(&mut self.max_cfm)
                         .speed(0.5)
                         .range(1.0..=30.0),
-                );
+                ).on_hover_text("Estimated peak airflow in CFM delivered at the nozzle tip by your blower and duct.");
                 ui.end_row();
 
                 ui.label("Blower spinup (ms):");
@@ -424,15 +424,15 @@ impl ModWizardState {
                     egui::DragValue::new(&mut self.spinup_ms)
                         .speed(10)
                         .range(50..=1500),
-                );
+                ).on_hover_text("Time in milliseconds for the blower/ESC to spin up to target speed. Sets overhang fan lead time.");
                 ui.end_row();
 
                 ui.label("Duct layout:");
                 let prev_mode = self.duct_mode;
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.duct_mode, 0, "360 Ring");
-                    ui.selectable_value(&mut self.duct_mode, 1, "Single");
-                    ui.selectable_value(&mut self.duct_mode, 2, "Dual");
+                    ui.selectable_value(&mut self.duct_mode, 0, "360 Ring").on_hover_text("Even cooling all around the nozzle (use the wheel below to paint out probe cutouts).");
+                    ui.selectable_value(&mut self.duct_mode, 1, "Single").on_hover_text("Single-sided duct blowing from one direction.");
+                    ui.selectable_value(&mut self.duct_mode, 2, "Dual").on_hover_text("Opposing dual-sided ducts blowing from two sides of the nozzle.");
                 });
                 if self.duct_mode != prev_mode {
                     self.sync_sectors_from_preset();
@@ -646,13 +646,13 @@ impl ModWizardState {
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Reset Preset").clicked() {
+                    if ui.button("Reset Preset").on_hover_text("Restore the 36-sector nozzle airflow map to the selected duct preset.").clicked() {
                         self.sync_sectors_from_preset();
                     }
-                    if ui.button("Fill 360°").clicked() {
+                    if ui.button("Fill 360°").on_hover_text("Mark all 36 sectors (full 360 degrees) as cooled around the nozzle.").clicked() {
                         self.duct_sectors = [true; 36];
                     }
-                    if ui.button("Clear All").clicked() {
+                    if ui.button("Clear All").on_hover_text("Clear every sector so you can paint only the exact angles where your duct blows.").clicked() {
                         self.duct_sectors = [false; 36];
                     }
                 });
@@ -714,7 +714,7 @@ impl ModWizardState {
         );
 
         ui.add_space(4.0);
-        if ui.button("Apply Physics Baselines to Profile").clicked() {
+        if ui.button("Apply Physics Baselines to Profile").on_hover_text("Compute safe melt flow, motion, and cooling baselines from your hardware and write them to the printer profile.").clicked() {
             match self.apply_to_toml(toml_path) {
                 Ok(()) => updated = true,
                 Err(e) => self.error_msg = Some(e),

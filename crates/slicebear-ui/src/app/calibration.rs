@@ -518,7 +518,7 @@ impl SliceBearApp {
                                     .max(self.calibration.layer_height_mm * 5.0);
                                 ui.label(
                                     RichText::new(format!(
-                                        "Prints one {:.1} mm tall rectangle split into {count} bands (~{band_h:.1} mm each, Band 0 at bottom to Band {} at top).",
+                                        "Prints one {:.1} mm tall rectangle split into {count} bands (~{band_h:.1} mm each, Band 0 at bottom to Band {} at top) separated by tactile V-grooves you can see and feel.",
                                         self.calibration.fp_plan.flow_tower_height_mm,
                                         count.saturating_sub(1),
                                     ))

@@ -2617,7 +2617,7 @@ impl SliceBearApp {
                                     self.pack_fit = true;
                                 }
                             }
-                        });
+                        }).response.on_hover_text("Choose the active printer profile (bed size, kinematics, firmware, and Moonraker target).");
                     ui.add_space(6.0);
                     ui.label(RichText::new("Material").strong());
                     let previous_material = self.material_id.clone();
@@ -2628,7 +2628,7 @@ impl SliceBearApp {
                             for choice in &catalog.materials {
                                 ui.selectable_value(&mut self.material_id, choice.id.clone(), &choice.name);
                             }
-                        });
+                        }).response.on_hover_text("Choose the loaded filament profile (temps, fan curve, retraction, and max melt flow).");
                     material_changed = self.material_id != previous_material;
                 } else if let Some(error) = &self.catalog_error {
                     let palette = UiPalette::from_visuals(ui.visuals());
@@ -2653,7 +2653,7 @@ impl SliceBearApp {
                         for preset in Preset::ALL {
                             ui.selectable_value(&mut self.preset, preset, preset_label(preset));
                         }
-                    });
+                    }).response.on_hover_text("Choose the quality/speed preset (Draft, Functional, Strong, or Fine).");
                 if self.preset != previous_preset {
                     self.sync_edits_from_catalog();
                     self.mark_settings_stale();
@@ -2675,13 +2675,18 @@ impl SliceBearApp {
                 }
                 if ui
                     .checkbox(&mut self.adaptive, "Adaptive layer height")
+                    .on_hover_text("Automatically uses thinner layers on curves/slopes and thicker layers on vertical walls.")
                     .changed()
                 {
                     self.print_edits.dirty = true;
                     self.print_edits.differs = true;
                     self.mark_settings_stale();
                 }
-                if ui.checkbox(&mut self.supports, "Tree supports").changed() {
+                if ui
+                    .checkbox(&mut self.supports, "Tree supports")
+                    .on_hover_text("Generate branching organic tree supports under steep overhangs.")
+                    .changed()
+                {
                     self.print_edits.dirty = true;
                     self.print_edits.differs = true;
                     self.mark_settings_stale();
@@ -2693,6 +2698,7 @@ impl SliceBearApp {
                             .suffix("%")
                             .text("Infill"),
                     )
+                    .on_hover_text("Internal sparse infill density percentage. Higher values add strength and print time.")
                     .changed()
                 {
                     self.print_edits.dirty = true;
@@ -4670,8 +4676,16 @@ impl SliceBearApp {
                             tab.label().to_string()
                         };
                         let selected = self.active_tab == tab;
+                        let tab_tip = match tab {
+                            WorkspaceTab::Plater => "Arrange models on the build plate, slice, preview toolpaths, and send to printer.",
+                            WorkspaceTab::PrintSettings => "Edit layer heights, walls, infill, supports, speeds, and overhangs.",
+                            WorkspaceTab::Filaments => "Edit temperatures, cooling curves, retraction, and volumetric flow limits.",
+                            WorkspaceTab::Printers => "Edit machine bounds, firmware, CPAP/duct airflow, and network upload settings.",
+                            WorkspaceTab::Calibrate => "Generate calibration towers (Fingerprint, Temp, PA, Flow) and write results to profiles.",
+                        };
                         if ui
                             .selectable_label(selected, RichText::new(label).strong())
+                            .on_hover_text(tab_tip)
                             .clicked()
                         {
                             self.active_tab = tab;
