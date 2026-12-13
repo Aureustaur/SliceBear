@@ -157,6 +157,9 @@ cargo test --locked --workspace
 bash scripts/check-release-metadata.sh
 ```
 
+The metadata check also compares the README badge, the README intro line and the
+four workspace entries in `Cargo.lock` with the version in `Cargo.toml`.
+
 Last full run before this batch (v1.12.1 tree): fmt clean, clippy clean, 397 tests
 pass in 7 suites (8, 258, 11, 4, 53, 2, 61; no doc tests). The release metadata
 check failed on that tree because it had no `## v1.12.1` section.
@@ -228,9 +231,9 @@ Resolved: the `roof.rs` to `planner.rs` import cycle. `roof.rs` now takes
 `ROADMAP.md` holds the ranked list. The finished items sit under "Done after
 v1.16.0" there. The first three open items are:
 
-1. Cover README and `Cargo.lock` in the release check.
-2. Add `--no-supports` to the CLI.
-3. Document the six `tree_*` support keys.
+1. Add `--no-supports` to the CLI.
+2. Document the six `tree_*` support keys.
+3. Deal with the stale `status.md`: update it or remove it.
 
 The hardware validation work (painted support print, sequential print on the
 3DLS, calibration write-back) stays in the "Later" part of `ROADMAP.md` and in

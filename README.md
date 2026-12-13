@@ -279,7 +279,7 @@ It runs the tests with `--locked` on stable and on the Rust 1.88 MSRV, builds
 Linux x86_64, macOS Apple Silicon and Windows x86_64 archives, writes
 `SHA256SUMS.txt`, and publishes a GitHub release whose notes are taken from
 `CHANGELOG.md`. The tag must match the version in `Cargo.toml` and have a
-matching changelog section; otherwise the workflow stops before building. The same check runs on every push through `scripts/check-release-metadata.sh`, so a version bump without a changelog section fails before a tag. A separate CI workflow also checks the workspace on macOS and Windows.
+matching changelog section; otherwise the workflow stops before building. The same check runs on every push through `scripts/check-release-metadata.sh`. It also compares the README badge, the README intro line and the four workspace entries in `Cargo.lock` with that version, so one missed hand edit fails the push. A separate CI workflow also checks the workspace on macOS and Windows.
 
 ---
 

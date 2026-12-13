@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Check that Cargo.toml, CHANGELOG.md and a release tag name agree.
+# Check that Cargo.toml, Cargo.lock, README.md, CHANGELOG.md and a release
+# tag name agree.
 #
 # GitHub Actions sets GITHUB_REF_TYPE and GITHUB_REF_NAME. On a tag run the
-# tag must be v<version>. On every run the changelog must hold a non-empty
-# section for the workspace version, or the release would be published without
-# notes.
+# tag must be v<version>. On every run the lock entries, the README badge, the
+# README intro line and the changelog must carry the workspace version, or the
+# release would go out with no notes or with a stale version on display.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -40,4 +41,45 @@ if ! printf '%s\n' "${section}" | grep -Eq '^[[:space:]]*(### |[-*+] )'; then
   exit 1
 fi
 
-echo "Release metadata agrees: v${version}"
+# README.md carries the version twice by hand: the badge and the intro
+# sentence. A missed edit leaves one of them on the old version.
+if ! grep -qF "[![Version: v${version}]" README.md \
+  || ! grep -qF "badge/Version-v${version}-" README.md; then
+  echo "README.md badge does not show v${version} in both its label and its link" >&2
+  exit 1
+fi
+if ! grep -qF "SliceBear (\`v${version}\`)" README.md; then
+  echo "README.md intro line does not say 'SliceBear (\`v${version}\`)'" >&2
+  exit 1
+fi
+
+# The workspace version flows into Cargo.lock, but a hand edit can leave one
+# of the four crate entries behind.
+for crate in slicebear-cli slicebear-core slicebear-import slicebear-ui; do
+  locked="$(awk -v crate="${crate}" '
+    /^name = "/ {
+      name = $0
+      sub(/^name = "/, "", name)
+      sub(/"$/, "", name)
+      inside = (name == crate)
+      next
+    }
+    inside && /^version = "/ {
+      line = $0
+      sub(/^version = "/, "", line)
+      sub(/"$/, "", line)
+      print line
+      exit
+    }
+  ' Cargo.lock)"
+  if [ -z "${locked}" ]; then
+    echo "Cargo.lock has no ${crate} entry" >&2
+    exit 1
+  fi
+  if [ "${locked}" != "${version}" ]; then
+    echo "Cargo.lock has ${crate} at ${locked}, but Cargo.toml says v${version}" >&2
+    exit 1
+  fi
+done
+
+echo "Release metadata agrees: v${version} (Cargo.toml, Cargo.lock, README.md, CHANGELOG.md)"

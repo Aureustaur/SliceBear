@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Check the tag, version and changelog agree
+      - name: Check the version, lock, README and changelog agree
         run: bash scripts/check-release-metadata.sh
 
   platform-build:
