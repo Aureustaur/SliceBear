@@ -9,6 +9,7 @@ mod gl_view;
 mod pages;
 mod prefs;
 mod preview;
+mod shipped;
 mod theme;
 mod transform;
 mod views;

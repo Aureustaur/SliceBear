@@ -347,6 +347,8 @@ pub struct SliceBearApp {
     config_dir: PathBuf,
     catalog: Option<Catalog>,
     catalog_error: Option<String>,
+    /// Values that differ from the shipped profile, shown until dismissed.
+    profile_drift: Option<String>,
     machine_id: String,
     material_id: String,
     preset: Preset,
@@ -611,6 +613,7 @@ impl SliceBearApp {
             config_dir,
             catalog,
             catalog_error,
+            profile_drift: None,
             machine_id,
             material_id,
             preset,
@@ -724,6 +727,7 @@ impl SliceBearApp {
         if !open_paths.is_empty() {
             app.add_files(open_paths, &cc.egui_ctx);
         }
+        app.refresh_profile_drift();
         app.seen_prefs = app.snapshot_prefs();
         if app.check_updates_on_launch {
             app.trigger_update_check();
@@ -1762,6 +1766,17 @@ impl SliceBearApp {
         self.queue_repack(true);
     }
 
+    /// Name the Z limits, flow cap and endstops that differ from the profile this build
+    /// ships, so a stale copy in the config directory cannot slice without a warning.
+    /// The file is never changed: it may hold calibration.
+    fn refresh_profile_drift(&mut self) {
+        self.profile_drift = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.machine(&self.machine_id))
+            .and_then(|machine| crate::shipped::drift_note(&machine.profile));
+    }
+
     fn reload_catalog(&mut self) {
         match Catalog::load(&self.config_dir) {
             Ok(catalog) => {
@@ -1773,6 +1788,7 @@ impl SliceBearApp {
                 self.material_id = material_id;
                 self.catalog = Some(catalog);
                 self.catalog_error = None;
+                self.refresh_profile_drift();
                 if choices_changed {
                     // The old edits belong to the removed profile; never carry them over.
                     self.sync_edits_from_catalog();
@@ -2617,6 +2633,14 @@ impl SliceBearApp {
                     .show(ui, |ui| {
                 let mut machine_changed = false;
                 let mut material_changed = false;
+                if let Some(note) = self.profile_drift.clone() {
+                    let palette = UiPalette::from_visuals(ui.visuals());
+                    ui.label(RichText::new(note).small().color(palette.warn_text));
+                    if ui.small_button("Dismiss").clicked() {
+                        self.profile_drift = None;
+                    }
+                    ui.add_space(6.0);
+                }
                 if let Some(catalog) = &self.catalog {
                     ui.label(RichText::new("Machine").strong());
                     egui::ComboBox::from_id_salt("machine-select")
@@ -2653,6 +2677,7 @@ impl SliceBearApp {
                 if machine_changed {
                     reset_view = true;
                     self.sync_edits_from_catalog();
+                    self.refresh_profile_drift();
                 }
                 if material_changed {
                     self.sync_edits_from_catalog();

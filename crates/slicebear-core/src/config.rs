@@ -951,6 +951,81 @@ fn in_range(value: f64, min: f64, max: f64, what: &str) -> Result<()> {
     )
 }
 
+/// One value where the active machine profile differs from the copy this build ships.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfileDrift {
+    /// Label with its unit, as shown to the user.
+    pub field: &'static str,
+    /// The value the slicer will use, from the active file.
+    pub active: String,
+    /// The value in the shipped profile.
+    pub shipped: String,
+}
+
+/// Compare the Z limits, the flow cap and the tower endstops of two profiles. Those
+/// values set hard machine limits and change when a printer is calibrated, so a stale
+/// copy of the file can slice with the wrong ceiling or flow.
+pub fn profile_drift(active: &MachineProfile, shipped: &MachineProfile) -> Vec<ProfileDrift> {
+    let mut drift = Vec::new();
+    push_drift(
+        &mut drift,
+        "max Z (mm)",
+        active.bounds.max_z_mm,
+        shipped.bounds.max_z_mm,
+    );
+    if let (Some(active), Some(shipped)) = (
+        active.bounds.cone_start_z_mm,
+        shipped.bounds.cone_start_z_mm,
+    ) {
+        push_drift(&mut drift, "cone start Z (mm)", active, shipped);
+    }
+    push_drift(
+        &mut drift,
+        "flow limit (mm3/s)",
+        active.extruder.max_volumetric_flow_mm3_s,
+        shipped.extruder.max_volumetric_flow_mm3_s,
+    );
+    if let (Some(active), Some(shipped)) = (
+        active.bounds.towers.as_ref(),
+        shipped.bounds.towers.as_ref(),
+    ) {
+        push_drift(
+            &mut drift,
+            "tower A endstop (mm)",
+            active.a_position_endstop_mm,
+            shipped.a_position_endstop_mm,
+        );
+        push_drift(
+            &mut drift,
+            "tower B endstop (mm)",
+            active.b_position_endstop_mm,
+            shipped.b_position_endstop_mm,
+        );
+        push_drift(
+            &mut drift,
+            "tower C endstop (mm)",
+            active.c_position_endstop_mm,
+            shipped.c_position_endstop_mm,
+        );
+    }
+    drift
+}
+
+fn push_drift(drift: &mut Vec<ProfileDrift>, field: &'static str, active: f64, shipped: f64) {
+    if (active - shipped).abs() > 1e-6 {
+        drift.push(ProfileDrift {
+            field,
+            active: format_limit(active),
+            shipped: format_limit(shipped),
+        });
+    }
+}
+
+fn format_limit(value: f64) -> String {
+    let text = format!("{value:.4}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 fn load_toml<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
     let text = std::fs::read_to_string(path).map_err(|e| Error::io(path.display(), e))?;
     toml::from_str(&text).map_err(|e| Error::parse(path.display(), e))

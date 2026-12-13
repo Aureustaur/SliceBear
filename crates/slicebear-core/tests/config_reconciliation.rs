@@ -1,7 +1,7 @@
 //! Verifies that the TOML profiles carry the values taken from the reference
 //! Klipper, Moonraker and PrusaSlicer files.
 
-use slicebear_core::config::{load_machine, load_materials, BoundShape, FlowLimit};
+use slicebear_core::config::{load_machine, load_materials, profile_drift, BoundShape, FlowLimit};
 use slicebear_core::machine::Machine;
 use slicebear_core::paths;
 
@@ -240,6 +240,34 @@ fn effective_flow_is_clamped_by_the_machine() {
         petg.max_volumetric_flow_mm3_s,
     );
     assert!((petg_bearpole.effective - 13.5).abs() < 1e-9);
+}
+
+#[test]
+fn profile_drift_names_the_calibrated_values() {
+    let shipped = load_machine(&paths::config_file("bearpole.toml")).unwrap();
+    assert!(profile_drift(&shipped, &shipped).is_empty());
+
+    let mut active = shipped.clone();
+    active.bounds.max_z_mm -= 0.125;
+    active.bounds.cone_start_z_mm = active.bounds.cone_start_z_mm.map(|z| z - 0.125);
+    active.extruder.max_volumetric_flow_mm3_s -= 0.8;
+    if let Some(towers) = active.bounds.towers.as_mut() {
+        towers.a_position_endstop_mm -= 0.125;
+    }
+    let drift = profile_drift(&active, &shipped);
+    let fields: Vec<&str> = drift.iter().map(|item| item.field).collect();
+    assert_eq!(
+        fields,
+        [
+            "max Z (mm)",
+            "cone start Z (mm)",
+            "flow limit (mm3/s)",
+            "tower A endstop (mm)"
+        ]
+    );
+    assert_eq!(drift[0].active, "336.749");
+    assert_eq!(drift[0].shipped, "336.874");
+    assert_eq!(drift[2].shipped, "13.5");
 }
 
 #[test]
