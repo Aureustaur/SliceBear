@@ -1,18 +1,36 @@
 # SliceBear project state
 
-Date: 2026-12-12 (UTC)
-Branch: `main`, v1.16.0 is released, pushed and installed
-Version: 1.16.0 (tag `v1.16.0`, release published)
-Last batch commit: `e57f3eb chore(release): v1.16.0`
-Local install: `~/.local/bin/{slicebear,slicebear-ui,slicebear-import}` are 1.16.0
+Date: 2026-12-13 (UTC)
+Branch: `main`, v1.18.2 is released, pushed and installed
+Version: 1.18.2 (tag `v1.18.2` pushed; release workflow runs from the tag)
+Last batch commit: `c3d877b chore(release): prepare v1.18.2`
+Local install: `~/.local/bin/{slicebear,slicebear-ui,slicebear-import}` are 1.18.2
 and their hashes match `target/release`
-Since the release: four follow-ups from `ROADMAP.md` (bridge fan test, bridge
+Since v1.16.0: four follow-ups from `ROADMAP.md` (bridge fan test, bridge
 fan hold, importer cooling warning, bridge docs) plus tree-support and Mod Wizard
 fixes (`ee0b68f`, `cd53c9e`, `33999b1`) are committed and installed in
 `~/.local/bin/{slicebear,slicebear-ui,slicebear-import}`: `critical_overhang_deg`
 filtering, anchored-bridge vs. cantilever/long-span/steep-flare detection,
 slender tips with top-body wall escape, floating-island retention, and click/drag
 aiming on the Mod Wizard fan-duct preview.
+
+## This batch: v1.18.2, Moonraker ready wait and the Bearpole sync
+
+Two changes ship in v1.18.2, after the v1.16.0 follow-ups above.
+
+- **Moonraker ready wait.** `de921dc` makes a send with auto-start poll
+  `/printer/info` until klippy reports ready, and only then calls
+  `/printer/print/start`. Before, the start could race a restart or a firmware
+  retry.
+- **Bearpole SAVE_CONFIG sync.** `1dd3b7c` takes the new tower endstops
+  (338.298 / 337.985 / 336.874 mm), so `max_z_mm` is 336.874 and
+  `cone_start_z_mm` is 297.899. The PLA baseline caps flow at 13.5 mm3/s and
+  gives the VESC CPAP turbine 650 ms to spin up. The calibration flow tower now
+  starts at 8.0 and ends at 16.0 for that limit. The machine, calibration,
+  pipeline and UI tests follow the new values.
+
+`main` and the tag `v1.18.2` are pushed (`de921dc..c3d877b`). The local install was
+refreshed from `target/release` before the tag.
 
 ## This batch: v1.16.0, fan fixes and the polymer picker
 
@@ -150,6 +168,11 @@ notes.
 v1.16.0 tree: **435** tests in 11 suites (8, 267, 11, 4, 53, 2, 5, 0, 10, 6, 69; no
 doc tests). fmt, clippy with `-D warnings`, the release metadata check, a `--locked`
 release build and the unpacked Linux archive all passed before the tag.
+
+v1.18.2 tree: **447** tests in 13 suites; no doc tests. fmt, clippy with
+`-D warnings`, the release metadata check (`GITHUB_REF_NAME=v1.18.2`), a `--locked`
+release build and the install to `~/.local/bin` all passed before the tag. The tag
+and the branch are pushed.
 
 ## Install on this machine
 
