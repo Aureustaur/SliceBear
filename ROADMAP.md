@@ -30,8 +30,7 @@ Updated: 2026-12-12, after the v1.16.0 release and the first follow-ups.
 ## Next, ranked by value
 
 Updated 2026-12-13. Ranked by risk to a real print, then release safety, then
-clarity. Items 1 to 7 are done in the working tree. Item 8 is partly done:
-`tree_supports` is documented, the six related keys are not.
+clarity. Items 1 to 8 are done in the working tree.
 
 1. **Make adaptive layers and overhang cooling two-way too.** Done. `Overrides`
    takes `Option<bool>` for both, so an unticked box wins, with a test.
@@ -62,10 +61,8 @@ clarity. Items 1 to 7 are done in the working tree. Item 8 is partly done:
    `Some(false)`, so a script can turn off a stale profile value. The two
    support flags conflict, and neither keeps the profile value.
 
-8. **Document the tree-support keys.** `tree_branch_spacing_mm`,
-   `tree_trunk_diameter_mm`, `tree_max_tip_drift_mm`, `tree_clearance_mm`,
-   `tree_build_plate_only` and `tree_min_overhang_area_mm2` have no entry in
-   `docs/PRINTERS.md`. Size: small.
+8. **Document the tree-support keys.** Done. `docs/PRINTERS.md` has a table
+   for the six `tree_*` tuning keys, with the range and default of each.
 
 9. **Deal with the stale `status.md`.** It says v1.8.0; two records that
    disagree waste time. Update it or remove it. Size: small.

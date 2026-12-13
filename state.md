@@ -229,10 +229,10 @@ Resolved: the `roof.rs` to `planner.rs` import cycle. `roof.rs` now takes
 ## Next steps
 
 `ROADMAP.md` holds the ranked list. The finished items sit under "Done after
-v1.16.0" there. The first three open items are:
+v1.16.0" there. The first two open items are:
 
-1. Document the six `tree_*` support keys.
-2. Deal with the stale `status.md`: update it or remove it.
+1. Deal with the stale `status.md`: update it or remove it.
+2. Add a test helper that copies and patches a config dir.
 
 The hardware validation work (painted support print, sequential print on the
 3DLS, calibration write-back) stays in the "Later" part of `ROADMAP.md` and in

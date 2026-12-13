@@ -337,6 +337,20 @@ Tree supports are off by default in a profile. Set `tree_supports = true` in
 them off. In the app, tick **Tree supports**. The app's checkbox decides in both
 directions: an unticked box turns the profile's supports off for that slice.
 
+The tree shape is set by six more `[print]` keys:
+
+| Key | Rule |
+| :--- | :--- |
+| `tree_branch_spacing_mm` | `1 .. 40`, default `6.0`; grid pitch at which branches are seeded under an overhang. Larger values give fewer, thicker trees |
+| `tree_trunk_diameter_mm` | `0.8 .. 20`, default `3.0`; trunk diameter at the build plate. Each branch tapers from a thin tip to this width |
+| `tree_max_tip_drift_mm` | `0 .. 100`, default `8.0`; most a branch may lean sideways from its tip to its base |
+| `tree_clearance_mm` | `0 .. 4`, default `0.6`; gap kept between a support disc and the model |
+| `tree_build_plate_only` | bool, default `false`; keep only trees that reach the build plate. A tree that would rest on the part is dropped |
+| `tree_min_overhang_area_mm2` | `0 .. 500`, default `0.0`; skip overhang islands smaller than this area. `0` keeps every island |
+
+A value outside its range stops the profile load with an error. A painted support
+mark ignores `tree_min_overhang_area_mm2` and keeps its tree.
+
 Ironing is off by default. Set `ironing = true` in `[print]` or pass `--ironing` to
 run a low-flow pass over each exposed top skin. The pass uses 0.1 mm lines at 10 %
 flow; `ironing_spacing_mm` and `ironing_flow_pct` change those values. It prints only
