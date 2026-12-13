@@ -3962,9 +3962,15 @@ impl SliceBearApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("View").small());
                         for mode in PreviewColor::ALL {
-                            if ui
-                                .selectable_label(self.preview_color == mode, mode.label())
-                                .clicked()
+                            let mode_selected = self.preview_color == mode;
+                            let mode_palette = UiPalette::from_visuals(ui.visuals());
+                            let mode_btn = if mode_selected {
+                                egui::Button::new(RichText::new(mode.label()).strong().color(Color32::WHITE))
+                                    .fill(mode_palette.primary_fill)
+                            } else {
+                                egui::Button::new(mode.label())
+                            };
+                            if ui.add(mode_btn).clicked()
                             {
                                 self.preview_color = mode;
                             }
@@ -4683,8 +4689,16 @@ impl SliceBearApp {
                             WorkspaceTab::Printers => "Edit machine bounds, firmware, CPAP/duct airflow, and network upload settings.",
                             WorkspaceTab::Calibrate => "Generate calibration towers (Fingerprint, Temp, PA, Flow) and write results to profiles.",
                         };
+                        let tab_palette = UiPalette::from_visuals(ui.visuals());
+                        let tab_button = if selected {
+                            egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
+                                .fill(tab_palette.primary_fill)
+                                .stroke(egui::Stroke::new(1.5_f32, Color32::from_rgb(185, 225, 255)))
+                        } else {
+                            egui::Button::new(RichText::new(label).strong())
+                        };
                         if ui
-                            .selectable_label(selected, RichText::new(label).strong())
+                            .add(tab_button)
                             .on_hover_text(tab_tip)
                             .clicked()
                         {
@@ -4697,7 +4711,7 @@ impl SliceBearApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let previous = self.theme_mode;
                         egui::ComboBox::from_id_salt("theme-select")
-                            .width(82.0)
+                            .width(122.0)
                             .selected_text(self.theme_mode.label())
                             .show_ui(ui, |ui| {
                                 for mode in ThemeMode::ALL {

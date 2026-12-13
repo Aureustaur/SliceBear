@@ -1498,7 +1498,7 @@ pub fn settings_card(
     }
     egui::Frame::NONE
         .fill(palette.card_fill)
-        .stroke(egui::Stroke::new(1.0_f32, palette.card_stroke))
+        .stroke(egui::Stroke::new(1.25_f32, palette.card_stroke))
         .corner_radius(8.0)
         .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
@@ -1507,7 +1507,7 @@ pub fn settings_card(
                 ui.label(RichText::new(title).size(15.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .small_button("Reset")
+                        .button("Reset")
                         .on_hover_text(format!("Restore the {title} rows from the loaded profile"))
                         .clicked()
                     {
@@ -1538,7 +1538,7 @@ pub fn section_card(
 ) {
     egui::Frame::NONE
         .fill(palette.card_fill)
-        .stroke(egui::Stroke::new(1.0_f32, palette.card_stroke))
+        .stroke(egui::Stroke::new(1.25_f32, palette.card_stroke))
         .corner_radius(8.0)
         .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {

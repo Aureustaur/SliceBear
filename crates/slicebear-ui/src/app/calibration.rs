@@ -483,13 +483,22 @@ impl SliceBearApp {
                             (CalibrationUiKind::Pa, "3. Pressure Advance"),
                             (CalibrationUiKind::Flow, "Optional: Max Volumetric Flow"),
                         ];
+                        let cal_palette = UiPalette::from_visuals(ui.visuals());
                         for (kind, label) in kinds {
-                            let resp = ui
-                                .selectable_label(
-                                    self.calibration.kind == kind,
-                                    RichText::new(label).size(14.5).strong(),
+                            let active = self.calibration.kind == kind;
+                            let btn = if active {
+                                egui::Button::new(
+                                    RichText::new(label)
+                                        .size(14.5)
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
                                 )
-                                .on_hover_text(kind.hover_help());
+                                .fill(cal_palette.primary_fill)
+                                .stroke(egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(185, 225, 255)))
+                            } else {
+                                egui::Button::new(RichText::new(label).size(14.5).strong())
+                            };
+                            let resp = ui.add(btn).on_hover_text(kind.hover_help());
                             if resp.clicked() {
                                 self.calibration.kind = kind;
                                 self.calibration.apply_kind_defaults();
@@ -720,9 +729,19 @@ impl SliceBearApp {
                         });
 
                         ui.add_space(8.0);
+                        let action_palette = UiPalette::from_visuals(ui.visuals());
                         ui.horizontal_wrapped(|ui| {
                             if ui
-                                .button(RichText::new("Generate & Preview").size(14.0).strong())
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Generate & Preview")
+                                            .size(14.5)
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(action_palette.primary_fill)
+                                    .min_size(egui::vec2(168.0, 34.0)),
+                                )
                                 .on_hover_text("Generate the tower G-code, save it to the output path, and jump to the Plater layer preview so you can inspect the brim and toolpaths.")
                                 .clicked()
                             {
@@ -733,10 +752,22 @@ impl SliceBearApp {
                             } else {
                                 "No [network] configured".to_string()
                             };
+                            let send_ready = has_network && self.dispatch_rx.is_none();
                             if ui
                                 .add_enabled(
-                                    has_network && self.dispatch_rx.is_none(),
-                                    egui::Button::new(RichText::new(send_label).size(14.0).strong()),
+                                    send_ready,
+                                    egui::Button::new(
+                                        RichText::new(send_label)
+                                            .size(14.5)
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(if send_ready {
+                                        action_palette.send_fill
+                                    } else {
+                                        egui::Color32::from_gray(68)
+                                    })
+                                    .min_size(egui::vec2(215.0, 34.0)),
                                 )
                                 .on_hover_text("Generate the tower G-code, save locally, and upload it straight to your printer via Moonraker/OctoPrint.")
                                 .on_disabled_hover_text("Configure a [network] block in the Printers tab (or wait for the current upload to finish) to send directly.")
@@ -745,7 +776,10 @@ impl SliceBearApp {
                                 self.generate_calibration_tower(ctx, false, true);
                             }
                             if ui
-                                .button("Save G-code Only")
+                                .add(
+                                    egui::Button::new(RichText::new("Save G-code Only").size(14.0).strong())
+                                        .min_size(egui::vec2(148.0, 34.0)),
+                                )
                                 .on_hover_text("Generate and write the G-code file to disk without switching tabs or uploading.")
                                 .clicked()
                             {
@@ -827,8 +861,18 @@ impl SliceBearApp {
                         }
 
                         ui.add_space(6.0);
+                        let write_palette = UiPalette::from_visuals(ui.visuals());
                         if ui
-                            .button(RichText::new("Write Result to Profile").size(14.0).strong())
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Write Result to Profile")
+                                        .size(14.5)
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(write_palette.success_fill)
+                                .min_size(egui::vec2(205.0, 34.0)),
+                            )
                             .on_hover_text("Backs up your TOML, writes the measured calibration value into the profile, and reloads the catalog immediately.")
                             .clicked()
                         {
