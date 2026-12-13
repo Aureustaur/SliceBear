@@ -150,11 +150,23 @@ impl CalibrationState {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         let safe_machine: String = machine_id
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || "-_".contains(c) { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || "-_".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         let safe_mat: String = material_id
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || "-_".contains(c) { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || "-_".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         self.output_path = format!(
             "{home}/{safe_machine}_{}_{safe_mat}.gcode",
@@ -1010,8 +1022,10 @@ mod tests {
         let library =
             slicebear_core::config::load_materials(&configs.join("materials.toml")).unwrap();
         let material = library.materials.get("pla").unwrap().resolved("bearpole");
-        let mut state = super::CalibrationState::default();
-        state.kind = super::CalibrationUiKind::Temp;
+        let mut state = super::CalibrationState {
+            kind: super::CalibrationUiKind::Temp,
+            ..Default::default()
+        };
         state.load_from_profiles(&resolved, &material, "functional");
         assert_eq!(state.nozzle_temp_c, 210.0);
         assert_eq!(state.bed_temp_c, 65.0);

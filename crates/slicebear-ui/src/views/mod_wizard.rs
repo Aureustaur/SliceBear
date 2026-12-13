@@ -122,9 +122,9 @@ impl ModWizardState {
                     self.duct_angle_deg = c.duct_angles_deg[0];
                 }
                 if !c.duct_arcs_deg.is_empty() {
-                    for i in 0..36 {
+                    for (i, sector) in self.duct_sectors.iter_mut().enumerate() {
                         let mid = i as f64 * 10.0 + 5.0;
-                        self.duct_sectors[i] = c.duct_arcs_deg.iter().any(|&[start, end]| {
+                        *sector = c.duct_arcs_deg.iter().any(|&[start, end]| {
                             let span = (end - start).clamp(0.0, 360.0);
                             span > 1e-6 && (mid - start).rem_euclid(360.0) <= span
                         });
@@ -151,9 +151,9 @@ impl ModWizardState {
             ]
         };
         let spread = self.duct_spread_deg.clamp(10.0, 180.0);
-        for i in 0..36 {
+        for (i, sector) in self.duct_sectors.iter_mut().enumerate() {
             let mid = i as f64 * 10.0 + 5.0;
-            self.duct_sectors[i] = centers.iter().any(|&c| {
+            *sector = centers.iter().any(|&c| {
                 let mut d = (mid - c).rem_euclid(360.0);
                 if d > 180.0 {
                     d = 360.0 - d;
@@ -521,12 +521,12 @@ impl ModWizardState {
             let blocked_fill = Color32::from_rgba_unmultiplied(210, 65, 65, 125);
             let blocked_edge = egui::Stroke::new(3.0_f32, Color32::from_rgb(245, 95, 95));
 
-            for i in 0..36 {
+            for (i, &active) in self.duct_sectors.iter().enumerate() {
                 let a0 = (i as f32 * 10.0).to_radians();
                 let a1 = ((i + 1) as f32 * 10.0).to_radians();
                 let q0 = egui::pos2(c.x + r * a0.cos(), c.y - r * a0.sin());
                 let q1 = egui::pos2(c.x + r * a1.cos(), c.y - r * a1.sin());
-                let (fill, edge) = if self.duct_sectors[i] {
+                let (fill, edge) = if active {
                     (active_fill, active_edge)
                 } else {
                     (blocked_fill, blocked_edge)

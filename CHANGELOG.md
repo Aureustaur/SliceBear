@@ -4,16 +4,20 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
-## Unreleased
+## v1.17.0 — 2026-12-12
 
-### Slicer
+Adds an integrated calibration suite with tactile band grooves, a paintable 36-sector fan-duct airflow solver, tree support overhang/cantilever fixes, and a high-contrast desktop UI accessibility pass.
 
-- **Tree supports honor `critical_overhang_deg` and support cantilevers.** Overhang classification now subtracts the printable overhang allowance (`dz * tan(critical_overhang_deg)`) so printable 45° bottom chamfers stop spawning stray bed nubs. Bridge skipping now requires both ends of a span to anchor to the previous layer within `BRIDGE_SPAN_MM`; unanchored cantilevers deeper than 1.5 mm, long narrow spans, floating islands, and steep curved flares keep their supports.
-- **Slender branch tips and wall escape.** Tree branch tips are capped at 0.85 mm radius so thick trunks fit beside adjacent walls, lower interface layers only abort on direct model contact, and the top four body layers widen their heading search to glide clear of vertical walls.
+### Slicer & Calibration
+- **Integrated calibration towers.** Added Hardware Fingerprint, Temperature, Pressure Advance, and Max Volumetric Flow tower generators with first-layer brims, 45° tactile V-grooves between bands, direct profile write-back, and non-blocking layer-1 `M104` temperature transitions so Klipper never parks mid-print waiting to cool.
+- **Paintable 36-sector duct airflow solver.** Added `duct_arcs_deg` support so custom asymmetric cooling ducts can map exact airflow coverage around the nozzle.
+- **Tree supports honor `critical_overhang_deg` and support cantilevers.** Overhang classification subtracts the printable overhang allowance (`dz * tan(critical_overhang_deg)`), bridge skipping requires both ends to anchor, unanchored cantilevers deeper than 1.5 mm and floating islands keep support, branch tips cap at 0.85 mm radius, and top body layers glide clear of vertical walls.
+- **Config & cooling polish.** Allowed `layer_height_mm` and `perimeters` under `[print]`, held bridge fan speed across neighbouring spans, and warned on import when a fan band comes from a cooling-off profile.
 
 ### Desktop app
-
-- **Interactive fan-duct airflow preview.** The Mod Wizard fan-duct diagram now accepts click and drag input to aim the shaded airflow cone for Single and Dual duct layouts.
+- **Dedicated Calibrate tab & guide.** Built an end-to-end calibration workflow with Moonraker dispatch, measured result write-back, and hover tooltips across all settings, wizards, and sidebar controls.
+- **Accessibility & High Contrast mode.** Upgraded dark theme contrast, typography scale, framed toggle buttons, card width alignment, and output button wrapping; added a dedicated High Contrast theme mode and fixed Plater left sidebar expansion.
+- **Interactive 36-sector fan-duct editor.** The Mod Wizard fan-duct diagram accepts click-and-drag painting for custom duct airflow coverage.
 
 ## v1.16.0 — 2026-12-12
 

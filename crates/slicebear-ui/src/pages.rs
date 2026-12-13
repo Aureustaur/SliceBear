@@ -1724,17 +1724,21 @@ nozzle_temp_c = 245
 
     #[test]
     fn saving_print_edits_reloads_through_core() {
-        let dir = std::env::temp_dir()
-            .join(format!("slicebear-pages-{}-print-roundtrip", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "slicebear-pages-{}-print-roundtrip",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../configs/bearpole.toml");
+        let src =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/bearpole.toml");
         let dst = dir.join("bearpole.toml");
         std::fs::copy(&src, &dst).unwrap();
 
-        let mut edits = PrintEdits::default();
-        edits.layer_height_mm = 0.16;
-        edits.perimeters = 4;
+        let edits = PrintEdits {
+            layer_height_mm: 0.16,
+            perimeters: 4,
+            ..Default::default()
+        };
         let stage5 = Stage5Settings {
             wall_ordering: "inner_outer_inner",
             perimeter_engine: "arachne",

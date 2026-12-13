@@ -49,11 +49,21 @@ impl ThemeMode {
 }
 
 fn apply_typography(style: &mut egui::Style) {
-    style.text_styles.insert(TextStyle::Heading, FontId::proportional(20.0));
-    style.text_styles.insert(TextStyle::Body, FontId::proportional(15.0));
-    style.text_styles.insert(TextStyle::Button, FontId::proportional(15.0));
-    style.text_styles.insert(TextStyle::Monospace, FontId::monospace(14.0));
-    style.text_styles.insert(TextStyle::Small, FontId::proportional(12.5));
+    style
+        .text_styles
+        .insert(TextStyle::Heading, FontId::proportional(20.0));
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::proportional(15.0));
+    style
+        .text_styles
+        .insert(TextStyle::Button, FontId::proportional(15.0));
+    style
+        .text_styles
+        .insert(TextStyle::Monospace, FontId::monospace(14.0));
+    style
+        .text_styles
+        .insert(TextStyle::Small, FontId::proportional(12.5));
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
 }

@@ -169,7 +169,7 @@ mod tests {
                 max_cfm: 14.0,
                 duct_angles_deg: Vec::new(),
                 duct_spread_deg: 65.0,
-            duct_arcs_deg: Vec::new(),
+                duct_arcs_deg: Vec::new(),
             }),
         };
 

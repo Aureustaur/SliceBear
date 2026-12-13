@@ -148,7 +148,11 @@ pub fn classify_overhangs(layers: &[RawLayer], settings: &SupportSettings) -> Ve
     let indices: Vec<usize> = (1..layers.len()).collect();
     // The new material of every layer, so a step can be compared with the steps just above
     // it: a dome adds a thin band layer after layer, and a single step does not.
-    let tan_crit = settings.critical_overhang_deg.clamp(1.0, 89.0).to_radians().tan();
+    let tan_crit = settings
+        .critical_overhang_deg
+        .clamp(1.0, 89.0)
+        .to_radians()
+        .tan();
     let raw_steps: Vec<Shapes> = crate::geom::par_map(&indices, |_, &index| {
         difference(&layers[index].shapes, &layers[index - 1].shapes)
     });
@@ -1599,19 +1603,9 @@ mod tests {
             [-1.5, 10.0],
             [-20.0, 10.0],
         ]]);
-        let right = normalize(&[vec![
-            [1.5, -10.0],
-            [20.0, -10.0],
-            [20.0, 10.0],
-            [1.5, 10.0],
-        ]]);
+        let right = normalize(&[vec![[1.5, -10.0], [20.0, -10.0], [20.0, 10.0], [1.5, 10.0]]]);
         let piers = union(&left, &right);
-        let bridge = normalize(&[vec![
-            [-1.5, -2.0],
-            [1.5, -2.0],
-            [1.5, 2.0],
-            [-1.5, 2.0],
-        ]]);
+        let bridge = normalize(&[vec![[-1.5, -2.0], [1.5, -2.0], [1.5, 2.0], [-1.5, 2.0]]]);
         for i in 0..6 {
             let shapes = if i >= 3 {
                 union(&piers, &bridge)
@@ -1669,7 +1663,11 @@ mod tests {
         let piers = union(&left, &right);
         let bar = normalize(&[vec![[-5.0, -0.6], [5.0, -0.6], [5.0, 0.6], [-5.0, 0.6]]]);
         for i in 0..6 {
-            let shapes = if i >= 3 { union(&piers, &bar) } else { piers.clone() };
+            let shapes = if i >= 3 {
+                union(&piers, &bar)
+            } else {
+                piers.clone()
+            };
             layers.push(RawLayer {
                 z: i as f64 * 0.2 + 0.2,
                 shapes,
@@ -1895,18 +1893,8 @@ mod tests {
     #[test]
     fn a_painted_face_forces_support_under_a_bridge() {
         let mut layers = Vec::new();
-        let left = normalize(&[vec![
-            [-20.0, -1.5],
-            [-2.2, -1.5],
-            [-2.2, 1.5],
-            [-20.0, 1.5],
-        ]]);
-        let right = normalize(&[vec![
-            [2.2, -1.5],
-            [20.0, -1.5],
-            [20.0, 1.5],
-            [2.2, 1.5],
-        ]]);
+        let left = normalize(&[vec![[-20.0, -1.5], [-2.2, -1.5], [-2.2, 1.5], [-20.0, 1.5]]]);
+        let right = normalize(&[vec![[2.2, -1.5], [20.0, -1.5], [20.0, 1.5], [2.2, 1.5]]]);
         let piers = union(&left, &right);
         let bridge = normalize(&[vec![[-2.2, -1.5], [2.2, -1.5], [2.2, 1.5], [-2.2, 1.5]]]);
         for i in 0..6 {
