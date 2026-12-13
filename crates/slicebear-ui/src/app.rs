@@ -2719,8 +2719,8 @@ impl SliceBearApp {
                     .on_hover_text("Automatically uses thinner layers on curves/slopes and thicker layers on vertical walls.")
                     .changed()
                 {
-                    self.print_edits.dirty = true;
-                    self.print_edits.differs = true;
+                    // A session override: it lives in `ui.toml`. Only the Print Settings
+                    // page marks the profile editor as modified.
                     self.mark_settings_stale();
                 }
                 if ui
@@ -2728,8 +2728,7 @@ impl SliceBearApp {
                     .on_hover_text("Generate branching organic tree supports under steep overhangs.")
                     .changed()
                 {
-                    self.print_edits.dirty = true;
-                    self.print_edits.differs = true;
+                    // A session override, like adaptive layers: never a profile edit here.
                     self.mark_settings_stale();
                 }
                 if ui

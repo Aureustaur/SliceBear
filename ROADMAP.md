@@ -30,7 +30,7 @@ Updated: 2026-12-12, after the v1.16.0 release and the first follow-ups.
 ## Next, ranked by value
 
 Updated 2026-12-13. Ranked by risk to a real print, then release safety, then
-clarity. Items 1, 2 and 3 are done in the working tree. Item 8 is partly done:
+clarity. Items 1 to 4 are done in the working tree. Item 8 is partly done:
 `tree_supports` is documented, the six related keys are not.
 
 1. **Make adaptive layers and overhang cooling two-way too.** Done. `Overrides`
@@ -44,10 +44,10 @@ clarity. Items 1, 2 and 3 are done in the working tree. Item 8 is partly done:
    around every point, so a solid strip that only fills the gap counts. The 1 mm
    roof prints its span, and the 0.6 mm roof still prints 18.
 
-4. **Fix the Plater toggle bookkeeping.** The supports checkbox marks Print
-   Settings as "modified" and can pull unrelated values into a save, but
-   supports itself is only stored in `ui.toml`. The marker and the save scope
-   should match the control. Size: small.
+4. **Fix the Plater toggle bookkeeping.** Done. The adaptive and supports
+   checkboxes no longer mark Print Settings as modified, so a quick toggle no
+   longer pins the whole print block in `ui.toml`. The profile editor still
+   marks itself when its own controls change.
 
 5. **Split the fan statistics.** `fan_boosts` counts both overhang boosts and
    bridge raises, so the CLI number means two things. A test already had to
