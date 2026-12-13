@@ -320,6 +320,7 @@ fn run(args: SliceArgs) -> Result<()> {
         preset,
         output: args.output,
         overrides: Overrides {
+            brim_width_mm: None,
             layer_height_mm: args.layer_height,
             perimeters: args.perimeters,
             infill_density,

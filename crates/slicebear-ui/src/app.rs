@@ -353,6 +353,8 @@ pub struct SliceBearApp {
     auto_prepare: bool,
     adaptive: bool,
     supports: bool,
+    brim: bool,
+    brim_width_mm: f64,
     wall_ordering: String,
     perimeter_engine: String,
     reverse_on_odd_overhangs: bool,
@@ -615,6 +617,8 @@ impl SliceBearApp {
             auto_prepare: prefs.auto_prepare,
             adaptive: prefs.adaptive,
             supports: prefs.supports,
+            brim: prefs.brim,
+            brim_width_mm: prefs.brim_width_mm.clamp(1.0, 20.0),
             wall_ordering,
             perimeter_engine,
             reverse_on_odd_overhangs,
@@ -2037,6 +2041,7 @@ impl SliceBearApp {
                 adaptive: self.adaptive,
                 overhang_cooling: self.print_edits.overhang_cooling,
                 supports: self.supports,
+                brim_width_mm: Some(if self.brim { self.brim_width_mm } else { 0.0 }),
                 ironing: Some(self.print_edits.ironing),
                 sequential: Some(self.print_edits.sequential),
                 wall_ordering: Some(self.wall_ordering.clone()),
@@ -2700,6 +2705,28 @@ impl SliceBearApp {
                 {
                     self.print_edits.dirty = true;
                     self.print_edits.differs = true;
+                    self.mark_settings_stale();
+                }
+                if ui
+                    .checkbox(&mut self.brim, "Brim")
+                    .on_hover_text("Add first-layer brim loops around the part base to improve bed adhesion.")
+                    .changed()
+                {
+                    self.prefs_changed_at = Some(std::time::Instant::now());
+                    self.mark_settings_stale();
+                }
+                if self.brim
+                    && ui
+                        .add(
+                            egui::Slider::new(&mut self.brim_width_mm, 1.0..=20.0)
+                                .fixed_decimals(1)
+                                .suffix(" mm")
+                                .text("Brim width"),
+                        )
+                        .on_hover_text("Width of the first-layer brim around each part.")
+                        .changed()
+                {
+                    self.prefs_changed_at = Some(std::time::Instant::now());
                     self.mark_settings_stale();
                 }
                 if ui
@@ -4619,6 +4646,8 @@ impl SliceBearApp {
             preview_color: self.preview_color.as_key().to_string(),
             active_tab: self.active_tab.as_key().to_string(),
             ui_scale: self.ui_scale,
+            brim: self.brim,
+            brim_width_mm: self.brim_width_mm,
             check_updates_on_launch: self.check_updates_on_launch,
             // Unmodified settings come from the profile again, so an external profile
             // edit stays visible. Only overrides need to survive the restart.

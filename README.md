@@ -25,6 +25,20 @@ SliceBear (`v1.18.0`) is a fast, deterministic 3D slicer written in Rust for **a
 
 SliceBear is completely local by default: no account, no cloud slicer, no AI/ML inference in the shipped software, and no telemetry. **Phase 1 (Headless Core MVP & CLI)**, **Phase 2 (Adaptive Slicing & Dispatch)** and **Phase 3 (Native Desktop UI & Smart Placement)** are implemented and test-verified. Phase 3 adds `slicebear-ui`, a native `eframe`/`egui` desktop application with drag-and-drop STL/OBJ/3MF import, asynchronous slicing, a layer-by-layer audited toolpath preview, auto-orientation scoring and circular/rectangular plate packing. Phase 4 adds organic tree supports, paint support enforcers and blockers, material-tuned contact gaps and dense support interfaces; its core is implemented, with physical print validation still in progress. Recent work adds G-code thumbnails, calibration towers with profile write-back, a re-launchable Printer Setup Wizard with Bed-Slinger / CoreXY / Delta starter profiles, nearest-neighbor toolpath optimization, 1-wall organic tree supports, estimated time, mass and cost, and sequential printing. The Stage 9-12 work adds firmware drift checking, the optional `[traits.*]` hardware schema, the physics solvers and the analytics preview maps. v1.13.0 adds a desktop usability and accessibility pass: a readable light theme, basic and advanced settings with search, an in-app shortcut sheet, and profile writes that cannot overwrite a file silently. v1.14.0 adds the per-island `auto` infill solver: each sparse island is measured on every layer, and its fill is chosen and oriented from its own shape (tilted rectilinear for ribs, tilted cross-hatch for arms, gyroid for hubs, adaptive cubic for bulk cores, or lightning on the draft preset). The run is deterministic and each layer records its choice in an `; AUTO_INFILL:` comment. v1.15.0 ships the importer in every archive and in the local install, adds **Printers → Import from another slicer...** to the desktop app with the importer's notes on screen, and makes the melt model take the polymer from the material (`polymer` in `materials.toml`) instead of always assuming PLA. v1.16.0 keeps the fan band of an imported profile, adds a polymer picker to the filament editor, and finds bridge paths so the bridge fan reaches the G-code. See the [Goals and Features Specification](docs/SPEC.md) and [Agent Build Instructions](INSTRUCTIONS.md) for the full design.
 
+## Screenshots
+
+| Plater & 3D Toolpath Preview | Print Settings |
+| :---: | :---: |
+| ![Plater sliced preview](docs/screenshots/plater-sliced.png) | ![Print settings](docs/screenshots/print-settings.png) |
+
+| Printers & 36-Sector Duct Map | Calibrate Tab |
+| :---: | :---: |
+| ![Printers and duct map](docs/screenshots/printers-duct.png) | ![Calibrate tab](docs/screenshots/calibrate.png) |
+
+| About & Opt-In GitHub Updater |
+| :---: |
+| ![About tab](docs/screenshots/about.png) |
+
 ## Bear Built Ecosystem
 
 SliceBear sits alongside the Bear Built suite of local-first creative and hardware desktop tools, each maintained as an independent repository:

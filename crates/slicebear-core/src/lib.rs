@@ -84,6 +84,7 @@ pub struct Overrides {
     pub overhang_cooling: bool,
     /// Generate tree supports even when the machine profile leaves them disabled.
     pub supports: bool,
+    pub brim_width_mm: Option<f64>,
     /// Run or skip the low-flow ironing pass. `None` keeps the profile value.
     pub ironing: Option<bool>,
     /// Print one object at a time. `None` keeps the profile value.
@@ -404,7 +405,11 @@ fn slice_impl(
             .unwrap_or(machine.profile.seam.scarf_steps),
         scarf_z_ramp_start_ratio: machine.profile.seam.z_ramp_start_ratio,
         support_interface_spacing_mm: material.support_interface_spacing_mm.clamp(0.1, 5.0),
-        auto_brim_mm: material.auto_brim_mm.clamp(0.0, 20.0),
+        auto_brim_mm: request
+            .overrides
+            .brim_width_mm
+            .unwrap_or(material.auto_brim_mm)
+            .clamp(0.0, 20.0),
         first_layer_z_offset_mm: material.first_layer_z_offset_mm.clamp(-0.2, 0.2),
         avoid_crossing_perimeters: material.avoid_crossing_perimeters,
         plate: Some(machine.plate()),

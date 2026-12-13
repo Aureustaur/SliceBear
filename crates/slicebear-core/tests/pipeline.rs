@@ -1156,6 +1156,7 @@ fn command_line_overrides_reach_the_plan() {
         preset: Preset::Functional,
         output: output.clone(),
         overrides: slicebear_core::Overrides {
+            brim_width_mm: None,
             layer_height_mm: Some(0.3),
             perimeters: Some(1),
             infill_density: Some(0.5),
