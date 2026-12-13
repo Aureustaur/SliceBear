@@ -40,6 +40,14 @@ pub struct PackedPart {
     pub orientation: Orientation,
 }
 
+/// One build plate from an automatic split. `model_indices` points at the input model
+/// list, and `parts[i]` belongs to `model_indices[i]`.
+#[derive(Debug, Clone)]
+pub struct PackedPlate {
+    pub model_indices: Vec<usize>,
+    pub parts: Vec<PackedPart>,
+}
+
 /// Evaluate the 24 proper axis-aligned rotations of a mesh and return the one that needs
 /// the least support material. Ties prefer a smaller unsupported overhang area, then more
 /// bed contact, then a lower centre of mass, then a shorter part. Iteration order is
@@ -91,14 +99,87 @@ pub fn pack_parts(
     gap_mm: f64,
     auto_orient: bool,
 ) -> Result<Vec<PackedPart>> {
+    let parts = orient_models(models, machine, auto_orient)?;
+    pack_oriented(parts, machine, gap_mm)
+}
+
+/// Orient (when enabled) and pack every model, splitting the set across more than one
+/// plate when one plate cannot hold it. A job that fits on one plate stays on one plate.
+///
+/// The split follows the input order. Each plate is packed with the same rules as
+/// [`pack_parts`], and parts keep the order of their models. A single model that is too
+/// large for the bed is an error, not a plate of its own.
+pub fn pack_plates(
+    models: Vec<(String, Mesh)>,
+    machine: &Machine,
+    gap_mm: f64,
+    auto_orient: bool,
+) -> Result<Vec<PackedPlate>> {
+    let parts = orient_models(models, machine, auto_orient)?;
+    let count = parts.len();
+    if let Ok(packed) = pack_oriented(parts.clone(), machine, gap_mm) {
+        return Ok(vec![PackedPlate {
+            model_indices: (0..count).collect(),
+            parts: packed,
+        }]);
+    }
+
+    let mut plates = Vec::new();
+    let mut current_indices: Vec<usize> = Vec::new();
+    let mut current_parts: Vec<PackedPart> = Vec::new();
+    let mut current_packed: Vec<PackedPart> = Vec::new();
+    for (index, part) in parts.into_iter().enumerate() {
+        if current_indices.is_empty() {
+            current_packed = pack_one(&part, machine, gap_mm)?;
+            current_indices.push(index);
+            current_parts.push(part);
+            continue;
+        }
+        let mut candidate = current_parts.clone();
+        candidate.push(part.clone());
+        match pack_oriented(candidate, machine, gap_mm) {
+            Ok(packed) => {
+                current_indices.push(index);
+                current_parts.push(part);
+                current_packed = packed;
+            }
+            Err(_) => {
+                plates.push(PackedPlate {
+                    model_indices: std::mem::take(&mut current_indices),
+                    parts: std::mem::take(&mut current_packed),
+                });
+                current_packed = pack_one(&part, machine, gap_mm)?;
+                current_indices.push(index);
+                current_parts = vec![part];
+            }
+        }
+    }
+    if !current_indices.is_empty() {
+        plates.push(PackedPlate {
+            model_indices: current_indices,
+            parts: current_packed,
+        });
+    }
+    Ok(plates)
+}
+
+fn pack_one(part: &PackedPart, machine: &Machine, gap_mm: f64) -> Result<Vec<PackedPart>> {
+    pack_oriented(vec![part.clone()], machine, gap_mm).map_err(|error| {
+        Error::bounds(format!(
+            "{} cannot fit on the {} bed: {error}",
+            part.name, machine.profile.machine.name
+        ))
+    })
+}
+
+fn orient_models(
+    models: Vec<(String, Mesh)>,
+    machine: &Machine,
+    auto_orient: bool,
+) -> Result<Vec<PackedPart>> {
     if models.is_empty() {
         return Err(Error::mesh("add at least one model before packing"));
     }
-    let gap = if gap_mm.is_finite() {
-        gap_mm.max(0.0)
-    } else {
-        DEFAULT_PART_GAP_MM
-    };
     let threshold = machine.profile.print.critical_overhang_deg;
     let mut parts = Vec::with_capacity(models.len());
     for (name, mesh) in models {
@@ -109,6 +190,19 @@ pub fn pack_parts(
         };
         parts.push(part);
     }
+    Ok(parts)
+}
+
+fn pack_oriented(
+    mut parts: Vec<PackedPart>,
+    machine: &Machine,
+    gap_mm: f64,
+) -> Result<Vec<PackedPart>> {
+    let gap = if gap_mm.is_finite() {
+        gap_mm.max(0.0)
+    } else {
+        DEFAULT_PART_GAP_MM
+    };
     match &machine.envelope {
         Envelope::Box(_) => pack_box(&mut parts, machine, gap),
         Envelope::Delta(_) => pack_delta(&mut parts, machine, gap),
@@ -906,6 +1000,54 @@ mod tests {
             let radius = bounding_radius(part);
             assert!(part.position_mm[0].hypot(part.position_mm[1]) + radius <= 130.0 + 1e-6);
         }
+    }
+
+    #[test]
+    fn plates_split_only_when_one_plate_cannot_hold_the_set() {
+        let machine = machine("3dls.toml");
+        let models = vec![
+            ("big-a".to_string(), cube(150.0)),
+            ("small-a".to_string(), cube(50.0)),
+            ("big-b".to_string(), cube(150.0)),
+            ("small-b".to_string(), cube(50.0)),
+        ];
+        let plates = pack_plates(models, &machine, 2.0, false).unwrap();
+        assert_eq!(plates.len(), 2);
+        assert_eq!(plates[0].model_indices, vec![0, 1]);
+        assert_eq!(plates[1].model_indices, vec![2, 3]);
+        for plate in &plates {
+            assert_eq!(plate.model_indices.len(), plate.parts.len());
+            for part in &plate.parts {
+                machine.check_model(&part.mesh).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn plates_stay_single_when_the_set_fits() {
+        let machine = machine("3dls.toml");
+        let models = vec![
+            ("a".to_string(), cube(20.0)),
+            ("b".to_string(), cube(20.0)),
+            ("c".to_string(), cube(20.0)),
+        ];
+        let plates = pack_plates(models, &machine, 2.0, false).unwrap();
+        assert_eq!(plates.len(), 1);
+        assert_eq!(plates[0].model_indices, vec![0, 1, 2]);
+        assert_eq!(plates[0].parts.len(), 3);
+    }
+
+    #[test]
+    fn a_part_too_large_for_a_plate_is_an_error() {
+        let machine = machine("3dls.toml");
+        let error = pack_plates(
+            vec![("huge".to_string(), cube(300.0))],
+            &machine,
+            2.0,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cannot fit") || error.to_string().contains("bed"));
     }
 
     #[test]

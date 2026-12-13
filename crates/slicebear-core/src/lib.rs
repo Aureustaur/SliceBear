@@ -37,7 +37,7 @@ pub use gcode::{Audit, Stats};
 pub use machine::{Machine, Point3};
 pub use mesh::{Mesh, ModelInfo};
 pub use paint::{PaintKind, PaintedFace};
-pub use placement::{orient, pack_parts, PackedPart};
+pub use placement::{orient, pack_parts, pack_plates, PackedPart, PackedPlate};
 pub use planner::{InfillPattern, PlanSettings, PlannedLayer};
 pub use preset::{Preset, PresetParams};
 

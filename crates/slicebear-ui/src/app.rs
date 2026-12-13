@@ -16,7 +16,7 @@ use slicebear_core::gcode::{format_cost, format_duration};
 use slicebear_core::machine::Envelope;
 use slicebear_core::mesh::Mesh;
 use slicebear_core::placement::{
-    merge_parts, pack_parts, Orientation, PackedPart, DEFAULT_PART_GAP_MM,
+    merge_parts, pack_plates, Orientation, PackedPart, PackedPlate, DEFAULT_PART_GAP_MM,
 };
 use slicebear_core::{
     config, dispatch, slice_plate, slice_plate_painted, DispatchReport, Machine, Overrides,
@@ -222,20 +222,23 @@ impl LoadedModel {
     }
 }
 
+/// One build plate after an automatic split. `models` holds indices into the app's
+/// model list, and `base[i]` belongs to `models[i]`.
+struct Plate {
+    models: Vec<usize>,
+    base: Vec<PackedPart>,
+    /// User transforms for this plate, saved while another plate is active.
+    transforms: Vec<PartTransform>,
+}
+
 type LoadMessage = Result<LoadedModel, String>;
 type SliceMessage = Result<(SliceReport, ToolpathPreview), String>;
-type PackMessage = (u64, Result<Vec<PackedPart>, String>);
+type PackMessage = (u64, Result<Vec<PackedPlate>, String>);
 type DispatchMessage = Result<DispatchReport, String>;
 
 enum UndoAction {
-    Remove {
-        index: usize,
-        model: LoadedModel,
-    },
-    Clear {
-        models: Vec<LoadedModel>,
-        selected: Option<usize>,
-    },
+    Remove { index: usize, model: LoadedModel },
+    Clear { models: Vec<LoadedModel> },
 }
 
 struct SavePrompt {
@@ -381,6 +384,10 @@ pub struct SliceBearApp {
     output_auto: bool,
     add_path: String,
     models: Vec<LoadedModel>,
+    /// The automatic split. Empty while a new pack is running.
+    plates: Vec<Plate>,
+    /// Index into `plates` for the plate shown in the Plater.
+    active_plate: usize,
     selected: Option<usize>,
     packed: Vec<PackedPart>,
     /// The packer's output before the user's transforms are baked in.
@@ -650,6 +657,8 @@ impl SliceBearApp {
             output_auto: true,
             add_path: String::new(),
             models: Vec::new(),
+            plates: Vec::new(),
+            active_plate: 0,
             selected: None,
             packed: Vec::new(),
             packed_base: Vec::new(),
@@ -767,6 +776,90 @@ impl SliceBearApp {
     /// have the same filename.
     fn selected_packed_part(&self) -> Option<&PackedPart> {
         self.packed.get(self.selected?)
+    }
+
+    /// Model indices on the active plate. Empty when no plate is packed yet.
+    fn active_models(&self) -> &[usize] {
+        self.plates
+            .get(self.active_plate)
+            .map_or(&[], |plate| plate.models.as_slice())
+    }
+
+    /// Global model index for a part position on the active plate.
+    fn active_model_index(&self, local: usize) -> Option<usize> {
+        self.active_models().get(local).copied()
+    }
+
+    fn active_model(&self, local: usize) -> Option<&LoadedModel> {
+        self.models.get(self.active_model_index(local)?)
+    }
+
+    /// Move to another plate without changing the models. The transforms of the plate
+    /// that was open are saved first, so they come back when the user returns.
+    fn switch_plate(&mut self, target: usize) {
+        if self.packing || self.slicing {
+            self.set_notice(Notice::Info(
+                "Wait for the current job to finish before switching plates".to_string(),
+            ));
+            return;
+        }
+        if target >= self.plates.len() || target == self.active_plate {
+            return;
+        }
+        if let Some(plate) = self.plates.get_mut(self.active_plate) {
+            plate.transforms = self.transforms.clone();
+        }
+        let base = self.plates[target].base.clone();
+        let transforms = self.plates[target].transforms.clone();
+        self.active_plate = target;
+        self.packed_base = base;
+        self.transforms = transforms;
+        self.rebuild_packed();
+        self.selected = if self.packed.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        self.preview = None;
+        self.show_layers = false;
+        self.report = None;
+        self.slice_elapsed_secs = None;
+        self.settings_stale = false;
+        self.layer = 0;
+        self.paint_mode = PaintMode::Off;
+        self.painting = false;
+        self.pending_face = false;
+        self.drag_part = None;
+        self.confirm_clear = false;
+        self.transform_undo.clear();
+        self.transform_redo.clear();
+        self.refresh_auto_output();
+        self.fit_view(self.bed());
+        self.set_notice(Notice::Info(format!(
+            "Plate {} of {} is active",
+            target + 1,
+            self.plates.len()
+        )));
+    }
+
+    /// Remove the visible plate data after the model list changes. A new pack rebuilds it.
+    fn drop_plate_view(&mut self) {
+        self.plates.clear();
+        self.active_plate = 0;
+        self.packed.clear();
+        self.packed_base.clear();
+        self.transforms.clear();
+        self.transform_undo.clear();
+        self.transform_redo.clear();
+        self.selected = None;
+        self.preview = None;
+        self.show_layers = false;
+        self.report = None;
+        self.slice_elapsed_secs = None;
+        self.settings_stale = false;
+        self.layer = 0;
+        self.pack_error = None;
+        self.drag_part = None;
     }
 
     fn bed_center_extent(bed: BedShape) -> ([f32; 2], f32) {
@@ -1302,7 +1395,7 @@ impl SliceBearApp {
         if self.paint_mode == PaintMode::Off || self.slicing || self.packing {
             return;
         }
-        if self.packed.len() != self.models.len() {
+        if self.packed.len() != self.active_models().len() {
             return;
         }
         let Some((part, hit_triangle, hit_normal, hit)) = self.pick_paint_hit(pointer, rect, bed)
@@ -1346,7 +1439,10 @@ impl SliceBearApp {
             PaintMode::Erase => None,
             PaintMode::Off => return,
         };
-        let Some(model) = self.models.get_mut(part) else {
+        let Some(global) = self.active_model_index(part) else {
+            return;
+        };
+        let Some(model) = self.models.get_mut(global) else {
             return;
         };
         if model.paint.len() != model.mesh.triangles.len() {
@@ -1368,12 +1464,15 @@ impl SliceBearApp {
 
     fn selected_paint_count(&self) -> usize {
         self.selected
-            .and_then(|index| self.models.get(index))
+            .and_then(|local| self.active_model(local))
             .map_or(0, |model| model.paint.iter().flatten().count())
     }
 
     fn clear_selected_paint(&mut self) {
-        let Some(index) = self.selected else {
+        let Some(index) = self
+            .selected
+            .and_then(|local| self.active_model_index(local))
+        else {
             return;
         };
         let Some(model) = self.models.get_mut(index) else {
@@ -1394,8 +1493,9 @@ impl SliceBearApp {
     }
 
     fn painted_labels(&self) -> Vec<Vec<Option<PaintKind>>> {
-        self.models
+        self.active_models()
             .iter()
+            .filter_map(|index| self.models.get(*index))
             .map(|model| model.paint.clone())
             .collect()
     }
@@ -1690,6 +1790,9 @@ impl SliceBearApp {
         self.pack_due = None;
         if self.models.is_empty() {
             self.packing = false;
+            self.plates.clear();
+            self.active_plate = 0;
+            self.selected = None;
             self.packed.clear();
             self.packed_base.clear();
             self.transforms.clear();
@@ -1718,7 +1821,7 @@ impl SliceBearApp {
         let ctx = self.repaint.clone();
         std::thread::spawn(move || {
             let result =
-                pack_parts(models, &machine, gap, auto_prepare).map_err(|error| error.to_string());
+                pack_plates(models, &machine, gap, auto_prepare).map_err(|error| error.to_string());
             let _ = tx.send((generation, result));
             ctx.request_repaint();
         });
@@ -1730,20 +1833,54 @@ impl SliceBearApp {
                 Ok((generation, result)) if generation == self.pack_generation => {
                     self.packing = false;
                     match result {
-                        Ok(parts) => {
-                            self.packed_base = parts;
-                            self.transforms
-                                .resize(self.packed_base.len(), PartTransform::default());
+                        Ok(plates) => {
+                            let active = self.active_plate;
+                            self.plates = plates
+                                .into_iter()
+                                .map(|plate| {
+                                    let count = plate.parts.len();
+                                    Plate {
+                                        models: plate.model_indices,
+                                        base: plate.parts,
+                                        transforms: vec![PartTransform::default(); count],
+                                    }
+                                })
+                                .collect();
+                            self.active_plate = active.min(self.plates.len().saturating_sub(1));
+                            let plate = &self.plates[self.active_plate];
+                            self.packed_base = plate.base.clone();
+                            self.transforms = plate.transforms.clone();
                             self.rebuild_packed();
+                            if self
+                                .selected
+                                .is_some_and(|index| index >= self.packed.len())
+                            {
+                                self.selected = self.packed.len().checked_sub(1);
+                            }
+                            if self.selected.is_none() && !self.packed.is_empty() {
+                                self.selected = Some(0);
+                            }
                             self.pack_error = None;
+                            self.refresh_auto_output();
                             let fit = self.pack_fit;
                             self.pack_fit = false;
                             if fit {
                                 self.fit_view(self.bed());
                             }
+                            if self.plates.len() > 1 {
+                                self.set_notice(Notice::Info(format!(
+                                    "The job needs {} plates. Slice the active plate, then switch to the next.",
+                                    self.plates.len()
+                                )));
+                            }
                         }
                         Err(error) => {
+                            self.plates.clear();
+                            self.active_plate = 0;
                             self.packed.clear();
+                            self.packed_base.clear();
+                            self.transforms.clear();
+                            self.selected = None;
                             self.pack_error = Some(error);
                             self.pack_fit = false;
                         }
@@ -1763,13 +1900,13 @@ impl SliceBearApp {
         match action {
             UndoAction::Remove { index, model } => {
                 let index = index.min(self.models.len());
-                self.selected = Some(index);
                 self.models.insert(index, model);
+                self.drop_plate_view();
                 self.set_notice(Notice::Info("Restored the removed part".to_string()));
             }
-            UndoAction::Clear { models, selected } => {
+            UndoAction::Clear { models } => {
                 self.models = models;
-                self.selected = selected.filter(|index| *index < self.models.len());
+                self.drop_plate_view();
                 self.set_notice(Notice::Info("Restored the cleared plate".to_string()));
             }
         }
@@ -1871,7 +2008,6 @@ impl SliceBearApp {
                     self.pending_loads = self.pending_loads.saturating_sub(1);
                     self.set_notice(Notice::Info(format!("Loaded {}", model.name())));
                     self.models.push(model);
-                    self.selected = Some(self.models.len() - 1);
                     changed = true;
                 }
                 Ok(Err(error)) => {
@@ -1884,13 +2020,18 @@ impl SliceBearApp {
         }
         if changed {
             self.undo = None;
+            self.drop_plate_view();
             self.refresh_auto_output();
             self.queue_repack(true);
         }
     }
 
     fn auto_output_path(&self) -> Option<PathBuf> {
-        let model = self.models.first()?;
+        let model = self
+            .active_models()
+            .first()
+            .and_then(|index| self.models.get(*index))
+            .or_else(|| self.models.first())?;
         let stem = model.path.file_stem()?.to_string_lossy();
         let mut clean = String::with_capacity(stem.len());
         for character in stem.chars() {
@@ -1905,8 +2046,13 @@ impl SliceBearApp {
         }
         let clean = clean.trim().trim_matches('.');
         let clean = if clean.is_empty() { "slicebear" } else { clean };
+        let suffix = if self.plates.len() > 1 {
+            format!("_plate{}", self.active_plate + 1)
+        } else {
+            String::new()
+        };
         let folder = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        Some(folder.join(format!("{clean}.gcode")))
+        Some(folder.join(format!("{clean}{suffix}.gcode")))
     }
 
     fn refresh_auto_output(&mut self) {
@@ -2000,6 +2146,10 @@ impl SliceBearApp {
             self.set_notice(Notice::Error("Add a model before slicing".to_string()));
             return;
         }
+        let Some(model_index) = self.active_models().first().copied() else {
+            self.set_notice(Notice::Error("The active plate is empty".to_string()));
+            return;
+        };
         if self.packed.is_empty() {
             self.set_notice(Notice::Error(
                 self.pack_error
@@ -2044,7 +2194,7 @@ impl SliceBearApp {
             self.slice_seq
         ));
         let request = SliceRequest {
-            model: self.models[0].path.clone(),
+            model: self.models[model_index].path.clone(),
             config_dir: self.config_dir.clone(),
             machine_id: self.machine_id.clone(),
             material_id: self.material_id.clone(),
@@ -2083,10 +2233,15 @@ impl SliceBearApp {
             },
             dispatch: false,
         };
-        let name = if self.packed.len() == 1 {
-            self.models[0].name()
+        let plate = if self.plates.len() > 1 {
+            format!(" (plate {})", self.active_plate + 1)
         } else {
-            format!("{} parts", self.packed.len())
+            String::new()
+        };
+        let name = if self.packed.len() == 1 {
+            format!("{}{plate}", self.models[model_index].name())
+        } else {
+            format!("{} parts{plate}", self.packed.len())
         };
         let (tx, rx) = mpsc::channel();
         self.slice_rx = Some(rx);
@@ -2517,6 +2672,8 @@ impl SliceBearApp {
                                 && self.pack_error.is_none();
                             let slice_label = if self.settings_stale && self.report.is_some() {
                                 "Re-slice"
+                            } else if self.plates.len() > 1 {
+                                "Slice plate"
                             } else {
                                 "Slice now"
                             };
@@ -2800,14 +2957,32 @@ impl SliceBearApp {
                 ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(6.0);
-                ui.label(RichText::new("Models").strong());
+                let heading = if self.plates.len() > 1 {
+                    format!("Models on plate {} of {}", self.active_plate + 1, self.plates.len())
+                } else {
+                    "Models".to_string()
+                };
+                ui.label(RichText::new(heading).strong());
                 if self.models.is_empty() {
                     ui.label(
                         RichText::new("Drop STL / 3MF / OBJ files into the window, or add a path below.")
                             .color(Color32::from_gray(155)),
                     );
+                } else if self.active_models().is_empty() && !self.plates.is_empty() {
+                    ui.label(
+                        RichText::new("No models on this plate.")
+                            .color(Color32::from_gray(155)),
+                    );
                 } else {
-                    for (index, model) in self.models.iter().enumerate() {
+                    let active: Vec<usize> = if self.plates.is_empty() {
+                        (0..self.models.len()).collect()
+                    } else {
+                        self.active_models().to_vec()
+                    };
+                    for (local, global) in active.iter().copied().enumerate() {
+                        let Some(model) = self.models.get(global) else {
+                            continue;
+                        };
                         let (min, max) = model.mesh.bounds();
                         let label = format!(
                             "{}   {:.1} x {:.1} x {:.1} mm",
@@ -2816,17 +2991,17 @@ impl SliceBearApp {
                             max[1] - min[1],
                             max[2] - min[2]
                         );
-                        let response = ui.selectable_label(self.selected == Some(index), label);
+                        let response = ui.selectable_label(self.selected == Some(local), label);
                         if response.clicked() {
-                            self.selected = Some(index);
+                            self.selected = Some(local);
                         }
                         response.context_menu(|ui| {
                             if ui.button("Select part").clicked() {
-                                self.selected = Some(index);
+                                self.selected = Some(local);
                                 ui.close_menu();
                             }
                             if ui.button("Remove part").clicked() {
-                                remove_part = Some(index);
+                                remove_part = Some(global);
                                 ui.close_menu();
                             }
                         });
@@ -2849,7 +3024,9 @@ impl SliceBearApp {
                             .add_enabled(!self.slicing, egui::Button::new("Remove selected"))
                             .clicked()
                         {
-                            remove_part = self.selected;
+                            remove_part = self
+                                .selected
+                                .and_then(|local| active.get(local).copied());
                         }
                                                     // Clearing the plate throws away imported parts, so ask first.
                             if self.confirm_clear {
@@ -3042,12 +3219,11 @@ impl SliceBearApp {
             self.packing = false;
             let models = std::mem::take(&mut self.models);
             if !models.is_empty() {
-                self.undo = Some(UndoAction::Clear {
-                    models,
-                    selected: self.selected,
-                });
+                self.undo = Some(UndoAction::Clear { models });
             }
             self.selected = None;
+            self.plates.clear();
+            self.active_plate = 0;
             self.packed.clear();
             self.packed_base.clear();
             self.transforms.clear();
@@ -3072,14 +3248,8 @@ impl SliceBearApp {
                 ));
             } else if index < self.models.len() {
                 let model = self.models.remove(index);
-                if index < self.transforms.len() {
-                    self.transforms.remove(index);
-                }
                 self.undo = Some(UndoAction::Remove { index, model });
-                self.selected = Some(index.min(self.models.len().saturating_sub(1)));
-                if self.models.is_empty() {
-                    self.selected = None;
-                }
+                self.drop_plate_view();
                 repack = true;
             }
         }
@@ -3106,6 +3276,7 @@ impl SliceBearApp {
 
     fn central_panel(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default().show(ctx, |ui| {
+            let mut switch_plate = None;
             ui.horizontal(|ui| {
                 ui.heading("Build plate");
                 if let Some(catalog) = &self.catalog {
@@ -3117,6 +3288,38 @@ impl SliceBearApp {
                         ))
                         .color(Color32::from_gray(155)),
                     );
+                }
+                if self.plates.len() > 1 {
+                    ui.separator();
+                    let busy = self.packing || self.slicing;
+                    if ui
+                        .add_enabled(
+                            !busy && self.active_plate > 0,
+                            egui::Button::new("Previous"),
+                        )
+                        .on_hover_text("Show the previous plate")
+                        .clicked()
+                    {
+                        switch_plate = Some(self.active_plate - 1);
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "Plate {} of {}",
+                            self.active_plate + 1,
+                            self.plates.len()
+                        ))
+                        .strong(),
+                    );
+                    if ui
+                        .add_enabled(
+                            !busy && self.active_plate + 1 < self.plates.len(),
+                            egui::Button::new("Next"),
+                        )
+                        .on_hover_text("Show the next plate")
+                        .clicked()
+                    {
+                        switch_plate = Some(self.active_plate + 1);
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.packing {
@@ -3137,17 +3340,35 @@ impl SliceBearApp {
                                 .color(Color32::from_gray(135)),
                         );
                     } else {
+                        let ready = if self.plates.is_empty() {
+                            self.models.len()
+                        } else {
+                            self.active_models().len()
+                        };
                         ui.label(
                             RichText::new(format!(
                                 "{} model{} ready",
-                                self.models.len(),
-                                if self.models.len() == 1 { "" } else { "s" }
+                                ready,
+                                if ready == 1 { "" } else { "s" }
                             ))
                             .color(Color32::from_gray(145)),
                         );
                     }
                 });
             });
+            if let Some(target) = switch_plate {
+                self.switch_plate(target);
+            }
+            if self.plates.len() > 1 {
+                ui.label(
+                    RichText::new(format!(
+                        "This job needs {} plates. Slice the active plate, then switch to the next one.",
+                        self.plates.len()
+                    ))
+                    .small()
+                    .color(Color32::from_gray(150)),
+                );
+            }
             ui.add_space(4.0);
             let bed = self.bed();
             let layers_available = self.preview.is_some();
@@ -3643,8 +3864,12 @@ impl SliceBearApp {
                 } else {
                     None
                 };
-                let painted: Vec<&[Option<PaintKind>]> =
-                    self.models.iter().map(|model| model.paint.as_slice()).collect();
+                let painted: Vec<&[Option<PaintKind>]> = self
+                    .active_models()
+                    .iter()
+                    .filter_map(|index| self.models.get(*index))
+                    .map(|model| model.paint.as_slice())
+                    .collect();
                 crate::preview::draw_meshes_3d(
                     ui.ctx(),
                     &painter,
@@ -4161,14 +4386,15 @@ impl SliceBearApp {
             }
         }
         if remove && !self.slicing {
-            if let Some(index) = self.selected.take() {
+            if let Some(index) = self
+                .selected
+                .take()
+                .and_then(|local| self.active_model_index(local))
+            {
                 if index < self.models.len() {
                     let model = self.models.remove(index);
                     self.undo = Some(UndoAction::Remove { index, model });
-                    self.selected = Some(index.min(self.models.len().saturating_sub(1)));
-                    if self.models.is_empty() {
-                        self.selected = None;
-                    }
+                    self.drop_plate_view();
                     self.refresh_auto_output();
                     self.queue_repack(true);
                 }
