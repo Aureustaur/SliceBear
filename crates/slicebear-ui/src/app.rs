@@ -1208,19 +1208,43 @@ impl SliceBearApp {
     /// Re-bake one part after a drag frame, so moving a part does not re-transform
     /// every other part on the plate.
     fn apply_transform(&mut self, index: usize) {
-        let (Some(base), Some(transform)) = (
+        let (Some(base), Some(mut transform)) = (
             self.packed_base.get(index).cloned(),
             self.transforms.get(index).copied(),
         ) else {
             return;
         };
-        match transformed_part(&base, &transform) {
-            Ok(part) => {
-                if let Some(slot) = self.packed.get_mut(index) {
-                    *slot = part;
-                }
+        let mut part = match transformed_part(&base, &transform) {
+            Ok(part) => part,
+            Err(error) => {
+                self.set_notice(Notice::Error(error));
+                return;
             }
-            Err(error) => self.set_notice(Notice::Error(error)),
+        };
+        // A turn or a scale change moves the footprint too. Keep its corners on the
+        // bed, not only the centre the user dragged.
+        let half = [part.footprint_mm[0] * 0.5, part.footprint_mm[1] * 0.5];
+        let clamped = clamp_footprint_center(part.position_mm, half, self.bed());
+        let shift = [
+            clamped[0] - part.position_mm[0],
+            clamped[1] - part.position_mm[1],
+        ];
+        if shift[0].abs() > 1e-9 || shift[1].abs() > 1e-9 {
+            transform.offset_mm[0] += shift[0];
+            transform.offset_mm[1] += shift[1];
+            if let Some(slot) = self.transforms.get_mut(index) {
+                *slot = transform;
+            }
+            part = match transformed_part(&base, &transform) {
+                Ok(part) => part,
+                Err(error) => {
+                    self.set_notice(Notice::Error(error));
+                    return;
+                }
+            };
+        }
+        if let Some(slot) = self.packed.get_mut(index) {
+            *slot = part;
         }
     }
 

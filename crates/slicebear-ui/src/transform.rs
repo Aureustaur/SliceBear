@@ -384,7 +384,8 @@ pub fn clamp_footprint_center(
             },
         ],
         crate::preview::BedShape::Delta { radius_mm } => {
-            let limit = (radius_mm - half[0].max(half[1])).max(0.0);
+            // The limit must cover the footprint corner, not only its longer side.
+            let limit = (radius_mm - half[0].hypot(half[1])).max(0.0);
             let distance = (target[0] * target[0] + target[1] * target[1]).sqrt();
             if distance > limit && distance > 0.0 {
                 [target[0] / distance * limit, target[1] / distance * limit]
@@ -553,8 +554,11 @@ mod tests {
     fn a_round_plate_keeps_the_part_inside_the_radius() {
         let bed = crate::preview::BedShape::Delta { radius_mm: 110.0 };
         let clamped = clamp_footprint_center([200.0, 0.0], [10.0, 10.0], bed);
-        assert!((clamped[0] - 100.0).abs() < 1e-9);
+        let limit = 110.0 - 10.0f64.hypot(10.0);
+        assert!((clamped[0] - limit).abs() < 1e-9);
         assert!(clamped[1].abs() < 1e-9);
+        let corner = [clamped[0] + 10.0, clamped[1] + 10.0];
+        assert!(corner[0].hypot(corner[1]) <= 110.0 + 1e-9);
     }
 
     #[test]
