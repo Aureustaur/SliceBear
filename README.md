@@ -35,6 +35,10 @@ SliceBear is completely local by default: no account, no cloud slicer, no AI/ML 
 | :---: | :---: |
 | ![Printers and duct map](docs/screenshots/printers-duct.png) | ![Calibrate tab](docs/screenshots/calibrate.png) |
 
+| Setup & Tune Guide |
+| :---: |
+| ![Setup and Tune guide](docs/screenshots/setup-tune.png) |
+
 | About & Opt-In GitHub Updater |
 | :---: |
 | ![About tab](docs/screenshots/about.png) |
