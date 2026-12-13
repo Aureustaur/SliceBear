@@ -6094,11 +6094,22 @@ impl eframe::App for SliceBearApp {
         self.drain_slice(ctx);
         self.drain_preview_reload();
         self.drain_dispatch();
+        // A send is a background thread. Keep the window open so a close cannot cut
+        // the upload in half. The user can close again when the send is done.
+        if self.dispatch_rx.is_some() && ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.notice = Some(Notice::Info(
+                "Sending to the printer. Wait for the send to finish, then close the app."
+                    .to_string(),
+            ));
+            ctx.request_repaint();
+        }
         self.drain_status();
         self.poll_status(ctx);
         self.handle_drop(ctx);
         self.process_shortcuts(ctx);
         self.poll_update_events();
+        self.poll_link_fetch();
         self.top_tab_bar(ctx);
         self.shortcuts_window(ctx);
         match self.active_tab {
