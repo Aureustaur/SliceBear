@@ -327,7 +327,7 @@ fn run(args: SliceArgs) -> Result<()> {
             infill_pattern,
             adaptive: args.adaptive,
             overhang_cooling: args.overhang_cooling,
-            supports: args.supports,
+            supports: args.supports.then_some(true),
             ironing: args.ironing.then_some(true),
             sequential: args.sequential.then_some(true),
             wall_ordering,

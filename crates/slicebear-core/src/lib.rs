@@ -82,8 +82,9 @@ pub struct Overrides {
     pub adaptive: bool,
     /// Raise the fan on overhang paths. The machine profile can also enable it.
     pub overhang_cooling: bool,
-    /// Generate tree supports even when the machine profile leaves them disabled.
-    pub supports: bool,
+    /// Turn tree supports on or off. `None` keeps the machine profile value, so an
+    /// explicit choice wins in both directions.
+    pub supports: Option<bool>,
     pub brim_width_mm: Option<f64>,
     /// Run or skip the low-flow ironing pass. `None` keeps the profile value.
     pub ironing: Option<bool>,
@@ -417,7 +418,9 @@ fn slice_impl(
     };
     let mut support_settings =
         support::SupportSettings::from_config(&machine.profile, &material, params.layer_height_mm);
-    support_settings.enabled |= request.overrides.supports;
+    if let Some(supports) = request.overrides.supports {
+        support_settings.enabled = supports;
+    }
     // Painting support is an explicit request even when the profile has automatic
     // supports off. A blocker alone does not need a support pass.
     support_settings.enabled |=

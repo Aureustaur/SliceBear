@@ -762,7 +762,7 @@ fn a_painted_support_face_reaches_the_plate_pipeline() {
         preset: Preset::Draft,
         output: plain_output.clone(),
         overrides: Overrides {
-            supports: true,
+            supports: Some(true),
             ..Overrides::default()
         },
         dispatch: false,
@@ -783,6 +783,52 @@ fn a_painted_support_face_reaches_the_plate_pipeline() {
     assert!(
         gcode.contains("TYPE:support"),
         "the painted support face produced no support paths"
+    );
+}
+
+#[test]
+fn an_explicit_no_supports_beats_the_profile() {
+    let dir = work_dir("supports-off");
+    let configs = dir.join("configs");
+    std::fs::create_dir_all(&configs).unwrap();
+    // Copy the Bearpole profile with tree supports on, the state the app's own
+    // profile directory was in when the toggle could not turn them off.
+    let profile = std::fs::read_to_string(paths::config_file("bearpole.toml")).unwrap();
+    let profile = profile.replacen("[print]\n", "[print]\ntree_supports = true\n", 1);
+    std::fs::write(configs.join("bearpole.toml"), profile).unwrap();
+    std::fs::copy(
+        paths::config_file("materials.toml"),
+        configs.join("materials.toml"),
+    )
+    .unwrap();
+
+    let model = dir.join("stepped.stl");
+    write_ascii_boxes(&model, &[(20.0, 20.0, 4.0, 0.0), (30.0, 30.0, 4.0, 4.0)]);
+    let slice_with = |supports: Option<bool>, name: &str| {
+        let output = dir.join(name);
+        slice(&SliceRequest {
+            model: model.clone(),
+            config_dir: configs.clone(),
+            machine_id: "bearpole".to_string(),
+            material_id: "pla".to_string(),
+            preset: Preset::Functional,
+            output: output.clone(),
+            overrides: Overrides {
+                supports,
+                ..Overrides::default()
+            },
+            dispatch: false,
+        })
+        .unwrap();
+        std::fs::read_to_string(output).unwrap()
+    };
+    assert!(
+        slice_with(None, "profile.gcode").contains("TYPE:support"),
+        "the profile asks for tree supports"
+    );
+    assert!(
+        !slice_with(Some(false), "off.gcode").contains("TYPE:support"),
+        "an explicit no must turn the profile supports off"
     );
 }
 
@@ -812,7 +858,7 @@ fn sequential_printing_rejects_supports() {
         output: dir.join("plate.gcode"),
         overrides: Overrides {
             sequential: Some(true),
-            supports: true,
+            supports: Some(true),
             ..Overrides::default()
         },
         dispatch: false,
@@ -1163,7 +1209,7 @@ fn command_line_overrides_reach_the_plan() {
             infill_pattern: Some(slicebear_core::InfillPattern::Grid),
             adaptive: false,
             overhang_cooling: false,
-            supports: false,
+            supports: Some(false),
             ironing: None,
             sequential: None,
             wall_ordering: None,
@@ -1542,7 +1588,7 @@ fn an_overhang_gets_the_cpap_fan_boost() {
         output: output.clone(),
         overrides: Overrides {
             overhang_cooling: true,
-            supports: false,
+            supports: Some(false),
             ..Overrides::default()
         },
         dispatch: false,
