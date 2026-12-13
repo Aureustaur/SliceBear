@@ -2664,11 +2664,8 @@ impl SliceBearApp {
                             }
                         }).response.on_hover_text("Choose the active printer profile (bed size, kinematics, firmware, and Moonraker target).");
                     if self.profile_is_example {
-                        ui.label(
-                            RichText::new("Shipped example profile")
-                                .small()
-                                .color(Color32::from_gray(145)),
-                        );
+                        let muted = UiPalette::from_visuals(ui.visuals()).muted_text;
+                        ui.label(RichText::new("Shipped example profile").small().color(muted));
                     }
                     ui.add_space(6.0);
                     ui.label(RichText::new("Material").strong());
