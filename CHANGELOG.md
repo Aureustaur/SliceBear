@@ -4,7 +4,7 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
-## Unreleased
+## v1.19.0 — 2026-12-13
 
 Adds the optional Setup & Tune guide, labels the shipped profiles as examples, and syncs the Bearpole calibration.
 

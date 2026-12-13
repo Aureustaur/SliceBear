@@ -79,7 +79,7 @@ clarity. Items 1 to 10 are done and committed.
     legend.** The marking tests up to nine points per solid segment, and a
     legend that names the colour lets a user verify the bridge fan. Size: small.
 
-Outside the code: open the v1.18.2 release page or the Actions run and confirm
+Outside the code: open the v1.19.0 release page or the Actions run and confirm
 that the archives and checksums exist.
 
 ## Later
