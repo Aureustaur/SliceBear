@@ -461,9 +461,10 @@ appear in a per-machine override.
 
 A bridge is a solid infill path that crosses at least 0.4 mm of open air, and it
 must touch supported material. Sparse infill is never a bridge. A 1 mm roof over
-a tunnel prints no bridge spans, because its lowest solid layer turns sparse. A
-vendor `bridge_fan_speed = 0` means "no separate bridge speed", so the importer
-writes `fan_max_pct` as the bridge fan.
+a tunnel prints one span: only the strip over the gap is solid, and its lines
+count because they start on the rim. A 0.6 mm roof on the same tunnel prints 18
+spans. A vendor `bridge_fan_speed = 0` means "no separate bridge speed", so the
+importer writes `fan_max_pct` as the bridge fan.
 
 `polymer` (`pla`, `petg`, `abs_asa` or `tpu`; default `pla`) tells the melt model
 which thermal constants to use. The heater-limited flow estimate and the dynamic

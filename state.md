@@ -60,13 +60,14 @@ Four follow-ups are done, each in its own commit.
 - **Cooling warning.** The importer adds a caution when the vendor profile has
   `cooling = 0` and keeps a fan band, and names the band. The reference bundle
   notes Lion PETG at 30-100 % and Lion ABS at 0 %.
-- **Bridge rule in the docs.** `docs/PRINTERS.md` now states solid infill only,
-  the 0.4 mm minimum, the 1 mm roof limit and that a vendor
+- **Bridge rule in the docs.** `docs/PRINTERS.md` states solid infill only, the
+  0.4 mm minimum and the 1 mm roof result, and that a vendor
   `bridge_fan_speed = 0` means the maximum.
 
-Known limit: a 1 mm roof over a tunnel prints no bridge spans at all, because
-its lowest solid layer turns sparse. A 0.6 mm roof on the same tunnel prints 18
-spans. The bridge check needs a solid path that touches supported material.
+Bridge result: a 1 mm roof over a tunnel prints one span, because only the strip
+over the gap is solid and its lines start on the rim. A 0.6 mm roof on the same
+tunnel prints 18 spans. The bridge check still needs a solid path that touches
+supported material.
 
 ## This batch: v1.15.0, the importer ships
 
@@ -227,10 +228,9 @@ Resolved: the `roof.rs` to `planner.rs` import cycle. `roof.rs` now takes
 `ROADMAP.md` holds the ranked list. The finished items sit under "Done after
 v1.16.0" there. The first three open items are:
 
-1. Mark bridges that are not top skin; a 1 mm tunnel roof prints no bridge
-   spans, and a cap or a thin roof prints many.
+1. Fix the Plater toggle bookkeeping; the toggles mark Print Settings modified.
 2. Split the fan statistics; `fan_boosts` counts overhang boosts and bridges.
-3. Check the README version in the release script; the badge is edited by hand.
+3. Cover README and `Cargo.lock` in the release check.
 
 The hardware validation work (painted support print, sequential print on the
 3DLS, calibration write-back) stays in the "Later" part of `ROADMAP.md` and in
