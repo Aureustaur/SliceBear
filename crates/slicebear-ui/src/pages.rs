@@ -1450,7 +1450,7 @@ impl SettingsSearch {
                     .hint_text("Filter rows by name")
                     .desired_width(260.0),
             );
-            if !self.query.is_empty() && ui.small_button("Clear").clicked() {
+            if !self.query.is_empty() && ui.button("Clear").clicked() {
                 self.query.clear();
             }
         });
@@ -1542,7 +1542,7 @@ pub fn section_card(
         .corner_radius(8.0)
         .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width().min(720.0));
+            ui.set_min_width(ui.available_width().min(1040.0));
             ui.label(RichText::new(title).size(15.0).strong());
             ui.add_space(6.0);
             body(ui);

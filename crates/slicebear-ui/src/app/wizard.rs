@@ -284,7 +284,7 @@ impl SliceBearApp {
                             StarterArchetype::CoreXy => "CoreXY",
                             StarterArchetype::Delta => "Delta",
                         };
-                        if ui.selectable_label(self.wizard.archetype == arch, short).clicked() {
+                        let wiz_pal = crate::theme::UiPalette::from_visuals(ui.visuals()); if ui.add(crate::theme::toggle_button(self.wizard.archetype == arch, short, wiz_pal)).clicked() {
                             self.wizard.apply_archetype(arch);
                         }
                     }

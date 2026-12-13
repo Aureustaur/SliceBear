@@ -641,12 +641,7 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
         {
             let _ = writeln!(
                 out,
-                "M104 S{:.0} ; leave the first-layer temperature",
-                params.nozzle_temp_c
-            );
-            let _ = writeln!(
-                out,
-                "M109 S{:.0} ; wait for the tower temperature",
+                "M104 S{:.0} ; transition to tower temperature without parking nozzle",
                 params.nozzle_temp_c
             );
         }

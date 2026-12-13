@@ -2708,7 +2708,7 @@ impl SliceBearApp {
                 }
                 ui.horizontal(|ui| {
                     if ui
-                        .small_button("All print settings...")
+                        .button("All print settings...")
                         .on_hover_text("Open the Print Settings tab")
                         .clicked()
                     {
@@ -2801,7 +2801,7 @@ impl SliceBearApp {
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.add_path)
                             .hint_text("Path to a mesh")
-                            .desired_width(ui.available_width() - 58.0),
+                            .desired_width((ui.available_width() - 74.0).max(120.0)),
                     );
                     if self.focus_add_path {
                         response.request_focus();
@@ -2853,7 +2853,7 @@ impl SliceBearApp {
                     } else {
                         ui.label(
                             RichText::new("Set cost_per_kg in the material to show a price")
-                                .weak(),
+                                .color(UiPalette::from_visuals(ui.visuals()).subtle_text),
                         );
                     }
                     ui.label(format!(
@@ -2903,6 +2903,7 @@ impl SliceBearApp {
                     self.output_auto = false;
                 }
                 ui.horizontal_wrapped(|ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     if ui
                         .button("Part name")
                         .on_hover_text("Use the first model name as the save name")
@@ -3078,7 +3079,7 @@ impl SliceBearApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("View").strong());
                 if ui
-                    .selectable_label(!layers_visible, "Model")
+                    .add(crate::theme::toggle_button(!layers_visible, "Model", UiPalette::from_visuals(ui.visuals())))
                     .on_hover_text("Show the packed models on the bed")
                     .clicked()
                 {
@@ -3086,7 +3087,7 @@ impl SliceBearApp {
                 }
                 ui.add_enabled_ui(layers_available, |ui| {
                     if ui
-                        .selectable_label(layers_visible, "Layers")
+                        .add(crate::theme::toggle_button(layers_visible, "Layers", UiPalette::from_visuals(ui.visuals())))
                         .on_hover_text("Show the toolpath from the last slice")
                         .clicked()
                     {
@@ -3094,7 +3095,7 @@ impl SliceBearApp {
                     }
                     if layers_visible
                         && ui
-                            .selectable_label(self.layers_3d, "3D")
+                            .add(crate::theme::toggle_button(self.layers_3d, "3D", UiPalette::from_visuals(ui.visuals())))
                             .on_hover_text(
                                 "Orbit the sliced model. Turn this off for one flat layer.",
                             )
@@ -3196,7 +3197,7 @@ impl SliceBearApp {
                         (TransformMode::Scale, "Scale", "Drag a part up or down to scale (S)"),
                     ] {
                         if ui
-                            .selectable_label(self.transform_mode == mode, label)
+                            .add(crate::theme::toggle_button(self.transform_mode == mode, label, UiPalette::from_visuals(ui.visuals())))
                             .on_hover_text(hint)
                             .clicked()
                         {
@@ -3205,7 +3206,7 @@ impl SliceBearApp {
                     }
                     ui.separator();
                     if ui
-                        .selectable_label(self.pending_face, "Place on face")
+                        .add(crate::theme::toggle_button(self.pending_face, "Place on face", UiPalette::from_visuals(ui.visuals())))
                         .on_hover_text("Highlight candidate faces and click one to put it on the bed (Shift+F)")
                         .clicked()
                     {

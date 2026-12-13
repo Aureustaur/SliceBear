@@ -224,3 +224,19 @@ pub fn color_swatch(ui: &mut egui::Ui, color: Color32, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     ui.painter().rect_filled(rect, 2.0, color);
 }
+
+/// Framed toggle button that looks clearly clickable whether selected or not.
+pub fn toggle_button(
+    selected: bool,
+    label: impl Into<String>,
+    palette: UiPalette,
+) -> egui::Button<'static> {
+    let text = label.into();
+    if selected {
+        egui::Button::new(egui::RichText::new(text).strong().color(Color32::WHITE))
+            .fill(palette.primary_fill)
+            .stroke(Stroke::new(1.5_f32, Color32::from_rgb(185, 225, 255)))
+    } else {
+        egui::Button::new(egui::RichText::new(text))
+    }
+}
