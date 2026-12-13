@@ -171,6 +171,7 @@ fn send_moonraker(
 
     let mut started = false;
     if network.auto_start_print {
+        wait_for_klipper_ready(&agent, &base, key.as_deref(), Duration::from_secs(35))?;
         let url = format!(
             "{base}/printer/print/start?filename={}",
             url_encode(filename)
@@ -193,6 +194,37 @@ fn send_moonraker(
         started,
         woke,
     })
+}
+
+fn wait_for_klipper_ready(
+    agent: &ureq::Agent,
+    base: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> Result<()> {
+    let url = format!("{base}/printer/info");
+    let deadline = std::time::Instant::now() + timeout;
+    let mut last_state = String::from("unreachable");
+
+    loop {
+        if let Ok(body) = get_text(agent, &url, api_key) {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+                if let Some(state) = json["result"]["state"].as_str() {
+                    if state == "ready" {
+                        return Ok(());
+                    }
+                    last_state = state.to_string();
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(Error::dispatch(format!(
+                "Moonraker did not reach Klipper ready state within {}s (last state: {last_state})",
+                timeout.as_secs()
+            )));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 fn send_octoprint(
@@ -517,30 +549,6 @@ mod tests {
         (format!("http://{address}"), handle)
     }
 
-    fn serve_many(
-        responses: &'static [&'static str],
-    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let handle = std::thread::spawn(move || {
-            let mut requests = Vec::new();
-            for response in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                requests.push(read_request(&mut stream));
-                stream
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 {response}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
-                        )
-                        .as_bytes(),
-                    )
-                    .unwrap();
-            }
-            requests
-        });
-        (format!("http://{address}"), handle)
-    }
-
     #[test]
     fn moonraker_upload_posts_multipart_and_starts() {
         let (base, handle) = serve_once("200 OK");
@@ -578,9 +586,46 @@ mod tests {
         assert!(!report.started);
     }
 
+    fn serve_many_with(
+        responses: &[(&str, &str)],
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let owned: Vec<(String, String)> = responses
+            .iter()
+            .map(|(status, body)| ((*status).to_string(), (*body).to_string()))
+            .collect();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::with_capacity(owned.len());
+            for (status, body) in owned {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                seen.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let reply = format!(
+                    "HTTP/1.1 {status}
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, reply.as_bytes());
+            }
+            seen
+        });
+        (format!("http://{addr}"), handle)
+    }
+
     #[test]
     fn moonraker_wakes_and_starts_when_configured() {
-        let (base, handle) = serve_many(&["200 OK", "200 OK", "200 OK"]);
+        let (base, handle) = serve_many_with(&[
+            ("200 OK", ""),
+            ("200 OK", ""),
+            ("200 OK", r#"{"result":{"state":"ready"}}"#),
+            ("200 OK", ""),
+        ]);
         let profile = profile(
             "bearpole",
             Network {
@@ -590,14 +635,21 @@ mod tests {
                 ..network("moonraker", &base, None)
             },
         );
-        let report = send(&profile, "G28\n", Path::new("cube one.gcode")).unwrap();
+        let report = send(
+            &profile,
+            "G28
+",
+            Path::new("cube one.gcode"),
+        )
+        .unwrap();
         let requests = handle.join().unwrap();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         assert!(requests[0]
             .starts_with("POST /machine/device_power/device?device=Printer&action=on HTTP/1.1"));
         assert!(requests[1].starts_with("POST /server/files/upload HTTP/1.1"));
+        assert!(requests[2].starts_with("GET /printer/info HTTP/1.1"));
         assert!(
-            requests[2].starts_with("POST /printer/print/start?filename=cube%20one.gcode HTTP/1.1")
+            requests[3].starts_with("POST /printer/print/start?filename=cube%20one.gcode HTTP/1.1")
         );
         assert!(report.woke);
         assert!(report.started);
