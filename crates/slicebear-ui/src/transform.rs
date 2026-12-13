@@ -360,11 +360,23 @@ pub fn largest_flat_face_normal(mesh: &Mesh) -> Option<[f64; 3]> {
         .map(|plane| plane.normal)
 }
 
+/// Farthest XY distance from `centre` to a mesh vertex. A circle is convex, so
+/// every edge and triangle between the vertices stays inside a circle of this
+/// radius. Use the real shape instead of the bounding-box corner.
+pub fn footprint_radius(mesh: &Mesh, centre: [f64; 2]) -> f64 {
+    mesh.triangles
+        .iter()
+        .flat_map(|triangle| triangle.iter())
+        .map(|vertex| (vertex[0] - centre[0]).hypot(vertex[1] - centre[1]))
+        .fold(0.0, f64::max)
+}
+
 /// Keep a part footprint centre inside the printable area, so a drag cannot push
 /// a part over the edge of the plate.
 pub fn clamp_footprint_center(
     target: [f64; 2],
     half: [f64; 2],
+    footprint_radius_mm: Option<f64>,
     bed: crate::preview::BedShape,
 ) -> [f64; 2] {
     match bed {
@@ -384,8 +396,10 @@ pub fn clamp_footprint_center(
             },
         ],
         crate::preview::BedShape::Delta { radius_mm } => {
-            // The limit must cover the footprint corner, not only its longer side.
-            let limit = (radius_mm - half[0].hypot(half[1])).max(0.0);
+            // The limit must cover the farthest real vertex. Without the mesh, the
+            // bounding-box corner is a safe fallback.
+            let footprint = footprint_radius_mm.unwrap_or_else(|| half[0].hypot(half[1]));
+            let limit = (radius_mm - footprint).max(0.0);
             let distance = (target[0] * target[0] + target[1] * target[1]).sqrt();
             if distance > limit && distance > 0.0 {
                 [target[0] / distance * limit, target[1] / distance * limit]
@@ -543,22 +557,37 @@ mod tests {
             width_mm: 200.0,
             height_mm: 200.0,
         };
-        let clamped = clamp_footprint_center([300.0, -40.0], [10.0, 5.0], bed);
+        let clamped = clamp_footprint_center([300.0, -40.0], [10.0, 5.0], None, bed);
         assert!((clamped[0] - 190.0).abs() < 1e-9);
         assert!((clamped[1] - 5.0).abs() < 1e-9);
-        let inside = clamp_footprint_center([100.0, 100.0], [10.0, 5.0], bed);
+        let inside = clamp_footprint_center([100.0, 100.0], [10.0, 5.0], None, bed);
         assert_eq!(inside, [100.0, 100.0]);
     }
 
     #[test]
     fn a_round_plate_keeps_the_part_inside_the_radius() {
         let bed = crate::preview::BedShape::Delta { radius_mm: 110.0 };
-        let clamped = clamp_footprint_center([200.0, 0.0], [10.0, 10.0], bed);
+        let clamped = clamp_footprint_center([200.0, 0.0], [10.0, 10.0], None, bed);
         let limit = 110.0 - 10.0f64.hypot(10.0);
         assert!((clamped[0] - limit).abs() < 1e-9);
         assert!(clamped[1].abs() < 1e-9);
         let corner = [clamped[0] + 10.0, clamped[1] + 10.0];
         assert!(corner[0].hypot(corner[1]) <= 110.0 + 1e-9);
+        // A round part with radius 10 reaches 100 mm, while a box corner only reaches
+        // 95.86 mm. The real footprint must allow the closer spot.
+        let round = clamp_footprint_center([200.0, 0.0], [10.0, 10.0], Some(10.0), bed);
+        assert!((round[0] - 100.0).abs() < 1e-9);
+        assert!(round[0] > clamped[0] + 4.0);
+    }
+
+    #[test]
+    fn the_footprint_radius_uses_the_real_vertices() {
+        let part = cube_part();
+        let (min, max) = part.mesh.bounds();
+        let centre = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5];
+        let radius = footprint_radius(&part.mesh, centre);
+        let half = [(max[0] - min[0]) * 0.5, (max[1] - min[1]) * 0.5];
+        assert!((radius - half[0].hypot(half[1])).abs() < 1e-6);
     }
 
     #[test]

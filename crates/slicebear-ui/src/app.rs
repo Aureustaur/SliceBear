@@ -29,9 +29,9 @@ use crate::prefs::{load_prefs, save_prefs, UiPrefs};
 use crate::preview::{draw_bed, BedShape, PreviewColor, ToolpathPreview};
 use crate::theme::{color_swatch, ThemeMode, UiPalette};
 use crate::transform::{
-    bed_drag_delta, clamp_footprint_center, compose, face_normal, largest_flat_face_normal,
-    matrix_to_euler, ortho_ray, ray_hits_box, ray_hits_triangle, rotation_from_to, rotation_matrix,
-    transformed_part, PartTransform,
+    bed_drag_delta, clamp_footprint_center, compose, face_normal, footprint_radius,
+    largest_flat_face_normal, matrix_to_euler, ortho_ray, ray_hits_box, ray_hits_triangle,
+    rotation_from_to, rotation_matrix, transformed_part, PartTransform,
 };
 use calibration::CalibrationState;
 use import::ImportPanel;
@@ -340,31 +340,6 @@ fn http_destination(label: &str, network: &config::Network) -> Option<String> {
         .filter(|host| host.starts_with("http://") || host.starts_with("https://"))?;
     let port = network.port.map(|port| format!(", port {port}"));
     Some(format!("{label} at {host}{}", port.unwrap_or_default()))
-}
-
-/// Nearest triangle hit on one part along a ray, with the distance last in the tuple.
-fn nearest_face_hit(
-    part: &PackedPart,
-    origin: [f64; 3],
-    direction: [f64; 3],
-) -> Option<(f64, usize, [f64; 3], [f64; 3])> {
-    let mut best: Option<(f64, usize, [f64; 3], [f64; 3])> = None;
-    for (triangle_index, triangle) in part.mesh.triangles.iter().enumerate() {
-        let Some(t) = ray_hits_triangle(origin, direction, triangle) else {
-            continue;
-        };
-        if best.is_none_or(|(nearest, _, _, _)| t > nearest) {
-            if let Some(normal) = face_normal(triangle) {
-                let hit = [
-                    origin[0] + direction[0] * t,
-                    origin[1] + direction[1] * t,
-                    origin[2] + direction[2] * t,
-                ];
-                best = Some((t, triangle_index, normal, hit));
-            }
-        }
-    }
-    best
 }
 
 /// Two short lines for the part info: the support estimate that decides
@@ -1221,10 +1196,11 @@ impl SliceBearApp {
                 return;
             }
         };
-        // A turn or a scale change moves the footprint too. Keep its corners on the
-        // bed, not only the centre the user dragged.
+        // A turn or a scale change moves the footprint too. Keep its real outline on
+        // the bed, not only the centre the user dragged.
         let half = [part.footprint_mm[0] * 0.5, part.footprint_mm[1] * 0.5];
-        let clamped = clamp_footprint_center(part.position_mm, half, self.bed());
+        let radius = footprint_radius(&part.mesh, part.position_mm);
+        let clamped = clamp_footprint_center(part.position_mm, half, Some(radius), self.bed());
         let shift = [
             clamped[0] - part.position_mm[0],
             clamped[1] - part.position_mm[1],
@@ -1431,71 +1407,9 @@ impl SliceBearApp {
         nearest.map(|(_, index)| index)
     }
 
-    /// Nearest triangle under the pointer on one part: distance, triangle index, normal
-    /// and hit point. Used by Place on face and by painting. A greater distance is nearer
-    /// the viewer because the pick ray points at the viewer.
-    fn pick_face_hit_at(
-        &self,
-        index: usize,
-        pointer: egui::Pos2,
-        rect: egui::Rect,
-        bed: BedShape,
-    ) -> Option<(usize, [f64; 3], [f64; 3])> {
-        let part = self.packed.get(index)?;
-        let (origin, direction) = self.pick_ray(pointer, rect, bed)?;
-        if let Some((_, triangle, normal, hit)) = nearest_face_hit(part, origin, direction) {
-            return Some((triangle, normal, hit));
-        }
-        // A click a few pixels off a face still picks the nearest triangle around the
-        // pointer, so thin edges and small faces are easier to choose.
-        for radius in [6.0_f32, 12.0] {
-            let mut best: Option<(f64, usize, [f64; 3], [f64; 3])> = None;
-            for step in 0..12 {
-                let angle = std::f32::consts::TAU * step as f32 / 12.0;
-                let shifted = pointer + egui::vec2(angle.cos() * radius, angle.sin() * radius);
-                let Some((origin, direction)) = self.pick_ray(shifted, rect, bed) else {
-                    continue;
-                };
-                if let Some(hit) = nearest_face_hit(part, origin, direction) {
-                    if best.is_none_or(|(nearest, _, _, _)| hit.0 > nearest) {
-                        best = Some(hit);
-                    }
-                }
-            }
-            if let Some((_, triangle, normal, hit)) = best {
-                return Some((triangle, normal, hit));
-            }
-        }
-        None
-    }
-
-    /// Normal and plane offset of the nearest face under the pointer, used by Place on face.
-    fn pick_face_plane_at(
-        &self,
-        index: usize,
-        pointer: egui::Pos2,
-        rect: egui::Rect,
-        bed: BedShape,
-    ) -> Option<([f64; 3], f64)> {
-        let (_, normal, hit) = self.pick_face_hit_at(index, pointer, rect, bed)?;
-        let dist = normal[0] * hit[0] + normal[1] * hit[1] + normal[2] * hit[2];
-        Some((normal, dist))
-    }
-
-    /// Normal of the nearest face under the pointer, used by Place on face.
-    fn pick_face_at(
-        &self,
-        index: usize,
-        pointer: egui::Pos2,
-        rect: egui::Rect,
-        bed: BedShape,
-    ) -> Option<[f64; 3]> {
-        self.pick_face_plane_at(index, pointer, rect, bed)
-            .map(|(normal, _)| normal)
-    }
-
     /// Nearest triangle under the pointer across every part. Paint needs the actual
     /// triangle, not only its plane, so a stroke stays inside the surface it started on.
+    /// Place on face uses the same pick, so it turns the face under the cursor.
     fn pick_paint_hit(
         &self,
         pointer: egui::Pos2,
@@ -1535,11 +1449,15 @@ impl SliceBearApp {
             .get(index)
             .map_or([0.0, 0.0], |part| part.footprint_mm);
         let half = [footprint[0] * 0.5, footprint[1] * 0.5];
+        let radius = self
+            .packed
+            .get(index)
+            .map(|part| footprint_radius(&part.mesh, part.position_mm));
         let target = [
             base.position_mm[0] + offset[0],
             base.position_mm[1] + offset[1],
         ];
-        let clamped = clamp_footprint_center(target, half, bed);
+        let clamped = clamp_footprint_center(target, half, radius, bed);
         [
             clamped[0] - base.position_mm[0],
             clamped[1] - base.position_mm[1],
@@ -1558,21 +1476,15 @@ impl SliceBearApp {
     }
 
     fn place_selected_on_face(&mut self, pointer: egui::Pos2, rect: egui::Rect, bed: BedShape) {
-        let Some(selected) = self.selected else {
-            self.set_notice(Notice::Info("Select a part first".to_string()));
-            return;
-        };
-        let index = self
-            .pick_part_at(pointer, rect, bed)
-            .unwrap_or(selected)
-            .min(self.packed.len().saturating_sub(1));
-        self.selected = Some(index);
-        let Some(normal) = self.pick_face_at(index, pointer, rect, bed) else {
+        // Use the same exact surface pick as painting. The old part-box pick plus the
+        // ring of shifted rays could choose a face away from the pointer.
+        let Some((index, _, normal, _)) = self.pick_paint_hit(pointer, rect, bed) else {
             self.set_notice(Notice::Error(
                 "Click a face of a part to place it on the bed".to_string(),
             ));
             return;
         };
+        self.selected = Some(index);
         self.turn_face_down(index, normal);
     }
 
@@ -4265,21 +4177,22 @@ impl SliceBearApp {
                         )
                     })
                 } else if self.pending_face {
-                    let target = self
-                        .selected
-                        .filter(|&index| index < self.packed.len())
-                        .or(Some(0));
-                    target.map(|part_index| {
-                        let hovered_plane = response
-                            .hover_pos()
-                            .and_then(|pointer| self.pick_face_plane_at(part_index, pointer, rect, bed))
-                            .map(|(n, d)| ([n[0] as f32, n[1] as f32, n[2] as f32], d as f32));
-                        crate::preview::FaceOverlay {
-                            part_index,
-                            hovered_plane,
-                            hovered_triangle: None,
-                        }
-                    })
+                    response
+                        .hover_pos()
+                        .and_then(|pointer| self.pick_paint_hit(pointer, rect, bed))
+                        .map(|(part_index, _, normal, hit)| {
+                            let dist = normal[0] * hit[0]
+                                + normal[1] * hit[1]
+                                + normal[2] * hit[2];
+                            crate::preview::FaceOverlay {
+                                part_index,
+                                hovered_plane: Some((
+                                    [normal[0] as f32, normal[1] as f32, normal[2] as f32],
+                                    dist as f32,
+                                )),
+                                hovered_triangle: None,
+                            }
+                        })
                 } else {
                     None
                 };
