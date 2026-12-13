@@ -30,7 +30,7 @@ Updated: 2026-12-12, after the v1.16.0 release and the first follow-ups.
 ## Next, ranked by value
 
 Updated 2026-12-13. Ranked by risk to a real print, then release safety, then
-clarity. Items 1 to 8 are done in the working tree.
+clarity. Items 1 to 9 are done in the working tree.
 
 1. **Make adaptive layers and overhang cooling two-way too.** Done. `Overrides`
    takes `Option<bool>` for both, so an unticked box wins, with a test.
@@ -64,8 +64,9 @@ clarity. Items 1 to 8 are done in the working tree.
 8. **Document the tree-support keys.** Done. `docs/PRINTERS.md` has a table
    for the six `tree_*` tuning keys, with the range and default of each.
 
-9. **Deal with the stale `status.md`.** It says v1.8.0; two records that
-   disagree waste time. Update it or remove it. Size: small.
+9. **Deal with the stale `status.md`.** Done. The file was never tracked, so it
+   is removed, together with its `.gitignore` line. `state.md` is the only
+   record.
 
 10. **Add a test helper that copies and patches a config dir.** Three tests now
     copy `configs/` by hand to change one key. One helper keeps them from

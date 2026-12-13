@@ -220,8 +220,8 @@ and the branch are pushed.
 7. Two test homes. Four roof tests drive `plan()` and stay in `planner.rs`; four
    call the roof functions and live in `roof.rs`. Decide which file owns roof
    behaviour before the next roof change.
-8. Old status file. `status.md` describes v1.8.0 and stays untracked and ignored;
-   this file is the current record.
+8. (resolved) Old status file. `status.md` is removed, with its `.gitignore`
+   line; this file is the only record.
 
 Resolved: the `roof.rs` to `planner.rs` import cycle. `roof.rs` now takes
 `chain_segments` from `infill.rs`.
@@ -229,10 +229,9 @@ Resolved: the `roof.rs` to `planner.rs` import cycle. `roof.rs` now takes
 ## Next steps
 
 `ROADMAP.md` holds the ranked list. The finished items sit under "Done after
-v1.16.0" there. The first two open items are:
+v1.16.0" there. The next open item is:
 
-1. Deal with the stale `status.md`: update it or remove it.
-2. Add a test helper that copies and patches a config dir.
+1. Add a test helper that copies and patches a config dir.
 
 The hardware validation work (painted support print, sequential print on the
 3DLS, calibration write-back) stays in the "Later" part of `ROADMAP.md` and in
@@ -240,8 +239,8 @@ the open issues above.
 
 ## Standing rules
 
-- Commit only when the owner asks. Never stage the untracked STLs in `tests/`,
-  `status.md` or `reference/`.
+- Commit only when the owner asks. Never stage the untracked STLs in `tests/`
+  or `reference/`.
 - Run fmt, clippy with `-D warnings`, and the workspace tests before a commit.
 - Keep a change only if it helps the measured result, or if it changes no output
   (a refactor).
