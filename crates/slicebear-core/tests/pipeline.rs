@@ -448,7 +448,7 @@ fn slices_the_bundled_100mm_cube_on_bearpole() {
         .filter(|line| line.starts_with("M106 S") && !line.contains("S0 ;"))
         .collect();
     assert!(!fan_lines.is_empty());
-    assert!(gcode.contains("; flow limit: 15.000 mm3/s"));
+    assert!(gcode.contains("; flow limit: 13.500 mm3/s"));
 }
 
 #[test]
@@ -1557,7 +1557,7 @@ fn an_overhang_gets_the_cpap_fan_boost() {
         "overhang paths did not raise the fan"
     );
     let gcode = std::fs::read_to_string(&output).unwrap();
-    assert!(gcode.contains("; cooling: cpap (overhang boost 100%, blower lead 80 ms)"));
+    assert!(gcode.contains("; cooling: cpap (overhang boost 100%, blower lead 650 ms)"));
 }
 
 #[test]
@@ -2118,7 +2118,7 @@ fn overhang_cooling_raises_the_fan_before_the_overhang_run() {
         "no overhang fan boost was counted"
     );
     assert!(
-        gcode.contains("blower lead 80 ms"),
+        gcode.contains("blower lead 650 ms"),
         "the header must state the blower lead time"
     );
     // Bridges raise the fan on both slices, so the flag must add fan commands on top.

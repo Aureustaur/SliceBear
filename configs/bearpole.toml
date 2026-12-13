@@ -58,10 +58,10 @@ max_layer_height_mm = 0.32               # derived: 80% of the nozzle
 # if the declared cone does not match the hardware-derived cone.
 shape = "delta_cone"
 bed_radius_mm = 130.0                    # [printer:FLSun Super Racer] bed_shape: 72-point circle of r=130
-max_z_mm = 336.999                       # Klipper max_z = min(position_endstop); stepper_c is the binding tower
+max_z_mm = 336.874                       # Klipper max_z = min(position_endstop); stepper_c is the binding tower
 delta_radius_mm = 151.773201             # SAVE_CONFIG [printer] delta_radius
 arm_length_mm = 315.0                    # SAVE_CONFIG stepper_a/b/c arm_length
-cone_start_z_mm = 298.024                # Klipper limit_z; radius starts tapering above this Z
+cone_start_z_mm = 297.899                # Klipper limit_z; radius starts tapering above this Z
 cone_top_radius_mm = 0.0                 # cone apex at max_z_mm
 # Klipper also declares minimum_z_position = -15.0, which only exists so the nozzle
 # can be primed below the bed. SliceBear treats z >= 0 as the printable range.
@@ -72,9 +72,9 @@ cone_top_radius_mm = 0.0                 # cone apex at max_z_mm
 a_angle_deg = 210.651407
 b_angle_deg = 329.807653
 c_angle_deg = 90.0
-a_position_endstop_mm = 338.423
-b_position_endstop_mm = 338.110
-c_position_endstop_mm = 336.999
+a_position_endstop_mm = 338.298
+b_position_endstop_mm = 337.985
+c_position_endstop_mm = 336.874
 
 [motion]
 max_speed_xy_mm_s = 350.0                # [printer] max_velocity
@@ -115,7 +115,7 @@ first_layer_mm_s = 35.0                  # first_layer_speed
 [extruder]
 drive_type = "direct"
 model = "BIQU H2 V2S"
-max_volumetric_flow_mm3_s = 15.0         # [filament:Lion PLA Delta] / [filament:Lion PETG] filament_max_volumetric_speed
+max_volumetric_flow_mm3_s = 13.5         # [filament:Lion PLA Delta] / [filament:Lion PETG] filament_max_volumetric_speed
 # Klipper's [firmware_retraction] is the machine truth. PrusaSlicer's
 # [printer:FLSun Super Racer] still carries the older 1.0 mm / 30 mm/s and is not adopted.
 base_retract_mm = 1.2                    # [firmware_retraction] retract_length
@@ -132,7 +132,7 @@ min_spin_floor_pct = 12.0
 max_power_cap_pct = 40.0
 overhang_boost_pct = 100.0               # fan target on overhangs when enabled
 overhang_boost_enabled = false           # opt in with --overhang-cooling
-fan_lead_time_ms = 80.0                  # VESC CPAP turbine spin-up; boost is applied this early
+fan_lead_time_ms = 650.0                  # VESC CPAP turbine spin-up; boost is applied this early
 
 [probe]
 # BTT Eddy V2/Duo eddy-current scanner on the toolhead. Klipper meshes only the printed

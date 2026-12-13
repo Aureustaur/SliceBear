@@ -992,7 +992,7 @@ mod tests {
         assert_eq!(params.fan_max_pct, 75.0);
         assert_eq!(params.disable_fan_first_layers, 3);
         assert_eq!(params.full_fan_speed_layer, 5);
-        assert_eq!(params.flow_limit_mm3_s, 15.0);
+        assert_eq!(params.flow_limit_mm3_s, 13.5);
         assert_eq!(params.base_speed_mm_s, 120.0);
         assert_eq!(params.external_perimeter_speed_mm_s, 66.0);
         assert_eq!(params.first_layer_speed_mm_s, 35.0);
@@ -1028,7 +1028,7 @@ mod tests {
         let params = bear_params();
         assert_eq!(params.suggested_temp_range(), (220.0, 190.0, 5.0));
         assert_eq!(params.suggested_pa_range(), (0.0, 0.08, 0.01));
-        assert_eq!(params.suggested_flow_range(), (9.0, 17.5, 2.5));
+        assert_eq!(params.suggested_flow_range(), (8.0, 16.0, 2.5));
     }
 
     #[test]
