@@ -406,9 +406,12 @@ fn print_report(report: &SliceReport) {
     );
     if report.stats.overhang_paths > 0 {
         println!(
-            "cooling    {} overhang path(s), {} CPAP boost(s)",
-            report.stats.overhang_paths, report.stats.fan_boosts
+            "cooling    {} overhang path(s), {} boost(s)",
+            report.stats.overhang_paths, report.stats.overhang_boosts
         );
+    }
+    if report.stats.bridge_boosts > 0 {
+        println!("bridge     {} fan raise(s)", report.stats.bridge_boosts);
     }
     if report.stats.flow_limited_paths > 0 {
         println!(

@@ -228,9 +228,9 @@ Resolved: the `roof.rs` to `planner.rs` import cycle. `roof.rs` now takes
 `ROADMAP.md` holds the ranked list. The finished items sit under "Done after
 v1.16.0" there. The first three open items are:
 
-1. Split the fan statistics; `fan_boosts` counts overhang boosts and bridges.
-2. Cover README and `Cargo.lock` in the release check.
-3. Add `--no-supports` to the CLI.
+1. Cover README and `Cargo.lock` in the release check.
+2. Add `--no-supports` to the CLI.
+3. Document the six `tree_*` support keys.
 
 The hardware validation work (painted support print, sequential print on the
 3DLS, calibration write-back) stays in the "Later" part of `ROADMAP.md` and in

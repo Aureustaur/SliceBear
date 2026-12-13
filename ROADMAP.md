@@ -30,7 +30,7 @@ Updated: 2026-12-12, after the v1.16.0 release and the first follow-ups.
 ## Next, ranked by value
 
 Updated 2026-12-13. Ranked by risk to a real print, then release safety, then
-clarity. Items 1 to 4 are done in the working tree. Item 8 is partly done:
+clarity. Items 1 to 5 are done in the working tree. Item 8 is partly done:
 `tree_supports` is documented, the six related keys are not.
 
 1. **Make adaptive layers and overhang cooling two-way too.** Done. `Overrides`
@@ -49,9 +49,10 @@ clarity. Items 1 to 4 are done in the working tree. Item 8 is partly done:
    longer pins the whole print block in `ui.toml`. The profile editor still
    marks itself when its own controls change.
 
-5. **Split the fan statistics.** `fan_boosts` counts both overhang boosts and
-   bridge raises, so the CLI number means two things. A test already had to
-   stop using it. Size: small.
+5. **Split the fan statistics.** Done. `Stats` has `overhang_boosts` and
+   `bridge_boosts`; a lead-time command counts for the path it prepares for. The
+   CLI prints the overhang boost with the path count and the bridge raises on
+   their own line.
 
 6. **Cover README and `Cargo.lock` in the release check.** The badge, the intro
    line and four lock entries are hand-edited; the script checks only the file

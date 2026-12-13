@@ -49,7 +49,10 @@ pub struct Stats {
     pub max_y_mm: f64,
     pub max_z_mm: f64,
     pub overhang_paths: u64,
-    pub fan_boosts: u64,
+    /// Fan raises that came from the overhang boost.
+    pub overhang_boosts: u64,
+    /// Fan raises that came from the bridge fan: a span, or the hold after one.
+    pub bridge_boosts: u64,
     /// Paths the hotend melt ceiling slowed down.
     pub flow_limited_paths: u64,
     /// Slowest speed the melt ceiling forced, mm/s. Zero until a path is limited.
@@ -171,6 +174,14 @@ fn filament_grams(filament_mm: f64, filament_area_mm2: f64, density_g_cm3: f64) 
 pub struct FanStep {
     pub fan: f64,
     pub duration_s: f64,
+}
+
+/// Why the fan sits above the layer base on one planned path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FanReason {
+    Base,
+    Overhang,
+    Bridge,
 }
 
 /// Place the fan commands for one layer and fold in the blower lead time. A path that
@@ -591,12 +602,20 @@ impl<'a> Emitter<'a> {
                 runs.extend(overhang_runs(path));
             }
             let mut steps = Vec::with_capacity(runs.len());
+            let mut reasons = Vec::with_capacity(runs.len());
             let mut boosted_runs = 0;
             for run in &runs {
                 let boosted = self.input.overhang_cooling && run.overhang && boost_pct > 0.0;
                 if boosted {
                     boosted_runs += 1;
                 }
+                reasons.push(if run.bridge {
+                    FanReason::Bridge
+                } else if boosted {
+                    FanReason::Overhang
+                } else {
+                    FanReason::Base
+                });
                 let throttle = crate::thermal::volumetric::throttle(
                     self.requested_feed_for(run.role),
                     run.width_mm,
@@ -623,12 +642,16 @@ impl<'a> Emitter<'a> {
             const BRIDGE_HOLD_S: f64 = 1.0;
             let mut last_bridge_end: Option<f64> = None;
             let mut elapsed_s = 0.0;
-            for (run, step) in runs.iter().zip(steps.iter_mut()) {
+            for (index, (run, step)) in runs.iter().zip(steps.iter_mut()).enumerate() {
                 if run.bridge {
                     step.fan = bridge_fan;
                     last_bridge_end = Some(elapsed_s + step.duration_s);
-                } else if last_bridge_end.is_some_and(|end| elapsed_s - end <= BRIDGE_HOLD_S) {
-                    step.fan = step.fan.max(bridge_fan);
+                } else if last_bridge_end.is_some_and(|end| elapsed_s - end <= BRIDGE_HOLD_S)
+                    && step.fan < bridge_fan
+                {
+                    // The hold raises this run to the bridge fan, so it is a bridge raise.
+                    step.fan = bridge_fan;
+                    reasons[index] = FanReason::Bridge;
                 }
                 elapsed_s += step.duration_s;
             }
@@ -648,6 +671,17 @@ impl<'a> Emitter<'a> {
                 1.0
             };
             let commands = plan_fan_commands(&steps, lead_s);
+            // The lead time can raise the fan on the path before the one that needs it.
+            // Give that command the reason of the path it prepares for, so each counter
+            // names the cause and not the path that carries the command.
+            let mut command_reasons = reasons.clone();
+            for index in 0..steps.len().saturating_sub(1) {
+                if steps[index + 1].fan > steps[index].fan + 1e-9
+                    && steps[index].duration_s >= lead_s
+                {
+                    command_reasons[index] = reasons[index + 1];
+                }
+            }
             self.stats.overhang_paths += boosted_runs;
             let base_temp_c = self.input.material.nozzle_temp_c;
             let temp_cmds = if print_index > 0 && self.solver.is_some() {
@@ -715,7 +749,11 @@ impl<'a> Emitter<'a> {
                 if (*fan - f64::from(self.fan)).abs() > 0.5 {
                     self.set_fan(*fan)?;
                     if *fan > base_fan + 0.5 {
-                        self.stats.fan_boosts += 1;
+                        match command_reasons[run_idx] {
+                            FanReason::Overhang => self.stats.overhang_boosts += 1,
+                            FanReason::Bridge => self.stats.bridge_boosts += 1,
+                            FanReason::Base => {}
+                        }
                     }
                 }
                 let accel_cfg = &self.input.machine.profile.motion.accel;

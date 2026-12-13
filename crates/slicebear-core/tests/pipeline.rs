@@ -1664,7 +1664,7 @@ fn an_overhang_gets_the_cpap_fan_boost() {
         "the stepped overhang was not detected"
     );
     assert!(
-        report.stats.fan_boosts > 0,
+        report.stats.overhang_boosts > 0,
         "overhang paths did not raise the fan"
     );
     let gcode = std::fs::read_to_string(&output).unwrap();
@@ -1690,7 +1690,7 @@ fn fixed_slice_keeps_cpap_overhang_cooling_off_without_opt_in() {
         report.stats.overhang_paths, 0,
         "overhang cooling must be opt-in"
     );
-    // Bridges raise the fan on their own, so fan_boosts is not an overhang signal here.
+    // No boost is requested, so the cooling header stays absent.
     let gcode = std::fs::read_to_string(&output).unwrap();
     assert!(!gcode.contains("; cooling:"));
 }
@@ -2218,8 +2218,6 @@ fn overhang_cooling_raises_the_fan_before_the_overhang_run() {
     };
     let (plain_report, _plain) = slice_with(false, "plain.gcode");
     let (report, gcode) = slice_with(true, "cooling.gcode");
-    // Bridges raise the fan on both slices, so count the overhang boost itself, not every
-    // fan change.
     assert_eq!(
         plain_report.stats.overhang_paths, 0,
         "no boost without the flag"
@@ -2232,10 +2230,14 @@ fn overhang_cooling_raises_the_fan_before_the_overhang_run() {
         gcode.contains("blower lead 650 ms"),
         "the header must state the blower lead time"
     );
-    // Bridges raise the fan on both slices, so the flag must add fan commands on top.
+    // Bridges raise the fan on both slices, so only the overhang counter may grow.
     assert!(
-        report.stats.fan_boosts > plain_report.stats.fan_boosts,
-        "the cooled slice must raise the fan more often than the plain one"
+        report.stats.overhang_boosts > plain_report.stats.overhang_boosts,
+        "the cooled slice must boost the fan more often than the plain one"
+    );
+    assert!(
+        report.stats.bridge_boosts > 0 && plain_report.stats.bridge_boosts > 0,
+        "the cap prints bridges, so both slices must raise the fan for them"
     );
     // The boost goes through the CPAP fan map, so it is still a legal ESC pulse.
     let boost = gcode
@@ -2317,7 +2319,7 @@ fn a_bridge_prints_the_bridge_fan_value() {
     .unwrap();
 
     let output = dir.join("bridge.gcode");
-    slice(&SliceRequest {
+    let report = slice(&SliceRequest {
         model,
         config_dir,
         machine_id: "bearpole".to_string(),
@@ -2328,6 +2330,14 @@ fn a_bridge_prints_the_bridge_fan_value() {
         dispatch: false,
     })
     .unwrap();
+    assert!(
+        report.stats.bridge_boosts > 0,
+        "the bridge fan raise was not counted"
+    );
+    assert_eq!(
+        report.stats.overhang_boosts, 0,
+        "no overhang boost was requested, so that counter stays at zero"
+    );
     let gcode = std::fs::read_to_string(output).unwrap();
 
     // 60 % of the fan scale is M106 S153; the layer fan is 75 %, or M106 S191.
