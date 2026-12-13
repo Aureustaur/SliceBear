@@ -4,6 +4,16 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## v1.18.2 — 2026-12-13
+
+Fixes a dispatch race on Moonraker and syncs the Bearpole profile with the latest printer calibration.
+
+### Dispatch
+- **Wait for klippy before auto-start.** A send with auto-start now polls Moonraker's `/printer/info` until the ready state before it calls `/printer/print/start`, so the start does not race a restart or a firmware retry.
+
+### Profiles
+- **Bearpole calibration sync.** Adopted the latest `SAVE_CONFIG`: tower endstops 338.298 / 337.985 / 336.874 mm, `max_z_mm` 336.874 and `cone_start_z_mm` 297.899. The PLA baseline now caps flow at 13.5 mm3/s and waits 650 ms for the VESC CPAP turbine, and the calibration flow tower and tests follow.
+
 ## v1.18.1 — 2026-12-12
 
 Adds a Plater brim toggle and width slider with persisted preferences, plus desktop screenshots in the README.
