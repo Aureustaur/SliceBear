@@ -16,7 +16,8 @@ use slicebear_core::gcode::{format_cost, format_duration};
 use slicebear_core::machine::Envelope;
 use slicebear_core::mesh::Mesh;
 use slicebear_core::placement::{
-    merge_parts, pack_plates, Orientation, PackedPart, PackedPlate, DEFAULT_PART_GAP_MM,
+    add_parts, merge_parts, pack_parts, pack_plates, Orientation, PackedPart, PackedPlate,
+    DEFAULT_PART_GAP_MM,
 };
 use slicebear_core::{
     config, dispatch, slice_plate, slice_plate_painted, DispatchReport, Machine, Overrides,
@@ -28,9 +29,9 @@ use crate::prefs::{load_prefs, save_prefs, UiPrefs};
 use crate::preview::{draw_bed, BedShape, PreviewColor, ToolpathPreview};
 use crate::theme::{color_swatch, ThemeMode, UiPalette};
 use crate::transform::{
-    bed_drag_delta, clamp_footprint_center, compose, face_normal, matrix_to_euler, ortho_ray,
-    ray_hits_box, ray_hits_triangle, rotation_from_to, rotation_matrix, transformed_part,
-    PartTransform,
+    bed_drag_delta, clamp_footprint_center, compose, face_normal, largest_flat_face_normal,
+    matrix_to_euler, ortho_ray, ray_hits_box, ray_hits_triangle, rotation_from_to, rotation_matrix,
+    transformed_part, PartTransform,
 };
 use calibration::CalibrationState;
 use import::ImportPanel;
@@ -222,6 +223,11 @@ impl LoadedModel {
     }
 }
 
+/// How many hidden plates may keep a toolpath preview. One preview can hold many
+/// megabytes, so a job with many plates must not keep one per plate. A dropped preview
+/// is read back from its G-code file when the plate is shown again.
+const MAX_STORED_PREVIEWS: usize = 2;
+
 /// The slice result and view state for one plate. Moving it out while the plate is
 /// active avoids cloning large toolpath previews on every switch.
 #[derive(Default)]
@@ -233,6 +239,8 @@ struct PlateSlice {
     show_layers: bool,
     settings_stale: bool,
     settings_version: u64,
+    /// When this plate was last active. The oldest stored previews go first.
+    used_at: u64,
 }
 
 /// One build plate after an automatic split. `models` holds indices into the app's
@@ -244,6 +252,33 @@ struct Plate {
     transforms: Vec<PartTransform>,
     /// The slice result, kept while another plate is active.
     slice: PlateSlice,
+}
+
+/// Drop the hidden previews that were seen longest ago, until only
+/// `MAX_STORED_PREVIEWS` plates keep one. The active plate is never touched, so the
+/// total stays at most `MAX_STORED_PREVIEWS + 1`.
+fn trim_stored_previews(plates: &mut [Plate], active: usize) {
+    let mut stored: Vec<(u64, usize)> = plates
+        .iter()
+        .enumerate()
+        .filter(|(index, plate)| *index != active && plate.slice.preview.is_some())
+        .map(|(index, plate)| (plate.slice.used_at, index))
+        .collect();
+    let excess = stored.len().saturating_sub(MAX_STORED_PREVIEWS);
+    if excess == 0 {
+        return;
+    }
+    stored.sort_unstable();
+    for (_, index) in stored.into_iter().take(excess) {
+        plates[index].slice.preview = None;
+    }
+}
+
+/// A background re-read of a saved G-code file. It runs when a plate's preview was
+/// dropped to save memory, so the plate does not need a new slice.
+struct PreviewReload {
+    path: PathBuf,
+    rx: Receiver<Result<ToolpathPreview, String>>,
 }
 
 type LoadMessage = Result<LoadedModel, String>;
@@ -305,6 +340,31 @@ fn http_destination(label: &str, network: &config::Network) -> Option<String> {
         .filter(|host| host.starts_with("http://") || host.starts_with("https://"))?;
     let port = network.port.map(|port| format!(", port {port}"));
     Some(format!("{label} at {host}{}", port.unwrap_or_default()))
+}
+
+/// Nearest triangle hit on one part along a ray, with the distance last in the tuple.
+fn nearest_face_hit(
+    part: &PackedPart,
+    origin: [f64; 3],
+    direction: [f64; 3],
+) -> Option<(f64, usize, [f64; 3], [f64; 3])> {
+    let mut best: Option<(f64, usize, [f64; 3], [f64; 3])> = None;
+    for (triangle_index, triangle) in part.mesh.triangles.iter().enumerate() {
+        let Some(t) = ray_hits_triangle(origin, direction, triangle) else {
+            continue;
+        };
+        if best.is_none_or(|(nearest, _, _, _)| t > nearest) {
+            if let Some(normal) = face_normal(triangle) {
+                let hit = [
+                    origin[0] + direction[0] * t,
+                    origin[1] + direction[1] * t,
+                    origin[2] + direction[2] * t,
+                ];
+                best = Some((t, triangle_index, normal, hit));
+            }
+        }
+    }
+    best
 }
 
 /// Two short lines for the part info: the support estimate that decides
@@ -403,6 +463,8 @@ pub struct SliceBearApp {
     plates: Vec<Plate>,
     /// Index into `plates` for the plate shown in the Plater.
     active_plate: usize,
+    /// Order stamp for plate switches, used to evict the oldest stored previews.
+    plate_use_clock: u64,
     selected: Option<usize>,
     packed: Vec<PackedPart>,
     /// The packer's output before the user's transforms are baked in.
@@ -423,6 +485,8 @@ pub struct SliceBearApp {
     pack_error: Option<String>,
     preview: Option<ToolpathPreview>,
     preview_generation: u64,
+    /// A preview being read back from a saved G-code file.
+    preview_reload: Option<PreviewReload>,
     gl_renderer: Option<crate::gl_view::ToolpathGlRenderer>,
     report: Option<SliceReport>,
     layer: usize,
@@ -674,6 +738,7 @@ impl SliceBearApp {
             models: Vec::new(),
             plates: Vec::new(),
             active_plate: 0,
+            plate_use_clock: 0,
             selected: None,
             packed: Vec::new(),
             packed_base: Vec::new(),
@@ -691,6 +756,7 @@ impl SliceBearApp {
             pack_error: None,
             preview: None,
             preview_generation: 0,
+            preview_reload: None,
             gl_renderer: cc
                 .gl
                 .as_deref()
@@ -819,7 +885,15 @@ impl SliceBearApp {
             show_layers: std::mem::take(&mut self.show_layers),
             settings_stale: std::mem::take(&mut self.settings_stale),
             settings_version: self.slice_settings_version,
+            used_at: self.next_plate_use(),
         }
+    }
+
+    /// The next order stamp for a plate that becomes hidden. The previews that were
+    /// hidden longest go first when memory is trimmed.
+    fn next_plate_use(&mut self) -> u64 {
+        self.plate_use_clock = self.plate_use_clock.wrapping_add(1);
+        self.plate_use_clock
     }
 
     /// Put a stored slice back into the active view. A settings change made while the
@@ -851,6 +925,7 @@ impl SliceBearApp {
         if target >= self.plates.len() || target == self.active_plate {
             return;
         }
+        self.preview_reload = None;
         let slice = self.take_plate_slice();
         if let Some(plate) = self.plates.get_mut(self.active_plate) {
             plate.transforms = self.transforms.clone();
@@ -869,6 +944,10 @@ impl SliceBearApp {
             Some(0)
         };
         self.restore_plate_slice(target_slice);
+        trim_stored_previews(&mut self.plates, self.active_plate);
+        if self.report.is_some() && self.preview.is_none() && !self.settings_stale {
+            self.reload_plate_preview();
+        }
         self.paint_mode = PaintMode::Off;
         self.painting = false;
         self.pending_face = false;
@@ -909,6 +988,7 @@ impl SliceBearApp {
         self.transform_redo.clear();
         self.selected = None;
         self.preview = None;
+        self.preview_reload = None;
         self.show_layers = false;
         self.report = None;
         self.slice_elapsed_secs = None;
@@ -1254,8 +1334,9 @@ impl SliceBearApp {
 
     /// The old toolpath no longer matches the plate after a transform.
     fn invalidate_preview(&mut self) {
-        if self.preview.is_some() {
+        if self.preview.is_some() || self.report.is_some() {
             self.preview = None;
+            self.preview_reload = None;
             self.show_layers = false;
             self.settings_stale = true;
         }
@@ -1280,7 +1361,8 @@ impl SliceBearApp {
         )
     }
 
-    /// Nearest part along the view ray, if any.
+    /// Nearest part along the view ray, if any. A pointer up to 14 px outside a part
+    /// still picks it, so small parts are easy to grab.
     fn pick_part_at(&self, pointer: egui::Pos2, rect: egui::Rect, bed: BedShape) -> Option<usize> {
         let (origin, direction) = self.pick_ray(pointer, rect, bed)?;
         let mut best: Option<(usize, f64)> = None;
@@ -1292,11 +1374,42 @@ impl SliceBearApp {
                 }
             }
         }
-        best.map(|(index, _)| index)
+        if let Some((index, _)) = best {
+            return Some(index);
+        }
+        let mut nearest: Option<(f32, usize)> = None;
+        for (index, part) in self.packed.iter().enumerate() {
+            let (min, max) = part.mesh.bounds();
+            let mut screen_min = [f32::INFINITY; 2];
+            let mut screen_max = [f32::NEG_INFINITY; 2];
+            for x in [min[0], max[0]] {
+                for y in [min[1], max[1]] {
+                    for z in [min[2], max[2]] {
+                        let point = self.view_point(bed, rect, [x as f32, y as f32, z as f32]);
+                        screen_min[0] = screen_min[0].min(point.x);
+                        screen_min[1] = screen_min[1].min(point.y);
+                        screen_max[0] = screen_max[0].max(point.x);
+                        screen_max[1] = screen_max[1].max(point.y);
+                    }
+                }
+            }
+            let dx = (screen_min[0] - pointer.x)
+                .max(pointer.x - screen_max[0])
+                .max(0.0);
+            let dy = (screen_min[1] - pointer.y)
+                .max(pointer.y - screen_max[1])
+                .max(0.0);
+            let distance = dx.hypot(dy);
+            if distance <= 14.0 && nearest.is_none_or(|(best, _)| distance < best) {
+                nearest = Some((distance, index));
+            }
+        }
+        nearest.map(|(_, index)| index)
     }
 
-    /// Nearest triangle under the pointer on one part: triangle index, normal and hit
-    /// point. Used by Place on face and by painting.
+    /// Nearest triangle under the pointer on one part: distance, triangle index, normal
+    /// and hit point. Used by Place on face and by painting. A greater distance is nearer
+    /// the viewer because the pick ray points at the viewer.
     fn pick_face_hit_at(
         &self,
         index: usize,
@@ -1306,23 +1419,30 @@ impl SliceBearApp {
     ) -> Option<(usize, [f64; 3], [f64; 3])> {
         let part = self.packed.get(index)?;
         let (origin, direction) = self.pick_ray(pointer, rect, bed)?;
-        let mut best: Option<(f64, usize, [f64; 3], [f64; 3])> = None;
-        for (triangle_index, triangle) in part.mesh.triangles.iter().enumerate() {
-            let Some(t) = ray_hits_triangle(origin, direction, triangle) else {
-                continue;
-            };
-            if best.is_none_or(|(nearest, _, _, _)| t > nearest) {
-                if let Some(normal) = face_normal(triangle) {
-                    let hit = [
-                        origin[0] + direction[0] * t,
-                        origin[1] + direction[1] * t,
-                        origin[2] + direction[2] * t,
-                    ];
-                    best = Some((t, triangle_index, normal, hit));
+        if let Some((_, triangle, normal, hit)) = nearest_face_hit(part, origin, direction) {
+            return Some((triangle, normal, hit));
+        }
+        // A click a few pixels off a face still picks the nearest triangle around the
+        // pointer, so thin edges and small faces are easier to choose.
+        for radius in [6.0_f32, 12.0] {
+            let mut best: Option<(f64, usize, [f64; 3], [f64; 3])> = None;
+            for step in 0..12 {
+                let angle = std::f32::consts::TAU * step as f32 / 12.0;
+                let shifted = pointer + egui::vec2(angle.cos() * radius, angle.sin() * radius);
+                let Some((origin, direction)) = self.pick_ray(shifted, rect, bed) else {
+                    continue;
+                };
+                if let Some(hit) = nearest_face_hit(part, origin, direction) {
+                    if best.is_none_or(|(nearest, _, _, _)| hit.0 > nearest) {
+                        best = Some(hit);
+                    }
                 }
             }
+            if let Some((_, triangle, normal, hit)) = best {
+                return Some((triangle, normal, hit));
+            }
         }
-        best.map(|(_, triangle, normal, hit)| (triangle, normal, hit))
+        None
     }
 
     /// Normal and plane offset of the nearest face under the pointer, used by Place on face.
@@ -1429,6 +1549,11 @@ impl SliceBearApp {
             ));
             return;
         };
+        self.turn_face_down(index, normal);
+    }
+
+    /// Turn one part so `normal` points at the bed.
+    fn turn_face_down(&mut self, index: usize, normal: [f64; 3]) {
         let Some(transform) = self.transforms.get(index).copied() else {
             return;
         };
@@ -1443,6 +1568,25 @@ impl SliceBearApp {
         }
         self.apply_transform(index);
         self.invalidate_preview();
+    }
+
+    /// Turn the selected part so its largest flat surface rests on the bed.
+    fn place_largest_face_down(&mut self) {
+        let Some(index) = self.selected else {
+            self.set_notice(Notice::Info("Select a part first".to_string()));
+            return;
+        };
+        let Some(normal) = self
+            .packed
+            .get(index)
+            .and_then(|part| largest_flat_face_normal(&part.mesh))
+        else {
+            self.set_notice(Notice::Info(
+                "No flat face was found on this part".to_string(),
+            ));
+            return;
+        };
+        self.turn_face_down(index, normal);
     }
 
     /// Paint one brush stamp on the nearest face. The hit triangle is always included;
@@ -1809,6 +1953,7 @@ impl SliceBearApp {
     fn mark_settings_stale(&mut self) {
         self.settings_version = self.settings_version.wrapping_add(1);
         self.settings_stale = true;
+        self.preview_reload = None;
     }
 
     fn set_notice(&mut self, notice: Notice) {
@@ -1831,6 +1976,7 @@ impl SliceBearApp {
         self.report = None;
         self.slice_elapsed_secs = None;
         self.preview = None;
+        self.preview_reload = None;
         self.show_layers = false;
         self.settings_stale = false;
         self.layer = 0;
@@ -2058,14 +2204,13 @@ impl SliceBearApp {
     }
 
     fn drain_loads(&mut self) {
-        let mut changed = false;
+        let mut loaded = Vec::new();
         loop {
             match self.load_rx.try_recv() {
                 Ok(Ok(model)) => {
                     self.pending_loads = self.pending_loads.saturating_sub(1);
                     self.set_notice(Notice::Info(format!("Loaded {}", model.name())));
-                    self.models.push(model);
-                    changed = true;
+                    loaded.push(model);
                 }
                 Ok(Err(error)) => {
                     self.pending_loads = self.pending_loads.saturating_sub(1);
@@ -2075,11 +2220,113 @@ impl SliceBearApp {
                 Err(mpsc::TryRecvError::Disconnected) => break,
             }
         }
-        if changed {
-            self.undo = None;
+        if loaded.is_empty() {
+            return;
+        }
+        self.undo = None;
+        if self.plates.is_empty() || self.packing || self.pack_due.is_some() {
+            self.models.extend(loaded);
             self.drop_plate_view();
             self.refresh_auto_output();
             self.queue_repack(true);
+        } else {
+            for model in loaded {
+                self.add_loaded_model(model);
+            }
+            self.refresh_auto_output();
+        }
+    }
+
+    /// Put one new model on a plate without moving the parts that are already there.
+    /// The active plate is tried first. A plate that has no room gets a new plate.
+    fn add_loaded_model(&mut self, model: LoadedModel) {
+        let name = model.name();
+        let mesh = model.mesh.clone();
+        let Some(machine) = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.machine(&self.machine_id))
+            .cloned()
+        else {
+            self.set_notice(Notice::Error(
+                "The selected machine profile is not loaded".to_string(),
+            ));
+            return;
+        };
+        let order: Vec<usize> = std::iter::once(self.active_plate)
+            .chain((0..self.plates.len()).filter(|index| *index != self.active_plate))
+            .collect();
+        for plate_index in order {
+            let existing = if plate_index == self.active_plate {
+                self.packed.clone()
+            } else {
+                self.plates[plate_index]
+                    .base
+                    .iter()
+                    .zip(&self.plates[plate_index].transforms)
+                    .map(|(base, transform)| {
+                        transformed_part(base, transform).unwrap_or_else(|_| base.clone())
+                    })
+                    .collect()
+            };
+            let Ok(mut parts) = add_parts(
+                &existing,
+                vec![(name.clone(), mesh.clone())],
+                &machine,
+                self.gap_mm,
+                self.auto_prepare,
+            ) else {
+                continue;
+            };
+            let Some(part) = parts.pop() else {
+                continue;
+            };
+            self.models.push(model);
+            let model_index = self.models.len() - 1;
+            {
+                let plate = &mut self.plates[plate_index];
+                plate.models.push(model_index);
+                plate.base.push(part.clone());
+                plate.transforms.push(PartTransform::default());
+                // The plate changed, so an old slice no longer matches it.
+                plate.slice = PlateSlice::default();
+            }
+            if plate_index == self.active_plate {
+                self.packed_base.push(part);
+                self.transforms.push(PartTransform::default());
+                self.rebuild_packed();
+                self.selected = self.packed.len().checked_sub(1);
+                self.invalidate_preview();
+                self.fit_view(self.bed());
+            }
+            self.set_notice(Notice::Info(format!(
+                "Added {name} to plate {}",
+                plate_index + 1
+            )));
+            return;
+        }
+        // Every existing plate is full, so keep this part on a plate of its own.
+        match pack_parts(
+            vec![(name.clone(), mesh)],
+            &machine,
+            self.gap_mm,
+            self.auto_prepare,
+        ) {
+            Ok(parts) => {
+                self.models.push(model);
+                let model_index = self.models.len() - 1;
+                self.plates.push(Plate {
+                    models: vec![model_index],
+                    base: parts,
+                    transforms: vec![PartTransform::default()],
+                    slice: PlateSlice::default(),
+                });
+                self.set_notice(Notice::Info(format!(
+                    "Added {name} on new plate {}",
+                    self.plates.len()
+                )));
+            }
+            Err(error) => self.set_notice(Notice::Error(error.to_string())),
         }
     }
 
@@ -2128,8 +2375,10 @@ impl SliceBearApp {
         self.report.as_ref().map(|report| report.output.clone())
     }
 
+    /// True when the active plate has a slice that matches the current settings. The
+    /// preview does not count: it may be absent while its file is read back after a trim.
     fn has_fresh_slice(&self) -> bool {
-        self.report.is_some() && self.preview.is_some() && !self.settings_stale && !self.slicing
+        self.report.is_some() && !self.settings_stale && !self.slicing
     }
 
     fn printer_destination(&self) -> Option<String> {
@@ -2199,6 +2448,7 @@ impl SliceBearApp {
             return;
         }
         self.save_prompt = None;
+        self.preview_reload = None;
         if self.models.is_empty() {
             self.set_notice(Notice::Error("Add a model before slicing".to_string()));
             return;
@@ -2531,6 +2781,66 @@ impl SliceBearApp {
                 }
                 self.set_notice(Notice::Error("The slicing worker stopped".to_string()));
                 self.finish_slice();
+            }
+        }
+    }
+
+    /// Read a stored slice back from its G-code file when its preview was dropped to
+    /// save memory. Only the view is rebuilt; the slice itself is not made again.
+    fn reload_plate_preview(&mut self) {
+        let Some(report) = &self.report else {
+            return;
+        };
+        let path = report.output.clone();
+        let (tx, rx) = mpsc::channel();
+        self.preview_reload = Some(PreviewReload {
+            path: path.clone(),
+            rx,
+        });
+        let ctx = self.repaint.clone();
+        std::thread::spawn(move || {
+            let result = std::fs::read_to_string(&path)
+                .map(|gcode| ToolpathPreview::parse(&gcode))
+                .map_err(|error| format!("Cannot load the preview of {}: {error}", path.display()));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn drain_preview_reload(&mut self) {
+        let Some(reload) = self.preview_reload.as_ref() else {
+            return;
+        };
+        let result = reload.rx.try_recv();
+        if matches!(result, Err(mpsc::TryRecvError::Empty)) {
+            return;
+        }
+        let path = reload.path.clone();
+        self.preview_reload = None;
+        match result {
+            Ok(Ok(preview)) => {
+                let same_file = self
+                    .report
+                    .as_ref()
+                    .is_some_and(|report| report.output == path);
+                // A newer slice, a settings change or a plate switch wins over this read.
+                if !same_file || self.preview.is_some() || self.settings_stale {
+                    return;
+                }
+                self.layer = preview
+                    .layers
+                    .iter()
+                    .rposition(|layer| !layer.segments.is_empty())
+                    .unwrap_or(0);
+                self.preview = Some(preview);
+                self.preview_generation = self.preview_generation.wrapping_add(1);
+                self.show_layers = true;
+                self.fit_view(self.bed());
+            }
+            Ok(Err(error)) => self.set_notice(Notice::Info(error)),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.set_notice(Notice::Info("The preview load stopped".to_string()));
             }
         }
     }
@@ -3290,6 +3600,7 @@ impl SliceBearApp {
             self.report = None;
             self.slice_elapsed_secs = None;
             self.preview = None;
+            self.preview_reload = None;
             self.show_layers = false;
             self.settings_stale = false;
             self.pack_error = None;
@@ -3385,6 +3696,9 @@ impl SliceBearApp {
                     } else if self.slicing {
                         ui.spinner();
                         ui.label("Slicing...");
+                    } else if self.preview_reload.is_some() {
+                        ui.spinner();
+                        ui.label("Loading preview...");
                     } else if let Some(preview) = &self.preview {
                         ui.label(format!(
                             "{} layer{}",
@@ -3592,6 +3906,18 @@ impl SliceBearApp {
                         } else {
                             self.notice = None;
                         }
+                    }
+                    if ui
+                        .add_enabled(
+                            self.selected.is_some() && !self.packed.is_empty(),
+                            egui::Button::new("Largest face down"),
+                        )
+                        .on_hover_text(
+                            "Turn the selected part so its largest flat face rests on the bed",
+                        )
+                        .clicked()
+                    {
+                        self.place_largest_face_down();
                     }
                     if ui
                         .button("Auto-arrange")
@@ -5206,6 +5532,7 @@ impl eframe::App for SliceBearApp {
         self.drain_loads();
         self.drain_packs();
         self.drain_slice(ctx);
+        self.drain_preview_reload();
         self.drain_dispatch();
         self.drain_status();
         self.poll_status(ctx);
@@ -5511,9 +5838,10 @@ mod tests {
         camera_screen_offset, fit_transform, format_bytes, format_filament, format_slice_time,
         format_travel, network_destination, orbit_focus_from_pan, orbit_pan_for_focus,
         orientation_lines, prepare_saved_target, resolve_machine, resolve_material,
-        resolve_save_target, saved_print_settings, status_text, view_preset_for_key, Catalog,
-        Preset, PrintEdits, SavePrompt, UiPrefs, ViewPreset, BOTTOM_PITCH, FRONT_PITCH, PITCH_MAX,
-        PITCH_MIN, SIDE_YAW, TOP_PITCH,
+        resolve_save_target, saved_print_settings, status_text, trim_stored_previews,
+        view_preset_for_key, Catalog, Plate, PlateSlice, Preset, PrintEdits, SavePrompt, UiPrefs,
+        ViewPreset, BOTTOM_PITCH, FRONT_PITCH, MAX_STORED_PREVIEWS, PITCH_MAX, PITCH_MIN, SIDE_YAW,
+        TOP_PITCH,
     };
     use eframe::egui;
     use slicebear_core::dispatch::PrinterStatus;
@@ -5808,6 +6136,39 @@ mod tests {
             ..prompt
         };
         assert!(resolve_save_target(&empty).is_err());
+    }
+
+    #[test]
+    fn stored_previews_drop_the_plates_seen_longest_ago() {
+        fn plate_with_preview(used_at: u64) -> Plate {
+            Plate {
+                models: Vec::new(),
+                base: Vec::new(),
+                transforms: Vec::new(),
+                slice: PlateSlice {
+                    preview: Some(crate::preview::ToolpathPreview::default()),
+                    used_at,
+                    ..PlateSlice::default()
+                },
+            }
+        }
+        let mut plates = vec![
+            plate_with_preview(1),
+            plate_with_preview(2),
+            plate_with_preview(3),
+            plate_with_preview(4),
+            plate_with_preview(5),
+        ];
+        trim_stored_previews(&mut plates, 4);
+        assert!(
+            plates[4].slice.preview.is_some(),
+            "the active plate keeps its preview"
+        );
+        let kept: Vec<usize> = (0..plates.len())
+            .filter(|index| *index != 4 && plates[*index].slice.preview.is_some())
+            .collect();
+        assert_eq!(kept, vec![2, 3], "only the newest hidden previews stay");
+        assert_eq!(MAX_STORED_PREVIEWS, 2);
     }
 
     #[test]

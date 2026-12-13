@@ -163,6 +163,145 @@ pub fn pack_plates(
     Ok(plates)
 }
 
+/// Place new models around the parts already on one plate. The existing parts keep
+/// their exact position. Each new part is oriented with the same rules as a normal
+/// pack, then moved to the free spot nearest the bed centre that keeps the gap.
+/// An error means the part does not fit beside the existing parts; the caller can put
+/// it on a new plate.
+pub fn add_parts(
+    existing: &[PackedPart],
+    models: Vec<(String, Mesh)>,
+    machine: &Machine,
+    gap_mm: f64,
+    auto_orient: bool,
+) -> Result<Vec<PackedPart>> {
+    let gap = if gap_mm.is_finite() {
+        gap_mm.max(0.0)
+    } else {
+        DEFAULT_PART_GAP_MM
+    };
+    let threshold = machine.profile.print.critical_overhang_deg;
+    let mut occupied: Vec<([f64; 3], [f64; 3])> =
+        existing.iter().map(|part| part.mesh.bounds()).collect();
+    let mut placed = Vec::with_capacity(models.len());
+    for (name, mesh) in models {
+        let mut part = if auto_orient {
+            orient(&mesh, name, threshold)?
+        } else {
+            identity_part(&mesh, name, threshold)?
+        };
+        let (min, max) = part.mesh.bounds();
+        let size = [max[0] - min[0], max[1] - min[1]];
+        let spot = free_spot(machine, size, &occupied, gap).ok_or_else(|| {
+            Error::bounds(format!(
+                "{} does not fit beside the parts on the {} bed",
+                part.name, machine.profile.machine.name
+            ))
+        })?;
+        place_at_corner(&mut part, spot[0], spot[1])?;
+        let (min, max) = part.mesh.bounds();
+        occupied.push((min, max));
+        placed.push(part);
+    }
+    check_parts(&placed, machine)?;
+    Ok(placed)
+}
+
+/// Top-left footprint corner nearest the bed centre that keeps the gap and stays
+/// inside the printable area.
+fn free_spot(
+    machine: &Machine,
+    size: [f64; 2],
+    occupied: &[([f64; 3], [f64; 3])],
+    gap: f64,
+) -> Option<[f64; 2]> {
+    match &machine.envelope {
+        Envelope::Box(boxed) => {
+            if size[0] > boxed.bed_x_mm + BED_EPS || size[1] > boxed.bed_y_mm + BED_EPS {
+                return None;
+            }
+            nearest_free_spot(
+                [0.0; 2],
+                [boxed.bed_x_mm - size[0], boxed.bed_y_mm - size[1]],
+                size,
+                occupied,
+                gap,
+                [boxed.bed_x_mm * 0.5, boxed.bed_y_mm * 0.5],
+                |_| true,
+            )
+        }
+        Envelope::Delta(delta) => {
+            let radius = delta.bed_radius_mm;
+            if size[0] > 2.0 * radius + BED_EPS || size[1] > 2.0 * radius + BED_EPS {
+                return None;
+            }
+            nearest_free_spot(
+                [-radius; 2],
+                [radius - size[0], radius - size[1]],
+                size,
+                occupied,
+                gap,
+                [0.0; 2],
+                |spot| {
+                    let corners = [
+                        [spot[0], spot[1]],
+                        [spot[0] + size[0], spot[1]],
+                        [spot[0], spot[1] + size[1]],
+                        [spot[0] + size[0], spot[1] + size[1]],
+                    ];
+                    corners.iter().all(|corner| {
+                        corner[0] * corner[0] + corner[1] * corner[1] <= radius * radius + BED_EPS
+                    })
+                },
+            )
+        }
+    }
+}
+
+fn nearest_free_spot(
+    min: [f64; 2],
+    max: [f64; 2],
+    size: [f64; 2],
+    occupied: &[([f64; 3], [f64; 3])],
+    gap: f64,
+    centre: [f64; 2],
+    inside: impl Fn([f64; 2]) -> bool,
+) -> Option<[f64; 2]> {
+    const STEP: f64 = 1.0;
+    let mut best: Option<([f64; 2], f64)> = None;
+    let mut y = min[1];
+    while y <= max[1] + BED_EPS {
+        let mut x = min[0];
+        while x <= max[0] + BED_EPS {
+            let spot = [x, y];
+            if inside(spot) && free_at(spot, size, occupied, gap) {
+                let dx = x + size[0] * 0.5 - centre[0];
+                let dy = y + size[1] * 0.5 - centre[1];
+                let distance = dx * dx + dy * dy;
+                if best.is_none_or(|(_, nearest)| distance < nearest) {
+                    best = Some((spot, distance));
+                }
+            }
+            x += STEP;
+        }
+        y += STEP;
+    }
+    best.map(|(spot, _)| spot)
+}
+
+fn free_at(spot: [f64; 2], size: [f64; 2], occupied: &[([f64; 3], [f64; 3])], gap: f64) -> bool {
+    let left = spot[0];
+    let right = spot[0] + size[0];
+    let bottom = spot[1];
+    let top = spot[1] + size[1];
+    occupied.iter().all(|(min, max)| {
+        right + gap <= min[0] + BED_EPS
+            || left - gap >= max[0] - BED_EPS
+            || top + gap <= min[1] + BED_EPS
+            || bottom - gap >= max[1] - BED_EPS
+    })
+}
+
 fn pack_one(part: &PackedPart, machine: &Machine, gap_mm: f64) -> Result<Vec<PackedPart>> {
     pack_oriented(vec![part.clone()], machine, gap_mm).map_err(|error| {
         Error::bounds(format!(
@@ -1020,6 +1159,63 @@ mod tests {
             for part in &plate.parts {
                 machine.check_model(&part.mesh).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn adding_parts_keeps_the_old_layout() {
+        let machine = machine("3dls.toml");
+        let existing =
+            pack_parts(vec![("base".to_string(), cube(20.0))], &machine, 2.0, true).unwrap();
+        let before = existing[0].mesh.bounds();
+        let added = add_parts(
+            &existing,
+            vec![("new".to_string(), cube(20.0))],
+            &machine,
+            2.0,
+            true,
+        )
+        .unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(
+            existing[0].mesh.bounds(),
+            before,
+            "the old part must not move"
+        );
+        let (min, max) = added[0].mesh.bounds();
+        let (base_min, base_max) = before;
+        let separated = max[0] + 2.0 <= base_min[0] + 1e-6
+            || min[0] - 2.0 >= base_max[0] - 1e-6
+            || max[1] + 2.0 <= base_min[1] + 1e-6
+            || min[1] - 2.0 >= base_max[1] - 1e-6;
+        assert!(separated, "the new part must keep the gap");
+        machine.check_model(&added[0].mesh).unwrap();
+    }
+
+    #[test]
+    fn adding_parts_stays_inside_the_delta_bed() {
+        let machine = machine("bearpole.toml");
+        let existing =
+            pack_parts(vec![("base".to_string(), cube(20.0))], &machine, 2.0, true).unwrap();
+        let added = add_parts(
+            &existing,
+            vec![("new".to_string(), cube(20.0))],
+            &machine,
+            2.0,
+            true,
+        )
+        .unwrap();
+        let (min, max) = added[0].mesh.bounds();
+        for corner in [
+            [min[0], min[1]],
+            [max[0], min[1]],
+            [min[0], max[1]],
+            [max[0], max[1]],
+        ] {
+            assert!(
+                corner[0].hypot(corner[1]) <= 130.0 + 1e-6,
+                "corner {corner:?} leaves the bed"
+            );
         }
     }
 

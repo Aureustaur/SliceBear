@@ -5,6 +5,7 @@
 //! copy of that mesh. What the user sees is exactly what the slicer receives.
 
 use eframe::egui;
+use slicebear_core::mesh::Mesh;
 use slicebear_core::placement::{Orientation, PackedPart};
 
 /// A user transform on top of the packed placement. All parts start at identity.
@@ -306,6 +307,59 @@ pub fn face_normal(triangle: &[[f64; 3]; 3]) -> Option<[f64; 3]> {
     normalized(cross(edge1, edge2))
 }
 
+/// Normal of the largest flat plane on the mesh. Coplanar triangles count together:
+/// every triangle on that plane can rest on the bed at the same time.
+pub fn largest_flat_face_normal(mesh: &Mesh) -> Option<[f64; 3]> {
+    struct Plane {
+        normal: [f64; 3],
+        offset: f64,
+        area: f64,
+    }
+    let mut planes: Vec<Plane> = Vec::new();
+    for triangle in &mesh.triangles {
+        let Some(normal) = face_normal(triangle) else {
+            continue;
+        };
+        let edge1 = [
+            triangle[1][0] - triangle[0][0],
+            triangle[1][1] - triangle[0][1],
+            triangle[1][2] - triangle[0][2],
+        ];
+        let edge2 = [
+            triangle[2][0] - triangle[0][0],
+            triangle[2][1] - triangle[0][1],
+            triangle[2][2] - triangle[0][2],
+        ];
+        let cross = cross(edge1, edge2);
+        let area = 0.5 * dot(cross, cross).sqrt();
+        if area <= 1e-12 {
+            continue;
+        }
+        let offset = dot(normal, triangle[0]);
+        let mut found = false;
+        for plane in &mut planes {
+            let facing = dot(plane.normal, normal);
+            let aligned = if facing >= 0.0 { offset } else { -offset };
+            if facing.abs() > 0.999 && (plane.offset - aligned).abs() < 0.01 {
+                plane.area += area;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            planes.push(Plane {
+                normal,
+                offset,
+                area,
+            });
+        }
+    }
+    planes
+        .into_iter()
+        .max_by(|a, b| a.area.total_cmp(&b.area))
+        .map(|plane| plane.normal)
+}
+
 /// Keep a part footprint centre inside the printable area, so a drag cannot push
 /// a part over the edge of the plate.
 pub fn clamp_footprint_center(
@@ -508,6 +562,15 @@ mod tests {
         let delta = bed_drag_delta(egui::vec2(20.0, 0.0), 0.0, 0.75, 4.0).expect("a delta");
         assert!(delta[0] > 0.0, "a rightward drag moves the part in +X");
         assert!(delta[1].abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_largest_flat_face_is_the_wide_side_of_a_box() {
+        let normal = largest_flat_face_normal(&cube_part().mesh).expect("a flat face");
+        assert!(
+            normal[2].abs() > 0.99,
+            "the 20 x 10 top or bottom must win over the 20 x 5 and 10 x 5 sides"
+        );
     }
 
     #[test]
