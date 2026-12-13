@@ -222,6 +222,19 @@ impl LoadedModel {
     }
 }
 
+/// The slice result and view state for one plate. Moving it out while the plate is
+/// active avoids cloning large toolpath previews on every switch.
+#[derive(Default)]
+struct PlateSlice {
+    report: Option<SliceReport>,
+    preview: Option<ToolpathPreview>,
+    elapsed_secs: Option<f64>,
+    layer: usize,
+    show_layers: bool,
+    settings_stale: bool,
+    settings_version: u64,
+}
+
 /// One build plate after an automatic split. `models` holds indices into the app's
 /// model list, and `base[i]` belongs to `models[i]`.
 struct Plate {
@@ -229,6 +242,8 @@ struct Plate {
     base: Vec<PackedPart>,
     /// User transforms for this plate, saved while another plate is active.
     transforms: Vec<PartTransform>,
+    /// The slice result, kept while another plate is active.
+    slice: PlateSlice,
 }
 
 type LoadMessage = Result<LoadedModel, String>;
@@ -794,8 +809,38 @@ impl SliceBearApp {
         self.models.get(self.active_model_index(local)?)
     }
 
-    /// Move to another plate without changing the models. The transforms of the plate
-    /// that was open are saved first, so they come back when the user returns.
+    /// Take the active slice and view state so it can be stored on its plate.
+    fn take_plate_slice(&mut self) -> PlateSlice {
+        PlateSlice {
+            report: self.report.take(),
+            preview: self.preview.take(),
+            elapsed_secs: self.slice_elapsed_secs.take(),
+            layer: std::mem::take(&mut self.layer),
+            show_layers: std::mem::take(&mut self.show_layers),
+            settings_stale: std::mem::take(&mut self.settings_stale),
+            settings_version: self.slice_settings_version,
+        }
+    }
+
+    /// Put a stored slice back into the active view. A settings change made while the
+    /// plate was hidden makes the restored result stale.
+    fn restore_plate_slice(&mut self, slice: PlateSlice) {
+        self.report = slice.report;
+        self.preview = slice.preview;
+        self.slice_elapsed_secs = slice.elapsed_secs;
+        self.layer = self.preview.as_ref().map_or(0, |preview| {
+            slice.layer.min(preview.layers.len().saturating_sub(1))
+        });
+        self.show_layers = slice.show_layers && self.preview.is_some();
+        self.settings_stale = slice.settings_stale
+            || (self.report.is_some() && slice.settings_version != self.settings_version);
+        self.slice_settings_version = slice.settings_version;
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+    }
+
+    /// Move to another plate without changing the models. The transforms and slice
+    /// result of the plate that was open are saved first, so they come back when the
+    /// user returns.
     fn switch_plate(&mut self, target: usize) {
         if self.packing || self.slicing {
             self.set_notice(Notice::Info(
@@ -806,11 +851,14 @@ impl SliceBearApp {
         if target >= self.plates.len() || target == self.active_plate {
             return;
         }
+        let slice = self.take_plate_slice();
         if let Some(plate) = self.plates.get_mut(self.active_plate) {
             plate.transforms = self.transforms.clone();
+            plate.slice = slice;
         }
         let base = self.plates[target].base.clone();
         let transforms = self.plates[target].transforms.clone();
+        let target_slice = std::mem::take(&mut self.plates[target].slice);
         self.active_plate = target;
         self.packed_base = base;
         self.transforms = transforms;
@@ -820,20 +868,28 @@ impl SliceBearApp {
         } else {
             Some(0)
         };
-        self.preview = None;
-        self.show_layers = false;
-        self.report = None;
-        self.slice_elapsed_secs = None;
-        self.settings_stale = false;
-        self.layer = 0;
+        self.restore_plate_slice(target_slice);
         self.paint_mode = PaintMode::Off;
         self.painting = false;
         self.pending_face = false;
         self.drag_part = None;
         self.confirm_clear = false;
+        self.save_prompt = None;
         self.transform_undo.clear();
         self.transform_redo.clear();
-        self.refresh_auto_output();
+        if let Some(report) = &self.report {
+            self.output = report.output.display().to_string();
+            if let Some(name) = report.output.file_name() {
+                self.browse_name = name.to_string_lossy().to_string();
+            }
+        } else if let Some(path) = self.auto_output_path() {
+            // Give a new plate its own suggested name, even when another plate used a
+            // custom name, so a later slice cannot overwrite that other file.
+            self.output = path.display().to_string();
+            if let Some(name) = path.file_name() {
+                self.browse_name = name.to_string_lossy().to_string();
+            }
+        }
         self.fit_view(self.bed());
         self.set_notice(Notice::Info(format!(
             "Plate {} of {} is active",
@@ -1843,6 +1899,7 @@ impl SliceBearApp {
                                         models: plate.model_indices,
                                         base: plate.parts,
                                         transforms: vec![PartTransform::default(); count],
+                                        slice: PlateSlice::default(),
                                     }
                                 })
                                 .collect();
@@ -3360,13 +3417,25 @@ impl SliceBearApp {
                 self.switch_plate(target);
             }
             if self.plates.len() > 1 {
-                ui.label(
-                    RichText::new(format!(
+                let hint = if self.has_fresh_slice() {
+                    format!(
+                        "Plate {} of {} is sliced. Send it, or switch to another plate.",
+                        self.active_plate + 1,
+                        self.plates.len()
+                    )
+                } else if self.report.is_some() && !self.slicing {
+                    "The slice on this plate is out of date. Slice it again before you send."
+                        .to_string()
+                } else {
+                    format!(
                         "This job needs {} plates. Slice the active plate, then switch to the next one.",
                         self.plates.len()
-                    ))
-                    .small()
-                    .color(Color32::from_gray(150)),
+                    )
+                };
+                ui.label(
+                    RichText::new(hint)
+                        .small()
+                        .color(Color32::from_gray(150)),
                 );
             }
             ui.add_space(4.0);
@@ -4564,8 +4633,8 @@ impl SliceBearApp {
         (send, refresh)
     }
 
-    /// Send the last slice without opening the save window. The upload carries the name in
-    /// the output field, so the printer lists it under a name the user chose.
+    /// Send the last slice without opening the save window. The upload uses the file
+    /// written for the active plate, so a plate switch cannot send another plate's name.
     fn send_current_slice(&mut self, ctx: &egui::Context) {
         if self.dispatch_rx.is_some() {
             self.set_notice(Notice::Info(
@@ -4573,14 +4642,8 @@ impl SliceBearApp {
             ));
             return;
         }
-        let Some(temp) = self.last_sliced_path() else {
+        let Some(target) = self.last_sliced_path() else {
             self.set_notice(Notice::Error("Slice a plate before sending".to_string()));
-            return;
-        };
-        let Some(target) = self.slice_target() else {
-            self.set_notice(Notice::Error(
-                "Choose an output file name first".to_string(),
-            ));
             return;
         };
         let Some(profile) = self
@@ -4600,12 +4663,12 @@ impl SliceBearApp {
             ));
             return;
         }
-        let gcode = match std::fs::read_to_string(&temp) {
+        let gcode = match std::fs::read_to_string(&target) {
             Ok(gcode) => gcode,
             Err(error) => {
                 return self.set_notice(Notice::Error(format!(
                     "Cannot read {}: {error}",
-                    temp.display()
+                    target.display()
                 )))
             }
         };
