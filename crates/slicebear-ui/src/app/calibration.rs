@@ -1,7 +1,8 @@
-//! Calibration tower state and window for the desktop app.
+//! Calibration tower state and workspace tab for the desktop app.
 //!
 //! The generator itself lives in `slicebear_core::calibration`; this module keeps the
-//! widget state and result-writing flow out of the application shell.
+//! widget state, toolpath preview loading, Moonraker dispatch, and result-writing flow
+//! out of the application shell.
 
 use super::*;
 use slicebear_core::calibration::{self, CalibrationKind, CalibrationParams};
@@ -15,6 +16,30 @@ pub(super) enum CalibrationUiKind {
     Fingerprint,
 }
 
+impl CalibrationUiKind {
+    fn slug(self) -> &'static str {
+        match self {
+            Self::Temp => "temp",
+            Self::Pa => "pa",
+            Self::Flow => "flow",
+            Self::Fingerprint => "fingerprint",
+        }
+    }
+
+    fn hover_help(self) -> &'static str {
+        match self {
+            Self::Fingerprint => "Step 1 (run once per printer or after hardware mods).
+Combines Max Flow, Max Accel/Ringing, and Fan Lead Time in a single 20 mm test tower and writes the limits to your printer TOML.",
+            Self::Temp => "Step 2 (run once per new filament brand or polymer).
+Steps nozzle temperature from bottom to top to find the cleanest walls, lowest stringing, and strongest layer bond.",
+            Self::Pa => "Step 3 (run once per filament family: PLA, PETG, TPU).
+Sweeps Pressure Advance (Klipper) or Linear Advance (Marlin) to eliminate bulged or gapped 90-degree corners.",
+            Self::Flow => "Optional standalone test (run for a second filament without redoing Fingerprint).
+Ramps volumetric melt rate to find the highest mm3/s before matte walls or under-extrusion.",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct CalibrationState {
     kind: CalibrationUiKind,
@@ -26,6 +51,7 @@ pub(super) struct CalibrationState {
     bed_temp_c: f64,
     layer_height_mm: f64,
     line_width_mm: f64,
+    brim_width_mm: f64,
     result: f64,
     fp_plan: slicebear_core::solver::fingerprint::FingerprintPlan,
     fp_flow_z: f64,
@@ -34,13 +60,14 @@ pub(super) struct CalibrationState {
     output_path: String,
     status: Option<String>,
     base: CalibrationParams,
+    loaded_key: (String, String, String),
 }
 
 impl Default for CalibrationState {
     fn default() -> Self {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         Self {
-            kind: CalibrationUiKind::Temp,
+            kind: CalibrationUiKind::Fingerprint,
             start: 220.0,
             end: 190.0,
             step: 5.0,
@@ -49,6 +76,7 @@ impl Default for CalibrationState {
             bed_temp_c: 60.0,
             layer_height_mm: 0.2,
             line_width_mm: 0.45,
+            brim_width_mm: 6.0,
             result: 210.0,
             fp_plan: slicebear_core::solver::fingerprint::build_fingerprint_plan(
                 None,
@@ -60,6 +88,7 @@ impl Default for CalibrationState {
             output_path: format!("{home}/slicebear-calibration.gcode"),
             status: None,
             base: CalibrationParams::default(),
+            loaded_key: (String::new(), String::new(), String::new()),
         }
     }
 }
@@ -76,6 +105,21 @@ impl CalibrationState {
         self.bed_temp_c = self.base.bed_temp_c;
         self.layer_height_mm = self.base.layer_height_mm;
         self.line_width_mm = self.base.line_width_mm;
+        self.brim_width_mm = self.base.brim_width_mm;
+        self.fp_plan = slicebear_core::solver::fingerprint::build_fingerprint_plan(
+            profile.traits.as_ref(),
+            &material.polymer_thermal_props(),
+        );
+        self.fp_flow_z =
+            (self.fp_plan.flow_tower_height_mm * 0.5).clamp(0.0, self.fp_plan.flow_tower_height_mm);
+        self.fp_accel_z = (self.fp_plan.accel_tower_height_mm * 0.5)
+            .clamp(0.0, self.fp_plan.accel_tower_height_mm);
+        self.fp_fan_band = self
+            .fp_plan
+            .fan_lead_bands_ms
+            .len()
+            .min(2)
+            .saturating_sub(1);
         self.apply_kind_defaults();
         self.status = None;
     }
@@ -102,12 +146,29 @@ impl CalibrationState {
         };
     }
 
+    fn suggest_output_path(&mut self, machine_id: &str, material_id: &str) {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        let safe_machine: String = machine_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || "-_".contains(c) { c } else { '_' })
+            .collect();
+        let safe_mat: String = material_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || "-_".contains(c) { c } else { '_' })
+            .collect();
+        self.output_path = format!(
+            "{home}/{safe_machine}_{}_{safe_mat}.gcode",
+            self.kind.slug()
+        );
+    }
+
     fn current_params(&self) -> CalibrationParams {
         let mut params = self.base.clone();
         params.nozzle_temp_c = self.nozzle_temp_c;
         params.bed_temp_c = self.bed_temp_c;
         params.layer_height_mm = self.layer_height_mm;
         params.line_width_mm = self.line_width_mm;
+        params.brim_width_mm = self.brim_width_mm;
         params
     }
 
@@ -140,368 +201,721 @@ impl CalibrationState {
 }
 
 impl SliceBearApp {
-    pub(super) fn draw_calibration_window(&mut self, ctx: &egui::Context) {
-        if !self.calibration_open {
+    fn generate_calibration_tower(
+        &mut self,
+        ctx: &egui::Context,
+        open_preview: bool,
+        send_to_printer: bool,
+    ) {
+        let kind = self.calibration.current_kind();
+        let params = self.calibration.current_params();
+        let out = calibration::generate(&kind, &params);
+        let target = PathBuf::from(self.calibration.output_path.trim());
+        if target.as_os_str().is_empty() {
+            self.calibration.status = Some("Enter an output G-code path first.".to_string());
             return;
         }
-        let mut open = self.calibration_open;
-        egui::Window::new("Calibration Tower Generator")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(420.0)
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{} / {} / {}",
-                        self.calibration.base.machine_name,
-                        self.calibration.base.material_name,
-                        self.calibration.base.preset_id
-                    ))
-                    .strong(),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "{} firmware | bed centre X{:.1} Y{:.1}",
-                        match self.calibration.base.firmware {
-                            Firmware::Klipper => "Klipper",
-                            Firmware::Marlin => "Marlin",
-                        },
-                        self.calibration.base.center_x,
-                        self.calibration.base.center_y
-                    ))
-                    .small(),
-                );
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(self.calibration.kind == CalibrationUiKind::Temp, "Temp")
-                        .clicked()
-                    {
-                        self.calibration.kind = CalibrationUiKind::Temp;
-                        self.calibration.apply_kind_defaults();
-                    }
-                    if ui
-                        .selectable_label(
-                            self.calibration.kind == CalibrationUiKind::Pa,
-                            "Pressure Advance",
-                        )
-                        .clicked()
-                    {
-                        self.calibration.kind = CalibrationUiKind::Pa;
-                        self.calibration.apply_kind_defaults();
-                    }
-                    if ui
-                        .selectable_label(
-                            self.calibration.kind == CalibrationUiKind::Flow,
-                            "Max Flow",
-                        )
-                        .clicked()
-                    {
-                        self.calibration.kind = CalibrationUiKind::Flow;
-                        self.calibration.apply_kind_defaults();
-                    }
-                    if ui
-                        .selectable_label(
-                            self.calibration.kind == CalibrationUiKind::Fingerprint,
-                            "Fingerprint",
-                        )
-                        .clicked()
-                    {
-                        if let Some(profile) = self
-                            .catalog
-                            .as_ref()
-                            .and_then(|c| c.machine(&self.machine_id))
-                            .map(|m| &m.profile)
-                        {
-                            // The flow tower follows the selected filament's polymer.
-                            let polymer = self
-                                .catalog
-                                .as_ref()
-                                .and_then(|c| c.material(&self.material_id))
-                                .map(|m| m.polymer_thermal_props());
-                            let fallback = || {
-                                slicebear_core::physics::hotend_model::PolymerThermalProps::pla(
-                                    210.0,
-                                )
-                            };
-                            self.calibration.fp_plan =
-                                slicebear_core::solver::fingerprint::build_fingerprint_plan(
-                                    profile.traits.as_ref(),
-                                    &polymer.unwrap_or_else(fallback),
-                                );
-                        }
-                        self.calibration.kind = CalibrationUiKind::Fingerprint;
-                        self.calibration.apply_kind_defaults();
-                    }
-                });
-                ui.separator();
-                let fan_full = self.calibration.base.full_fan_layer();
-                ui.label(
-                    RichText::new(format!(
-                        "Fan {:.0}-{:.0}% (off {} layers, full at {}); speeds base {:.0}, external {:.0} mm/s; flow limit {:.1} mm3/s",
-                        self.calibration.base.fan_min_pct,
-                        self.calibration.base.fan_max_pct,
-                        self.calibration.base.disable_fan_first_layers,
-                        fan_full,
-                        self.calibration.base.base_speed_mm_s,
-                        self.calibration.base.external_perimeter_speed_mm_s,
-                        self.calibration.base.flow_limit_mm3_s
-                    ))
-                    .small(),
-                );
-                let pa = self
-                    .calibration
-                    .base
-                    .pressure_advance
-                    .map(|value| format!("{value:.3}"))
-                    .unwrap_or_else(|| "not set".to_string());
-                ui.label(
-                    RichText::new(format!(
-                        "Pressure advance {pa}; start/end macros from the profile"
-                    ))
-                    .small(),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "Profile first layer: {:.0} C nozzle, {:.0} C bed",
-                        self.calibration.base.first_layer_nozzle_temp_c,
-                        self.calibration.base.bed_temp_c
-                    ))
-                    .small(),
-                );
+        if let Err(err) = std::fs::write(&target, &out.gcode) {
+            self.calibration.status = Some(format!("Write failed: {err}"));
+            return;
+        }
 
-                let (unit, range, step_range, decimals) = match self.calibration.kind {
-                    CalibrationUiKind::Temp => (" C", 160.0..=300.0, 1.0..=20.0, 0),
-                    CalibrationUiKind::Pa => ("", 0.0..=0.25, 0.002..=0.05, 3),
-                    CalibrationUiKind::Flow | CalibrationUiKind::Fingerprint => {
-                        (" mm3/s", 0.1..=60.0, 0.5..=10.0, 1)
-                    }
-                };
-                ui.add(
-                    egui::Slider::new(&mut self.calibration.start, range.clone())
-                        .fixed_decimals(decimals)
-                        .suffix(unit)
-                        .text("Start"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.calibration.end, range)
-                        .fixed_decimals(decimals)
-                        .suffix(unit)
-                        .text("End"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.calibration.step, step_range)
-                        .fixed_decimals(decimals)
-                        .suffix(unit)
-                        .text("Step"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.calibration.step_height_mm, 2.0..=15.0)
-                        .fixed_decimals(1)
-                        .suffix(" mm")
-                        .text("Band height"),
-                );
-                if self.calibration.kind != CalibrationUiKind::Temp {
-                    ui.add(
-                        egui::Slider::new(&mut self.calibration.nozzle_temp_c, 160.0..=300.0)
-                            .fixed_decimals(0)
-                            .suffix(" C")
-                            .text("Nozzle temp"),
-                    );
-                }
-                ui.add(
-                    egui::Slider::new(&mut self.calibration.bed_temp_c, 0.0..=120.0)
-                        .fixed_decimals(0)
-                        .suffix(" C")
-                        .text("Bed temp"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.calibration.layer_height_mm, 0.08..=0.40)
-                        .fixed_decimals(2)
-                        .suffix(" mm")
-                        .text("Layer height"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.calibration.line_width_mm, 0.25..=0.90)
-                        .fixed_decimals(2)
-                        .suffix(" mm")
-                        .text("Line width"),
-                );
-                if self.calibration.kind == CalibrationUiKind::Flow {
-                    ui.label(
-                        RichText::new(format!(
-                            "Flow bands use a {:.2} mm test width; the first layer stays at {:.0} mm/s.",
-                            self.calibration.base.flow_test_line_width_mm(self.calibration.end),
-                            self.calibration.base.first_layer_speed_mm_s
-                        ))
-                        .small(),
-                    );
-                }
-                ui.horizontal(|ui| {
-                    ui.label("Output:");
-                    ui.text_edit_singleline(&mut self.calibration.output_path);
-                });
-                ui.add_space(6.0);
-                if ui.button("Generate G-code").clicked() {
-                    let kind = self.calibration.current_kind();
-                    let params = self.calibration.current_params();
-                    let out = calibration::generate(&kind, &params);
-                    match std::fs::write(&self.calibration.output_path, &out.gcode) {
-                        Ok(()) => {
-                            self.calibration.status = Some(format!(
-                                "Saved {} bands ({} layers, {:.1} mm)",
-                                out.steps, out.layers, out.total_height_mm
-                            ));
-                        }
-                        Err(err) => {
-                            self.calibration.status = Some(format!("Write failed: {err}"));
-                        }
-                    }
-                }
-                ui.add_space(6.0);
-                ui.separator();
-                ui.label(RichText::new("Result").strong());
-                ui.label(
-                    RichText::new(
-                        "Print the tower, read the best band, then write that value to the selected profile.",
-                    )
-                    .small(),
-                );
-                let (result_range, result_decimals, result_suffix) = match self.calibration.kind {
-                    CalibrationUiKind::Temp => (150.0..=300.0, 0, " C"),
-                    CalibrationUiKind::Pa => (0.0..=0.2, 3, ""),
-                    CalibrationUiKind::Flow | CalibrationUiKind::Fingerprint => {
-                        (0.1..=60.0, 1, " mm3/s")
-                    }
-                };
-                if self.calibration.kind == CalibrationUiKind::Fingerprint {
-                    ui.label(
-                        RichText::new(format!(
-                            "Plan: flow {:.1}..{:.1} mm3/s | accel {:.0}..{:.0} mm/s2 | fan lead {:?} ms",
-                            self.calibration.fp_plan.flow_start_mm3_s,
-                            self.calibration.fp_plan.flow_end_mm3_s,
-                            self.calibration.fp_plan.accel_start_mm_s2,
-                            self.calibration.fp_plan.accel_end_mm_s2,
-                            self.calibration.fp_plan.fan_lead_bands_ms,
-                        ))
-                        .small(),
-                    );
-                    ui.add(
-                        egui::Slider::new(
-                            &mut self.calibration.fp_flow_z,
-                            0.0..=self.calibration.fp_plan.flow_tower_height_mm,
-                        )
-                        .fixed_decimals(1)
-                        .suffix(" mm")
-                        .text("Clean Flow Z"),
-                    );
-                    ui.add(
-                        egui::Slider::new(
-                            &mut self.calibration.fp_accel_z,
-                            0.0..=self.calibration.fp_plan.accel_tower_height_mm,
-                        )
-                        .fixed_decimals(1)
-                        .suffix(" mm")
-                        .text("Clean Accel Z"),
-                    );
-                    let max_band = self
-                        .calibration
-                        .fp_plan
-                        .fan_lead_bands_ms
-                        .len()
-                        .saturating_sub(1);
-                    ui.add(
-                        egui::Slider::new(&mut self.calibration.fp_fan_band, 0..=max_band)
-                            .text("Best Fan Band"),
-                    );
-                } else {
-                    ui.add(
-                        egui::Slider::new(&mut self.calibration.result, result_range)
-                            .fixed_decimals(result_decimals)
-                            .suffix(result_suffix)
-                            .text("Measured"),
-                    );
-                }
-                if ui.button("Write result to profile").clicked() {
-                    if self.print_edits.dirty
-                        || self.filament_edits.dirty
-                        || self.printer_edits.dirty
-                    {
-                        self.calibration.status = Some(
-                            "Save or discard the unsaved settings before you write the result."
-                                .to_string(),
-                        );
-                        return;
-                    }
-                    let profile = self
-                        .catalog
-                        .as_ref()
-                        .and_then(|catalog| catalog.machine(&self.machine_id))
-                        .map(|machine| machine.profile.clone());
-                    let Some(profile) = profile else {
-                        self.calibration.status =
-                            Some("No machine profile is selected".to_string());
-                        return;
-                    };
-                    if self.calibration.kind == CalibrationUiKind::Fingerprint {
-                        let meas = slicebear_core::solver::fingerprint::FingerprintMeasurement {
-                            clean_flow_z_mm: self.calibration.fp_flow_z,
-                            clean_accel_z_mm: self.calibration.fp_accel_z,
-                            best_fan_band_idx: self.calibration.fp_fan_band,
-                        };
-                        match calibration::write_fingerprint_result(
-                            &self.config_dir,
-                            &profile,
-                            &self.calibration.fp_plan,
-                            meas,
-                        ) {
-                            Ok(writes) => {
-                                self.reload_catalog();
-                                self.sync_edits_from_catalog();
-                                self.mark_settings_stale();
-                                self.calibration.status = Some(format!(
-                                    "Wrote {} fingerprint limits to {}.toml",
-                                    writes.len(),
-                                    profile.machine.id
-                                ));
-                            }
-                            Err(error) => {
-                                self.calibration.status = Some(format!("Write failed: {error}"));
-                            }
-                        }
-                        return;
-                    }
-                    let kind = self.calibration.current_kind();
-                    let value = self.calibration.result;
-                    match calibration::write_result(
-                        &self.config_dir,
-                        &profile,
-                        &self.material_id,
-                        kind.result_kind(),
-                        value,
-                    ) {
-                        Ok(write) => {
-                            self.reload_catalog();
-                            self.sync_edits_from_catalog();
-                            self.mark_settings_stale();
-                            self.calibration.status = Some(format!(
-                                "Wrote {} = {:.4} to {} [{}]",
-                                write.key,
-                                write.value,
-                                write.path.display(),
-                                write.section
-                            ));
-                        }
-                        Err(error) => {
-                            self.calibration.status = Some(format!("Write failed: {error}"));
-                        }
-                    }
-                }
-                if let Some(msg) = &self.calibration.status {
-                    ui.label(msg);
-                }
+        let preview = ToolpathPreview::parse(&out.gcode);
+        self.layer = preview
+            .layers
+            .iter()
+            .rposition(|layer| !layer.segments.is_empty())
+            .unwrap_or(0);
+        self.preview = Some(preview);
+        self.show_layers = true;
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        self.output = target.display().to_string();
+
+        let summary = format!(
+            "Saved {} ({} bands, {} layers, {:.1} mm tall)",
+            target.display(),
+            out.steps,
+            out.layers,
+            out.total_height_mm
+        );
+        self.calibration.status = Some(summary.clone());
+        self.set_notice(Notice::Info(summary));
+
+        if send_to_printer {
+            if self.dispatch_rx.is_some() {
+                self.calibration.status =
+                    Some("Wait for the current printer upload to finish.".to_string());
+                return;
+            }
+            let Some(profile) = self
+                .catalog
+                .as_ref()
+                .and_then(|c| c.machine(&self.machine_id))
+                .map(|m| m.profile.clone())
+            else {
+                self.calibration.status = Some("No machine profile is loaded.".to_string());
+                return;
+            };
+            if profile.network.is_none() {
+                self.calibration.status =
+                    Some("This printer has no [network] block configured.".to_string());
+                return;
+            }
+            let file_name = target
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| target.display().to_string());
+            let (tx, rx) = mpsc::channel();
+            self.dispatch_rx = Some(rx);
+            self.dispatch_saved = Some(target.clone());
+            self.calibration.status = Some(format!(
+                "Sending {file_name} to {}...",
+                profile.machine.name
+            ));
+            self.set_notice(Notice::Info(format!("Sending {file_name}...")));
+            let gcode = out.gcode;
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let result =
+                    dispatch::send(&profile, &gcode, &target).map_err(|error| error.to_string());
+                let _ = tx.send(result);
+                ctx.request_repaint();
             });
-        self.calibration_open = open;
+        } else if open_preview {
+            self.active_tab = WorkspaceTab::Plater;
+        }
+    }
+
+    pub(super) fn calibrate_page(&mut self, ctx: &egui::Context) {
+        let current_key = (
+            self.machine_id.clone(),
+            self.material_id.clone(),
+            self.preset.label().to_string(),
+        );
+        if self.calibration.loaded_key != current_key {
+            self.load_calibration_profile();
+        }
+
+        let machine_choices: Vec<(String, String)> = self
+            .catalog
+            .as_ref()
+            .map(|c| {
+                c.machines
+                    .iter()
+                    .map(|m| (m.id.clone(), m.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let material_choices: Vec<(String, String)> = self
+            .catalog
+            .as_ref()
+            .map(|c| {
+                c.materials
+                    .iter()
+                    .map(|m| (m.id.clone(), m.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let has_network = self
+            .catalog
+            .as_ref()
+            .and_then(|c| c.machine(&self.machine_id))
+            .and_then(|m| m.profile.network.as_ref())
+            .is_some();
+        let presets: Vec<Preset> = ["draft", "functional", "strong", "fine"]
+            .into_iter()
+            .filter_map(|k| Preset::parse(k).ok())
+            .collect();
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_max_width(1000.0);
+                    ui.heading("Calibration Towers");
+                    ui.label(
+                        RichText::new("Hover over any button or slider for a plain-English explanation of what it does.")
+                            .size(13.5),
+                    );
+                    ui.add_space(6.0);
+
+                    // Always-visible quick workflow card
+                    ui.group(|ui| {
+                        ui.label(
+                            RichText::new("Which Towers Do I Need? (2 to 3 Prints Total)")
+                                .size(15.0)
+                                .strong(),
+                        );
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new("1. Hardware Fingerprint (Combo) -- Run ONCE per printer or after hotend/extruder/blower mods. Measures max flow, max accel, and fan spin-up lead in one print.")
+                                .size(13.5),
+                        );
+                        ui.label(
+                            RichText::new("2. Temperature Tower -- Run ONCE per new filament brand/type (skip if your current temp prints cleanly).")
+                                .size(13.5),
+                        );
+                        ui.label(
+                            RichText::new("3. Pressure Advance -- Run ONCE per filament family (PLA, PETG, TPU) for sharp corners with no bulges or seam gaps.")
+                                .size(13.5),
+                        );
+                        ui.label(
+                            RichText::new("Optional: Max Volumetric Flow -- Only needed to test a second filament max speed without reprinting Fingerprint.")
+                                .size(13.5),
+                        );
+                    });
+
+                    ui.add_space(8.0);
+
+                    // Profile picker bar
+                    let mut profile_changed = false;
+                    ui.group(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Printer:").strong());
+                            let machine_label = machine_choices
+                                .iter()
+                                .find(|(id, _)| *id == self.machine_id)
+                                .map(|(_, name)| name.as_str())
+                                .unwrap_or(self.machine_id.as_str());
+                            egui::ComboBox::from_id_salt("cal-machine")
+                                .selected_text(machine_label)
+                                .show_ui(ui, |ui| {
+                                    for (id, name) in &machine_choices {
+                                        if ui
+                                            .selectable_value(&mut self.machine_id, id.clone(), name)
+                                            .changed()
+                                        {
+                                            profile_changed = true;
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_hover_text("Select which printer profile to calibrate. Towers use this printer bed center, start/end macros, firmware dialect, and saved results write back to its TOML.");
+
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Material:").strong());
+                            let material_label = material_choices
+                                .iter()
+                                .find(|(id, _)| *id == self.material_id)
+                                .map(|(_, name)| name.as_str())
+                                .unwrap_or(self.material_id.as_str());
+                            egui::ComboBox::from_id_salt("cal-material")
+                                .selected_text(material_label)
+                                .show_ui(ui, |ui| {
+                                    for (id, name) in &material_choices {
+                                        if ui
+                                            .selectable_value(&mut self.material_id, id.clone(), name)
+                                            .changed()
+                                        {
+                                            profile_changed = true;
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_hover_text("Select the filament currently loaded in the printer. Controls nozzle/bed temps, fan curve, and polymer melt model.");
+
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Preset:").strong());
+                            egui::ComboBox::from_id_salt("cal-preset")
+                                .selected_text(self.preset.label())
+                                .show_ui(ui, |ui| {
+                                    for preset in &presets {
+                                        if ui
+                                            .selectable_value(&mut self.preset, *preset, preset.label())
+                                            .changed()
+                                        {
+                                            profile_changed = true;
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_hover_text("Base print preset supplying default layer height, line width, and perimeter speeds.");
+                        });
+
+                        ui.add_space(4.0);
+                        let fan_full = self.calibration.base.full_fan_layer();
+                        let pa = self
+                            .calibration
+                            .base
+                            .pressure_advance
+                            .map(|v| format!("{v:.3}"))
+                            .unwrap_or_else(|| "not set".to_string());
+                        ui.label(
+                            RichText::new(format!(
+                                "{} | Bed center X{:.1} Y{:.1} | First layer {:.0} C / {:.0} C | Fan {:.0}-{:.0}% (off {}, full {}) | PA {} | Flow cap {:.1} mm3/s",
+                                match self.calibration.base.firmware {
+                                    Firmware::Klipper => "Klipper",
+                                    Firmware::Marlin => "Marlin",
+                                },
+                                self.calibration.base.center_x,
+                                self.calibration.base.center_y,
+                                self.calibration.base.first_layer_nozzle_temp_c,
+                                self.calibration.base.bed_temp_c,
+                                self.calibration.base.fan_min_pct,
+                                self.calibration.base.fan_max_pct,
+                                self.calibration.base.disable_fan_first_layers,
+                                fan_full,
+                                pa,
+                                self.calibration.base.flow_limit_mm3_s,
+                            ))
+                            .size(13.0),
+                        );
+                    });
+
+                    if profile_changed {
+                        if !self.print_edits.dirty
+                            && !self.filament_edits.dirty
+                            && !self.printer_edits.dirty
+                        {
+                            self.sync_edits_from_catalog();
+                        }
+                        self.load_calibration_profile();
+                        self.queue_repack(false);
+                    }
+
+                    ui.add_space(8.0);
+
+                    // Tower type selector with hover descriptions
+                    ui.horizontal_wrapped(|ui| {
+                        let kinds = [
+                            (CalibrationUiKind::Fingerprint, "1. Hardware Fingerprint (Combo)"),
+                            (CalibrationUiKind::Temp, "2. Temperature Tower"),
+                            (CalibrationUiKind::Pa, "3. Pressure Advance"),
+                            (CalibrationUiKind::Flow, "Optional: Max Volumetric Flow"),
+                        ];
+                        for (kind, label) in kinds {
+                            let resp = ui
+                                .selectable_label(
+                                    self.calibration.kind == kind,
+                                    RichText::new(label).size(14.5).strong(),
+                                )
+                                .on_hover_text(kind.hover_help());
+                            if resp.clicked() {
+                                self.calibration.kind = kind;
+                                self.calibration.apply_kind_defaults();
+                                self.calibration
+                                    .suggest_output_path(&self.machine_id, &self.material_id);
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
+
+                    // Context-aware reading guide for the currently selected tower
+                    ui.group(|ui| {
+                        ui.label(
+                            RichText::new("How to Read This Tower")
+                                .size(15.0)
+                                .strong()
+                                .color(egui::Color32::from_rgb(120, 215, 255)),
+                        );
+                        ui.add_space(3.0);
+                        match self.calibration.kind {
+                            CalibrationUiKind::Fingerprint => {
+                                let count = self.calibration.fp_plan.fan_lead_bands_ms.len().max(4);
+                                let band_h = (self.calibration.fp_plan.flow_tower_height_mm
+                                    / count as f64)
+                                    .max(self.calibration.layer_height_mm * 5.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Prints one {:.1} mm tall rectangle split into {count} bands (~{band_h:.1} mm each, Band 0 at bottom to Band {} at top).",
+                                        self.calibration.fp_plan.flow_tower_height_mm,
+                                        count.saturating_sub(1),
+                                    ))
+                                    .size(13.5),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "- Clean Flow Z ({:.1}..{:.1} mm3/s): Measure with calipers from the bed up to where the wall turns matte/dull, rough, or starts under-extruding.",
+                                        self.calibration.fp_plan.flow_start_mm3_s,
+                                        self.calibration.fp_plan.flow_end_mm3_s,
+                                    ))
+                                    .size(13.5),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "- Clean Accel Z ({:.0}..{:.0} mm/s2): Measure from the bed up to where rippling/ghosting appears after the corners.",
+                                        self.calibration.fp_plan.accel_start_mm_s2,
+                                        self.calibration.fp_plan.accel_end_mm_s2,
+                                    ))
+                                    .size(13.5),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "- Best Fan-Lead Band ({:?} ms): Pick the band index (0 = bottom) with the sharpest corners and cleanest surface.",
+                                        self.calibration.fp_plan.fan_lead_bands_ms,
+                                    ))
+                                    .size(13.5),
+                                );
+                                ui.label(
+                                    RichText::new("Saves: max_volumetric_flow_mm3_s, max_accel_mm_s2, and blower spinup_ms into your printer TOML.")
+                                        .size(13.0),
+                                );
+                            }
+                            CalibrationUiKind::Temp => {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Starts at {:.0} C at the bottom and changes by {:.0} C every {:.1} mm up to {:.0} C at the top.",
+                                        self.calibration.start,
+                                        self.calibration.step,
+                                        self.calibration.step_height_mm,
+                                        self.calibration.end,
+                                    ))
+                                    .size(13.5),
+                                );
+                                ui.label(
+                                    RichText::new("- Look for smooth walls with minimal stringing, then flex or snap the tower to confirm strong layer adhesion.")
+                                        .size(13.5),
+                                );
+                                ui.label(
+                                    RichText::new("Saves: nozzle temperature override for this printer + material in materials.toml.")
+                                        .size(13.0),
+                                );
+                            }
+                            CalibrationUiKind::Pa => {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Starts at {:.3} at the bottom and steps by {:.3} every {:.1} mm up to {:.3} at the top.",
+                                        self.calibration.start,
+                                        self.calibration.step,
+                                        self.calibration.step_height_mm,
+                                        self.calibration.end,
+                                    ))
+                                    .size(13.5),
+                                );
+                                ui.label(
+                                    RichText::new("- Inspect the 90-degree corners: too low = rounded bulges; too high = pinched corners or seam gaps. Pick the sharpest flat corner band.")
+                                        .size(13.5),
+                                );
+                                ui.label(
+                                    RichText::new("Saves: Klipper pressure_advance in printer TOML (or Marlin linear_advance_k in materials.toml).")
+                                        .size(13.0),
+                                );
+                            }
+                            CalibrationUiKind::Flow => {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Starts at {:.1} mm3/s at the bottom and steps by {:.1} mm3/s every {:.1} mm up to {:.1} mm3/s at the top.",
+                                        self.calibration.start,
+                                        self.calibration.step,
+                                        self.calibration.step_height_mm,
+                                        self.calibration.end,
+                                    ))
+                                    .size(13.5),
+                                );
+                                ui.label(
+                                    RichText::new("- Pick the highest glossy, solid band just below where walls turn matte, rough, or start showing extrusion gaps.")
+                                        .size(13.5),
+                                );
+                                ui.label(
+                                    RichText::new("Saves: max_volumetric_flow_mm3_s override for this printer + material in materials.toml.")
+                                        .size(13.0),
+                                );
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
+
+                    // Card 1: Tower parameters + Generate / Preview / Send
+                    ui.group(|ui| {
+                        ui.label(RichText::new("1. Generate Tower").size(15.0).strong());
+                        ui.add_space(4.0);
+
+                        if self.calibration.kind != CalibrationUiKind::Fingerprint {
+                            let (unit, range, step_range, decimals) = match self.calibration.kind {
+                                CalibrationUiKind::Temp => (" C", 160.0..=300.0, 1.0..=20.0, 0),
+                                CalibrationUiKind::Pa => ("", 0.0..=0.25, 0.002..=0.05, 3),
+                                CalibrationUiKind::Flow | CalibrationUiKind::Fingerprint => {
+                                    (" mm3/s", 0.1..=60.0, 0.5..=10.0, 1)
+                                }
+                            };
+                            ui.add(
+                                egui::Slider::new(&mut self.calibration.start, range.clone())
+                                    .fixed_decimals(decimals)
+                                    .suffix(unit)
+                                    .text("Start"),
+                            )
+                            .on_hover_text("Value printed on the bottom band (Band 0).");
+                            ui.add(
+                                egui::Slider::new(&mut self.calibration.end, range)
+                                    .fixed_decimals(decimals)
+                                    .suffix(unit)
+                                    .text("End"),
+                            )
+                            .on_hover_text("Target value printed on the top band.");
+                            ui.add(
+                                egui::Slider::new(&mut self.calibration.step, step_range)
+                                    .fixed_decimals(decimals)
+                                    .suffix(unit)
+                                    .text("Step"),
+                            )
+                            .on_hover_text("Amount changed between each vertical band.");
+                            ui.add(
+                                egui::Slider::new(&mut self.calibration.step_height_mm, 2.0..=15.0)
+                                    .fixed_decimals(1)
+                                    .suffix(" mm")
+                                    .text("Band height"),
+                            )
+                            .on_hover_text("Vertical height of each test band in millimeters. Taller bands are easier to inspect and measure.");
+                        }
+
+                        if self.calibration.kind != CalibrationUiKind::Temp {
+                            ui.add(
+                                egui::Slider::new(&mut self.calibration.nozzle_temp_c, 160.0..=300.0)
+                                    .fixed_decimals(0)
+                                    .suffix(" C")
+                                    .text("Nozzle temp"),
+                            )
+                            .on_hover_text("Steady nozzle temperature used from layer 1 onward during the tower print.");
+                        }
+                        ui.add(
+                            egui::Slider::new(&mut self.calibration.bed_temp_c, 0.0..=120.0)
+                                .fixed_decimals(0)
+                                .suffix(" C")
+                                .text("Bed temp"),
+                        )
+                        .on_hover_text("Heated bed temperature for the tower. Keep at your normal filament bed temp so the brim sticks.");
+                        ui.add(
+                            egui::Slider::new(&mut self.calibration.layer_height_mm, 0.08..=0.40)
+                                .fixed_decimals(2)
+                                .suffix(" mm")
+                                .text("Layer height"),
+                        )
+                        .on_hover_text("Layer thickness for tower layers above the first layer (typically 0.20 mm for a 0.4 mm nozzle).");
+                        ui.add(
+                            egui::Slider::new(&mut self.calibration.line_width_mm, 0.25..=0.90)
+                                .fixed_decimals(2)
+                                .suffix(" mm")
+                                .text("Line width"),
+                        )
+                        .on_hover_text("Extrusion track width for the two perimeter walls (Flow and Fingerprint towers may widen this automatically to hit high mm3/s within speed caps).");
+                        ui.add(
+                            egui::Slider::new(&mut self.calibration.brim_width_mm, 0.0..=15.0)
+                                .fixed_decimals(1)
+                                .suffix(" mm")
+                                .text("Brim width (0 = off)"),
+                        )
+                        .on_hover_text("First-layer concentric anchor skirt fused to the outside of the tower base. Use 6 to 8 mm so narrow towers do not detach during high acceleration. Set to 0 to disable.");
+
+                        if self.calibration.kind == CalibrationUiKind::Flow {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Flow bands use a {:.2} mm test width; first layer stays at {:.0} mm/s.",
+                                    self.calibration.base.flow_test_line_width_mm(self.calibration.end),
+                                    self.calibration.base.first_layer_speed_mm_s
+                                ))
+                                .size(13.0),
+                            );
+                        }
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Output file:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.calibration.output_path)
+                                    .desired_width(460.0),
+                            )
+                            .on_hover_text("Local file path where the generated calibration G-code is written.");
+                        });
+
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .button(RichText::new("Generate & Preview").size(14.0).strong())
+                                .on_hover_text("Generate the tower G-code, save it to the output path, and jump to the Plater layer preview so you can inspect the brim and toolpaths.")
+                                .clicked()
+                            {
+                                self.generate_calibration_tower(ctx, true, false);
+                            }
+                            let send_label = if has_network {
+                                format!("Generate & Send to {}", self.calibration.base.machine_name)
+                            } else {
+                                "No [network] configured".to_string()
+                            };
+                            if ui
+                                .add_enabled(
+                                    has_network && self.dispatch_rx.is_none(),
+                                    egui::Button::new(RichText::new(send_label).size(14.0).strong()),
+                                )
+                                .on_hover_text("Generate the tower G-code, save locally, and upload it straight to your printer via Moonraker/OctoPrint.")
+                                .on_disabled_hover_text("Configure a [network] block in the Printers tab (or wait for the current upload to finish) to send directly.")
+                                .clicked()
+                            {
+                                self.generate_calibration_tower(ctx, false, true);
+                            }
+                            if ui
+                                .button("Save G-code Only")
+                                .on_hover_text("Generate and write the G-code file to disk without switching tabs or uploading.")
+                                .clicked()
+                            {
+                                self.generate_calibration_tower(ctx, false, false);
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+
+                    // Card 2: Write measured results back to profile
+                    ui.group(|ui| {
+                        ui.label(
+                            RichText::new("2. Write Measured Result to Profile")
+                                .size(15.0)
+                                .strong(),
+                        );
+                        ui.label(
+                            RichText::new("After printing, enter your measured height or best band below and click Write Result to save it into your TOML profile.")
+                                .size(13.5),
+                        );
+                        ui.add_space(4.0);
+
+                        if self.calibration.kind == CalibrationUiKind::Fingerprint {
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.calibration.fp_flow_z,
+                                    0.0..=self.calibration.fp_plan.flow_tower_height_mm,
+                                )
+                                .fixed_decimals(1)
+                                .suffix(" mm")
+                                .text("Clean Flow Z (before under-extrusion)"),
+                            )
+                            .on_hover_text("Height in mm from the bed up to the last clean, glossy layer before matte texture or gaps appear. Converts automatically to max_volumetric_flow_mm3_s.");
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.calibration.fp_accel_z,
+                                    0.0..=self.calibration.fp_plan.accel_tower_height_mm,
+                                )
+                                .fixed_decimals(1)
+                                .suffix(" mm")
+                                .text("Clean Accel Z (before ghosting)"),
+                            )
+                            .on_hover_text("Height in mm from the bed up to the last layer without corner ringing or ghosting. Converts automatically to max_accel_mm_s2.");
+                            let max_band = self
+                                .calibration
+                                .fp_plan
+                                .fan_lead_bands_ms
+                                .len()
+                                .saturating_sub(1);
+                            let selected_ms = self
+                                .calibration
+                                .fp_plan
+                                .fan_lead_bands_ms
+                                .get(self.calibration.fp_fan_band)
+                                .copied()
+                                .unwrap_or(0);
+                            ui.add(
+                                egui::Slider::new(&mut self.calibration.fp_fan_band, 0..=max_band)
+                                    .text(format!("Best Fan-Lead Band ({selected_ms} ms)")),
+                            )
+                            .on_hover_text("Zero-based band index (0 = bottom band, 3 = top band) with the cleanest cooling response. Writes blower spinup_ms to your printer profile.");
+                        } else {
+                            let (result_range, result_decimals, result_suffix) =
+                                match self.calibration.kind {
+                                    CalibrationUiKind::Temp => (150.0..=300.0, 0, " C"),
+                                    CalibrationUiKind::Pa => (0.0..=0.2, 3, ""),
+                                    CalibrationUiKind::Flow | CalibrationUiKind::Fingerprint => {
+                                        (0.1..=60.0, 1, " mm3/s")
+                                    }
+                                };
+                            ui.add(
+                                egui::Slider::new(&mut self.calibration.result, result_range)
+                                    .fixed_decimals(result_decimals)
+                                    .suffix(result_suffix)
+                                    .text("Measured best value"),
+                            )
+                            .on_hover_text("Enter the value from the cleanest band on your printed tower.");
+                        }
+
+                        ui.add_space(6.0);
+                        if ui
+                            .button(RichText::new("Write Result to Profile").size(14.0).strong())
+                            .on_hover_text("Backs up your TOML, writes the measured calibration value into the profile, and reloads the catalog immediately.")
+                            .clicked()
+                        {
+                            self.write_calibration_result();
+                        }
+                    });
+
+                    if let Some(msg) = &self.calibration.status {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(msg).size(14.0).strong());
+                    }
+                });
+        });
+    }
+
+    fn write_calibration_result(&mut self) {
+        if self.print_edits.dirty || self.filament_edits.dirty || self.printer_edits.dirty {
+            self.calibration.status = Some(
+                "Save or discard unsaved settings on the other tabs before writing the result."
+                    .to_string(),
+            );
+            return;
+        }
+        let profile = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.machine(&self.machine_id))
+            .map(|machine| machine.profile.clone());
+        let Some(profile) = profile else {
+            self.calibration.status = Some("No machine profile is selected".to_string());
+            return;
+        };
+        if self.calibration.kind == CalibrationUiKind::Fingerprint {
+            let meas = slicebear_core::solver::fingerprint::FingerprintMeasurement {
+                clean_flow_z_mm: self.calibration.fp_flow_z,
+                clean_accel_z_mm: self.calibration.fp_accel_z,
+                best_fan_band_idx: self.calibration.fp_fan_band,
+            };
+            match calibration::write_fingerprint_result(
+                &self.config_dir,
+                &profile,
+                &self.calibration.fp_plan,
+                meas,
+            ) {
+                Ok(writes) => {
+                    self.reload_catalog();
+                    self.sync_edits_from_catalog();
+                    self.mark_settings_stale();
+                    self.load_calibration_profile();
+                    self.calibration.status = Some(format!(
+                        "Wrote {} fingerprint limits to {}.toml",
+                        writes.len(),
+                        profile.machine.id
+                    ));
+                }
+                Err(error) => {
+                    self.calibration.status = Some(format!("Write failed: {error}"));
+                }
+            }
+            return;
+        }
+        let kind = self.calibration.current_kind();
+        let value = self.calibration.result;
+        match calibration::write_result(
+            &self.config_dir,
+            &profile,
+            &self.material_id,
+            kind.result_kind(),
+            value,
+        ) {
+            Ok(write) => {
+                self.reload_catalog();
+                self.sync_edits_from_catalog();
+                self.mark_settings_stale();
+                self.load_calibration_profile();
+                self.calibration.status = Some(format!(
+                    "Wrote {} = {:.4} to {} [{}]",
+                    write.key,
+                    write.value,
+                    write.path.display(),
+                    write.section
+                ));
+            }
+            Err(error) => {
+                self.calibration.status = Some(format!("Write failed: {error}"));
+            }
+        }
     }
 
     pub(super) fn load_calibration_profile(&mut self) {
@@ -531,6 +945,13 @@ impl SliceBearApp {
         };
         self.calibration
             .load_from_profiles(&profile, &material, self.preset.label());
+        self.calibration
+            .suggest_output_path(&self.machine_id, &self.material_id);
+        self.calibration.loaded_key = (
+            self.machine_id.clone(),
+            self.material_id.clone(),
+            self.preset.label().to_string(),
+        );
     }
 }
 
@@ -546,6 +967,7 @@ mod tests {
             slicebear_core::config::load_materials(&configs.join("materials.toml")).unwrap();
         let material = library.materials.get("pla").unwrap().resolved("bearpole");
         let mut state = super::CalibrationState::default();
+        state.kind = super::CalibrationUiKind::Temp;
         state.load_from_profiles(&resolved, &material, "functional");
         assert_eq!(state.nozzle_temp_c, 210.0);
         assert_eq!(state.bed_temp_c, 65.0);

@@ -99,6 +99,7 @@ pub struct CalibrationParams {
     pub material_name: String,
     pub preset_id: String,
     pub max_z_mm: f64,
+    pub brim_width_mm: f64,
 }
 
 impl Default for CalibrationParams {
@@ -136,6 +137,7 @@ impl Default for CalibrationParams {
             material_name: "PLA".to_string(),
             preset_id: "functional".to_string(),
             max_z_mm: 250.0,
+            brim_width_mm: 6.0,
         }
     }
 }
@@ -188,6 +190,7 @@ impl CalibrationParams {
             material_name: material.name.clone(),
             preset_id: preset_id.to_string(),
             max_z_mm: profile.bounds.max_z_mm,
+            brim_width_mm: 6.0,
         }
     }
 
@@ -519,6 +522,8 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
         );
     }
 
+    let brim_w = params.brim_width_mm.clamp(0.0, 25.0);
+    let _ = writeln!(out, "; brim width: {brim_w:.1} mm");
     let _ = writeln!(out, "G21 ; mm");
     let _ = writeln!(out, "G90 ; absolute positioning");
     let _ = writeln!(out, "M83 ; relative extrusion");
@@ -682,6 +687,38 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
         };
 
         let _ = writeln!(out, "G0 Z{z:.3} F{z_feed:.0}");
+
+        if layer == 0 && brim_w >= width * 0.5 {
+            let brim_loops = (brim_w / width).round().max(1.0) as usize;
+            let brim_step = width * 0.95;
+            let brim_f = outer * 60.0;
+            let e_per_mm = (height * width) / fil_area;
+            let _ = writeln!(out, "; brim: {brim_loops} loops ({brim_w:.1} mm)");
+            for b in (1..=brim_loops).rev() {
+                let outset = b as f64 * brim_step;
+                let x0 = params.center_x - half_x - outset;
+                let x1 = params.center_x + half_x + outset;
+                let y0 = params.center_y - half_y - outset;
+                let y1 = params.center_y + half_y + outset;
+                let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]];
+                let _ = writeln!(
+                    out,
+                    "G0 X{:.3} Y{:.3} F{travel_f:.0}",
+                    corners[0][0], corners[0][1]
+                );
+                for seg in corners.windows(2) {
+                    let dx = seg[1][0] - seg[0][0];
+                    let dy = seg[1][1] - seg[0][1];
+                    let dist = dx.hypot(dy);
+                    let e = dist * e_per_mm;
+                    let _ = writeln!(
+                        out,
+                        "G1 X{:.3} Y{:.3} E{:.5} F{brim_f:.0}",
+                        seg[1][0], seg[1][1], e
+                    );
+                }
+            }
+        }
 
         for ring in 0..2 {
             let inset = ring as f64 * width;
@@ -1341,5 +1378,25 @@ mod tests {
         assert!(out.gcode.contains("CALIBRATION_FLOW=10.0 mm3/s"));
         assert!(out.gcode.contains("CALIBRATION_FLOW=15.0 mm3/s"));
         assert!(out.gcode.contains("CALIBRATION_FLOW=20.0 mm3/s"));
+    }
+
+    #[test]
+    fn calibration_tower_emits_brim_on_layer_zero_only() {
+        let mut params = bear_params();
+        params.brim_width_mm = 6.0;
+        let kind = CalibrationKind::MaxFlowTower {
+            start_mm3_s: 10.0,
+            end_mm3_s: 15.0,
+            step_mm3_s: 5.0,
+            step_height_mm: 2.0,
+        };
+        let out = generate(&kind, &params);
+        let l0_end = out.gcode.find("; LAYER:1 ").expect("layer 1 marker");
+        assert!(out.gcode[..l0_end].contains("; brim:"));
+        assert!(!out.gcode[l0_end..].contains("; brim:"));
+
+        params.brim_width_mm = 0.0;
+        let no_brim = generate(&kind, &params);
+        assert!(!no_brim.gcode.contains("; brim:"));
     }
 }

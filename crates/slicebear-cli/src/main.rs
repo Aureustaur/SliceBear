@@ -85,6 +85,9 @@ struct CalibrateArgs {
     /// Override the profile's line width in millimetres.
     #[arg(long)]
     line_width: Option<f64>,
+    /// First-layer bed brim width in millimetres (0 disables).
+    #[arg(long, default_value_t = 6.0)]
+    brim_width: f64,
     /// Override the profile's Klipper PA smooth time in seconds.
     #[arg(long)]
     smooth_time: Option<f64>,
@@ -496,6 +499,7 @@ fn run_calibrate(args: CalibrateArgs) -> Result<()> {
     if let Some(value) = args.line_width {
         params.line_width_mm = value;
     }
+    params.brim_width_mm = args.brim_width;
     if let Some(value) = args.smooth_time {
         params.pressure_advance_smooth_time_s = Some(value);
     }

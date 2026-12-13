@@ -414,7 +414,6 @@ pub struct SliceBearApp {
     slice_output: Option<PathBuf>,
     send_after_slice: bool,
     slice_seq: u64,
-    calibration_open: bool,
     calibration: CalibrationState,
     wizard_open: bool,
     wizard: WizardState,
@@ -673,7 +672,6 @@ impl SliceBearApp {
             slice_output: None,
             send_after_slice: false,
             slice_seq: 0,
-            calibration_open: false,
             calibration: CalibrationState::default(),
             wizard_open: prefs.machine.is_empty(),
             wizard: WizardState::default(),
@@ -4646,7 +4644,7 @@ impl SliceBearApp {
                 self.filament_edits = FilamentEdits::from_material(material, &self.machine_id);
             }
         }
-        if self.calibration_open {
+        if self.active_tab == WorkspaceTab::Calibrate {
             self.load_calibration_profile();
         }
     }
@@ -4664,7 +4662,7 @@ impl SliceBearApp {
                             WorkspaceTab::PrintSettings => self.print_edits.dirty,
                             WorkspaceTab::Filaments => self.filament_edits.dirty,
                             WorkspaceTab::Printers => self.printer_edits.dirty,
-                            WorkspaceTab::Plater => false,
+                            WorkspaceTab::Plater | WorkspaceTab::Calibrate => false,
                         };
                         let label = if dirty {
                             format!("{} *", tab.label())
@@ -4677,17 +4675,12 @@ impl SliceBearApp {
                             .clicked()
                         {
                             self.active_tab = tab;
+                            if tab == WorkspaceTab::Calibrate {
+                                self.load_calibration_profile();
+                            }
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Calibrate").clicked() {
-                            if self.calibration_open {
-                                self.calibration_open = false;
-                            } else {
-                                self.load_calibration_profile();
-                                self.calibration_open = true;
-                            }
-                        }
                         let previous = self.theme_mode;
                         egui::ComboBox::from_id_salt("theme-select")
                             .width(82.0)
@@ -4830,10 +4823,13 @@ impl eframe::App for SliceBearApp {
                 self.start_due_pack();
                 self.printers_page(ctx);
             }
+            WorkspaceTab::Calibrate => {
+                self.start_due_pack();
+                self.calibrate_page(ctx);
+            }
         }
         self.draw_output_browser(ctx);
         self.draw_save_window(ctx);
-        self.draw_calibration_window(ctx);
         self.draw_wizard_window(ctx);
         self.draw_drop_overlay(ctx);
         if self.pending_loads > 0 || self.packing || self.slicing {
