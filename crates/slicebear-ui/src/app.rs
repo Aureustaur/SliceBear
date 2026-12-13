@@ -2038,8 +2038,8 @@ impl SliceBearApp {
                     .print_edits
                     .differs
                     .then_some(self.print_edits.infill_pattern),
-                adaptive: self.adaptive,
-                overhang_cooling: self.print_edits.overhang_cooling,
+                adaptive: Some(self.adaptive),
+                overhang_cooling: Some(self.print_edits.overhang_cooling),
                 supports: Some(self.supports),
                 brim_width_mm: Some(if self.brim { self.brim_width_mm } else { 0.0 }),
                 ironing: Some(self.print_edits.ironing),

@@ -787,6 +787,71 @@ fn a_painted_support_face_reaches_the_plate_pipeline() {
 }
 
 #[test]
+fn explicit_switches_beat_the_profile() {
+    let dir = work_dir("switches-off");
+    let configs = dir.join("configs");
+    std::fs::create_dir_all(&configs).unwrap();
+    // Copy the Bearpole profile with adaptive layers and the overhang boost on.
+    let profile = std::fs::read_to_string(paths::config_file("bearpole.toml")).unwrap();
+    let profile = profile.replacen("[print]\n", "[print]\nadaptive_layer_height = true\n", 1);
+    let profile = profile.replacen(
+        "overhang_boost_enabled = false",
+        "overhang_boost_enabled = true",
+        1,
+    );
+    std::fs::write(configs.join("bearpole.toml"), profile).unwrap();
+    std::fs::copy(
+        paths::config_file("materials.toml"),
+        configs.join("materials.toml"),
+    )
+    .unwrap();
+
+    let model = dir.join("stepped.stl");
+    write_ascii_boxes(&model, &[(20.0, 20.0, 4.0, 0.0), (30.0, 30.0, 4.0, 4.0)]);
+    let slice_with = |adaptive: Option<bool>, cooling: Option<bool>, name: &str| {
+        let output = dir.join(name);
+        let report = slice(&SliceRequest {
+            model: model.clone(),
+            config_dir: configs.clone(),
+            machine_id: "bearpole".to_string(),
+            material_id: "pla".to_string(),
+            preset: Preset::Functional,
+            output: output.clone(),
+            overrides: Overrides {
+                adaptive,
+                overhang_cooling: cooling,
+                ..Overrides::default()
+            },
+            dispatch: false,
+        })
+        .unwrap();
+        (report, std::fs::read_to_string(output).unwrap())
+    };
+
+    let (profile_report, profile_gcode) = slice_with(None, None, "profile.gcode");
+    assert!(
+        profile_report.adaptive,
+        "the profile turns adaptive layers on"
+    );
+    assert!(profile_gcode.contains("adaptive layer height: on"));
+    assert!(
+        profile_gcode.contains("overhang boost"),
+        "the profile turns the fan boost on"
+    );
+
+    let (off_report, off_gcode) = slice_with(Some(false), Some(false), "off.gcode");
+    assert!(
+        !off_report.adaptive,
+        "an explicit no must turn adaptive layers off"
+    );
+    assert!(!off_gcode.contains("adaptive layer height: on"));
+    assert!(
+        !off_gcode.contains("overhang boost"),
+        "an explicit no must turn the fan boost off"
+    );
+}
+
+#[test]
 fn an_explicit_no_supports_beats_the_profile() {
     let dir = work_dir("supports-off");
     let configs = dir.join("configs");
@@ -1207,8 +1272,8 @@ fn command_line_overrides_reach_the_plan() {
             perimeters: Some(1),
             infill_density: Some(0.5),
             infill_pattern: Some(slicebear_core::InfillPattern::Grid),
-            adaptive: false,
-            overhang_cooling: false,
+            adaptive: Some(false),
+            overhang_cooling: Some(false),
             supports: Some(false),
             ironing: None,
             sequential: None,
@@ -1425,7 +1490,7 @@ fn adaptive_layer_height_refines_a_tall_part_and_reaches_its_top() {
         preset: Preset::Draft,
         output: output.clone(),
         overrides: Overrides {
-            adaptive: true,
+            adaptive: Some(true),
             ..Overrides::default()
         },
         dispatch: false,
@@ -1496,7 +1561,7 @@ fn adaptive_short_part_keeps_every_emitted_layer_in_range() {
         preset: Preset::Draft,
         output: output.clone(),
         overrides: Overrides {
-            adaptive: true,
+            adaptive: Some(true),
             ..Overrides::default()
         },
         dispatch: false,
@@ -1538,7 +1603,7 @@ fn adaptive_watertight_cube_emits_the_reported_layer_range() {
         preset: Preset::Draft,
         output: output.clone(),
         overrides: Overrides {
-            adaptive: true,
+            adaptive: Some(true),
             ..Overrides::default()
         },
         dispatch: false,
@@ -1587,7 +1652,7 @@ fn an_overhang_gets_the_cpap_fan_boost() {
         preset: Preset::Functional,
         output: output.clone(),
         overrides: Overrides {
-            overhang_cooling: true,
+            overhang_cooling: Some(true),
             supports: Some(false),
             ..Overrides::default()
         },
@@ -2143,7 +2208,7 @@ fn overhang_cooling_raises_the_fan_before_the_overhang_run() {
             preset: Preset::Functional,
             output: output.clone(),
             overrides: Overrides {
-                overhang_cooling: cooling,
+                overhang_cooling: Some(cooling),
                 ..Overrides::default()
             },
             dispatch: false,

@@ -78,10 +78,12 @@ pub struct Overrides {
     pub perimeters: Option<u32>,
     pub infill_density: Option<f64>,
     pub infill_pattern: Option<InfillPattern>,
-    /// Surface-slope adaptive layer height. The machine profile can also enable it.
-    pub adaptive: bool,
-    /// Raise the fan on overhang paths. The machine profile can also enable it.
-    pub overhang_cooling: bool,
+    /// Surface-slope adaptive layer height. `None` keeps the machine profile value;
+    /// `Some` turns it on or off, so an explicit choice wins in both directions.
+    pub adaptive: Option<bool>,
+    /// Raise the fan on overhang paths. `None` keeps the machine profile value;
+    /// `Some` turns it on or off.
+    pub overhang_cooling: Option<bool>,
     /// Turn tree supports on or off. `None` keeps the machine profile value, so an
     /// explicit choice wins in both directions.
     pub supports: Option<bool>,
@@ -249,8 +251,10 @@ fn slice_impl(
     let profile =
         config::resolve_for_print(&profile, request.preset.label(), &request.material_id)?;
     let machine = Machine::new(profile)?;
-    let overhang_cooling =
-        request.overrides.overhang_cooling || machine.profile.cooling.overhang_boost_enabled;
+    let overhang_cooling = request
+        .overrides
+        .overhang_cooling
+        .unwrap_or(machine.profile.cooling.overhang_boost_enabled);
     let params = resolve_params(&machine.profile, request)?;
 
     if place {
@@ -286,7 +290,10 @@ fn slice_impl(
     check_footprint(&machine, &model)?;
 
     let height = model.bounds().1[2];
-    let adaptive = request.overrides.adaptive || machine.profile.print.adaptive_layer_height;
+    let adaptive = request
+        .overrides
+        .adaptive
+        .unwrap_or(machine.profile.print.adaptive_layer_height);
     let planes = if adaptive {
         adaptive_layer_planes(
             &model,
