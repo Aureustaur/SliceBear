@@ -79,9 +79,9 @@ pub fn orient(
 
 /// Orient (when enabled) and pack every model onto the machine's bed.
 ///
-/// Cartesian beds use a descending-area shelf pack. Delta beds use a deterministic
-/// centre-out ring search with each part represented by its circumscribed footprint
-/// circle, which is deliberately conservative around the circular envelope.
+/// Cartesian beds use a descending-area shelf pack. Delta beds use deterministic shelf
+/// layouts that are centred on the bed, with each part represented by its circumscribed
+/// footprint circle, which is deliberately conservative around the circular envelope.
 ///
 /// Parts are returned in the same order as the input models, including models that
 /// share a filename.
@@ -537,60 +537,105 @@ fn pack_delta(parts: &mut [PackedPart], machine: &Machine, gap: f64) -> Result<V
     let Envelope::Delta(delta) = &machine.envelope else {
         return Err(Error::config("delta packing requires a delta envelope"));
     };
-    let mut order: Vec<usize> = (0..parts.len()).collect();
-    order.sort_by(|left, right| {
-        let a = bounding_radius(&parts[*left]);
-        let b = bounding_radius(&parts[*right]);
-        b.total_cmp(&a)
-            .then_with(|| parts[*left].name.cmp(&parts[*right].name))
-    });
-    let step = gap.max(1.0);
-    let mut centers: Vec<([f64; 2], f64)> = Vec::with_capacity(parts.len());
-    for index in order {
-        let radius = bounding_radius(&parts[index]);
+    // A centre-out ring search put the biggest part at the centre and then could not fit
+    // another big part around it, even when the group fits near one side. Shelf layouts
+    // keep the parts close, then centre the whole group on the bed.
+    for part in parts.iter() {
+        let radius = bounding_radius(part);
         if radius > delta.bed_radius_mm + BED_EPS {
             return Err(Error::bounds(format!(
                 "{} needs a {:.1} mm footprint radius; the {} bed has {:.1} mm",
-                parts[index].name, radius, machine.profile.machine.name, delta.bed_radius_mm
+                part.name, radius, machine.profile.machine.name, delta.bed_radius_mm
             )));
         }
-        let mut chosen = None;
-        let max_ring = ((delta.bed_radius_mm * 2.0 / step).ceil() as usize).max(1);
-        'rings: for ring in 0..=max_ring {
-            let ring_radius = ring as f64 * step;
-            let slots = if ring == 0 {
-                1
-            } else {
-                ((std::f64::consts::TAU * ring_radius / step).ceil() as usize).max(1)
+    }
+    let mut orders: Vec<Vec<usize>> = Vec::with_capacity(3);
+    for key in 0..3 {
+        let mut order: Vec<usize> = (0..parts.len()).collect();
+        order.sort_by(|left, right| {
+            let a = &parts[*left];
+            let b = &parts[*right];
+            let primary = match key {
+                1 => b.footprint_mm[0].total_cmp(&a.footprint_mm[0]),
+                2 => (b.footprint_mm[0] * b.footprint_mm[1])
+                    .total_cmp(&(a.footprint_mm[0] * a.footprint_mm[1])),
+                _ => b.footprint_mm[1].total_cmp(&a.footprint_mm[1]),
             };
-            for slot in 0..slots {
-                let angle = std::f64::consts::TAU * slot as f64 / slots as f64;
-                let center = [ring_radius * angle.cos(), ring_radius * angle.sin()];
-                let center_radius = (center[0] * center[0] + center[1] * center[1]).sqrt();
-                if center_radius + radius > delta.bed_radius_mm + BED_EPS {
-                    continue;
+            primary
+                .then_with(|| b.footprint_mm[1].total_cmp(&a.footprint_mm[1]))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        orders.push(order);
+    }
+    let widest = parts
+        .iter()
+        .map(|part| part.footprint_mm[0])
+        .fold(0.0, f64::max);
+    let radius = delta.bed_radius_mm;
+    let mut caps = vec![
+        radius * 2.0,
+        radius * 1.8,
+        radius * 1.6,
+        radius * 1.4,
+        radius * std::f64::consts::SQRT_2,
+        radius * 1.2,
+        radius,
+    ];
+    caps.retain(|cap| *cap + BED_EPS >= widest);
+    caps.sort_by(|a, b| b.total_cmp(a));
+    caps.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+
+    let mut last_radius = 0.0;
+    for order in &orders {
+        for cap in &caps {
+            let mut positions = vec![[0.0; 2]; parts.len()];
+            let (mut x, mut y, mut row_depth) = (0.0, 0.0, 0.0);
+            for &index in order {
+                let [width, depth] = parts[index].footprint_mm;
+                if x > 0.0 && x + width > cap + BED_EPS {
+                    y += row_depth + gap;
+                    x = 0.0;
+                    row_depth = 0.0;
                 }
-                if centers.iter().all(|(other, other_radius)| {
-                    let distance =
-                        ((center[0] - other[0]).powi(2) + (center[1] - other[1]).powi(2)).sqrt();
-                    distance >= radius + other_radius + gap - BED_EPS
-                }) {
-                    chosen = Some(center);
-                    break 'rings;
-                }
+                positions[index] = [x, y];
+                x += width + gap;
+                row_depth = row_depth.max(depth);
+            }
+            let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (index, position) in positions.iter().enumerate() {
+                min_x = min_x.min(position[0]);
+                max_x = max_x.max(position[0] + parts[index].footprint_mm[0]);
+                min_y = min_y.min(position[1]);
+                max_y = max_y.max(position[1] + parts[index].footprint_mm[1]);
+            }
+            let group_radius = ((max_x - min_x) * 0.5).hypot((max_y - min_y) * 0.5);
+            last_radius = group_radius;
+            if group_radius > radius + BED_EPS {
+                continue;
+            }
+            let shift = [-(min_x + max_x) * 0.5, -(min_y + max_y) * 0.5];
+            for (index, position) in positions.iter().enumerate() {
+                let [width, depth] = parts[index].footprint_mm;
+                place_at_corner(
+                    &mut parts[index],
+                    position[0] + shift[0],
+                    position[1] + shift[1],
+                )?;
+                parts[index].position_mm = [
+                    position[0] + shift[0] + width * 0.5,
+                    position[1] + shift[1] + depth * 0.5,
+                ];
+            }
+            if check_parts(parts, machine).is_ok() {
+                return Ok(parts.to_vec());
             }
         }
-        let center = chosen.ok_or_else(|| {
-            Error::bounds(format!(
-                "{} does not fit the remaining space on the {} bed",
-                parts[index].name, machine.profile.machine.name
-            ))
-        })?;
-        centers.push((center, radius));
-        place_at_center(&mut parts[index], center)?;
     }
-    check_parts(parts, machine)?;
-    Ok(parts.to_vec())
+    Err(Error::bounds(format!(
+        "the models need more room than the {:.1} mm radius of the {} bed (the closest group needs a {:.1} mm radius)",
+        radius, machine.profile.machine.name, last_radius
+    )))
 }
 
 fn bounding_radius(part: &PackedPart) -> f64 {
@@ -601,17 +646,6 @@ fn place_at_corner(part: &mut PackedPart, x: f64, y: f64) -> Result<()> {
     let (min, _) = part.mesh.bounds();
     part.mesh.translate([x - min[0], y - min[1], -min[2]]);
     part.position_mm = [x, y];
-    Ok(())
-}
-
-fn place_at_center(part: &mut PackedPart, center: [f64; 2]) -> Result<()> {
-    let (min, max) = part.mesh.bounds();
-    part.mesh.translate([
-        center[0] - (min[0] + max[0]) * 0.5,
-        center[1] - (min[1] + max[1]) * 0.5,
-        -min[2],
-    ]);
-    part.position_mm = center;
     Ok(())
 }
 
@@ -871,6 +905,41 @@ mod tests {
         for part in &parts {
             let radius = bounding_radius(part);
             assert!(part.position_mm[0].hypot(part.position_mm[1]) + radius <= 130.0 + 1e-6);
+        }
+    }
+
+    #[test]
+    fn delta_shelf_packing_fits_five_medium_parts() {
+        // The real part set from a Super Racer: three parts about 70-105 mm wide and two
+        // small ones. The old centre-out ring search put the first big part at the centre
+        // and then rejected the next one, even though the group fits near one side.
+        let machine = machine("bearpole.toml");
+        let models = vec![
+            (
+                "bottom".to_string(),
+                cuboid([0.0, 0.0, 0.0], [75.9, 68.0, 36.5]),
+            ),
+            (
+                "dome".to_string(),
+                cuboid([0.0, 0.0, 0.0], [73.5, 65.0, 65.0]),
+            ),
+            (
+                "adapter".to_string(),
+                cuboid([0.0, 0.0, 0.0], [105.0, 41.5, 26.5]),
+            ),
+            (
+                "turner".to_string(),
+                cuboid([0.0, 0.0, 0.0], [33.0, 34.5, 8.6]),
+            ),
+            (
+                "spool".to_string(),
+                cuboid([0.0, 0.0, 0.0], [33.0, 33.0, 61.5]),
+            ),
+        ];
+        let parts = pack_parts(models, &machine, 2.0, false).unwrap();
+        assert_eq!(parts.len(), 5);
+        for part in &parts {
+            machine.check_model(&part.mesh).unwrap();
         }
     }
 
