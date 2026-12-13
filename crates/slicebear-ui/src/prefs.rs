@@ -30,6 +30,8 @@ pub struct UiPrefs {
     pub active_tab: String,
     /// Interface text scale. 1.0 is the platform default.
     pub ui_scale: f32,
+    /// Opt-in GitHub release check on startup (off by default).
+    pub check_updates_on_launch: bool,
     /// Only set when the Print Settings differ from the profile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub print: Option<PrintEdits>,
@@ -51,6 +53,7 @@ impl Default for UiPrefs {
             preview_color: PreviewColor::Role.as_key().to_string(),
             active_tab: WorkspaceTab::Plater.as_key().to_string(),
             ui_scale: 1.0,
+            check_updates_on_launch: false,
             print: None,
         }
     }
@@ -112,6 +115,7 @@ mod tests {
     fn sample_prefs() -> UiPrefs {
         UiPrefs {
             theme: ThemeMode::Light,
+            check_updates_on_launch: true,
             machine: "bearpole".to_string(),
             material: "pla".to_string(),
             preset: "draft".to_string(),

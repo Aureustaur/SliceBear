@@ -17,15 +17,17 @@ pub enum WorkspaceTab {
     Filaments,
     Printers,
     Calibrate,
+    About,
 }
 
 impl WorkspaceTab {
-    pub const ALL: [WorkspaceTab; 5] = [
+    pub const ALL: [WorkspaceTab; 6] = [
         WorkspaceTab::Plater,
         WorkspaceTab::PrintSettings,
         WorkspaceTab::Filaments,
         WorkspaceTab::Printers,
         WorkspaceTab::Calibrate,
+        WorkspaceTab::About,
     ];
 
     pub fn label(self) -> &'static str {
@@ -35,6 +37,7 @@ impl WorkspaceTab {
             WorkspaceTab::Filaments => "Filaments",
             WorkspaceTab::Printers => "Printers",
             WorkspaceTab::Calibrate => "Calibrate",
+            WorkspaceTab::About => "About",
         }
     }
 
@@ -45,6 +48,7 @@ impl WorkspaceTab {
             WorkspaceTab::Filaments => "filaments",
             WorkspaceTab::Printers => "printers",
             WorkspaceTab::Calibrate => "calibrate",
+            WorkspaceTab::About => "about",
         }
     }
 
@@ -54,6 +58,7 @@ impl WorkspaceTab {
             "filaments" => WorkspaceTab::Filaments,
             "printers" => WorkspaceTab::Printers,
             "calibrate" | "calibration" => WorkspaceTab::Calibrate,
+            "about" => WorkspaceTab::About,
             _ => WorkspaceTab::Plater,
         }
     }

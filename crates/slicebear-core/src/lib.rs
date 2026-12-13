@@ -28,6 +28,7 @@ pub mod solver;
 pub mod support;
 pub mod thermal;
 pub mod thumbnail;
+pub mod updater;
 
 pub use config::{FlowLimit, MachineProfile, Material, MaterialLibrary};
 pub use dispatch::DispatchReport;

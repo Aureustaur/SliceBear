@@ -4,6 +4,17 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## v1.18.0 — 2026-12-12
+
+Adds an About page, top-bar version numbering, and an opt-in GitHub Releases updater with in-place binary installation.
+
+### Core
+- **GitHub Releases updater.** Added `slicebear_core::updater` with semver comparison, platform archive matching, and atomic in-place binary replacement beside the running executable.
+
+### Desktop app
+- **About tab & top-bar version badge.** Added a clickable `v1.18.0` badge in the top bar (switches to `Update vX.Y.Z` when a newer release is found) and an **About** tab showing version, authors, license, and repository link.
+- **Opt-in update checks.** Added a **Check for updates on launch** toggle in `ui.toml` (off by default to preserve zero-network startup), plus **Check for updates**, **Install**, **Restart SliceBear**, and **Open Releases Page** controls.
+
 ## v1.17.0 — 2026-12-12
 
 Adds an integrated calibration suite with tactile band grooves, a paintable 36-sector fan-duct airflow solver, tree support overhang/cantilever fixes, and a high-contrast desktop UI accessibility pass.

@@ -1,6 +1,7 @@
 //! Native eframe/egui application shell. All heavy work (mesh import, packing and
 //! slicing) runs off the render thread; the UI only paints the latest state.
 
+mod about;
 mod calibration;
 mod import;
 mod settings;
@@ -439,6 +440,9 @@ pub struct SliceBearApp {
     legend_open: bool,
     active_tab: WorkspaceTab,
     theme_mode: ThemeMode,
+    check_updates_on_launch: bool,
+    update_status: about::UpdateStatus,
+    update_rx: Option<std::sync::mpsc::Receiver<about::UpdateEvent>>,
     print_edits: PrintEdits,
     filament_edits: FilamentEdits,
     printer_edits: PrinterEdits,
@@ -697,6 +701,9 @@ impl SliceBearApp {
             preview_color: PreviewColor::from_key(&prefs.preview_color),
             legend_open: prefs.legend_open,
             active_tab: WorkspaceTab::from_key(&prefs.active_tab),
+            check_updates_on_launch: prefs.check_updates_on_launch,
+            update_status: about::UpdateStatus::Idle,
+            update_rx: None,
             theme_mode,
             print_edits,
             filament_edits,
@@ -714,6 +721,9 @@ impl SliceBearApp {
             app.add_files(open_paths, &cc.egui_ctx);
         }
         app.seen_prefs = app.snapshot_prefs();
+        if app.check_updates_on_launch {
+            app.trigger_update_check();
+        }
         app
     }
 
@@ -4609,6 +4619,7 @@ impl SliceBearApp {
             preview_color: self.preview_color.as_key().to_string(),
             active_tab: self.active_tab.as_key().to_string(),
             ui_scale: self.ui_scale,
+            check_updates_on_launch: self.check_updates_on_launch,
             // Unmodified settings come from the profile again, so an external profile
             // edit stays visible. Only overrides need to survive the restart.
             // `differs` keeps sending them to the slicer; `dirty` would bring back the
@@ -4676,7 +4687,7 @@ impl SliceBearApp {
                             WorkspaceTab::PrintSettings => self.print_edits.dirty,
                             WorkspaceTab::Filaments => self.filament_edits.dirty,
                             WorkspaceTab::Printers => self.printer_edits.dirty,
-                            WorkspaceTab::Plater | WorkspaceTab::Calibrate => false,
+                            WorkspaceTab::Plater | WorkspaceTab::Calibrate | WorkspaceTab::About => false,
                         };
                         let label = if dirty {
                             format!("{} *", tab.label())
@@ -4690,6 +4701,7 @@ impl SliceBearApp {
                             WorkspaceTab::Filaments => "Edit temperatures, cooling curves, retraction, and volumetric flow limits.",
                             WorkspaceTab::Printers => "Edit machine bounds, firmware, CPAP/duct airflow, and network upload settings.",
                             WorkspaceTab::Calibrate => "Generate calibration towers (Fingerprint, Temp, PA, Flow) and write results to profiles.",
+                            WorkspaceTab::About => "Version information, license, and optional GitHub update checker.",
                         };
                         let tab_palette = UiPalette::from_visuals(ui.visuals());
                         let tab_button = if selected {
@@ -4740,6 +4752,19 @@ impl SliceBearApp {
                             ctx.set_zoom_factor(self.ui_scale);
                         }
                         ui.label(RichText::new("Theme").small());
+                        ui.separator();
+                        let version_label = match &self.update_status {
+                            about::UpdateStatus::Available(rel) => format!("Update v{}", rel.version),
+                            _ => format!("v{}", env!("CARGO_PKG_VERSION")),
+                        };
+                        let version_btn = egui::Button::new(RichText::new(version_label).small());
+                        if ui
+                            .add(version_btn)
+                            .on_hover_text("Open About & Updates")
+                            .clicked()
+                        {
+                            self.active_tab = WorkspaceTab::About;
+                        }
                     });
                 });
                 self.notice_row(ui);
@@ -4827,6 +4852,7 @@ impl eframe::App for SliceBearApp {
         self.poll_status(ctx);
         self.handle_drop(ctx);
         self.process_shortcuts(ctx);
+        self.poll_update_events();
         self.top_tab_bar(ctx);
         self.shortcuts_window(ctx);
         match self.active_tab {
@@ -4857,12 +4883,16 @@ impl eframe::App for SliceBearApp {
                 self.start_due_pack();
                 self.calibrate_page(ctx);
             }
+            WorkspaceTab::About => {
+                self.start_due_pack();
+                self.about_page(ctx);
+            }
         }
         self.draw_output_browser(ctx);
         self.draw_save_window(ctx);
         self.draw_wizard_window(ctx);
         self.draw_drop_overlay(ctx);
-        if self.pending_loads > 0 || self.packing || self.slicing {
+        if self.pending_loads > 0 || self.packing || self.slicing || self.update_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         if let Some(due) = self.pack_due {
