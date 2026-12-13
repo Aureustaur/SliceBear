@@ -1124,6 +1124,9 @@ fn reconcile_materials(
                 .unwrap_or(defaults.full_fan_layer),
             retract_multiplier: base_raw.retract_multiplier.unwrap_or(1.0).clamp(0.0, 3.0),
             retract_override_mm: base_raw.retract_override_mm.map(|v| v.clamp(0.0, 5.0)),
+            // PrusaSlicer's wipe is an on/off switch with no length of its own, so an
+            // imported material starts with the tip wipe off. Turn it on by hand.
+            wipe_mm: 0.0,
             // The K value is per machine and firmware, so an imported material leaves
             // the firmware value alone instead of emitting a guessed M900.
             linear_advance_k: None,

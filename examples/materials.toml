@@ -5,9 +5,12 @@
 # you have actually proven on one machine (see configs/materials.toml for the
 # reference fleet's tuned examples).
 #
+# These are generic starting points, not proven settings. docs/SPEC.md holds the
+# strategy each polymer follows; PETG runs with no part fan.
+#
 # Fields the slicer uses today: temperatures, flow cap, fan band, first-layer fan
-# delay, retraction multiplier/override, `preferred_infill`, and the support
-# interface gap/layer/spacing values. `avoid_crossing_perimeters`, `auto_brim_mm`
+# delay, retraction multiplier/override, `wipe_mm`, `preferred_infill`, and the
+# support interface gap/layer/spacing values. `avoid_crossing_perimeters`, `auto_brim_mm`
 # and `first_layer_z_offset_mm` are parsed and validated but not applied yet.
 #
 # The effective flow ceiling is min(machine.extruder.max_volumetric_flow_mm3_s,
@@ -47,12 +50,18 @@ first_layer_nozzle_temp_c = 245
 bed_temp_c = 80
 first_layer_bed_temp_c = 80
 max_volumetric_flow_mm3_s = 12.0
-fan_min_pct = 20
-fan_max_pct = 50
-bridge_fan_pct = 60
+# docs/SPEC.md: PETG runs with no part fan. The proven Lion PETG profile emitted no fan
+# command at all, and a test part delaminated while a 10-30% band ran on the CPAP
+# blower. Start with the fan off; raise it only for a filament you have proven needs it.
+fan_min_pct = 0
+fan_max_pct = 0
+bridge_fan_pct = 0
 disable_fan_first_layers = 3
 full_fan_speed_layer = 6
 retract_multiplier = 1.15
+# Drag the tip 2 mm back along the last printed line after a retraction, so it is clean
+# before a travel between parts.
+wipe_mm = 2.0
 avoid_crossing_perimeters = true
 preferred_infill = "grid"
 support_z_gap_mm = 0.25

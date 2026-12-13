@@ -47,7 +47,7 @@ The two machines below are example profiles taken from the machines the engine a
 * Machine-Specific Intelligence:  
   * Leadscrew Motion Guard: Hard-capped Z-traverse velocities and conservative non-planar Z-hop transitions to prevent mechanical binding, skipped steps, and leadscrew whipping.  
   * Volumetric Flow Throttling: Strict hotend melt-zone model limiting maximum extrusion rates based on the thermal replenishment capacity of the K1 ceramic block. The emitter slows any path whose bead would exceed `min(machine, material)` and reports the slowed path count.  
-  * Precision Retraction: Direct-drive retraction curves pinned to a 0.6mm baseline with pressure-advance awareness.  
+  * Precision Retraction: Direct-drive retraction set from each machine's firmware baseline, scaled per material and paired with pressure-advance awareness.  
   * Perimeter Travel Avoidance: Deterministic internal travel routing to eliminate stringing without over-relying on aggressive retractions.
 
 ## **Fleet Extensibility**
@@ -62,7 +62,7 @@ All filament calibrations are deeply integrated into the slicing engine, mapping
 | :---- | :---- | :---- | :---- | :---- |
 | PLA | High speed; maximum volumetric baseline up to hotend limits | Standard bed adhesion; 60C bed, 205-215C nozzle | 100% active cooling; CPAP dynamic overhang boost | Standard retraction; rapid non-print traversals |
 | PLA+ | Tuned high-flow; optimized for inter-layer shear strength | Elevated thermal targets; 60C bed, 215-225C nozzle | High cooling; dynamically throttled on narrow cross-sections | Standard retraction; prioritized outer-wall surface finish |
-| PETG | Moderate flow; speed capped to prevent shear thinning | Moderate bed temperature; 75C bed; compensated Z-squish | Minimal to 30% fan; bridge-triggered cooling bursts | 0.6mm retraction; avoid crossing perimeters strictly enforced |
+| PETG | Moderate flow; speed capped to prevent shear thinning | Moderate bed temperature; 75C bed; compensated Z-squish | No part fan (0%); the proven Lion PETG print commanded no fan | Retraction 1.15× the firmware baseline (2.75mm test override); 2mm tip wipe; avoid crossing perimeters strictly enforced |
 | ASA | High flow; continuous thermal delivery | High bed temperature; 95C bed; chamber heat soak | Low fan baseline; 0-20% fan band on overhangs \>60 deg | Auto-brim from the material (`auto_brim_mm = 5.0`); there is no draft shield |
 | TPU | Low volumetric cap (\<4 mm3/s); uniform linear speed | Standard cold/warm bed; 35-50C bed; zero first-layer squish | Moderate, continuous cooling to maintain sharp corners | Zero or 0.2mm micro-retraction; zero perimeter crossings |
 

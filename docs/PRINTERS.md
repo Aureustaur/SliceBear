@@ -460,7 +460,7 @@ Each material needs `name`, `nozzle_temp_c` and `first_layer_nozzle_temp_c`
 `max_volumetric_flow_mm3_s` (`0.1 .. 60`), `fan_min_pct`/`fan_max_pct`
 (`0 .. 100`, min at most max), `bridge_fan_pct`, `disable_fan_first_layers`,
 `full_fan_speed_layer`, `retract_multiplier` (`0 .. 3`), optional
-`retract_override_mm` (`0 .. 5`), `avoid_crossing_perimeters`,
+`retract_override_mm` (`0 .. 5`), `wipe_mm` (`0 .. 20`), `avoid_crossing_perimeters`,
 `preferred_infill` (a known pattern name; used by `--infill-pattern auto`),
 `support_z_gap_mm` (`0 .. 1`), `support_interface_layers` (`1 .. 20`),
 `support_interface_spacing_mm` (`0.1 .. 5.0`), `auto_brim_mm` (`0 .. 20`) and
@@ -470,8 +470,10 @@ layer, clipped to the plate; `first_layer_z_offset_mm` shifts the first layer's
 Z, so a negative value squishes it into the bed and the next layer covers the
 gap; `avoid_crossing_perimeters` routes travels around the part when the
 straight line would cross a printed wall; and `bridge_fan_pct` sets the
-part-cooling fan while a bridge prints. The three support values can also
-appear in a per-machine override.
+part-cooling fan while a bridge prints. `wipe_mm` moves the nozzle back along
+the last printed segment after each retraction, at the retract speed and before
+the Z hop, so the tip carries less ooze to the next object; 0 turns it off. The three support values can also appear in a per-machine
+override.
 
 A bridge is a solid infill path that crosses at least 0.4 mm of open air, and it
 must touch supported material. Sparse infill is never a bridge. A 1 mm roof over
@@ -479,6 +481,12 @@ a tunnel prints one span: only the strip over the gap is solid, and its lines
 count because they start on the rim. A 0.6 mm roof on the same tunnel prints 18
 spans. A vendor `bridge_fan_speed = 0` means "no separate bridge speed", so the
 importer writes `fan_max_pct` as the bridge fan.
+
+An imported PrusaSlicer filament follows its cooling switches. With `cooling = 0`
+and `fan_always_on = 0`, the vendor print never runs the part fan, so the
+importer writes no fan and no bridge fan, and adds no note. If
+`fan_always_on = 1`, the fan runs at `min_fan_speed`, so the band is kept and the
+import adds a caution to check it before printing.
 
 `polymer` (`pla`, `petg`, `abs_asa` or `tpu`; default `pla`) tells the melt model
 which thermal constants to use. The heater-limited flow estimate and the dynamic

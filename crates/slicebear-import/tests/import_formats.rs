@@ -331,13 +331,14 @@ bed_temperature = 60
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn prusaslicer_petg_fan_band_is_kept_when_cooling_is_off() {
-    let dir = temp_dir("petg_fan");
+/// Write a minimal PrusaSlicer bundle with the reference Lion PETG filament.
+///
+/// Auto cooling is off, the stored band is 30-100 %, and there is no separate bridge
+/// speed. The always-on switch decides whether the vendor print runs that band.
+fn lion_petg_ini(dir: &Path, fan_always_on: u8) -> PathBuf {
     let ini_path = dir.join("petg.ini");
-    // The reference bundle's Lion PETG entry: auto cooling off, but a 30-100 % fan band and
-    // no separate bridge speed. That band is the only cooling SliceBear can schedule from.
-    let ini = r#"
+    let ini = format!(
+        r#"
 [printer:PetgFan]
 bed_shape = 0x0,220x0,220x220,0x220
 gcode_flavor = marlin
@@ -353,12 +354,20 @@ fill_pattern = gyroid
 
 [filament:Lion PETG]
 cooling = 0
+fan_always_on = {fan_always_on}
 min_fan_speed = 30
 max_fan_speed = 100
 bridge_fan_speed = 0
-"#;
+"#
+    );
     fs::write(&ini_path, ini).unwrap();
+    ini_path
+}
 
+#[test]
+fn prusaslicer_cooling_off_imports_no_part_fan() {
+    let dir = temp_dir("petg_fan");
+    let ini_path = lion_petg_ini(&dir, 0);
     let bundle = inspect_paths(&[ini_path], &ImportOptions::default()).unwrap();
     let petg = bundle
         .materials
@@ -367,17 +376,43 @@ bridge_fan_speed = 0
         .expect("the PETG filament should import");
 
     assert_eq!(
-        petg.material.fan_min_pct, 30.0,
-        "auto cooling off must not remove the fan band"
+        petg.material.fan_min_pct, 0.0,
+        "auto cooling off and no always-on fan means no part fan"
     );
+    assert_eq!(petg.material.fan_max_pct, 0.0, "no part fan at all");
+    assert_eq!(
+        petg.material.bridge_fan_pct, 0.0,
+        "a profile with no part fan gets no bridge burst"
+    );
+    assert!(
+        !bundle
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("cooling is off")),
+        "an import that matches the vendor print needs no cooling note"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prusaslicer_fan_always_on_keeps_the_band_when_cooling_is_off() {
+    let dir = temp_dir("petg_fan_always_on");
+    let ini_path = lion_petg_ini(&dir, 1);
+    let bundle = inspect_paths(&[ini_path], &ImportOptions::default()).unwrap();
+    let petg = bundle
+        .materials
+        .iter()
+        .find(|m| m.id == "petg")
+        .expect("the PETG filament should import");
+
+    assert_eq!(petg.material.fan_min_pct, 30.0, "the always-on fan is real");
     assert_eq!(petg.material.fan_max_pct, 100.0);
     // 0 means "no separate bridge speed" in the vendor file, so the maximum applies.
     assert_eq!(
         petg.material.bridge_fan_pct, 100.0,
         "a bridge still needs air"
     );
-    // Auto cooling is off, so the user must know that the kept band is not the vendor's
-    // automatic policy and can differ from the shipped material.
     let note = bundle
         .warnings
         .iter()

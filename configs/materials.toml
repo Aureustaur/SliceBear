@@ -140,16 +140,23 @@ first_layer_nozzle_temp_c = 245
 bed_temp_c = 75                # Lion PETG bed_temperature
 first_layer_bed_temp_c = 75
 max_volumetric_flow_mm3_s = 15.0
-# docs/SPEC.md PETG strategy: minimal to 30% fan, bridge-triggered bursts. The stock
-# Lion PETG profile runs 30-100% fan, which is rejected here for layer adhesion.
-# Retraction note: SPEC asks for a 0.6 mm PETG baseline, but the proven per-machine
-# firmware retraction (1.2 mm Bearpole, 0.8 mm 3DLS) is kept and scaled by 1.15.
-fan_min_pct = 10
-fan_max_pct = 30
-bridge_fan_pct = 60            # detached from Lion PETG (bridge_fan_speed = 0): bridge burst kept
+# docs/SPEC.md PETG strategy: no part fan. The proven Lion PETG profile stores
+# min_fan_speed 30 and max_fan_speed 100, but cooling = 0 and fan_always_on = 0, so the
+# fan never ran: the sliced plate carries no M106 command. The test part delaminated
+# while this file ran a 10-30% band on the CPAP blower, and Lion's bridge_fan_speed = 0 already
+# means no separate bridge speed, so the fan stays off. A band belongs here only when a
+# filament is proven to need it.
+# Retraction: 1.15x the machine's firmware baseline (1.2 mm Bearpole, 0.8 mm 3DLS), which
+# replaces the old 0.6 mm SPEC figure. A test run can override the length outright.
+# Wipe: 2 mm back along the last printed path after each retraction, so the tip is clean
+# before a travel between parts. PLA leaves wipe_mm at its default of 0.
+fan_min_pct = 0
+fan_max_pct = 0
+bridge_fan_pct = 0
 disable_fan_first_layers = 2
 full_fan_speed_layer = 0
 retract_multiplier = 1.15
+wipe_mm = 2.0
 avoid_crossing_perimeters = true
 preferred_infill = "gyroid"
 support_z_gap_mm = 0.25

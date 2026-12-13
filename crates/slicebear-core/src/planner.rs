@@ -8,6 +8,9 @@ use crate::roof::roof_paths;
 use crate::slicer::RawLayer;
 use crate::support::SupportRegions;
 
+/// Width of the support anchor brim on the first layer, in millimetres.
+pub const SUPPORT_BRIM_MM: f64 = 4.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     OuterPerimeter,
@@ -603,7 +606,6 @@ pub fn plan(
         // Always anchor tree support bases with a dedicated bed-adhesion brim on the
         // first layer, trimmed clear of the part footprint so it never fuses to the model.
         if is_first && !support_body.is_empty() {
-            const SUPPORT_BRIM_MM: f64 = 4.0;
             let model_keepout = if layer.shapes.is_empty() {
                 Vec::new()
             } else {
@@ -650,17 +652,15 @@ pub fn plan(
                 support_groups.push(brim_group);
             }
         }
-        // Print tree support trunks and branches as hollow organic perimeter shells
-        // (2 walls where room permits), with a solid first-layer pad for bed adhesion.
+        // Print tree support trunks and branches as hollow organic perimeter shells,
+        // with a solid first-layer pad for bed adhesion.
         if !support_body.is_empty() {
+            // One wall ring keeps the branch easy to remove; its footprint carries the load.
             let mut body_paths = Vec::new();
-            for ring in 0..1u32 {
-                let offset = width * 0.5 + ring as f64 * width;
-                for shape in inset(&support_body, offset) {
-                    for contour in shape {
-                        if let Some(path) = ring_path(&contour, Role::Support, width) {
-                            body_paths.push(path);
-                        }
+            for shape in inset(&support_body, width * 0.5) {
+                for contour in shape {
+                    if let Some(path) = ring_path(&contour, Role::Support, width) {
+                        body_paths.push(path);
                     }
                 }
             }

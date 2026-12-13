@@ -688,9 +688,10 @@ first_layer_nozzle_temp_c = 245
 bed_temp_c = 80
 first_layer_bed_temp_c = 80
 max_volumetric_flow_mm3_s = 12.0
-fan_min_pct = 20
-fan_max_pct = 50
-bridge_fan_pct = 60
+# docs/SPEC.md: PETG runs with no part fan.
+fan_min_pct = 0
+fan_max_pct = 0
+bridge_fan_pct = 0
 disable_fan_first_layers = 3
 full_fan_speed_layer = 6
 retract_multiplier = 1.15

@@ -856,6 +856,11 @@ pub struct Material {
     pub retract_multiplier: f64,
     #[serde(default)]
     pub retract_override_mm: Option<f64>,
+    /// Wipe length in millimetres after each retraction. The nozzle drags backward along
+    /// the last printed segment at the retract speed, so the blob on the tip stays on the
+    /// part instead of being carried to the next one. 0 is off.
+    #[serde(default)]
+    pub wipe_mm: f64,
     /// Marlin linear advance `K`. `None` leaves the firmware value alone, so no `M900`
     /// is emitted. Klipper uses pressure advance in its start macro instead.
     #[serde(default)]
@@ -2017,6 +2022,7 @@ impl Material {
         if let Some(value) = self.retract_override_mm {
             in_range(value, 0.0, 5.0, "retract_override_mm")?;
         }
+        in_range(self.wipe_mm, 0.0, 20.0, "wipe_mm")?;
         if let Some(value) = self.linear_advance_k {
             in_range(value, 0.0, 2.0, "linear_advance_k")?;
         }

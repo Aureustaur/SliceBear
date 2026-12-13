@@ -484,6 +484,7 @@ fn slice_impl(
         adaptive,
         overhang_cooling,
         objects: &objects,
+        support: &support_settings,
     };
     let (gcode, stats) = gcode::emit(&input, &planned)?;
     let audit = gcode::audit(&gcode, &machine)?;
