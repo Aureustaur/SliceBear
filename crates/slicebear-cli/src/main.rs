@@ -164,6 +164,10 @@ struct SliceArgs {
     #[arg(long)]
     supports: bool,
 
+    /// Turn tree supports off even when the machine profile enables them.
+    #[arg(long, conflicts_with = "supports")]
+    no_supports: bool,
+
     /// Run a low-flow ironing pass over exposed top solid surfaces.
     #[arg(long)]
     ironing: bool,
@@ -327,7 +331,7 @@ fn run(args: SliceArgs) -> Result<()> {
             infill_pattern,
             adaptive: args.adaptive.then_some(true),
             overhang_cooling: args.overhang_cooling.then_some(true),
-            supports: args.supports.then_some(true),
+            supports: supports_override(args.supports, args.no_supports),
             ironing: args.ironing.then_some(true),
             sequential: args.sequential.then_some(true),
             wall_ordering,
@@ -346,6 +350,16 @@ fn run(args: SliceArgs) -> Result<()> {
         print_report(&report);
     }
     Ok(())
+}
+
+/// The two support flags feed the one `Option<bool>` override: `--supports` is an
+/// explicit yes, `--no-supports` an explicit no, and neither keeps the profile value.
+fn supports_override(supports: bool, no_supports: bool) -> Option<bool> {
+    if no_supports {
+        Some(false)
+    } else {
+        supports.then_some(true)
+    }
 }
 
 /// Accept either CLI spelling (`inner-outer`) or profile spelling (`inner_outer`).
@@ -762,6 +776,49 @@ first_layer_z_offset_mm = 0.0
         assert!(error.contains("--material"), "{error}");
         assert!(error.contains("asa, petg"), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_supports_flags_pick_all_three_states() {
+        assert_eq!(supports_override(false, false), None);
+        assert_eq!(supports_override(true, false), Some(true));
+        assert_eq!(supports_override(false, true), Some(false));
+    }
+
+    #[test]
+    fn the_no_supports_flag_parses() {
+        let cli = Cli::try_parse_from([
+            "slicebear",
+            "slice",
+            "model.stl",
+            "--output",
+            "out.gcode",
+            "--no-supports",
+        ])
+        .unwrap();
+        let Command::Slice(args) = cli.command else {
+            panic!("expected the slice command")
+        };
+        assert!(args.no_supports);
+        assert!(!args.supports);
+    }
+
+    #[test]
+    fn the_two_supports_flags_conflict() {
+        let error = Cli::try_parse_from([
+            "slicebear",
+            "slice",
+            "model.stl",
+            "--output",
+            "out.gcode",
+            "--supports",
+            "--no-supports",
+        ])
+        .err()
+        .expect("the two support flags must conflict")
+        .to_string();
+        assert!(error.contains("--supports"), "{error}");
+        assert!(error.contains("--no-supports"), "{error}");
     }
 
     #[test]

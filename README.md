@@ -352,6 +352,7 @@ cargo run --release -- slice tests/100mm_test_cube.stl \
 | `--infill <PCT>` | *(from preset)* | Override fill density as a percentage (`0..=100`; `0` = walls and skin only) |
 | `--infill-pattern <PATTERN>` | *(from preset)* | Override infill pattern: `rectilinear`, `grid`, `cross-hatch`, `gyroid`, `adaptive-cubic`, `lightning`, or `auto` |
 | `--supports` | `false` | Generate organic tree supports for overhangs |
+| `--no-supports` | `false` | Turn tree supports off even when the profile enables them |
 | `--ironing` | `false` | Run a low-flow ironing pass over exposed top surfaces |
 | `--sequential` | `false` | Print each packed part to full height before the next one |
 | `--adaptive` | `false` | Enable surface-slope adaptive layer heights (also `[print].adaptive_layer_height`) |

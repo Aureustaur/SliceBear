@@ -333,9 +333,9 @@ Adaptive layers are opt-in because they change the output of an existing
 profile; `--adaptive` enables them for one run.
 
 Tree supports are off by default in a profile. Set `tree_supports = true` in
-`[print]`, pass `--supports`, or tick **Tree supports** in the app. The app's
-checkbox decides in both directions: an unticked box turns the profile's supports
-off for that slice.
+`[print]`, pass `--supports` to force them on, or pass `--no-supports` to force
+them off. In the app, tick **Tree supports**. The app's checkbox decides in both
+directions: an unticked box turns the profile's supports off for that slice.
 
 Ironing is off by default. Set `ironing = true` in `[print]` or pass `--ironing` to
 run a low-flow pass over each exposed top skin. The pass uses 0.1 mm lines at 10 %

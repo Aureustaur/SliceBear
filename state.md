@@ -231,9 +231,8 @@ Resolved: the `roof.rs` to `planner.rs` import cycle. `roof.rs` now takes
 `ROADMAP.md` holds the ranked list. The finished items sit under "Done after
 v1.16.0" there. The first three open items are:
 
-1. Add `--no-supports` to the CLI.
-2. Document the six `tree_*` support keys.
-3. Deal with the stale `status.md`: update it or remove it.
+1. Document the six `tree_*` support keys.
+2. Deal with the stale `status.md`: update it or remove it.
 
 The hardware validation work (painted support print, sequential print on the
 3DLS, calibration write-back) stays in the "Later" part of `ROADMAP.md` and in
@@ -256,6 +255,9 @@ the open issues above.
 # slice the reference part
 slicebear slice --machine bearpole --material pla --preset functional \
   --supports --adaptive -o /tmp/x.gcode "tests/Lion Effector OG rods - 75mm.STL"
+
+# force tree supports off when the profile has them on
+slicebear slice part.stl --no-supports -o /tmp/part.gcode
 
 # sequential printing needs one object per part; pack the plate in the desktop app.
 # A single CLI model can also run with --sequential.
