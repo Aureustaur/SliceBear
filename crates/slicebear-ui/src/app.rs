@@ -2310,6 +2310,7 @@ impl SliceBearApp {
         egui::SidePanel::left("controls")
             .resizable(true)
             .default_width(340.0)
+            .max_width(460.0)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
                 // Pin the primary Slice / Export / Send action bar to the bottom of the sidebar
@@ -2604,7 +2605,7 @@ impl SliceBearApp {
                 if let Some(catalog) = &self.catalog {
                     ui.label(RichText::new("Machine").strong());
                     egui::ComboBox::from_id_salt("machine-select")
-                        .width(ui.available_width() - 8.0)
+                        .width((ui.available_width() - ui.spacing().button_padding.x * 2.0 - 8.0).max(140.0))
                         .selected_text(catalog.machine_name(&self.machine_id))
                         .show_ui(ui, |ui| {
                             for choice in &catalog.machines {
@@ -2622,7 +2623,7 @@ impl SliceBearApp {
                     ui.label(RichText::new("Material").strong());
                     let previous_material = self.material_id.clone();
                     egui::ComboBox::from_id_salt("material-select")
-                        .width(ui.available_width() - 8.0)
+                        .width((ui.available_width() - ui.spacing().button_padding.x * 2.0 - 8.0).max(140.0))
                         .selected_text(catalog.material_name(&self.material_id))
                         .show_ui(ui, |ui| {
                             for choice in &catalog.materials {
@@ -2647,7 +2648,7 @@ impl SliceBearApp {
                 ui.label(RichText::new("Preset").strong());
                 let previous_preset = self.preset;
                 egui::ComboBox::from_id_salt("preset-select")
-                    .width(ui.available_width() - 8.0)
+                    .width((ui.available_width() - ui.spacing().button_padding.x * 2.0 - 8.0).max(140.0))
                     .selected_text(preset_label(self.preset))
                     .show_ui(ui, |ui| {
                         for preset in Preset::ALL {
