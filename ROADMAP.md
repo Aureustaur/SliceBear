@@ -30,7 +30,7 @@ Updated: 2026-12-12, after the v1.16.0 release and the first follow-ups.
 ## Next, ranked by value
 
 Updated 2026-12-13. Ranked by risk to a real print, then release safety, then
-clarity. Items 1 to 9 are done in the working tree.
+clarity. Items 1 to 10 are done in the working tree.
 
 1. **Make adaptive layers and overhang cooling two-way too.** Done. `Overrides`
    takes `Option<bool>` for both, so an unticked box wins, with a test.
@@ -68,9 +68,9 @@ clarity. Items 1 to 9 are done in the working tree.
    is removed, together with its `.gitignore` line. `state.md` is the only
    record.
 
-10. **Add a test helper that copies and patches a config dir.** Three tests now
-    copy `configs/` by hand to change one key. One helper keeps them from
-    drifting as the schema grows. Size: small.
+10. **Add a test helper that copies and patches a config dir.** Done.
+    `tests/common/mod.rs` holds `copy_configs` and `patch_config`; the four
+    pipeline tests use them.
 
 11. **Warn when polymer and temperatures disagree.** "ABS / ASA" at 210 °C
     passes without a word, and the polymer drives the melt model. Size: medium.

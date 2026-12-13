@@ -1,5 +1,7 @@
 //! End-to-end tests: real STL input, real profiles, real G-code output.
 
+mod common;
+
 use std::path::PathBuf;
 
 use slicebear_core::config::{load_machine, InfillPattern};
@@ -349,21 +351,13 @@ fn gcode_has_client_thumbnails_before_the_first_command() {
 #[test]
 fn a_priced_material_reports_cost_in_the_header_and_stats() {
     let dir = work_dir("priced-material");
-    let configs = dir.join("configs");
-    std::fs::create_dir_all(&configs).unwrap();
-    std::fs::copy(
-        paths::config_file("bearpole.toml"),
-        configs.join("bearpole.toml"),
-    )
-    .unwrap();
-    let materials = std::fs::read_to_string(paths::config_file("materials.toml")).unwrap();
-    let priced = materials.replacen(
+    let configs = common::copy_configs(&dir.0);
+    common::patch_config(
+        &configs,
+        "materials.toml",
         "[materials.pla]",
         "[materials.pla]\ncost_per_kg = 25.0\ncurrency = \"EUR\"",
-        1,
     );
-    assert_ne!(priced, materials, "the PLA block moved");
-    std::fs::write(configs.join("materials.toml"), priced).unwrap();
 
     let model = dir.join("cube20.stl");
     write_ascii_cube(&model, 20.0);
@@ -789,22 +783,20 @@ fn a_painted_support_face_reaches_the_plate_pipeline() {
 #[test]
 fn explicit_switches_beat_the_profile() {
     let dir = work_dir("switches-off");
-    let configs = dir.join("configs");
-    std::fs::create_dir_all(&configs).unwrap();
-    // Copy the Bearpole profile with adaptive layers and the overhang boost on.
-    let profile = std::fs::read_to_string(paths::config_file("bearpole.toml")).unwrap();
-    let profile = profile.replacen("[print]\n", "[print]\nadaptive_layer_height = true\n", 1);
-    let profile = profile.replacen(
+    let configs = common::copy_configs(&dir.0);
+    // The Bearpole profile with adaptive layers and the overhang boost on.
+    common::patch_config(
+        &configs,
+        "bearpole.toml",
+        "[print]\n",
+        "[print]\nadaptive_layer_height = true\n",
+    );
+    common::patch_config(
+        &configs,
+        "bearpole.toml",
         "overhang_boost_enabled = false",
         "overhang_boost_enabled = true",
-        1,
     );
-    std::fs::write(configs.join("bearpole.toml"), profile).unwrap();
-    std::fs::copy(
-        paths::config_file("materials.toml"),
-        configs.join("materials.toml"),
-    )
-    .unwrap();
 
     let model = dir.join("stepped.stl");
     write_ascii_boxes(&model, &[(20.0, 20.0, 4.0, 0.0), (30.0, 30.0, 4.0, 4.0)]);
@@ -854,18 +846,15 @@ fn explicit_switches_beat_the_profile() {
 #[test]
 fn an_explicit_no_supports_beats_the_profile() {
     let dir = work_dir("supports-off");
-    let configs = dir.join("configs");
-    std::fs::create_dir_all(&configs).unwrap();
-    // Copy the Bearpole profile with tree supports on, the state the app's own
-    // profile directory was in when the toggle could not turn them off.
-    let profile = std::fs::read_to_string(paths::config_file("bearpole.toml")).unwrap();
-    let profile = profile.replacen("[print]\n", "[print]\ntree_supports = true\n", 1);
-    std::fs::write(configs.join("bearpole.toml"), profile).unwrap();
-    std::fs::copy(
-        paths::config_file("materials.toml"),
-        configs.join("materials.toml"),
-    )
-    .unwrap();
+    let configs = common::copy_configs(&dir.0);
+    // The Bearpole profile with tree supports on, the state the app's own profile
+    // directory was in when the toggle could not turn them off.
+    common::patch_config(
+        &configs,
+        "bearpole.toml",
+        "[print]\n",
+        "[print]\ntree_supports = true\n",
+    );
 
     let model = dir.join("stepped.stl");
     write_ascii_boxes(&model, &[(20.0, 20.0, 4.0, 0.0), (30.0, 30.0, 4.0, 4.0)]);
@@ -1118,18 +1107,14 @@ fn a_two_part_plate_tags_marlin_objects_and_sets_linear_advance() {
 #[test]
 fn linear_advance_is_emitted_only_when_the_material_sets_it() {
     let dir = work_dir("linear-advance");
-    let configs = dir.join("configs");
-    std::fs::create_dir_all(&configs).unwrap();
-    std::fs::copy(paths::config_file("3dls.toml"), configs.join("3dls.toml")).unwrap();
+    let configs = common::copy_configs(&dir.0);
     // The shipped library leaves the key unset; this copy sets it as a calibration would.
-    let materials = std::fs::read_to_string(paths::config_file("materials.toml")).unwrap();
-    // A checkout with CRLF must still match the injected key.
-    let materials = materials.replace("\r\n", "\n");
-    let materials = materials.replace(
+    common::patch_config(
+        &configs,
+        "materials.toml",
         "[materials.pla.overrides.3dls]\n",
         "[materials.pla.overrides.3dls]\nlinear_advance_k = 0.05\n",
     );
-    std::fs::write(configs.join("materials.toml"), materials).unwrap();
 
     let model = dir.join("cube20.stl");
     write_ascii_cube(&model, 20.0);
