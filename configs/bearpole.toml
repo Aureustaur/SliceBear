@@ -44,7 +44,7 @@ firmware = "klipper"
 nozzle_diameter_mm = 0.4                 # [extruder] nozzle_diameter
 filament_diameter_mm = 1.75              # [extruder] filament_diameter
 extrusion_width_mm = 0.45                # PrusaSlicer extrusion_width / perimeter_extrusion_width
-first_layer_extrusion_width_mm = 0.90    # PrusaSlicer first_layer_extrusion_width = 200%
+first_layer_extrusion_width_mm = 0.50    # PrusaSlicer first_layer_extrusion_width = 200%
 first_layer_height_mm = 0.25             # PrusaSlicer first_layer_height
 # The PrusaSlicer bundle has no min_layer_height / max_layer_height in this profile; these
 # are the PrusaSlicer defaults, derived from the 0.4 mm nozzle (20% / 80%).
@@ -172,7 +172,7 @@ external_perimeter_mm_s = 100.0          # external_perimeter_speed = 50% of 200
 infill_mm_s = 250.0                      # infill_speed
 solid_infill_mm_s = 75.0                 # solid_infill_speed (top solid is 75 too)
 first_layer_mm_s = 25.0                  # first_layer_speed
-first_layer_extrusion_width_mm = 0.675   # first_layer_extrusion_width = 150%
+first_layer_extrusion_width_mm = 0.50   # first_layer_extrusion_width = 150%
 max_print_speed_mm_s = 80.0              # max_print_speed
 travel_speed_mm_s = 200.0                # travel_speed
 

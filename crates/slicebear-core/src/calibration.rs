@@ -1078,7 +1078,7 @@ mod tests {
         assert_eq!(params.layer_height_mm, 0.2);
         assert_eq!(params.first_layer_height_mm, 0.25);
         assert_eq!(params.line_width_mm, 0.45);
-        assert_eq!(params.first_layer_line_width_mm, 0.90);
+        assert_eq!(params.first_layer_line_width_mm, 0.50);
         assert!(params.start_gcode.contains("START_PRINT"));
         assert!(params.end_gcode.contains("AUTO_SHUTDOWN"));
         assert_eq!(params.preset_id, "functional");

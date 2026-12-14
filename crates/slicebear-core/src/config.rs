@@ -2521,7 +2521,7 @@ first_layer_z_offset_mm = 0.0
         assert!((draft.print.infill_density_pct.unwrap() - 2.5).abs() < 1e-9);
         assert!((draft.speeds.perimeter_mm_s - 200.0).abs() < 1e-9);
         assert!((draft.speeds.infill_mm_s - 250.0).abs() < 1e-9);
-        assert!((draft.machine.first_layer_extrusion_width_mm - 0.675).abs() < 1e-9);
+        assert!((draft.machine.first_layer_extrusion_width_mm - 0.50).abs() < 1e-9);
 
         // [print:FLSun Super Racer STRONK] is its strong.
         let strong = bearpole.for_preset("strong");

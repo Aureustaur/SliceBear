@@ -228,7 +228,7 @@ max_fan_speed = 30
     let m = &bundle.machines[0];
     assert_eq!(m.profile.machine.kinematics, Kinematics::Delta);
     assert_eq!(m.profile.machine.firmware, Firmware::Klipper);
-    assert!((m.profile.machine.first_layer_extrusion_width_mm - 0.8).abs() < 1e-6);
+    assert!((m.profile.machine.first_layer_extrusion_width_mm - 0.5).abs() < 1e-6);
     assert!((m.profile.speeds.external_perimeter_mm_s - 66.0).abs() < 1e-6);
     assert!(m.profile.print.materials.contains_key("petg"));
     assert_eq!(m.profile.network.as_ref().unwrap().protocol, "moonraker");

@@ -421,7 +421,7 @@ fn build_machine_profile(
             resolve_width(
                 p.first_layer_extrusion_width_mm,
                 p.first_layer_extrusion_width_pct,
-                nozzle,
+                first_lh,
             )
         })
         .or(raw.first_layer_extrusion_width_mm)
@@ -899,7 +899,7 @@ fn build_material_print(
     base_speeds: &Speeds,
     motion: &Motion,
     nozzle: f64,
-    base_ext_w: f64,
+    _base_ext_w: f64,
     warnings: &mut Vec<ImportWarning>,
     scope: &str,
 ) -> MaterialPrint {
@@ -953,7 +953,13 @@ fn build_material_print(
         first_layer_extrusion_width_mm: resolve_width(
             p.first_layer_extrusion_width_mm,
             p.first_layer_extrusion_width_pct,
-            base_ext_w,
+            p.first_layer_height_mm
+                .or_else(|| {
+                    p.first_layer_height_pct
+                        .map(|pct| round3(p.layer_height_mm.unwrap_or(0.2) * pct / 100.0))
+                })
+                .or(p.layer_height_mm)
+                .unwrap_or(0.25),
         )
         .map(|v| v.clamp(nozzle * 0.5, nozzle * 3.0)),
         first_layer_height_mm: p.first_layer_height_mm,
