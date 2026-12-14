@@ -917,6 +917,8 @@ pub struct MaterialOverride {
     #[serde(default)]
     pub retract_override_mm: Option<f64>,
     #[serde(default)]
+    pub wipe_mm: Option<f64>,
+    #[serde(default)]
     pub linear_advance_k: Option<f64>,
     #[serde(default)]
     pub avoid_crossing_perimeters: Option<bool>,
@@ -2095,6 +2097,9 @@ impl Material {
             if let Some(value) = over.retract_override_mm {
                 in_range(value, 0.0, 5.0, "override retract_override_mm")?;
             }
+            if let Some(value) = over.wipe_mm {
+                in_range(value, 0.0, 20.0, "override wipe_mm")?;
+            }
             if let Some(value) = over.linear_advance_k {
                 in_range(value, 0.0, 2.0, "override linear_advance_k")?;
             }
@@ -2159,6 +2164,9 @@ impl Material {
             }
             if let Some(v) = over.retract_override_mm {
                 material.retract_override_mm = Some(v);
+            }
+            if let Some(v) = over.wipe_mm {
+                material.wipe_mm = v;
             }
             if let Some(v) = over.linear_advance_k {
                 material.linear_advance_k = Some(v);

@@ -556,6 +556,7 @@ pub struct SliceBearApp {
     save_prompt: Option<SavePrompt>,
     dispatch_rx: Option<Receiver<DispatchMessage>>,
     dispatch_saved: Option<PathBuf>,
+    auto_start_on_send: bool,
     /// The spool and grams to subtract when a send starts a print.
     pending_stock: Option<(u64, f64)>,
     /// What the printer last said it was doing, and when to ask again.
@@ -854,6 +855,7 @@ impl SliceBearApp {
             save_prompt: None,
             dispatch_rx: None,
             dispatch_saved: None,
+            auto_start_on_send: true,
             pending_stock: None,
             printer_status: None,
             printer_error: None,
@@ -3411,6 +3413,7 @@ impl SliceBearApp {
                             if let Some(dest) = &destination {
                                 let spacing = ui.spacing().item_spacing.x;
                                 let half = ((ui.available_width() - spacing) * 0.5).max(80.0);
+                                ui.checkbox(&mut self.auto_start_on_send, "Start print immediately after upload");
                                 ui.horizontal(|ui| {
                                     if ui
                                         .add(
@@ -3429,6 +3432,8 @@ impl SliceBearApp {
                                     }
                                     let send_label = if sending {
                                         "Sending..."
+                                    } else if self.auto_start_on_send {
+                                        "Send & Print Now"
                                     } else {
                                         "Send to printer"
                                     };
@@ -5566,6 +5571,11 @@ impl SliceBearApp {
         self.dispatch_saved = Some(target.clone());
         self.notice = Some(Notice::Info(format!("Sending {file_name}...")));
         let ctx = ctx.clone();
+        let auto_start = self.auto_start_on_send;
+        let mut profile = profile;
+        if let Some(net) = profile.network.as_mut() {
+            net.auto_start_print = auto_start;
+        }
         std::thread::spawn(move || {
             let result =
                 dispatch::send(&profile, &gcode, &target).map_err(|error| error.to_string());
@@ -5713,6 +5723,11 @@ impl SliceBearApp {
         self.save_prompt = Some(prompt);
         self.notice = Some(Notice::Info(format!("Sending {file_name}...")));
         let ctx = ctx.clone();
+        let auto_start = self.auto_start_on_send;
+        let mut profile = profile;
+        if let Some(net) = profile.network.as_mut() {
+            net.auto_start_print = auto_start;
+        }
         std::thread::spawn(move || {
             let result =
                 dispatch::send(&profile, &gcode, &target).map_err(|error| error.to_string());
