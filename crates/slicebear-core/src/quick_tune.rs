@@ -301,6 +301,10 @@ pub fn generate_retract_test(
             let wipe_x = (cx - 14.0 + wipe.min(5.0)).min(cx - 8.5);
             let _ = writeln!(out, "G1 X{wipe_x:.3} Y{:.3} F{retract_f:.0} ; wipe", cy - 3.0);
         }
+        let _ = writeln!(out, "G0 X{:.3} Y{:.3} F{travel_f:.0}", cx + 8.0, cy - 3.0);
+        if retract > 0.0 {
+            let _ = writeln!(out, "G1 E{retract:.3} F{retract_f:.0}");
+        }
 
         emit_post(
             &mut out,
@@ -314,6 +318,15 @@ pub fn generate_retract_test(
             travel_f,
             false,
         );
+
+        if retract > 0.0 {
+            let _ = writeln!(out, "G1 E-{retract:.3} F{retract_f:.0}");
+        }
+        if wipe > 0.0 {
+            let wipe_x = (cx + 8.0 + wipe.min(5.0)).min(cx + 13.5);
+            let _ = writeln!(out, "G1 X{wipe_x:.3} Y{:.3} F{retract_f:.0} ; wipe", cy - 3.0);
+        }
+        let _ = writeln!(out, "G0 X{:.3} Y{:.3} F{travel_f:.0}", cx - 14.0, cy - 3.0);
         if retract > 0.0 {
             let _ = writeln!(out, "G1 E{retract:.3} F{retract_f:.0}");
         }
