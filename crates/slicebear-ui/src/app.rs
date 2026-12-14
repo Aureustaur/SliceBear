@@ -557,6 +557,8 @@ pub struct SliceBearApp {
     dispatch_rx: Option<Receiver<DispatchMessage>>,
     dispatch_saved: Option<PathBuf>,
     auto_start_on_send: bool,
+    benchbear_rx: Option<Receiver<Result<(bool, String), String>>>,
+    benchbear_status: Option<String>,
     /// The spool and grams to subtract when a send starts a print.
     pending_stock: Option<(u64, f64)>,
     /// What the printer last said it was doing, and when to ask again.
@@ -856,6 +858,8 @@ impl SliceBearApp {
             dispatch_rx: None,
             dispatch_saved: None,
             auto_start_on_send: true,
+            benchbear_rx: None,
+            benchbear_status: None,
             pending_stock: None,
             printer_status: None,
             printer_error: None,
@@ -2774,6 +2778,83 @@ impl SliceBearApp {
         (grams > 0.0 && self.inventory.get(id).is_some()).then_some((id, grams))
     }
 
+    fn start_benchbear_sync(&mut self, ctx: &egui::Context, push_from_benchbear: bool) {
+        if self.benchbear_rx.is_some() {
+            return;
+        }
+        if !push_from_benchbear {
+            if let Some(path) = crate::prefs::inventory_path() {
+                let _ = self.inventory.save(&path);
+            }
+        }
+        let base = std::env::var("BENCHBEAR_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:8090".to_string());
+        let base = base.trim_end_matches("/").to_string();
+        let endpoint = if push_from_benchbear {
+            format!("{base}/api/printing/slicebear/push")
+        } else {
+            format!("{base}/api/printing/slicebear/sync")
+        };
+        let (tx, rx) = mpsc::channel();
+        self.benchbear_rx = Some(rx);
+        self.benchbear_status = Some(if push_from_benchbear {
+            "Getting spools from BenchBear...".to_string()
+        } else {
+            "Sending spools and printers to BenchBear...".to_string()
+        });
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let agent = ureq::AgentBuilder::new()
+                .timeout(std::time::Duration::from_secs(4))
+                .build();
+            let result = match agent.post(&endpoint).call() {
+                Ok(_) => {
+                    let msg = if push_from_benchbear {
+                        "Merged spools from BenchBear and reloaded filament.toml.".to_string()
+                    } else {
+                        "Sent spools and printer profiles to BenchBear.".to_string()
+                    };
+                    Ok((push_from_benchbear, msg))
+                }
+                Err(ureq::Error::Status(code, _)) => Err(format!(
+                    "BenchBear returned HTTP {code}. Local filament.toml was kept."
+                )),
+                Err(ureq::Error::Transport(_)) => Err(format!(
+                    "BenchBear is offline at {base}. Local filament.toml was kept."
+                )),
+            };
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_benchbear(&mut self) {
+        let Some(rx) = &self.benchbear_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok((reload, msg))) => {
+                self.benchbear_rx = None;
+                if reload {
+                    if let Some(path) = crate::prefs::inventory_path() {
+                        self.inventory = Inventory::load(&path);
+                    }
+                }
+                self.benchbear_status = Some(msg.clone());
+                self.set_notice(Notice::Info(msg));
+            }
+            Ok(Err(err)) => {
+                self.benchbear_rx = None;
+                self.benchbear_status = Some(err.clone());
+                self.set_notice(Notice::Error(err));
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.benchbear_rx = None;
+            }
+        }
+    }
+
     fn poll_link_fetch(&mut self) {
         let result = self.link_fetch.as_ref().map(Receiver::try_recv);
         match result {
@@ -2860,6 +2941,27 @@ impl SliceBearApp {
                 .small()
                 .color(palette.muted_text),
         );
+        ui.add_space(4.0);
+        let bb_busy = self.benchbear_rx.is_some();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!bb_busy, egui::Button::new("Send to BenchBear"))
+                .on_hover_text("Import SliceBear spools and printer profiles into BenchBear (POST /api/printing/slicebear/sync)")
+                .clicked()
+            {
+                self.start_benchbear_sync(ctx, false);
+            }
+            if ui
+                .add_enabled(!bb_busy, egui::Button::new("Get from BenchBear"))
+                .on_hover_text("Merge BenchBear spools into filament.toml and reload (POST /api/printing/slicebear/push)")
+                .clicked()
+            {
+                self.start_benchbear_sync(ctx, true);
+            }
+        });
+        if let Some(status) = &self.benchbear_status {
+            ui.label(RichText::new(status).small().color(palette.muted_text));
+        }
         ui.add_space(4.0);
         let spools = self.inventory.spools.clone();
         if spools.is_empty() {
@@ -6125,6 +6227,7 @@ impl eframe::App for SliceBearApp {
         self.process_shortcuts(ctx);
         self.poll_update_events();
         self.poll_link_fetch();
+        self.poll_benchbear();
         self.top_tab_bar(ctx);
         self.shortcuts_window(ctx);
         match self.active_tab {
