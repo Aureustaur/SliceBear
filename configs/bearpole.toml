@@ -239,7 +239,7 @@ host = "http://bearpole.local"           # [physical_printer:Bearpole] print_hos
 port = 7125                              # [server] port
 wake_on_upload = true                    # [power Printer/light/Camera_Axis] on_when_job_queued
 power_device = "Printer"                 # Moonraker device switched on before upload
-auto_start_print = false
+auto_start_print = true
 # The Moonraker API key is never stored in TOML. Provide it through the
 # BEARPOLE_MOONRAKER_KEY environment variable when dispatching.
 

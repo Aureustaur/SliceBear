@@ -7,6 +7,7 @@
 
 pub mod arc_fitting;
 pub mod calibration;
+pub mod quick_tune;
 pub mod config;
 pub mod dispatch;
 pub mod error;

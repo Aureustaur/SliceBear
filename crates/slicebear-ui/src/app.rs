@@ -556,6 +556,14 @@ pub struct SliceBearApp {
     save_prompt: Option<SavePrompt>,
     dispatch_rx: Option<Receiver<DispatchMessage>>,
     dispatch_saved: Option<PathBuf>,
+    auto_start_on_send: bool,
+    spools_tab_enabled: bool,
+    benchbear_auto_sync: bool,
+    benchbear_url: String,
+    benchbear_detected: Option<bool>,
+    benchbear_boot_checked: bool,
+    benchbear_rx: Option<Receiver<Result<(bool, String), String>>>,
+    benchbear_status: Option<String>,
     /// The spool and grams to subtract when a send starts a print.
     pending_stock: Option<(u64, f64)>,
     /// What the printer last said it was doing, and when to ask again.
@@ -854,6 +862,18 @@ impl SliceBearApp {
             save_prompt: None,
             dispatch_rx: None,
             dispatch_saved: None,
+            auto_start_on_send: true,
+            spools_tab_enabled: prefs.spools_tab_enabled,
+            benchbear_auto_sync: prefs.benchbear_auto_sync,
+            benchbear_url: if prefs.benchbear_url.trim().is_empty() {
+                "http://127.0.0.1:8090".to_string()
+            } else {
+                prefs.benchbear_url.clone()
+            },
+            benchbear_detected: None,
+            benchbear_boot_checked: false,
+            benchbear_rx: None,
+            benchbear_status: None,
             pending_stock: None,
             printer_status: None,
             printer_error: None,
@@ -2772,6 +2792,100 @@ impl SliceBearApp {
         (grams > 0.0 && self.inventory.get(id).is_some()).then_some((id, grams))
     }
 
+    fn start_benchbear_sync(&mut self, ctx: &egui::Context, push_from_benchbear: bool) {
+        if self.benchbear_rx.is_some() {
+            return;
+        }
+        if !push_from_benchbear {
+            if let Some(path) = crate::prefs::inventory_path() {
+                let _ = self.inventory.save(&path);
+            }
+        }
+        let base = std::env::var("BENCHBEAR_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| {
+                let u = self.benchbear_url.trim();
+                if u.is_empty() { "http://127.0.0.1:8090".to_string() } else { u.to_string() }
+            });
+        let base = base.trim_end_matches("/").to_string();
+        let endpoint = if push_from_benchbear {
+            format!("{base}/api/printing/slicebear/push")
+        } else {
+            format!("{base}/api/printing/slicebear/sync")
+        };
+        let (tx, rx) = mpsc::channel();
+        self.benchbear_rx = Some(rx);
+        self.benchbear_status = Some(if push_from_benchbear {
+            "Getting spools from BenchBear...".to_string()
+        } else {
+            "Sending spools and printers to BenchBear...".to_string()
+        });
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let agent = ureq::AgentBuilder::new()
+                .timeout(std::time::Duration::from_secs(4))
+                .build();
+            let result = match agent.post(&endpoint).call() {
+                Ok(_) => {
+                    let msg = if push_from_benchbear {
+                        "Merged spools from BenchBear and reloaded filament.toml.".to_string()
+                    } else {
+                        "Sent spools and printer profiles to BenchBear.".to_string()
+                    };
+                    Ok((push_from_benchbear, msg))
+                }
+                Err(ureq::Error::Status(code, resp)) => {
+                    let detail = resp.into_string().unwrap_or_default();
+                    let detail = detail.trim();
+                    if detail.is_empty() {
+                        Err(format!("BenchBear returned HTTP {code}. Local filament.toml was kept."))
+                    } else {
+                        Err(format!("BenchBear HTTP {code}: {detail}"))
+                    }
+                }
+                Err(ureq::Error::Transport(_)) => Err(format!(
+                    "BenchBear is offline at {base}. Local filament.toml was kept."
+                )),
+            };
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_benchbear(&mut self) {
+        let Some(rx) = &self.benchbear_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok((reload, msg))) => {
+                self.benchbear_rx = None;
+                self.benchbear_detected = Some(true);
+                if reload {
+                    if let Some(path) = crate::prefs::inventory_path() {
+                        self.inventory = Inventory::load(&path);
+                    }
+                }
+                self.benchbear_status = Some(msg.clone());
+                self.set_notice(Notice::Info(msg));
+            }
+            Ok(Err(err)) => {
+                self.benchbear_rx = None;
+                if err.contains("offline") {
+                    self.benchbear_detected = Some(false);
+                } else {
+                    self.benchbear_detected = Some(true);
+                }
+                self.benchbear_status = Some(err.clone());
+                self.set_notice(Notice::Error(err));
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.benchbear_rx = None;
+            }
+        }
+    }
+
     fn poll_link_fetch(&mut self) {
         let result = self.link_fetch.as_ref().map(Receiver::try_recv);
         match result {
@@ -2850,6 +2964,16 @@ impl SliceBearApp {
         self.inventory_open = open;
     }
 
+    fn spools_page(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.set_max_width(760.0);
+                ui.add_space(6.0);
+                self.inventory_body(ui, ctx);
+            });
+        });
+    }
+
     fn inventory_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let palette = UiPalette::from_visuals(ui.visuals());
         ui.label(RichText::new("Spools").strong());
@@ -2858,6 +2982,27 @@ impl SliceBearApp {
                 .small()
                 .color(palette.muted_text),
         );
+        ui.add_space(4.0);
+        let bb_busy = self.benchbear_rx.is_some();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!bb_busy, egui::Button::new("Send to BenchBear"))
+                .on_hover_text("Import SliceBear spools and printer profiles into BenchBear (POST /api/printing/slicebear/sync)")
+                .clicked()
+            {
+                self.start_benchbear_sync(ctx, false);
+            }
+            if ui
+                .add_enabled(!bb_busy, egui::Button::new("Get from BenchBear"))
+                .on_hover_text("Merge BenchBear spools into filament.toml and reload (POST /api/printing/slicebear/push)")
+                .clicked()
+            {
+                self.start_benchbear_sync(ctx, true);
+            }
+        });
+        if let Some(status) = &self.benchbear_status {
+            ui.label(RichText::new(status).small().color(palette.muted_text));
+        }
         ui.add_space(4.0);
         let spools = self.inventory.spools.clone();
         if spools.is_empty() {
@@ -3411,6 +3556,7 @@ impl SliceBearApp {
                             if let Some(dest) = &destination {
                                 let spacing = ui.spacing().item_spacing.x;
                                 let half = ((ui.available_width() - spacing) * 0.5).max(80.0);
+                                ui.checkbox(&mut self.auto_start_on_send, "Start print immediately after upload");
                                 ui.horizontal(|ui| {
                                     if ui
                                         .add(
@@ -3429,6 +3575,8 @@ impl SliceBearApp {
                                     }
                                     let send_label = if sending {
                                         "Sending..."
+                                    } else if self.auto_start_on_send {
+                                        "Send & Print Now"
                                     } else {
                                         "Send to printer"
                                     };
@@ -5566,6 +5714,11 @@ impl SliceBearApp {
         self.dispatch_saved = Some(target.clone());
         self.notice = Some(Notice::Info(format!("Sending {file_name}...")));
         let ctx = ctx.clone();
+        let auto_start = self.auto_start_on_send;
+        let mut profile = profile;
+        if let Some(net) = profile.network.as_mut() {
+            net.auto_start_print = auto_start;
+        }
         std::thread::spawn(move || {
             let result =
                 dispatch::send(&profile, &gcode, &target).map_err(|error| error.to_string());
@@ -5713,6 +5866,11 @@ impl SliceBearApp {
         self.save_prompt = Some(prompt);
         self.notice = Some(Notice::Info(format!("Sending {file_name}...")));
         let ctx = ctx.clone();
+        let auto_start = self.auto_start_on_send;
+        let mut profile = profile;
+        if let Some(net) = profile.network.as_mut() {
+            net.auto_start_print = auto_start;
+        }
         std::thread::spawn(move || {
             let result =
                 dispatch::send(&profile, &gcode, &target).map_err(|error| error.to_string());
@@ -5865,6 +6023,9 @@ impl SliceBearApp {
             brim: self.brim,
             brim_width_mm: self.brim_width_mm,
             check_updates_on_launch: self.check_updates_on_launch,
+            spools_tab_enabled: self.spools_tab_enabled,
+            benchbear_auto_sync: self.benchbear_auto_sync,
+            benchbear_url: self.benchbear_url.clone(),
             // Unmodified settings come from the profile again, so an external profile
             // edit stays visible. Only overrides need to survive the restart.
             // `differs` keeps sending them to the slicer; `dirty` would bring back the
@@ -5928,11 +6089,14 @@ impl SliceBearApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     for tab in WorkspaceTab::ALL {
+                        if tab == WorkspaceTab::Spools && !self.spools_tab_enabled {
+                            continue;
+                        }
                         let dirty = match tab {
                             WorkspaceTab::PrintSettings => self.print_edits.dirty,
                             WorkspaceTab::Filaments => self.filament_edits.dirty,
                             WorkspaceTab::Printers => self.printer_edits.dirty,
-                            WorkspaceTab::Plater | WorkspaceTab::Calibrate | WorkspaceTab::About => false,
+                            WorkspaceTab::Plater | WorkspaceTab::Spools | WorkspaceTab::Calibrate | WorkspaceTab::Settings | WorkspaceTab::About => false,
                         };
                         let label = if dirty {
                             format!("{} *", tab.label())
@@ -5944,8 +6108,10 @@ impl SliceBearApp {
                             WorkspaceTab::Plater => "Arrange models on the build plate, slice, preview toolpaths, and send to printer.",
                             WorkspaceTab::PrintSettings => "Edit layer heights, walls, infill, supports, speeds, and overhangs.",
                             WorkspaceTab::Filaments => "Edit temperatures, cooling curves, retraction, and volumetric flow limits.",
+                            WorkspaceTab::Spools => "Manage filament spools in stock and sync with BenchBear.",
                             WorkspaceTab::Printers => "Edit machine bounds, firmware, CPAP/duct airflow, and network upload settings.",
                             WorkspaceTab::Calibrate => "Generate calibration towers (Fingerprint, Temp, PA, Flow) and write results to profiles.",
+                            WorkspaceTab::Settings => "Configure the Spools tab, BenchBear integration, and local app preferences.",
                             WorkspaceTab::About => "Version information, license, and optional GitHub update checker.",
                         };
                         let tab_palette = UiPalette::from_visuals(ui.visuals());
@@ -5968,35 +6134,6 @@ impl SliceBearApp {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let previous = self.theme_mode;
-                        egui::ComboBox::from_id_salt("theme-select")
-                            .width(122.0)
-                            .selected_text(self.theme_mode.label())
-                            .show_ui(ui, |ui| {
-                                for mode in ThemeMode::ALL {
-                                    ui.selectable_value(&mut self.theme_mode, mode, mode.label());
-                                }
-                            });
-                        if self.theme_mode != previous {
-                            self.theme_mode.apply(ctx);
-                        }
-                        if ui
-                            .button("A-")
-                            .on_hover_text("Smaller interface text")
-                            .clicked()
-                        {
-                            self.ui_scale = (self.ui_scale - 0.1).max(0.8);
-                            ctx.set_zoom_factor(self.ui_scale);
-                        }
-                        if ui
-                            .button("A+")
-                            .on_hover_text("Larger interface text")
-                            .clicked()
-                        {
-                            self.ui_scale = (self.ui_scale + 0.1).min(2.0);
-                            ctx.set_zoom_factor(self.ui_scale);
-                        }
-                        ui.label(RichText::new("Theme").small());
                         ui.separator();
                         let version_label = match &self.update_status {
                             about::UpdateStatus::Available(rel) => format!("Update v{}", rel.version),
@@ -6110,6 +6247,16 @@ impl eframe::App for SliceBearApp {
         self.process_shortcuts(ctx);
         self.poll_update_events();
         self.poll_link_fetch();
+        if !self.benchbear_boot_checked {
+            self.benchbear_boot_checked = true;
+            if self.benchbear_auto_sync {
+                self.start_benchbear_sync(ctx, true);
+            }
+        }
+        if !self.spools_tab_enabled && self.active_tab == WorkspaceTab::Spools {
+            self.active_tab = WorkspaceTab::Plater;
+        }
+        self.poll_benchbear();
         self.top_tab_bar(ctx);
         self.shortcuts_window(ctx);
         match self.active_tab {
@@ -6132,6 +6279,10 @@ impl eframe::App for SliceBearApp {
                 self.start_due_pack();
                 self.filaments_page(ctx);
             }
+            WorkspaceTab::Spools => {
+                self.start_due_pack();
+                self.spools_page(ctx);
+            }
             WorkspaceTab::Printers => {
                 self.start_due_pack();
                 self.printers_page(ctx);
@@ -6139,6 +6290,10 @@ impl eframe::App for SliceBearApp {
             WorkspaceTab::Calibrate => {
                 self.start_due_pack();
                 self.calibrate_page(ctx);
+            }
+            WorkspaceTab::Settings => {
+                self.start_due_pack();
+                self.settings_page(ctx);
             }
             WorkspaceTab::About => {
                 self.start_due_pack();

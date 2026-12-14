@@ -34,6 +34,12 @@ pub struct UiPrefs {
     pub ui_scale: f32,
     /// Opt-in GitHub release check on startup (off by default).
     pub check_updates_on_launch: bool,
+    /// Show the persistent Spools tab in the top bar.
+    pub spools_tab_enabled: bool,
+    /// Auto-detect BenchBear on startup and auto-sync spools when available.
+    pub benchbear_auto_sync: bool,
+    /// Base URL for local BenchBear instance.
+    pub benchbear_url: String,
     /// Only set when the Print Settings differ from the profile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub print: Option<PrintEdits>,
@@ -58,12 +64,15 @@ impl Default for UiPrefs {
             active_tab: WorkspaceTab::Plater.as_key().to_string(),
             ui_scale: 1.0,
             check_updates_on_launch: false,
+            spools_tab_enabled: true,
+            benchbear_auto_sync: false,
+            benchbear_url: "http://127.0.0.1:8090".to_string(),
             print: None,
         }
     }
 }
 
-fn prefs_path() -> Option<PathBuf> {
+pub fn prefs_path() -> Option<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         if !xdg.trim().is_empty() {
             return Some(PathBuf::from(xdg).join("slicebear").join("ui.toml"));
@@ -125,6 +134,9 @@ mod tests {
         UiPrefs {
             theme: ThemeMode::Light,
             check_updates_on_launch: true,
+            spools_tab_enabled: true,
+            benchbear_auto_sync: true,
+            benchbear_url: "http://127.0.0.1:8090".to_string(),
             machine: "bearpole".to_string(),
             material: "pla".to_string(),
             preset: "draft".to_string(),

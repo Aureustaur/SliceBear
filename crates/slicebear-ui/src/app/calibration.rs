@@ -14,6 +14,8 @@ pub(super) enum CalibrationUiKind {
     Pa,
     Flow,
     Fingerprint,
+    QuickTemp,
+    QuickRetract,
 }
 
 impl CalibrationUiKind {
@@ -23,6 +25,8 @@ impl CalibrationUiKind {
             Self::Pa => "Pressure advance",
             Self::Flow => "Max flow",
             Self::Fingerprint => "Hardware fingerprint",
+            Self::QuickTemp => "Quick tune 1: Temp",
+            Self::QuickRetract => "Quick tune 2: Retract",
         }
     }
 
@@ -32,6 +36,8 @@ impl CalibrationUiKind {
             Self::Pa => "pa",
             Self::Flow => "flow",
             Self::Fingerprint => "fingerprint",
+            Self::QuickTemp => "quick-temp",
+            Self::QuickRetract => "quick-retract",
         }
     }
 
@@ -45,6 +51,8 @@ Steps nozzle temperature from bottom to top to find the cleanest walls, lowest s
 Sweeps Pressure Advance (Klipper) or Linear Advance (Marlin) to eliminate bulged or gapped 90-degree corners.",
             Self::Flow => "Optional standalone test (run for a second filament without redoing Fingerprint).
 Ramps volumetric melt rate to find the highest mm3/s before matte walls or under-extrusion.",
+            Self::QuickTemp => "Fast 10-minute (~4 g) 5-zone temp & bridge test with 1-5 tactile spine ribs. Pick the cleanest zone to lock in nozzle_temp_c.",
+            Self::QuickRetract => "Fast 6-minute (~2 g) 5-zone stringing comb locked to Pass 1 temp with 1-5 tactile spine ribs. Pick the cleanest zone to save retract_override_mm and wipe_mm.",
         }
     }
 }
@@ -66,6 +74,9 @@ pub(super) struct CalibrationState {
     fp_flow_z: f64,
     fp_accel_z: f64,
     fp_fan_band: usize,
+    quick_zone: usize,
+    quick_wipe_start: f64,
+    quick_wipe_step: f64,
     output_path: String,
     status: Option<String>,
     base: CalibrationParams,
@@ -94,6 +105,9 @@ impl Default for CalibrationState {
             fp_flow_z: 10.0,
             fp_accel_z: 10.0,
             fp_fan_band: 1,
+            quick_zone: 2,
+            quick_wipe_start: 0.0,
+            quick_wipe_step: 1.0,
             output_path: format!("{home}/slicebear-calibration.gcode"),
             status: None,
             base: CalibrationParams::default(),
@@ -143,6 +157,11 @@ impl CalibrationState {
                 self.fp_plan.flow_end_mm3_s,
                 5.0,
             ),
+            CalibrationUiKind::QuickTemp => {
+                let s = (self.nozzle_temp_c - 10.0).clamp(150.0, 280.0);
+                (s, s + 20.0, 5.0)
+            }
+            CalibrationUiKind::QuickRetract => (0.4, 1.6, 0.3),
         };
         self.start = start;
         self.end = end;
@@ -152,6 +171,8 @@ impl CalibrationState {
             CalibrationUiKind::Pa => self.base.pressure_advance.unwrap_or(0.04),
             CalibrationUiKind::Flow => self.base.flow_limit_mm3_s,
             CalibrationUiKind::Fingerprint => self.fp_flow_z,
+            CalibrationUiKind::QuickTemp => self.nozzle_temp_c,
+            CalibrationUiKind::QuickRetract => 1.0,
         };
     }
 
@@ -216,6 +237,20 @@ impl CalibrationState {
             },
             CalibrationUiKind::Fingerprint => CalibrationKind::HardwareFingerprint {
                 plan: self.fp_plan.clone(),
+            },
+            CalibrationUiKind::QuickTemp => CalibrationKind::QuickTuneTemp {
+                start_c: self.start,
+                step_c: self.step,
+                retract_mm: 0.8,
+                retract_speed_mm_s: 40.0,
+            },
+            CalibrationUiKind::QuickRetract => CalibrationKind::QuickTuneRetract {
+                nozzle_temp_c: self.nozzle_temp_c,
+                start_retract_mm: self.start,
+                step_retract_mm: self.step,
+                retract_speed_mm_s: 40.0,
+                start_wipe_mm: self.quick_wipe_start,
+                step_wipe_mm: self.quick_wipe_step,
             },
         }
     }
@@ -347,7 +382,12 @@ impl SliceBearApp {
             self.set_notice(Notice::Info(format!("Sending {file_name}...")));
             let gcode = out.gcode;
             let ctx = ctx.clone();
+            let auto_start = self.auto_start_on_send;
             std::thread::spawn(move || {
+                let mut profile = profile;
+                if let Some(net) = profile.network.as_mut() {
+                    net.auto_start_print = auto_start;
+                }
                 let result =
                     dispatch::send(&profile, &gcode, &target).map_err(|error| error.to_string());
                 let _ = tx.send(result);
@@ -554,6 +594,8 @@ impl SliceBearApp {
                             (CalibrationUiKind::Temp, "2. Temperature Tower"),
                             (CalibrationUiKind::Pa, "3. Pressure Advance"),
                             (CalibrationUiKind::Flow, "Optional: Max Volumetric Flow"),
+                            (CalibrationUiKind::QuickTemp, "Quick Tune 1: Temp & Bridge"),
+                            (CalibrationUiKind::QuickRetract, "Quick Tune 2: Retract & Wipe"),
                         ];
                         let cal_palette = UiPalette::from_visuals(ui.visuals());
                         for (kind, label) in kinds {
@@ -673,6 +715,12 @@ impl SliceBearApp {
                                         .size(13.0),
                                 );
                             }
+                            CalibrationUiKind::QuickTemp => {
+                                ui.label("Fast 5-zone temp & bridge test (~10 min, ~4 g). Front-left base chamfer marks orientation; count 1-5 raised ribs on the left spine to match each zone.");
+                            }
+                            CalibrationUiKind::QuickRetract => {
+                                ui.label("Fast 5-zone retraction & wipe comb (~6 min, ~2 g) locked to your Pass 1 temperature. Count 1-5 raised ribs on the left spine to match each zone.");
+                            }
                             CalibrationUiKind::Flow => {
                                 ui.label(
                                     RichText::new(format!(
@@ -707,6 +755,8 @@ impl SliceBearApp {
                             let (unit, range, step_range, decimals) = match self.calibration.kind {
                                 CalibrationUiKind::Temp => (" C", 160.0..=300.0, 1.0..=20.0, 0),
                                 CalibrationUiKind::Pa => ("", 0.0..=0.25, 0.002..=0.05, 3),
+                                CalibrationUiKind::QuickTemp => (" C", 150.0..=280.0, 1.0..=15.0, 0),
+                                CalibrationUiKind::QuickRetract => (" mm", 0.0..=4.0, 0.1..=1.0, 2),
                                 CalibrationUiKind::Flow | CalibrationUiKind::Fingerprint => {
                                     (" mm3/s", 0.1..=60.0, 0.5..=10.0, 1)
                                 }
@@ -875,7 +925,34 @@ impl SliceBearApp {
                         );
                         ui.add_space(4.0);
 
-                        if self.calibration.kind == CalibrationUiKind::Fingerprint {
+                        if self.calibration.kind == CalibrationUiKind::QuickTemp {
+                            ui.label("Pick the zone (count the 1-5 ribs on the left spine) with the cleanest bridge and surface finish:");
+                            for z in 0..5 {
+                                let temp = (self.calibration.start + self.calibration.step * z as f64).clamp(150.0, 300.0);
+                                let lbl = format!("Zone {} ({} ribs): {:.0} C", z + 1, z + 1, temp);
+                                ui.radio_value(&mut self.calibration.quick_zone, z, lbl);
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.button("All too stringy / droopy (-10 C)").clicked() {
+                                    self.calibration.start = (self.calibration.start - 10.0).max(150.0);
+                                    self.calibration.end = self.calibration.start + self.calibration.step * 4.0;
+                                    self.calibration.status = Some("Shifted temp range down 10 C. Regenerate and reprint Pass 1.".to_string());
+                                }
+                                if ui.button("All dull / weak (+10 C)").clicked() {
+                                    self.calibration.start = (self.calibration.start + 10.0).min(280.0);
+                                    self.calibration.end = self.calibration.start + self.calibration.step * 4.0;
+                                    self.calibration.status = Some("Shifted temp range up 10 C. Regenerate and reprint Pass 1.".to_string());
+                                }
+                            });
+                        } else if self.calibration.kind == CalibrationUiKind::QuickRetract {
+                            ui.label("Pick the zone (count the 1-5 ribs on the left spine) with the least stringing and solid posts:");
+                            for z in 0..5 {
+                                let ret = (self.calibration.start + self.calibration.step * z as f64).clamp(0.0, 5.0);
+                                let wipe = (self.calibration.quick_wipe_start + self.calibration.quick_wipe_step * z as f64).clamp(0.0, 6.0);
+                                let lbl = format!("Zone {} ({} ribs): {:.2} mm retract, {:.1} mm wipe", z + 1, z + 1, ret, wipe);
+                                ui.radio_value(&mut self.calibration.quick_zone, z, lbl);
+                            }
+                        } else if self.calibration.kind == CalibrationUiKind::Fingerprint {
                             ui.add(
                                 egui::Slider::new(
                                     &mut self.calibration.fp_flow_z,
@@ -919,7 +996,7 @@ impl SliceBearApp {
                                 match self.calibration.kind {
                                     CalibrationUiKind::Temp => (150.0..=300.0, 0, " C"),
                                     CalibrationUiKind::Pa => (0.0..=0.2, 3, ""),
-                                    CalibrationUiKind::Flow | CalibrationUiKind::Fingerprint => {
+                                    CalibrationUiKind::Flow | CalibrationUiKind::Fingerprint | CalibrationUiKind::QuickTemp | CalibrationUiKind::QuickRetract => {
                                         (0.1..=60.0, 1, " mm3/s")
                                     }
                                 };
@@ -977,6 +1054,73 @@ impl SliceBearApp {
             self.calibration.status = Some("No machine profile is selected".to_string());
             return;
         };
+        if self.calibration.kind == CalibrationUiKind::QuickTemp {
+            let temp = (self.calibration.start + self.calibration.step * self.calibration.quick_zone as f64).clamp(150.0, 300.0);
+            match calibration::write_result(
+                &self.config_dir,
+                &profile,
+                &self.material_id,
+                calibration::CalibrationResultKind::NozzleTemp,
+                temp,
+            ) {
+                Ok(write) => {
+                    self.calibration.nozzle_temp_c = temp;
+                    self.reload_catalog();
+                    self.sync_edits_from_catalog();
+                    self.mark_settings_stale();
+                    self.load_calibration_profile();
+                    self.calibration.status = Some(format!(
+                        "Saved Zone {} ({:.0} C) to {} [{}]. Switch to Quick Tune 2 to tune retraction.",
+                        self.calibration.quick_zone + 1,
+                        write.value,
+                        write.path.display(),
+                        write.section
+                    ));
+                }
+                Err(error) => {
+                    self.calibration.status = Some(format!("Write failed: {error}"));
+                }
+            }
+            return;
+        }
+        if self.calibration.kind == CalibrationUiKind::QuickRetract {
+            let ret = (self.calibration.start + self.calibration.step * self.calibration.quick_zone as f64).clamp(0.0, 5.0);
+            let wipe = (self.calibration.quick_wipe_start + self.calibration.quick_wipe_step * self.calibration.quick_zone as f64).clamp(0.0, 20.0);
+            let r1 = calibration::write_result(
+                &self.config_dir,
+                &profile,
+                &self.material_id,
+                calibration::CalibrationResultKind::RetractOverride,
+                ret,
+            );
+            let r2 = calibration::write_result(
+                &self.config_dir,
+                &profile,
+                &self.material_id,
+                calibration::CalibrationResultKind::WipeMm,
+                wipe,
+            );
+            match (r1, r2) {
+                (Ok(w1), Ok(w2)) => {
+                    self.reload_catalog();
+                    self.sync_edits_from_catalog();
+                    self.mark_settings_stale();
+                    self.load_calibration_profile();
+                    self.calibration.status = Some(format!(
+                        "Saved Zone {} (retract {:.2} mm, wipe {:.1} mm) to {} [{}]",
+                        self.calibration.quick_zone + 1,
+                        w1.value,
+                        w2.value,
+                        w1.path.display(),
+                        w1.section
+                    ));
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    self.calibration.status = Some(format!("Write failed: {e}"));
+                }
+            }
+            return;
+        }
         if self.calibration.kind == CalibrationUiKind::Fingerprint {
             let meas = slicebear_core::solver::fingerprint::FingerprintMeasurement {
                 clean_flow_z_mm: self.calibration.fp_flow_z,

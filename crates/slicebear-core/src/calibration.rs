@@ -38,6 +38,20 @@ pub enum CalibrationKind {
     HardwareFingerprint {
         plan: crate::solver::fingerprint::FingerprintPlan,
     },
+    QuickTuneTemp {
+        start_c: f64,
+        step_c: f64,
+        retract_mm: f64,
+        retract_speed_mm_s: f64,
+    },
+    QuickTuneRetract {
+        nozzle_temp_c: f64,
+        start_retract_mm: f64,
+        step_retract_mm: f64,
+        retract_speed_mm_s: f64,
+        start_wipe_mm: f64,
+        step_wipe_mm: f64,
+    },
 }
 
 /// The value a tower measures. This picks the profile key that
@@ -48,6 +62,8 @@ pub enum CalibrationResultKind {
     PressureAdvance,
     MaxFlow,
     HardwareFingerprint,
+    RetractOverride,
+    WipeMm,
 }
 
 impl CalibrationKind {
@@ -59,6 +75,8 @@ impl CalibrationKind {
             CalibrationKind::HardwareFingerprint { .. } => {
                 CalibrationResultKind::HardwareFingerprint
             }
+            CalibrationKind::QuickTuneTemp { .. } => CalibrationResultKind::NozzleTemp,
+            CalibrationKind::QuickTuneRetract { .. } => CalibrationResultKind::RetractOverride,
         }
     }
 }
@@ -285,6 +303,40 @@ pub struct CalibrationOutput {
 }
 
 pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> CalibrationOutput {
+    if let CalibrationKind::QuickTuneTemp {
+        start_c,
+        step_c,
+        retract_mm,
+        retract_speed_mm_s,
+    } = kind
+    {
+        return crate::quick_tune::generate_temp_test(
+            params,
+            *start_c,
+            *step_c,
+            *retract_mm,
+            *retract_speed_mm_s,
+        );
+    }
+    if let CalibrationKind::QuickTuneRetract {
+        nozzle_temp_c,
+        start_retract_mm,
+        step_retract_mm,
+        retract_speed_mm_s,
+        start_wipe_mm,
+        step_wipe_mm,
+    } = kind
+    {
+        return crate::quick_tune::generate_retract_test(
+            params,
+            *nozzle_temp_c,
+            *start_retract_mm,
+            *step_retract_mm,
+            *retract_speed_mm_s,
+            *start_wipe_mm,
+            *step_wipe_mm,
+        );
+    }
     let lh = params.layer_height_mm.clamp(0.05, 0.6);
     let first_h = params.first_layer_height_mm.clamp(0.05, 0.6);
     let lw = params.line_width_mm.clamp(0.2, 1.2);
@@ -366,6 +418,7 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
                 .collect();
             (vals, step_h, 60.0, 25.0, "Hardware Fingerprint Tower")
         }
+        CalibrationKind::QuickTuneTemp { .. } | CalibrationKind::QuickTuneRetract { .. } => unreachable!(),
     };
 
     let layers_per_band = (step_h / lh).round().max(1.0) as usize;
@@ -632,6 +685,10 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
                         }
                     }
                 }
+                CalibrationKind::QuickTuneTemp { .. }
+                | CalibrationKind::QuickTuneRetract { .. } => {
+                    unreachable!("handled by quick_tune early return")
+                }
             }
         }
 
@@ -847,6 +904,22 @@ pub fn write_result(
             "max_volumetric_flow_mm3_s".to_string(),
             0.1..=60.0,
             format!("{value:.1}"),
+            true,
+        ),
+        CalibrationResultKind::RetractOverride => (
+            material_path,
+            override_section,
+            "retract_override_mm".to_string(),
+            0.0..=5.0,
+            format!("{value:.2}"),
+            true,
+        ),
+        CalibrationResultKind::WipeMm => (
+            material_path,
+            override_section,
+            "wipe_mm".to_string(),
+            0.0..=20.0,
+            format!("{value:.2}"),
             true,
         ),
         CalibrationResultKind::HardwareFingerprint => {

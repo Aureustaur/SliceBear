@@ -15,18 +15,22 @@ pub enum WorkspaceTab {
     Plater,
     PrintSettings,
     Filaments,
+    Spools,
     Printers,
     Calibrate,
+    Settings,
     About,
 }
 
 impl WorkspaceTab {
-    pub const ALL: [WorkspaceTab; 6] = [
+    pub const ALL: [WorkspaceTab; 8] = [
         WorkspaceTab::Plater,
         WorkspaceTab::PrintSettings,
         WorkspaceTab::Filaments,
+        WorkspaceTab::Spools,
         WorkspaceTab::Printers,
         WorkspaceTab::Calibrate,
+        WorkspaceTab::Settings,
         WorkspaceTab::About,
     ];
 
@@ -35,8 +39,10 @@ impl WorkspaceTab {
             WorkspaceTab::Plater => "Plater",
             WorkspaceTab::PrintSettings => "Print Settings",
             WorkspaceTab::Filaments => "Filaments",
+            WorkspaceTab::Spools => "Spools",
             WorkspaceTab::Printers => "Printers",
             WorkspaceTab::Calibrate => "Calibrate",
+            WorkspaceTab::Settings => "Settings",
             WorkspaceTab::About => "About",
         }
     }
@@ -46,8 +52,10 @@ impl WorkspaceTab {
             WorkspaceTab::Plater => "plater",
             WorkspaceTab::PrintSettings => "print-settings",
             WorkspaceTab::Filaments => "filaments",
+            WorkspaceTab::Spools => "spools",
             WorkspaceTab::Printers => "printers",
             WorkspaceTab::Calibrate => "calibrate",
+            WorkspaceTab::Settings => "settings",
             WorkspaceTab::About => "about",
         }
     }
@@ -56,8 +64,10 @@ impl WorkspaceTab {
         match key.trim().to_ascii_lowercase().replace('_', "-").as_str() {
             "print-settings" | "printsettings" => WorkspaceTab::PrintSettings,
             "filaments" => WorkspaceTab::Filaments,
+            "spools" => WorkspaceTab::Spools,
             "printers" => WorkspaceTab::Printers,
             "calibrate" | "calibration" => WorkspaceTab::Calibrate,
+            "settings" => WorkspaceTab::Settings,
             "about" => WorkspaceTab::About,
             _ => WorkspaceTab::Plater,
         }
