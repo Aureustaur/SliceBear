@@ -557,6 +557,11 @@ pub struct SliceBearApp {
     dispatch_rx: Option<Receiver<DispatchMessage>>,
     dispatch_saved: Option<PathBuf>,
     auto_start_on_send: bool,
+    spools_tab_enabled: bool,
+    benchbear_auto_sync: bool,
+    benchbear_url: String,
+    benchbear_detected: Option<bool>,
+    benchbear_boot_checked: bool,
     benchbear_rx: Option<Receiver<Result<(bool, String), String>>>,
     benchbear_status: Option<String>,
     /// The spool and grams to subtract when a send starts a print.
@@ -858,6 +863,15 @@ impl SliceBearApp {
             dispatch_rx: None,
             dispatch_saved: None,
             auto_start_on_send: true,
+            spools_tab_enabled: prefs.spools_tab_enabled,
+            benchbear_auto_sync: prefs.benchbear_auto_sync,
+            benchbear_url: if prefs.benchbear_url.trim().is_empty() {
+                "http://127.0.0.1:8090".to_string()
+            } else {
+                prefs.benchbear_url.clone()
+            },
+            benchbear_detected: None,
+            benchbear_boot_checked: false,
             benchbear_rx: None,
             benchbear_status: None,
             pending_stock: None,
@@ -2788,7 +2802,12 @@ impl SliceBearApp {
             }
         }
         let base = std::env::var("BENCHBEAR_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:8090".to_string());
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| {
+                let u = self.benchbear_url.trim();
+                if u.is_empty() { "http://127.0.0.1:8090".to_string() } else { u.to_string() }
+            });
         let base = base.trim_end_matches("/").to_string();
         let endpoint = if push_from_benchbear {
             format!("{base}/api/printing/slicebear/push")
@@ -2816,9 +2835,15 @@ impl SliceBearApp {
                     };
                     Ok((push_from_benchbear, msg))
                 }
-                Err(ureq::Error::Status(code, _)) => Err(format!(
-                    "BenchBear returned HTTP {code}. Local filament.toml was kept."
-                )),
+                Err(ureq::Error::Status(code, resp)) => {
+                    let detail = resp.into_string().unwrap_or_default();
+                    let detail = detail.trim();
+                    if detail.is_empty() {
+                        Err(format!("BenchBear returned HTTP {code}. Local filament.toml was kept."))
+                    } else {
+                        Err(format!("BenchBear HTTP {code}: {detail}"))
+                    }
+                }
                 Err(ureq::Error::Transport(_)) => Err(format!(
                     "BenchBear is offline at {base}. Local filament.toml was kept."
                 )),
@@ -2835,6 +2860,7 @@ impl SliceBearApp {
         match rx.try_recv() {
             Ok(Ok((reload, msg))) => {
                 self.benchbear_rx = None;
+                self.benchbear_detected = Some(true);
                 if reload {
                     if let Some(path) = crate::prefs::inventory_path() {
                         self.inventory = Inventory::load(&path);
@@ -2845,6 +2871,11 @@ impl SliceBearApp {
             }
             Ok(Err(err)) => {
                 self.benchbear_rx = None;
+                if err.contains("offline") {
+                    self.benchbear_detected = Some(false);
+                } else {
+                    self.benchbear_detected = Some(true);
+                }
                 self.benchbear_status = Some(err.clone());
                 self.set_notice(Notice::Error(err));
             }
@@ -2931,6 +2962,16 @@ impl SliceBearApp {
                     .show(ui, |ui| self.inventory_body(ui, ctx));
             });
         self.inventory_open = open;
+    }
+
+    fn spools_page(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.set_max_width(760.0);
+                ui.add_space(6.0);
+                self.inventory_body(ui, ctx);
+            });
+        });
     }
 
     fn inventory_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -5982,6 +6023,9 @@ impl SliceBearApp {
             brim: self.brim,
             brim_width_mm: self.brim_width_mm,
             check_updates_on_launch: self.check_updates_on_launch,
+            spools_tab_enabled: self.spools_tab_enabled,
+            benchbear_auto_sync: self.benchbear_auto_sync,
+            benchbear_url: self.benchbear_url.clone(),
             // Unmodified settings come from the profile again, so an external profile
             // edit stays visible. Only overrides need to survive the restart.
             // `differs` keeps sending them to the slicer; `dirty` would bring back the
@@ -6045,11 +6089,14 @@ impl SliceBearApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     for tab in WorkspaceTab::ALL {
+                        if tab == WorkspaceTab::Spools && !self.spools_tab_enabled {
+                            continue;
+                        }
                         let dirty = match tab {
                             WorkspaceTab::PrintSettings => self.print_edits.dirty,
                             WorkspaceTab::Filaments => self.filament_edits.dirty,
                             WorkspaceTab::Printers => self.printer_edits.dirty,
-                            WorkspaceTab::Plater | WorkspaceTab::Calibrate | WorkspaceTab::About => false,
+                            WorkspaceTab::Plater | WorkspaceTab::Spools | WorkspaceTab::Calibrate | WorkspaceTab::About => false,
                         };
                         let label = if dirty {
                             format!("{} *", tab.label())
@@ -6061,6 +6108,7 @@ impl SliceBearApp {
                             WorkspaceTab::Plater => "Arrange models on the build plate, slice, preview toolpaths, and send to printer.",
                             WorkspaceTab::PrintSettings => "Edit layer heights, walls, infill, supports, speeds, and overhangs.",
                             WorkspaceTab::Filaments => "Edit temperatures, cooling curves, retraction, and volumetric flow limits.",
+                            WorkspaceTab::Spools => "Manage filament spools in stock and sync with BenchBear.",
                             WorkspaceTab::Printers => "Edit machine bounds, firmware, CPAP/duct airflow, and network upload settings.",
                             WorkspaceTab::Calibrate => "Generate calibration towers (Fingerprint, Temp, PA, Flow) and write results to profiles.",
                             WorkspaceTab::About => "Version information, license, and optional GitHub update checker.",
@@ -6227,6 +6275,15 @@ impl eframe::App for SliceBearApp {
         self.process_shortcuts(ctx);
         self.poll_update_events();
         self.poll_link_fetch();
+        if !self.benchbear_boot_checked {
+            self.benchbear_boot_checked = true;
+            if self.benchbear_auto_sync {
+                self.start_benchbear_sync(ctx, true);
+            }
+        }
+        if !self.spools_tab_enabled && self.active_tab == WorkspaceTab::Spools {
+            self.active_tab = WorkspaceTab::Plater;
+        }
         self.poll_benchbear();
         self.top_tab_bar(ctx);
         self.shortcuts_window(ctx);
@@ -6249,6 +6306,10 @@ impl eframe::App for SliceBearApp {
             WorkspaceTab::Filaments => {
                 self.start_due_pack();
                 self.filaments_page(ctx);
+            }
+            WorkspaceTab::Spools => {
+                self.start_due_pack();
+                self.spools_page(ctx);
             }
             WorkspaceTab::Printers => {
                 self.start_due_pack();

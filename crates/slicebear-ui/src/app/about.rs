@@ -126,6 +126,34 @@ impl SliceBearApp {
 
                 egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    ui.heading("Inventory & BenchBear");
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut self.spools_tab_enabled, "Show persistent Spools tab in top bar");
+                    ui.checkbox(&mut self.benchbear_auto_sync, "Auto-detect & auto-sync with BenchBear on launch");
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("BenchBear URL:");
+                        ui.add(egui::TextEdit::singleline(&mut self.benchbear_url).desired_width(240.0));
+                        let busy = self.benchbear_rx.is_some();
+                        if ui.add_enabled(!busy, egui::Button::new("Test & Sync")).clicked() {
+                            self.start_benchbear_sync(ctx, true);
+                        }
+                    });
+                    let badge = match self.benchbear_detected {
+                        Some(true) => "Status: BenchBear detected",
+                        Some(false) => "Status: BenchBear offline",
+                        None => "Status: Not checked yet",
+                    };
+                    ui.label(RichText::new(badge).small().color(palette.muted_text));
+                    if let Some(status) = &self.benchbear_status {
+                        ui.label(RichText::new(status).small().color(palette.muted_text));
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.heading("Updates");
                     ui.label(
                         RichText::new(
