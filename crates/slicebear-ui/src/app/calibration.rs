@@ -1071,16 +1071,20 @@ impl SliceBearApp {
                     self.sync_edits_from_catalog();
                     self.mark_settings_stale();
                     self.load_calibration_profile();
-                    self.calibration.status = Some(format!(
+                    let msg = format!(
                         "Saved Zone {} ({:.0} C) to {} [{}]. Switch to Quick Tune 2 to tune retraction.",
                         self.calibration.quick_zone + 1,
                         write.value,
                         write.path.display(),
                         write.section
-                    ));
+                    );
+                    self.calibration.status = Some(msg.clone());
+                    self.set_notice(Notice::Info(msg));
                 }
                 Err(error) => {
-                    self.calibration.status = Some(format!("Write failed: {error}"));
+                    let msg = format!("Write failed: {error}");
+                    self.calibration.status = Some(msg.clone());
+                    self.set_notice(Notice::Error(msg));
                 }
             }
             return;
@@ -1112,17 +1116,21 @@ impl SliceBearApp {
                     self.sync_edits_from_catalog();
                     self.mark_settings_stale();
                     self.load_calibration_profile();
-                    self.calibration.status = Some(format!(
+                    let msg = format!(
                         "Saved Zone {} (retract {:.2} mm, wipe {:.1} mm) to {} [{}]",
                         self.calibration.quick_zone + 1,
                         w1.value,
                         w2.value,
                         w1.path.display(),
                         w1.section
-                    ));
+                    );
+                    self.calibration.status = Some(msg.clone());
+                    self.set_notice(Notice::Info(msg));
                 }
                 (Err(e), _) | (_, Err(e)) => {
-                    self.calibration.status = Some(format!("Write failed: {e}"));
+                    let msg = format!("Write failed: {e}");
+                    self.calibration.status = Some(msg.clone());
+                    self.set_notice(Notice::Error(msg));
                 }
             }
             return;
