@@ -6134,35 +6134,6 @@ impl SliceBearApp {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let previous = self.theme_mode;
-                        egui::ComboBox::from_id_salt("theme-select")
-                            .width(122.0)
-                            .selected_text(self.theme_mode.label())
-                            .show_ui(ui, |ui| {
-                                for mode in ThemeMode::ALL {
-                                    ui.selectable_value(&mut self.theme_mode, mode, mode.label());
-                                }
-                            });
-                        if self.theme_mode != previous {
-                            self.theme_mode.apply(ctx);
-                        }
-                        if ui
-                            .button("A-")
-                            .on_hover_text("Smaller interface text")
-                            .clicked()
-                        {
-                            self.ui_scale = (self.ui_scale - 0.1).max(0.8);
-                            ctx.set_zoom_factor(self.ui_scale);
-                        }
-                        if ui
-                            .button("A+")
-                            .on_hover_text("Larger interface text")
-                            .clicked()
-                        {
-                            self.ui_scale = (self.ui_scale + 0.1).min(2.0);
-                            ctx.set_zoom_factor(self.ui_scale);
-                        }
-                        ui.label(RichText::new("Theme").small());
                         ui.separator();
                         let version_label = match &self.update_status {
                             about::UpdateStatus::Available(rel) => format!("Update v{}", rel.version),
