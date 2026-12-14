@@ -359,7 +359,7 @@ impl FeatureRole {
             "support_interface" => Self::SupportInterface,
             k if k.starts_with("support") => Self::Support,
             "ironing" => Self::Ironing,
-            "brim" => Self::Brim,
+            "skirt" | "brim" => Self::Brim,
             "bridge" => Self::Bridge,
             "overhang" => Self::Overhang,
             "inner_wall" => Self::InnerWall,

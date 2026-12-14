@@ -2573,6 +2573,10 @@ impl SliceBearApp {
                 overhang_cooling: Some(self.print_edits.overhang_cooling),
                 supports: Some(self.supports),
                 brim_width_mm: Some(if self.brim { self.brim_width_mm } else { 0.0 }),
+                skirt_loops: self
+                    .print_edits
+                    .differs
+                    .then_some(self.print_edits.skirt_loops),
                 ironing: Some(self.print_edits.ironing),
                 sequential: Some(self.print_edits.sequential),
                 wall_ordering: Some(self.wall_ordering.clone()),

@@ -163,7 +163,9 @@ support_z_gap_mm = 0.25
 support_interface_layers = 3
 support_interface_spacing_mm = 0.50
 auto_brim_mm = 0.0
-first_layer_z_offset_mm = 0.04
+# Keep nominal first-layer height (0.25 mm on Bearpole) so a 0.40 mm nozzle keeps good bed squish;
+# an extra +0.04 mm pushed Layer 0 to 0.29 mm (72.5% of nozzle diameter) and hurt adhesion.
+first_layer_z_offset_mm = 0.0
 density_g_cm3 = 1.27
 
 [materials.asa]

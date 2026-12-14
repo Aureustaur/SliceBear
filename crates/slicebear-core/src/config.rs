@@ -346,6 +346,12 @@ pub struct PrintConfig {
     pub top_solid_layers: u32,
     pub bottom_solid_layers: u32,
     pub infill_overlap_pct: f64,
+    /// Number of priming skirt loops printed around the first layer when no brim is active.
+    #[serde(default = "default_skirt_loops")]
+    pub skirt_loops: u32,
+    /// Clearance between the part outline and the first skirt loop (mm).
+    #[serde(default = "default_skirt_distance_mm")]
+    pub skirt_distance_mm: f64,
     /// Downward-facing surfaces steeper than this angle from vertical are scored as
     /// overhangs by the auto-orientation pass. 45 degrees is the conventional FDM
     /// threshold and is used when a profile does not state one.
@@ -438,6 +444,14 @@ fn default_overhang_angle() -> f64 {
     45.0
 }
 
+fn default_skirt_loops() -> u32 {
+    1
+}
+
+fn default_skirt_distance_mm() -> f64 {
+    3.0
+}
+
 fn default_ironing_spacing() -> f64 {
     0.1
 }
@@ -485,6 +499,12 @@ fn default_min_feature_ratio() -> f64 {
 }
 fn default_max_line_ratio() -> f64 {
     1.35
+}
+fn default_flow_ratio() -> f64 {
+    1.0
+}
+fn default_first_layer_flow_ratio() -> f64 {
+    1.05
 }
 
 /// Canonical material id: case-insensitive, with the common PLA+ spellings folded onto
@@ -874,6 +894,12 @@ pub struct Material {
     pub support_interface_spacing_mm: f64,
     pub auto_brim_mm: f64,
     pub first_layer_z_offset_mm: f64,
+    /// Extrusion multiplier applied to all layers (1.0 = 100%).
+    #[serde(default = "default_flow_ratio")]
+    pub flow_ratio: f64,
+    /// Additional extrusion multiplier applied to the first layer only (1.05 = 105%).
+    #[serde(default = "default_first_layer_flow_ratio")]
+    pub first_layer_flow_ratio: f64,
     /// Filament density in g/cm3, used for the grams and cost estimate.
     #[serde(default = "default_material_density")]
     pub density_g_cm3: f64,
@@ -934,6 +960,10 @@ pub struct MaterialOverride {
     pub auto_brim_mm: Option<f64>,
     #[serde(default)]
     pub first_layer_z_offset_mm: Option<f64>,
+    #[serde(default)]
+    pub flow_ratio: Option<f64>,
+    #[serde(default)]
+    pub first_layer_flow_ratio: Option<f64>,
 }
 
 fn require(condition: bool, message: impl Into<String>) -> Result<()> {
@@ -1725,6 +1755,11 @@ impl PrintConfig {
             90.0,
             "print.infill_overlap_pct",
         )?;
+        require(
+            self.skirt_loops <= 10,
+            "print.skirt_loops must be within 0..=10",
+        )?;
+        in_range(self.skirt_distance_mm, 0.5, 25.0, "print.skirt_distance_mm")?;
         in_range(
             self.ironing_spacing_mm,
             0.05,
@@ -2052,6 +2087,13 @@ impl Material {
             0.2,
             "first_layer_z_offset_mm",
         )?;
+        in_range(self.flow_ratio, 0.5, 1.5, "flow_ratio")?;
+        in_range(
+            self.first_layer_flow_ratio,
+            0.5,
+            1.5,
+            "first_layer_flow_ratio",
+        )?;
         in_range(self.density_g_cm3, 0.5, 3.0, "density_g_cm3")?;
         require(
             self.cost_per_kg.is_finite() && self.cost_per_kg >= 0.0,
@@ -2120,6 +2162,12 @@ impl Material {
             }
             if let Some(value) = over.first_layer_z_offset_mm {
                 in_range(value, -0.2, 0.2, "override first_layer_z_offset_mm")?;
+            }
+            if let Some(value) = over.flow_ratio {
+                in_range(value, 0.5, 1.5, "override flow_ratio")?;
+            }
+            if let Some(value) = over.first_layer_flow_ratio {
+                in_range(value, 0.5, 1.5, "override first_layer_flow_ratio")?;
             }
         }
         Ok(())
@@ -2191,6 +2239,12 @@ impl Material {
             }
             if let Some(v) = over.first_layer_z_offset_mm {
                 material.first_layer_z_offset_mm = v;
+            }
+            if let Some(v) = over.flow_ratio {
+                material.flow_ratio = v;
+            }
+            if let Some(v) = over.first_layer_flow_ratio {
+                material.first_layer_flow_ratio = v;
             }
         }
         material.overrides.clear();

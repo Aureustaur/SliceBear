@@ -3,7 +3,7 @@
 use crate::geom::{
     self, area, difference, inset, intersection, outset, union, PlateBoundary, Point, Shapes,
 };
-use crate::infill::{self, chain_segments};
+use crate::infill::{self, chain_scanline_rows, chain_segments};
 use crate::roof::roof_paths;
 use crate::slicer::RawLayer;
 use crate::support::SupportRegions;
@@ -21,6 +21,8 @@ pub enum Role {
     SupportInterface,
     /// Low-flow smoothing pass over an exposed top skin.
     Ironing,
+    /// First-layer priming loop around the part to stabilize nozzle pressure.
+    Skirt,
     /// First-layer brim loops that hold the part down and widen the contact patch.
     Brim,
 }
@@ -35,6 +37,7 @@ impl Role {
             Role::Support => "support",
             Role::SupportInterface => "support-interface",
             Role::Ironing => "ironing",
+            Role::Skirt => "skirt",
             Role::Brim => "brim",
         }
     }
@@ -81,6 +84,10 @@ pub struct PlanSettings {
     pub support_interface_spacing_mm: f64,
     /// Brim width in millimetres. Zero disables the brim.
     pub auto_brim_mm: f64,
+    /// Number of priming skirt loops printed on Layer 0 when brim is disabled.
+    pub skirt_loops: u32,
+    /// Distance between the part outline and the first skirt loop (mm).
+    pub skirt_distance_mm: f64,
     /// Added to the first layer's Z. Negative values squish the first layer into the
     /// bed; positive values open the gap.
     pub first_layer_z_offset_mm: f64,
@@ -242,6 +249,7 @@ pub fn plan(
         index: usize,
         z: f64,
         is_first: bool,
+        skirt_paths: Vec<PlannedPath>,
         brim_paths: Vec<PlannedPath>,
         perimeter_groups: Vec<(u32, Vec<PlannedPath>)>,
         thin_wall_paths: Vec<PlannedPath>,
@@ -281,8 +289,50 @@ pub fn plan(
         } else {
             settings.first_layer_height_mm
         };
-        let bead_spacing =
-            (width - layer_h * (1.0 - std::f64::consts::PI / 4.0)).max(width * 0.5);
+        let bead_spacing = (width - layer_h * (1.0 - std::f64::consts::PI / 4.0)).max(width * 0.5);
+
+        let mut skirt_paths: Vec<PlannedPath> = Vec::new();
+        if is_first
+            && settings.skirt_loops > 0
+            && settings.auto_brim_mm <= 0.0
+            && !layer.shapes.is_empty()
+        {
+            let plate_safe = settings
+                .plate
+                .map(|plate| inset(&[plate.shape()], width * 0.5));
+            for loop_idx in 0..settings.skirt_loops {
+                let dist =
+                    settings.skirt_distance_mm + width * 0.5 + loop_idx as f64 * bead_spacing;
+                let mut expanded = outset(&layer.shapes, dist);
+                if let Some(safe) = plate_safe.as_ref().filter(|s| !s.is_empty()) {
+                    expanded = intersection(&expanded, safe);
+                }
+                for shape in expanded {
+                    let Some(outer) = shape.first() else {
+                        continue;
+                    };
+                    let points = geom::clean_contour(outer);
+                    if points.len() < 3 || geom::signed_area(&points).abs() < 1e-4 {
+                        continue;
+                    }
+                    skirt_paths.push(PlannedPath {
+                        role: Role::Skirt,
+                        points,
+                        closed: true,
+                        width_mm: width,
+                        crosses_boundary: false,
+                        overhang: false,
+                        bridge: false,
+                        scarf_seam: false,
+                        object: None,
+                        overhang_ratio: 0.0,
+                        point_overhang: Vec::new(),
+                        point_widths_mm: Vec::new(),
+                        point_z_mm: Vec::new(),
+                    });
+                }
+            }
+        }
 
         let mut brim_paths: Vec<PlannedPath> = Vec::new();
         if is_first && settings.auto_brim_mm > 0.0 {
@@ -365,14 +415,19 @@ pub fn plan(
             }
             eligible
         } else {
-            base_shapes
+            base_shapes.clone()
         };
 
         let mut perimeter_groups = Vec::new();
+        let mut ring_shapes: Vec<Shapes> = Vec::new();
         for ring in perimeter_order(settings.perimeters, settings.wall_ordering) {
             let distance = width * 0.5 + ring as f64 * bead_spacing;
             let mut group = Vec::new();
-            for shape in inset(&perimeter_shapes, distance) {
+            let inset_shapes = inset(&perimeter_shapes, distance);
+            if !inset_shapes.is_empty() {
+                ring_shapes.push(inset_shapes.clone());
+            }
+            for shape in inset_shapes {
                 for contour in shape {
                     let points = geom::clean_contour(&contour);
                     if points.len() < 3 || geom::signed_area(&points).abs() < 1e-4 {
@@ -413,7 +468,11 @@ pub fn plan(
             let extra_ring = settings.perimeters;
             let distance = width * 0.5 + extra_ring as f64 * bead_spacing;
             let mut extra_group = Vec::new();
-            for shape in inset(&perimeter_shapes, distance) {
+            let inset_shapes = inset(&perimeter_shapes, distance);
+            if !inset_shapes.is_empty() {
+                ring_shapes.push(inset_shapes.clone());
+            }
+            for shape in inset_shapes {
                 for contour in shape {
                     let points = geom::clean_contour(&contour);
                     if points.len() < 3 || geom::signed_area(&points).abs() < 1e-4 {
@@ -442,35 +501,38 @@ pub fn plan(
         }
 
         let distance = if settings.perimeters > 0 {
-            width
-                + (settings.perimeters - 1) as f64 * bead_spacing
-                - width * (settings.infill_overlap_pct / 100.0)
+            let innermost_wall = width * 0.5 + (settings.perimeters - 1) as f64 * bead_spacing;
+            let overlap = width * (settings.infill_overlap_pct / 100.0);
+            (innermost_wall + (bead_spacing - overlap).max(width * 0.4)).max(0.0)
         } else {
             0.0
         };
         let region = if distance > 0.0 {
-            inset(&layer.shapes, distance)
+            inset(&base_shapes, distance)
         } else {
-            layer.shapes.clone()
+            base_shapes.clone()
         };
 
-        let solid_infill_group: Vec<PlannedPath>;
+        let mut solid_infill_group: Vec<PlannedPath>;
         let sparse_infill_group: Vec<PlannedPath>;
         let mut auto_infill_summary: Option<String> = None;
         let mut ironing_group: Vec<PlannedPath> = Vec::new();
+        let mut solid_region_for_gap: Shapes = Vec::new();
+        let base_angle = std::f64::consts::FRAC_PI_4
+            + if index % 2 == 0 {
+                0.0
+            } else {
+                std::f64::consts::FRAC_PI_2
+            };
         if area(&region) > 0.01 {
             let (solid_region, sparse_region) =
                 split_skin_and_sparse(layers, index, settings, &region);
-            let base_angle = std::f64::consts::FRAC_PI_4
-                + if index % 2 == 0 {
-                    0.0
-                } else {
-                    std::f64::consts::FRAC_PI_2
-                };
+            solid_region_for_gap = solid_region.clone();
             solid_infill_group = if area(&solid_region) > 0.01 {
                 let spacing = bead_spacing;
-                let segments = infill::scanlines(&solid_region, base_angle, spacing, width * 0.2);
-                chain_segments(segments, &solid_region, width, spacing)
+                let rows =
+                    infill::scanline_rows(&solid_region, base_angle, spacing, width * 0.2, 0.0);
+                chain_scanline_rows(rows, &solid_region, width, spacing)
                     .into_iter()
                     .map(|points| infill_path(points, Role::SolidInfill, width))
                     .collect()
@@ -522,27 +584,45 @@ pub fn plan(
                     }
                     InfillPattern::Rectilinear => {
                         let spacing = (width / density).max(width * 0.5);
-                        let segments =
-                            infill::scanlines(&sparse_region, base_angle, spacing, width * 0.2);
-                        chain_segments(segments, &sparse_region, width, spacing)
+                        let rows = infill::scanline_rows(
+                            &sparse_region,
+                            base_angle,
+                            spacing,
+                            width * 0.2,
+                            0.0,
+                        );
+                        chain_scanline_rows(rows, &sparse_region, width, spacing)
                             .into_iter()
                             .map(|points| infill_path(points, Role::SparseInfill, width))
                             .collect()
                     }
                     InfillPattern::Grid => {
                         let spacing = (width * 2.0 / density).max(width * 0.5);
-                        let mut segments =
-                            infill::scanlines(&sparse_region, base_angle, spacing, width * 0.2);
-                        segments.extend(infill::scanlines(
+                        let rows1 = infill::scanline_rows(
+                            &sparse_region,
+                            base_angle,
+                            spacing,
+                            width * 0.2,
+                            0.0,
+                        );
+                        let rows2 = infill::scanline_rows(
                             &sparse_region,
                             base_angle + std::f64::consts::FRAC_PI_2,
                             spacing,
                             width * 0.2,
-                        ));
-                        chain_segments(segments, &sparse_region, width, spacing)
-                            .into_iter()
-                            .map(|points| infill_path(points, Role::SparseInfill, width))
-                            .collect()
+                            0.0,
+                        );
+                        let mut group: Vec<PlannedPath> =
+                            chain_scanline_rows(rows1, &sparse_region, width, spacing)
+                                .into_iter()
+                                .map(|points| infill_path(points, Role::SparseInfill, width))
+                                .collect();
+                        group.extend(
+                            chain_scanline_rows(rows2, &sparse_region, width, spacing)
+                                .into_iter()
+                                .map(|points| infill_path(points, Role::SparseInfill, width)),
+                        );
+                        group
                     }
                     InfillPattern::CrossHatch => {
                         let spacing = (width * 2.0 / density).max(width * 0.5);
@@ -583,12 +663,27 @@ pub fn plan(
                     }
                     InfillPattern::AdaptiveCubic => {
                         let spacing = (width * 2.0 / density).max(width * 0.5);
-                        let segments =
-                            infill::cubic_scanlines(&sparse_region, layer.z, spacing, width * 0.2);
-                        chain_segments(segments, &sparse_region, width, spacing)
-                            .into_iter()
-                            .map(|points| infill_path(points, Role::SparseInfill, width))
-                            .collect()
+                        let phase = (layer.z / (spacing * 2.0)).rem_euclid(1.0);
+                        let rows1 =
+                            infill::scanline_rows(&sparse_region, 0.0, spacing, width * 0.2, phase);
+                        let rows2 = infill::scanline_rows(
+                            &sparse_region,
+                            std::f64::consts::FRAC_PI_2,
+                            spacing,
+                            width * 0.2,
+                            phase,
+                        );
+                        let mut group: Vec<PlannedPath> =
+                            chain_scanline_rows(rows1, &sparse_region, width, spacing)
+                                .into_iter()
+                                .map(|points| infill_path(points, Role::SparseInfill, width))
+                                .collect();
+                        group.extend(
+                            chain_scanline_rows(rows2, &sparse_region, width, spacing)
+                                .into_iter()
+                                .map(|points| infill_path(points, Role::SparseInfill, width)),
+                        );
+                        group
                     }
                     InfillPattern::Lightning => {
                         let band = settings.top_solid_layers as usize + 2;
@@ -597,9 +692,14 @@ pub fn plan(
                         } else {
                             (width * 6.0 / density).max(width * 2.0)
                         };
-                        let segments =
-                            infill::scanlines(&sparse_region, base_angle, spacing, width * 0.2);
-                        chain_segments(segments, &sparse_region, width, spacing)
+                        let rows = infill::scanline_rows(
+                            &sparse_region,
+                            base_angle,
+                            spacing,
+                            width * 0.2,
+                            0.0,
+                        );
+                        chain_scanline_rows(rows, &sparse_region, width, spacing)
                             .into_iter()
                             .map(|points| infill_path(points, Role::SparseInfill, width))
                             .collect()
@@ -612,7 +712,66 @@ pub fn plan(
             solid_infill_group = Vec::new();
             sparse_infill_group = Vec::new();
         }
-        let mut solid_infill_group = solid_infill_group;
+        let is_solid_layer = is_first
+            || index < settings.bottom_solid_layers as usize
+            || index >= count.saturating_sub(settings.top_solid_layers as usize);
+        if is_solid_layer && settings.perimeters > 0 && !perimeter_shapes.is_empty() {
+            let mut covered_perims: Shapes = Vec::new();
+            for r in &ring_shapes {
+                let band = difference(&outset(r, width * 0.5), &inset(r, width * 0.5));
+                if !band.is_empty() {
+                    covered_perims = if covered_perims.is_empty() {
+                        band
+                    } else {
+                        union(&covered_perims, &band)
+                    };
+                }
+            }
+            let covered = if area(&solid_region_for_gap) > 0.01 {
+                let fill_cover = outset(&solid_region_for_gap, width * 0.45);
+                if covered_perims.is_empty() {
+                    fill_cover
+                } else {
+                    union(&covered_perims, &fill_cover)
+                }
+            } else {
+                covered_perims
+            };
+            let gap_shapes = if covered.is_empty() {
+                perimeter_shapes.clone()
+            } else {
+                difference(&perimeter_shapes, &covered)
+            };
+            if !gap_shapes.is_empty() {
+                let outer_keepin = inset(&perimeter_shapes, width * 0.45);
+                if area(&outer_keepin) > 0.02 {
+                    for shape in gap_shapes {
+                        let gap_area = geom::shape_area(&shape);
+                        if gap_area <= 0.05 {
+                            continue;
+                        }
+                        let angle = analyze_island_geometry(&shape, gap_area)
+                            .map(|m| m.principal_angle_rad)
+                            .unwrap_or(base_angle);
+                        let expanded = intersection(&outset(&[shape], width * 0.15), &outer_keepin);
+                        if area(&expanded) > 0.02 {
+                            let rows = infill::scanline_rows(
+                                &expanded,
+                                angle,
+                                bead_spacing,
+                                width * 0.4,
+                                0.0,
+                            );
+                            solid_infill_group.extend(
+                                chain_scanline_rows(rows, &expanded, width, bead_spacing)
+                                    .into_iter()
+                                    .map(|points| infill_path(points, Role::SolidInfill, width)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         solid_infill_group.extend(ironing_group);
         let mut sparse_infill_group = sparse_infill_group;
 
@@ -681,14 +840,15 @@ pub fn plan(
             if is_first {
                 let pad_region = inset(&support_body, width * 0.5);
                 if area(&pad_region) > 0.05 {
-                    let segments = infill::scanlines(
+                    let rows = infill::scanline_rows(
                         &pad_region,
                         std::f64::consts::FRAC_PI_4,
                         width,
                         width * 0.2,
+                        0.0,
                     );
                     body_paths.extend(
-                        chain_segments(segments, &pad_region, width, width)
+                        chain_scanline_rows(rows, &pad_region, width, width)
                             .into_iter()
                             .map(|points| infill_path(points, Role::Support, width)),
                     );
@@ -742,6 +902,7 @@ pub fn plan(
             index,
             z: layer.z,
             is_first,
+            skirt_paths,
             brim_paths,
             perimeter_groups,
             thin_wall_paths,
@@ -759,9 +920,11 @@ pub fn plan(
     let mut planned: Vec<PlannedLayer> = Vec::with_capacity(layers.len());
     let mut cursor: Point = [0.0, 0.0];
     let mut seam_anchor: Option<Point> = None;
+    let mut prev_nominal_z: Option<f64> = None;
 
     for draft in drafts.into_iter().flatten() {
-        let mut paths: Vec<PlannedPath> = draft.brim_paths;
+        let mut paths: Vec<PlannedPath> = draft.skirt_paths;
+        paths.extend(draft.brim_paths);
         for (ring, mut group) in draft.perimeter_groups {
             if ring == 0 && settings.scarf_seams {
                 let aligned_target = seam_anchor.unwrap_or(cursor);
@@ -809,7 +972,10 @@ pub fn plan(
         if !paths.is_empty() {
             if !settings.objects.is_empty() {
                 for path in &mut paths {
-                    if matches!(path.role, Role::Support | Role::SupportInterface) {
+                    if matches!(
+                        path.role,
+                        Role::Skirt | Role::Support | Role::SupportInterface
+                    ) {
                         continue;
                     }
                     path.object = crate::objects::object_at(&settings.objects, path.points[0]);
@@ -830,10 +996,11 @@ pub fn plan(
             } else {
                 draft.z
             };
-            let thickness_mm = match planned.last() {
-                None => layer_z,
-                Some(previous) => (layer_z - previous.z).max(1e-6),
+            let thickness_mm = match prev_nominal_z {
+                None => draft.z,
+                Some(previous) => (draft.z - previous).max(1e-6),
             };
+            prev_nominal_z = Some(draft.z);
             let print_index = planned.len();
             planned.push(PlannedLayer {
                 index: draft.index,
@@ -1488,7 +1655,7 @@ fn group_paths_by_island(paths: &mut Vec<PlannedPath>, shapes: &geom::IndexedSha
 
     for path in paths.drain(..) {
         match path.role {
-            Role::Brim => brim.push(path),
+            Role::Skirt | Role::Brim => brim.push(path),
             Role::Support | Role::SupportInterface => supports.push(path),
             _ => {
                 if let Some(&pt) = path.points.first() {
@@ -1708,9 +1875,9 @@ fn plan_auto_infill(
         match choice {
             AutoIslandChoice::TiltedRectilinear => {
                 let spacing = (width / density).max(width * 0.5);
-                let segments = infill::scanlines(&island, tilt, spacing, width * 0.2);
+                let rows = infill::scanline_rows(&island, tilt, spacing, width * 0.2, 0.0);
                 out.extend(
-                    chain_segments(segments, &island, width, spacing)
+                    chain_scanline_rows(rows, &island, width, spacing)
                         .into_iter()
                         .map(|points| infill_path(points, Role::SparseInfill, width)),
                 );
@@ -1748,9 +1915,22 @@ fn plan_auto_infill(
             }
             AutoIslandChoice::AdaptiveCubic => {
                 let spacing = (width * 2.0 / density).max(width * 0.5);
-                let segments = infill::cubic_scanlines(&island, layer_z, spacing, width * 0.2);
+                let phase = (layer_z / (spacing * 2.0)).rem_euclid(1.0);
+                let rows1 = infill::scanline_rows(&island, 0.0, spacing, width * 0.2, phase);
+                let rows2 = infill::scanline_rows(
+                    &island,
+                    std::f64::consts::FRAC_PI_2,
+                    spacing,
+                    width * 0.2,
+                    phase,
+                );
                 out.extend(
-                    chain_segments(segments, &island, width, spacing)
+                    chain_scanline_rows(rows1, &island, width, spacing)
+                        .into_iter()
+                        .map(|points| infill_path(points, Role::SparseInfill, width)),
+                );
+                out.extend(
+                    chain_scanline_rows(rows2, &island, width, spacing)
                         .into_iter()
                         .map(|points| infill_path(points, Role::SparseInfill, width)),
                 );
@@ -1762,9 +1942,9 @@ fn plan_auto_infill(
                 } else {
                     (width * 6.0 / density).max(width * 2.0)
                 };
-                let segments = infill::scanlines(&island, tilt, spacing, width * 0.2);
+                let rows = infill::scanline_rows(&island, tilt, spacing, width * 0.2, 0.0);
                 out.extend(
-                    chain_segments(segments, &island, width, spacing)
+                    chain_scanline_rows(rows, &island, width, spacing)
                         .into_iter()
                         .map(|points| infill_path(points, Role::SparseInfill, width)),
                 );
@@ -1844,6 +2024,8 @@ mod tests {
             scarf_z_ramp_start_ratio: 0.5,
             support_interface_spacing_mm: 0.45,
             auto_brim_mm: 0.0,
+            skirt_loops: 0,
+            skirt_distance_mm: 3.0,
             first_layer_z_offset_mm: 0.0,
             avoid_crossing_perimeters: false,
             plate: None,
@@ -1913,12 +2095,18 @@ mod tests {
         settings.first_layer_z_offset_mm = -0.05;
         let planned = plan(&layers, &settings, None);
         assert!((planned[0].z - 0.15).abs() < 1e-9, "first layer squish");
-        assert!((planned[0].thickness_mm - 0.15).abs() < 1e-9);
+        assert!(
+            (planned[0].thickness_mm - 0.20).abs() < 1e-9,
+            "extrusion thickness must keep nominal first-layer height"
+        );
         assert!(
             (planned[1].z - 0.4).abs() < 1e-9,
             "later layers keep the plane"
         );
-        assert!((planned[1].thickness_mm - 0.25).abs() < 1e-9);
+        assert!(
+            (planned[1].thickness_mm - 0.20).abs() < 1e-9,
+            "layer 1 thickness must not bloat from first-layer Z offset"
+        );
     }
 
     #[test]
@@ -2395,30 +2583,25 @@ mod tests {
     }
 
     #[test]
-    fn chained_scanlines_step_the_turn_around_off_the_region_edge() {
+    fn chained_scanlines_connect_directly_without_backtracking() {
         // Two parallel lines one millimetre apart, the second running back the other way.
-        // They chain into one path that ends both lines on the square's right edge (x = 10)
-        // but crosses between them a little inside it.
+        // They chain into one path directly from end-to-start with zero backtracking.
         let region = square_layer(0.2).shapes;
         let segments = vec![([-5.0, 5.0], [10.0, 5.0]), ([10.0, 4.0], [-5.0, 4.0])];
         let paths = chain_segments(segments, &region, 0.45, 1.0);
         assert_eq!(paths.len(), 1, "consecutive lines must chain");
         let path = &paths[0];
-        assert_eq!(path.len(), 6, "{path:?}");
-        // The lines keep their full extent, so their wall overlap survives.
+        assert_eq!(path.len(), 4, "{path:?}");
         assert!((path[0][0] + 5.0).abs() < 1e-9, "{path:?}");
         assert!((path[1][0] - 10.0).abs() < 1e-9, "{path:?}");
-        assert!((path[4][0] - 10.0).abs() < 1e-9, "{path:?}");
-        assert!((path[5][0] + 5.0).abs() < 1e-9, "{path:?}");
-        // The connector itself runs 0.3825 mm inside the edge.
-        assert!((path[2][0] - 9.6175).abs() < 1e-9, "{path:?}");
-        assert!((path[3][0] - 9.6175).abs() < 1e-9, "{path:?}");
-        assert!((path[2][1] - 5.0).abs() < 1e-9, "{path:?}");
-        assert!((path[3][1] - 4.0).abs() < 1e-9, "{path:?}");
+        assert!((path[2][0] - 10.0).abs() < 1e-9, "{path:?}");
+        assert!((path[3][0] + 5.0).abs() < 1e-9, "{path:?}");
+        assert!((path[1][1] - 5.0).abs() < 1e-9, "{path:?}");
+        assert!((path[2][1] - 4.0).abs() < 1e-9, "{path:?}");
     }
 
     #[test]
-    fn planned_infill_keeps_turn_arounds_off_the_region_edge() {
+    fn planned_infill_stays_strictly_inside_the_innermost_wall_centerline() {
         // 10 layers with 3 bottom + 3 top solid leaves indices 3..=6 sparse.
         let layers: Vec<RawLayer> = (1..=10).map(|i| square_layer(0.2 * i as f64)).collect();
         let planned = plan(&layers, &settings(), None);
@@ -2428,17 +2611,15 @@ mod tests {
             .find(|p| p.role == Role::SparseInfill)
             .expect("sparse infill path");
         assert!(infill.points.len() > 2, "infill must be chained");
-        // The region is the 20 mm square inset by 3 * 0.45 - 0.045, so its edge is at
-        // 8.695. A connector must not run along it, because that bead would be printed on
-        // top of the innermost perimeter.
-        let edge = 10.0 - (3.0 * 0.45 - 0.45 * 0.1);
-        for window in infill.points.windows(2) {
-            let (a, b) = (window[0], window[1]);
-            let along_edge_x = (a[0] - b[0]).abs() < 1e-9 && a[0] > edge - 0.1;
-            let along_edge_y = (a[1] - b[1]).abs() < 1e-9 && a[1].abs() > edge - 0.1;
+        // Innermost perimeter centerline for 3 perimeters at width 0.45, layer_h 0.2:
+        // bead_spacing = 0.45 - 0.2 * (1 - pi/4), innermost_wall = 0.225 + 2 * bead_spacing.
+        // Infill region stays strictly inside innermost_wall (no centerline collision).
+        let bead_spacing = 0.45 - 0.2 * (1.0 - std::f64::consts::FRAC_PI_4);
+        let innermost_wall_edge = 10.0 - (0.45 * 0.5 + 2.0 * bead_spacing);
+        for pt in &infill.points {
             assert!(
-                !(along_edge_x || along_edge_y),
-                "connector on the region edge: {a:?} -> {b:?}"
+                pt[0].abs() < innermost_wall_edge && pt[1].abs() < innermost_wall_edge,
+                "infill point {pt:?} collides with innermost wall edge {innermost_wall_edge}"
             );
         }
     }
@@ -3101,5 +3282,85 @@ mod tests {
             choose_auto_island_pattern(big_m, 0.45, false),
             AutoIslandChoice::AdaptiveCubic
         );
+    }
+
+    #[test]
+    fn solid_layer_gap_fill_closes_narrow_rib_between_walls() {
+        let rib = RawLayer {
+            z: 0.25,
+            shapes: normalize(&[vec![
+                [-10.0, -0.65],
+                [10.0, -0.65],
+                [10.0, 0.65],
+                [-10.0, 0.65],
+            ]]),
+            open_chains: 0,
+        };
+        let mut s = settings();
+        s.first_layer_height_mm = 0.25;
+        s.first_layer_width_mm = 0.50;
+        s.perimeters = 3;
+        let planned = plan(&[rib], &s, None);
+        let solid_fills: Vec<_> = planned[0]
+            .paths
+            .iter()
+            .filter(|p| p.role == Role::SolidInfill)
+            .collect();
+        assert!(
+            !solid_fills.is_empty(),
+            "narrow 1.3 mm rib must emit solid gap-fill paths down the center"
+        );
+    }
+
+    #[test]
+    fn elephant_foot_compensation_shifts_infill_with_perimeters() {
+        let layer = square_layer(0.2);
+        let mut s = settings();
+        s.perimeters = 1;
+        s.elephant_foot_compensation_mm = 0.2;
+        let planned = plan(&[layer], &s, None);
+        let solid: Vec<_> = planned[0]
+            .paths
+            .iter()
+            .filter(|p| p.role == Role::SolidInfill)
+            .collect();
+        assert!(!solid.is_empty());
+        let max_allowed = 10.0 - 0.2 - 0.225;
+        for path in solid {
+            for pt in &path.points {
+                assert!(
+                    pt[0].abs() <= max_allowed + 1e-6 && pt[1].abs() <= max_allowed + 1e-6,
+                    "solid fill point {pt:?} escaped elephant-foot compensated wall ({max_allowed})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skirt_prints_first_when_brim_is_off_and_skips_when_brim_is_on() {
+        let layer = square_layer(0.2);
+        let mut s = settings();
+        s.skirt_loops = 1;
+        s.skirt_distance_mm = 3.0;
+        s.auto_brim_mm = 0.0;
+        let planned_skirt = plan(std::slice::from_ref(&layer), &s, None);
+        assert_eq!(planned_skirt[0].paths[0].role, Role::Skirt);
+        let max_coord = planned_skirt[0].paths[0]
+            .points
+            .iter()
+            .map(|p| p[0].abs().max(p[1].abs()))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_coord > 12.5,
+            "skirt must sit outside the part, got {max_coord}"
+        );
+
+        s.auto_brim_mm = 2.0;
+        let planned_brim = plan(&[layer], &s, None);
+        assert!(
+            planned_brim[0].paths.iter().all(|p| p.role != Role::Skirt),
+            "skirt must be skipped when brim is active"
+        );
+        assert_eq!(planned_brim[0].paths[0].role, Role::Brim);
     }
 }

@@ -184,6 +184,7 @@ fn render(layers: &[PlannedLayer], size: u32) -> RgbImage {
         for role in [
             Role::Support,
             Role::SupportInterface,
+            Role::Skirt,
             Role::Brim,
             Role::SparseInfill,
             Role::SolidInfill,
@@ -231,7 +232,7 @@ fn role_style(role: Role) -> (Rgb<u8>, i32) {
         Role::Ironing => (Rgb([116, 205, 232]), 0),
         Role::Support => (Rgb([116, 220, 140]), 0),
         Role::SupportInterface => (Rgb([160, 240, 134]), 0),
-        Role::Brim => (Rgb([94, 174, 168]), 0),
+        Role::Skirt | Role::Brim => (Rgb([94, 174, 168]), 0),
     }
 }
 

@@ -31,18 +31,25 @@ pub(crate) fn roof_paths(
     if !model.is_empty() {
         roof = difference(&roof, &outset(model, width * 0.5));
     }
-    let segments = infill::scanlines(&roof, std::f64::consts::FRAC_PI_4, spacing, width * 0.2);
+    let rows = infill::scanline_rows(
+        &roof,
+        std::f64::consts::FRAC_PI_4,
+        spacing,
+        width * 0.2,
+        0.0,
+    );
     // An island that holds no scanline start is a strip too thin for a scanline.
     let strips: Vec<&geom::Shape> = interface
         .iter()
         .filter(|island| {
             let one: &[geom::Shape] = std::slice::from_ref(*island);
-            !segments
+            !rows
                 .iter()
+                .flatten()
                 .any(|(start, _)| geom::point_in_shapes(*start, one))
         })
         .collect();
-    let mut paths: Vec<PlannedPath> = infill::chain_segments(segments, &roof, width, spacing)
+    let mut paths: Vec<PlannedPath> = infill::chain_scanline_rows(rows, &roof, width, spacing)
         .into_iter()
         .map(|points| PlannedPath::infill(points, Role::SupportInterface, width))
         .collect();

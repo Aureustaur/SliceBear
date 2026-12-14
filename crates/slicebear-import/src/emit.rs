@@ -335,6 +335,16 @@ pub fn format_material_block(id: &str, mat: &Material) -> String {
         "first_layer_z_offset_mm = {}",
         fmt_f(mat.first_layer_z_offset_mm)
     );
+    if (mat.flow_ratio - 1.0).abs() > 1e-4 {
+        let _ = writeln!(s, "flow_ratio = {}", fmt_f(mat.flow_ratio));
+    }
+    if (mat.first_layer_flow_ratio - 1.05).abs() > 1e-4 {
+        let _ = writeln!(
+            s,
+            "first_layer_flow_ratio = {}",
+            fmt_f(mat.first_layer_flow_ratio)
+        );
+    }
 
     for (machine_id, over) in &mat.overrides {
         let block = format_material_override_block(id, machine_id, over);
@@ -402,6 +412,12 @@ pub fn format_material_override_block(
     }
     if let Some(v) = over.first_layer_z_offset_mm {
         let _ = writeln!(body, "first_layer_z_offset_mm = {}", fmt_f(v));
+    }
+    if let Some(v) = over.flow_ratio {
+        let _ = writeln!(body, "flow_ratio = {}", fmt_f(v));
+    }
+    if let Some(v) = over.first_layer_flow_ratio {
+        let _ = writeln!(body, "first_layer_flow_ratio = {}", fmt_f(v));
     }
     if body.is_empty() {
         return String::new();

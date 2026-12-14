@@ -26,6 +26,30 @@ pub fn scanlines_phase(
     min_length_mm: f64,
     phase: f64,
 ) -> Vec<(Point, Point)> {
+    let rows = scanline_rows(shapes, angle_rad, spacing_mm, min_length_mm, phase);
+    let mut segments = Vec::new();
+    for (a, b) in rows.into_iter().flatten() {
+        // Alternate direction so consecutive lines end where the next one
+        // starts, which lets the planner chain them without travelling.
+        if segments.len() % 2 == 0 {
+            segments.push((a, b));
+        } else {
+            segments.push((b, a));
+        }
+    }
+    segments
+}
+
+/// Generate scanline segments grouped by row in the rotated frame. Every segment
+/// stays canonically oriented `(left, right)` in the rotated frame so monotone
+/// strip chaining can alternate direction per strip without breaking parity.
+pub(crate) fn scanline_rows(
+    shapes: &[Shape],
+    angle_rad: f64,
+    spacing_mm: f64,
+    min_length_mm: f64,
+    phase: f64,
+) -> Vec<Vec<(Point, Point)>> {
     if spacing_mm <= 0.0 || shapes.is_empty() {
         return Vec::new();
     }
@@ -54,10 +78,25 @@ pub fn scanlines_phase(
         return Vec::new();
     }
 
-    let mut segments = Vec::new();
     let phase = phase.rem_euclid(1.0);
-    let mut y = y_min + spacing_mm * (0.5 + phase);
-    while y < y_max {
+    let ys: Vec<f64> = if phase == 0.0
+        && y_max - y_min >= spacing_mm * 0.25
+        && y_min + spacing_mm * 0.5 >= y_max
+    {
+        // Thin-strip safeguard: sample one centered row when a strip is narrower than half a spacing.
+        vec![(y_min + y_max) * 0.5]
+    } else {
+        let mut out = Vec::new();
+        let mut y = y_min + spacing_mm * (0.5 + phase);
+        while y < y_max {
+            out.push(y);
+            y += spacing_mm;
+        }
+        out
+    };
+
+    let mut rows = Vec::with_capacity(ys.len());
+    for y in ys {
         let mut crossings: Vec<f64> = Vec::new();
         for ring in &rings {
             for i in 0..ring.len() {
@@ -70,6 +109,7 @@ pub fn scanlines_phase(
             }
         }
         crossings.sort_by(|a, b| a.total_cmp(b));
+        let mut row = Vec::new();
         let mut i = 0;
         while i + 1 < crossings.len() {
             let x0 = crossings[i];
@@ -77,19 +117,13 @@ pub fn scanlines_phase(
             if x1 - x0 > min_length_mm {
                 let a = rotate([x0, y], angle_rad);
                 let b = rotate([x1, y], angle_rad);
-                // Alternate direction so consecutive lines end where the next one
-                // starts, which lets the planner chain them without travelling.
-                if segments.len() % 2 == 0 {
-                    segments.push((a, b));
-                } else {
-                    segments.push((b, a));
-                }
+                row.push((a, b));
             }
             i += 2;
         }
-        y += spacing_mm;
+        rows.push(row);
     }
-    segments
+    rows
 }
 
 /// Two perpendicular scanline sets, shifted by a Z-dependent phase. A 2D slice through a
@@ -361,55 +395,178 @@ fn chain_open_segments(segments: Vec<(Point, Point)>) -> Vec<Vec<Point>> {
     paths
 }
 
+/// Check whether a direct turn-around connector `p -> q` stays inside `region`.
+#[inline]
+fn valid_connector(
+    p: Point,
+    q: Point,
+    max_jump: f64,
+    indexed: &geom::IndexedShapes,
+) -> Option<f64> {
+    let dist = geom::distance(p, q);
+    if dist > max_jump {
+        return None;
+    }
+    let mid = [(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5];
+    if !indexed.segment_crosses(p, q) && (indexed.contains(mid) || indexed.near_boundary(mid, 0.02))
+    {
+        Some(dist)
+    } else {
+        None
+    }
+}
+
+/// Partition row-grouped scanlines into contiguous monotone strips so a region
+/// with holes or concavities prints each contiguous strip end-to-end instead of
+/// ping-ponging across holes and emitting hundreds of retractions.
+pub(crate) fn chain_scanline_rows(
+    rows: Vec<Vec<(Point, Point)>>,
+    region: &[crate::geom::Shape],
+    width: f64,
+    spacing: f64,
+) -> Vec<Vec<Point>> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let indexed = geom::IndexedShapes::build(region);
+    let max_jump = (spacing * 2.5).max(width * 2.5);
+
+    let mut strips: Vec<Vec<(Point, Point)>> = Vec::new();
+    let mut active: Vec<usize> = Vec::new();
+
+    for row in rows {
+        if row.is_empty() {
+            active.clear();
+            continue;
+        }
+        let mut candidates: Vec<(f64, usize, usize)> = Vec::new();
+        for &strip_idx in &active {
+            let (pa, pb) = *strips[strip_idx].last().unwrap();
+            for (seg_idx, &(a, b)) in row.iter().enumerate() {
+                let d_left = valid_connector(pa, a, max_jump, &indexed);
+                let d_right = valid_connector(pb, b, max_jump, &indexed);
+                let best = match (d_left, d_right) {
+                    (Some(dl), Some(dr)) => Some(dl.min(dr)),
+                    (Some(dl), None) => Some(dl),
+                    (None, Some(dr)) => Some(dr),
+                    (None, None) => None,
+                };
+                if let Some(d) = best {
+                    candidates.push((d, strip_idx, seg_idx));
+                }
+            }
+        }
+        candidates.sort_by(|x, y| x.0.total_cmp(&y.0));
+
+        let mut used_strip = vec![false; strips.len()];
+        let mut used_seg = vec![false; row.len()];
+        let mut next_active = Vec::new();
+
+        for (_, strip_idx, seg_idx) in candidates {
+            if used_strip[strip_idx] || used_seg[seg_idx] {
+                continue;
+            }
+            used_strip[strip_idx] = true;
+            used_seg[seg_idx] = true;
+            strips[strip_idx].push(row[seg_idx]);
+            next_active.push(strip_idx);
+        }
+
+        for (seg_idx, &seg) in row.iter().enumerate() {
+            if !used_seg[seg_idx] {
+                let idx = strips.len();
+                strips.push(vec![seg]);
+                next_active.push(idx);
+            }
+        }
+        active = next_active;
+    }
+
+    let mut paths: Vec<Vec<Point>> = Vec::new();
+    let mut remaining = strips;
+    let mut cursor: Point = [0.0, 0.0];
+
+    while !remaining.is_empty() {
+        let mut best_idx = 0usize;
+        let mut best_dist = f64::INFINITY;
+        let mut best_reverse_strip = false;
+        let mut best_flip_first = false;
+
+        for (idx, strip) in remaining.iter().enumerate() {
+            let first = strip[0];
+            let last = *strip.last().unwrap();
+            let options = [
+                (false, false, geom::distance(cursor, first.0)),
+                (false, true, geom::distance(cursor, first.1)),
+                (true, false, geom::distance(cursor, last.0)),
+                (true, true, geom::distance(cursor, last.1)),
+            ];
+            for (rev, flip, dist) in options {
+                if dist < best_dist - 1e-12 {
+                    best_dist = dist;
+                    best_idx = idx;
+                    best_reverse_strip = rev;
+                    best_flip_first = flip;
+                }
+            }
+        }
+
+        let mut strip = remaining.swap_remove(best_idx);
+        if best_reverse_strip {
+            strip.reverse();
+        }
+
+        let mut current: Vec<Point> = Vec::new();
+        for (i, (a, b)) in strip.into_iter().enumerate() {
+            let (start, end) = if (i % 2 == 1) ^ best_flip_first {
+                (b, a)
+            } else {
+                (a, b)
+            };
+            if let Some(&prev_end) = current.last() {
+                if valid_connector(prev_end, start, max_jump, &indexed).is_some() {
+                    current.push(start);
+                    current.push(end);
+                } else {
+                    paths.push(std::mem::take(&mut current));
+                    current.push(start);
+                    current.push(end);
+                }
+            } else {
+                current.push(start);
+                current.push(end);
+            }
+        }
+        if let Some(&last_pt) = current.last() {
+            cursor = last_pt;
+        }
+        if !current.is_empty() {
+            paths.push(current);
+        }
+    }
+    paths
+}
+
 /// Join consecutive scanlines into one path whenever the turn-around stays inside the
 /// infill region. Without this every line is its own path, so the emitter travels and
 /// (on profiles that retract on every travel) retracts once per line.
-///
-/// A turn-around steps off the region edge before crossing to the next line and steps back
-/// onto it afterwards, so the connector bead clears the innermost perimeter instead of
-/// being printed on top of it. The scanlines themselves keep their full length and
-/// therefore their configured infill overlap with the wall.
 pub(crate) fn chain_segments(
     segments: Vec<(Point, Point)>,
     region: &[crate::geom::Shape],
     width: f64,
     spacing: f64,
 ) -> Vec<Vec<Point>> {
-    // Half a bead plus the infill overlap is 0.27 mm perpendicular to the edge; diagonal
-    // infill needs the 1/cos(45 deg) factor along the line to get that far in.
-    let trim = width * 0.85;
-    // Consecutive lines are one spacing apart (sqrt(2) * spacing for the chained diagonal);
-    // anything longer is a jump across a hole or a concavity, not a turn-around.
-    let max_jump = spacing * 1.75;
+    let indexed = geom::IndexedShapes::build(region);
+    let max_jump = (spacing * 2.5).max(width * 2.5);
     let mut paths: Vec<Vec<Point>> = Vec::new();
     let mut current: Vec<Point> = Vec::new();
-    let mut previous: Option<(Point, Point)> = None;
 
     for (a, b) in segments {
-        let join = match (previous, current.last().copied()) {
-            (Some(_), Some(last)) => {
-                let dx = a[0] - last[0];
-                let dy = a[1] - last[1];
-                (dx * dx + dy * dy).sqrt() <= max_jump
-                    && !geom::segment_crosses_shapes(last, a, region)
-            }
-            _ => false,
-        };
-        // A detour needs room on both lines; on a sliver thinner than the step it would
-        // double-extrude the sliver, so the turn-around stays on the edge there.
-        let fits = |(start, end): (Point, Point)| {
-            let dx = end[0] - start[0];
-            let dy = end[1] - start[1];
-            (dx * dx + dy * dy).sqrt() >= 3.0 * trim
-        };
-        let detour = previous.is_some_and(fits) && fits((a, b));
+        let join = current
+            .last()
+            .copied()
+            .is_some_and(|last| valid_connector(last, a, max_jump, &indexed).is_some());
         if join {
-            if detour {
-                if let Some((start, end)) = previous {
-                    current.push(pull_back(end, start, trim));
-                }
-                current.push(pull_back(a, b, trim));
-            }
             current.push(a);
             current.push(b);
         } else {
@@ -419,26 +576,11 @@ pub(crate) fn chain_segments(
             current.push(a);
             current.push(b);
         }
-        previous = Some((a, b));
     }
     if !current.is_empty() {
         paths.push(current);
     }
     paths
-}
-
-/// Move `point` `distance` towards `toward`, i.e. back along its own scanline.
-fn pull_back(point: Point, toward: Point, distance: f64) -> Point {
-    let dx = toward[0] - point[0];
-    let dy = toward[1] - point[1];
-    let length = (dx * dx + dy * dy).sqrt();
-    if length <= distance || length < 1e-12 {
-        return point;
-    }
-    [
-        point[0] + dx / length * distance,
-        point[1] + dy / length * distance,
-    ]
 }
 
 #[cfg(test)]
@@ -629,5 +771,34 @@ mod tests {
         assert!(!low.is_empty());
         assert!(!high.is_empty());
         assert_ne!(low[0].0, high[0].0);
+    }
+
+    #[test]
+    fn monotone_chaining_groups_ring_without_ping_ponging_across_hole() {
+        let outer = vec![[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]];
+        let hole = vec![[6.0, 6.0], [14.0, 6.0], [14.0, 14.0], [6.0, 14.0]];
+        let shapes = normalize(&[outer, hole]);
+        let rows = scanline_rows(&shapes, 0.0, 1.0, 0.2, 0.0);
+        let paths = chain_scanline_rows(rows, &shapes, 0.45, 1.0);
+        assert!(
+            paths.len() <= 4,
+            "ring must chain into <= 4 monotone strips, got {}",
+            paths.len()
+        );
+        for path in &paths {
+            for win in path.windows(3) {
+                let d1 = [win[1][0] - win[0][0], win[1][1] - win[0][1]];
+                let d2 = [win[2][0] - win[1][0], win[2][1] - win[1][1]];
+                let l1 = (d1[0] * d1[0] + d1[1] * d1[1]).sqrt();
+                let l2 = (d2[0] * d2[0] + d2[1] * d2[1]).sqrt();
+                if l1 > 1e-6 && l2 > 1e-6 {
+                    let cos_a = (d1[0] * d2[0] + d1[1] * d2[1]) / (l1 * l2);
+                    assert!(
+                        cos_a > -0.99,
+                        "detected 180-degree backtracking detour in {win:?}"
+                    );
+                }
+            }
+        }
     }
 }

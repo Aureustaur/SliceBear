@@ -427,6 +427,8 @@ impl SliceBearApp {
                             "Fill density",
                             "Infill pattern",
                             "Infill / perimeter overlap",
+                            "Skirt loops",
+                            "Skirt distance",
                             "Iron top surfaces",
                             "Print one object at a time",
                         ],
@@ -485,6 +487,28 @@ impl SliceBearApp {
                                 );
                                 changed |= row!(
                                     search,
+                                    "Skirt loops",
+                                    count(
+                                        ui,
+                                        "Skirt loops",
+                                        &mut self.print_edits.skirt_loops,
+                                        0..=10
+                                    )
+                                );
+                                changed |= row!(
+                                    search,
+                                    "Skirt distance",
+                                    num(
+                                        ui,
+                                        "Skirt distance",
+                                        &mut self.print_edits.skirt_distance_mm,
+                                        0.5..=25.0,
+                                        1,
+                                        " mm"
+                                    )
+                                );
+                                changed |= row!(
+                                    search,
                                     "Iron top surfaces",
                                     check(
                                         ui,
@@ -510,6 +534,8 @@ impl SliceBearApp {
                             self.print_edits.infill_density_pct = base.infill_density_pct;
                             self.print_edits.infill_pattern = base.infill_pattern;
                             self.print_edits.infill_overlap_pct = base.infill_overlap_pct;
+                            self.print_edits.skirt_loops = base.skirt_loops;
+                            self.print_edits.skirt_distance_mm = base.skirt_distance_mm;
                             self.print_edits.ironing = base.ironing;
                             self.print_edits.sequential = base.sequential;
                         }
@@ -1273,6 +1299,8 @@ impl SliceBearApp {
                         "Adhesion, Retraction & Support Interface",
                         &[
                             "Auto model brim",
+                            "Flow ratio",
+                            "First layer flow ratio",
                             "Retraction multiplier",
                             "Avoid crossing perimeters",
                             "First layer Z offset",
@@ -1295,6 +1323,30 @@ impl SliceBearApp {
                                     0.0..=15.0,
                                     1,
                                     " mm"
+                                )
+                            );
+                            changed |= row!(
+                                search,
+                                "Flow ratio",
+                                num(
+                                    ui,
+                                    "Flow ratio",
+                                    &mut self.filament_edits.flow_ratio,
+                                    0.80..=1.20,
+                                    3,
+                                    ""
+                                )
+                            );
+                            changed |= row!(
+                                search,
+                                "First layer flow ratio",
+                                num(
+                                    ui,
+                                    "First layer flow ratio",
+                                    &mut self.filament_edits.first_layer_flow_ratio,
+                                    0.80..=1.20,
+                                    3,
+                                    ""
                                 )
                             );
                             changed |= row!(
@@ -1420,6 +1472,9 @@ impl SliceBearApp {
                             self.filament_edits.avoid_crossing_perimeters =
                                 base.avoid_crossing_perimeters;
                             self.filament_edits.auto_brim_mm = base.auto_brim_mm;
+                            self.filament_edits.flow_ratio = base.flow_ratio;
+                            self.filament_edits.first_layer_flow_ratio =
+                                base.first_layer_flow_ratio;
                             self.filament_edits.first_layer_z_offset_mm =
                                 base.first_layer_z_offset_mm;
                             self.filament_edits.use_retract_override = base.use_retract_override;

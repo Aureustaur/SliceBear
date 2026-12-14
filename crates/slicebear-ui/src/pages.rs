@@ -85,6 +85,8 @@ pub struct PrintEdits {
     pub top_solid_layers: u32,
     pub bottom_solid_layers: u32,
     pub infill_overlap_pct: f64,
+    pub skirt_loops: u32,
+    pub skirt_distance_mm: f64,
     pub overhang_cooling: bool,
     pub support_branch_spacing_mm: f64,
     pub support_trunk_diameter_mm: f64,
@@ -130,6 +132,8 @@ impl Default for PrintEdits {
             top_solid_layers: 5,
             bottom_solid_layers: 4,
             infill_overlap_pct: 25.0,
+            skirt_loops: 1,
+            skirt_distance_mm: 3.0,
             overhang_cooling: false,
             support_branch_spacing_mm: 6.0,
             support_trunk_diameter_mm: 4.5,
@@ -193,6 +197,8 @@ impl PrintEdits {
             top_solid_layers: resolved.print.top_solid_layers,
             bottom_solid_layers: resolved.print.bottom_solid_layers,
             infill_overlap_pct: resolved.print.infill_overlap_pct,
+            skirt_loops: resolved.print.skirt_loops,
+            skirt_distance_mm: resolved.print.skirt_distance_mm,
             overhang_cooling: resolved.cooling.overhang_boost_enabled,
             support_branch_spacing_mm: resolved.print.tree_branch_spacing_mm,
             support_trunk_diameter_mm: resolved.print.tree_trunk_diameter_mm,
@@ -263,6 +269,8 @@ pub struct FilamentEdits {
     pub use_linear_advance: bool,
     pub linear_advance_k: f64,
     pub first_layer_z_offset_mm: f64,
+    pub flow_ratio: f64,
+    pub first_layer_flow_ratio: f64,
     pub support_z_gap_mm: f64,
     pub support_interface_layers: u32,
     pub support_interface_spacing_mm: f64,
@@ -291,6 +299,8 @@ impl Default for FilamentEdits {
             use_linear_advance: false,
             linear_advance_k: 0.0,
             first_layer_z_offset_mm: 0.0,
+            flow_ratio: 1.0,
+            first_layer_flow_ratio: 1.05,
             support_z_gap_mm: 0.2,
             support_interface_layers: 3,
             support_interface_spacing_mm: 0.45,
@@ -322,6 +332,8 @@ impl FilamentEdits {
             use_linear_advance: r.linear_advance_k.is_some(),
             linear_advance_k: r.linear_advance_k.unwrap_or(0.0),
             first_layer_z_offset_mm: r.first_layer_z_offset_mm,
+            flow_ratio: r.flow_ratio,
+            first_layer_flow_ratio: r.first_layer_flow_ratio,
             support_z_gap_mm: r.support_z_gap_mm,
             support_interface_layers: r.support_interface_layers,
             support_interface_spacing_mm: r.support_interface_spacing_mm,
@@ -659,6 +671,18 @@ pub fn save_print_edits_to_machine(
         "print",
         "infill_overlap_pct",
         &format!("{:.1}", edits.infill_overlap_pct),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "skirt_loops",
+        &edits.skirt_loops.to_string(),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "skirt_distance_mm",
+        &format!("{:.1}", edits.skirt_distance_mm),
     );
     text = upsert_toml_key(
         &text,
@@ -1009,6 +1033,18 @@ pub fn save_filament_edits(
         &section,
         "first_layer_z_offset_mm",
         &format!("{:.3}", edits.first_layer_z_offset_mm.clamp(-0.2, 0.2)),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "flow_ratio",
+        &format!("{:.3}", edits.flow_ratio.clamp(0.5, 1.5)),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "first_layer_flow_ratio",
+        &format!("{:.3}", edits.first_layer_flow_ratio.clamp(0.5, 1.5)),
     );
     if edits.use_retract_override {
         text = upsert_toml_key(

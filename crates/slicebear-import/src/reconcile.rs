@@ -684,6 +684,8 @@ fn build_machine_profile(
             .and_then(|p| p.infill_overlap_pct)
             .unwrap_or(15.0)
             .clamp(0.0, 90.0),
+        skirt_loops: 1,
+        skirt_distance_mm: 3.0,
         // SliceBear-only passes: each keeps the value a profile gets when it omits the
         // key, and the emitted file leaves them out.
         critical_overhang_deg: 45.0,
@@ -1157,6 +1159,8 @@ fn reconcile_materials(
                 .first_layer_z_offset_mm
                 .unwrap_or(0.0)
                 .clamp(-0.2, 0.2),
+            flow_ratio: 1.0,
+            first_layer_flow_ratio: 1.05,
             // A vendor bundle gives no filament price or density; 1.24 g/cm3 is the
             // documented PLA fallback, and a zero cost hides the cost line.
             density_g_cm3: 1.24,

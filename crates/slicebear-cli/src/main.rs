@@ -168,6 +168,10 @@ struct SliceArgs {
     #[arg(long, conflicts_with = "supports")]
     no_supports: bool,
 
+    /// Number of priming skirt loops on Layer 0 (0 disables).
+    #[arg(long, value_name = "COUNT")]
+    skirt_loops: Option<u32>,
+
     /// Run a low-flow ironing pass over exposed top solid surfaces.
     #[arg(long)]
     ironing: bool,
@@ -325,6 +329,7 @@ fn run(args: SliceArgs) -> Result<()> {
         output: args.output,
         overrides: Overrides {
             brim_width_mm: None,
+            skirt_loops: args.skirt_loops,
             layer_height_mm: args.layer_height,
             perimeters: args.perimeters,
             infill_density,

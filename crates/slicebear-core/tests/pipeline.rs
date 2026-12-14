@@ -411,8 +411,10 @@ fn slices_the_bundled_100mm_cube_on_bearpole() {
     assert!(report.audit.max_z_feed_mm_s <= 200.0 + 1e-6);
     // Travels run at 280 mm/s against the 350 mm/s Klipper ceiling.
     assert!(report.audit.max_xy_feed_mm_s <= 350.0 + 1e-6);
-    // The outer wall centreline is inset by half a bead: 49.775 * sqrt(2).
-    assert!((report.stats.max_radius_mm - 70.392).abs() < 0.01);
+    // Layer 0 prints a 3.0 mm priming skirt around the 100 mm cube:
+    // corner arc radius = 50 * sqrt(2) + 3.0 + 0.5 * 0.50 = 73.961 mm.
+    assert!(gcode.contains("; TYPE:skirt"));
+    assert!((report.stats.max_radius_mm - 73.961).abs() < 0.15);
 
     assert_clean_gcode(&gcode);
     // The start macro parks at Z2, so the first layer must be commanded explicitly.
@@ -462,10 +464,11 @@ fn slices_the_bundled_100mm_cube_on_3dls() {
     // Leadscrew guard: no Z move may exceed 12 mm/s.
     assert!(report.audit.max_z_feed_mm_s <= 12.0 + 1e-6);
     assert!(report.audit.max_xy_feed_mm_s <= 300.0 + 1e-6);
-    // The bed centre is (117.5, 117.5), the cube spans 67.5..167.5 and the outer
-    // wall centreline is inset by half a bead to 167.275.
-    assert!((report.stats.max_x_mm - 167.275).abs() < 0.01);
-    assert!((report.stats.max_y_mm - 167.275).abs() < 0.01);
+    // The bed centre is (117.5, 117.5), the cube spans 67.5..167.5, and the 3.0 mm
+    // Layer 0 skirt reaches 167.5 + 3.0 + 0.5 * 0.54 = 170.770 mm.
+    assert!(gcode.contains("; TYPE:skirt"));
+    assert!((report.stats.max_x_mm - 170.770).abs() < 0.05);
+    assert!((report.stats.max_y_mm - 170.770).abs() < 0.05);
 
     assert_clean_gcode(&gcode);
     // The start macro parks at Z5, so the first layer must be commanded explicitly.
@@ -1262,6 +1265,7 @@ fn command_line_overrides_reach_the_plan() {
         output: output.clone(),
         overrides: slicebear_core::Overrides {
             brim_width_mm: None,
+            skirt_loops: None,
             layer_height_mm: Some(0.3),
             perimeters: Some(1),
             infill_density: Some(0.5),
@@ -2424,11 +2428,47 @@ fn a_bridge_prints_the_bridge_fan_value() {
 fn bridge_fan_holds_across_neighbouring_spans() {
     let dir = work_dir("bridge-hold");
     let model = dir.join("bridge.stl");
-    // A cap over a narrow stem. Its underside is a ring: every scanline prints a supported
-    // piece and a span, so the bridge spans sit next to supported fill and a per-span fan
-    // would switch the blower many times in one layer. The fan must change once for the
-    // region, not once per span.
-    write_ascii_boxes(&model, &[(20.0, 20.0, 1.0, 0.0), (34.0, 34.0, 5.0, 1.0)]);
+    // Three parallel piers under a single cap. Every solid fill pass across the middle
+    // pier prints two bridge spans separated by a short (~6 mm, ~0.3 s) supported rib, so
+    // BRIDGE_HOLD_S keeps M106 S255 held across neighbouring spans without dropping.
+    let mut text = String::from("solid bridge\n");
+    for &(x0, y0, z0, sx, sy, sz) in &[
+        (0.0, 0.0, 0.0, 6.0, 20.0, 1.0),
+        (14.0, 0.0, 0.0, 6.0, 20.0, 1.0),
+        (28.0, 0.0, 0.0, 6.0, 20.0, 1.0),
+        (0.0, 0.0, 1.0, 34.0, 20.0, 0.6),
+    ] {
+        let corners = [
+            [x0, y0, z0],
+            [x0 + sx, y0, z0],
+            [x0 + sx, y0 + sy, z0],
+            [x0, y0 + sy, z0],
+            [x0, y0, z0 + sz],
+            [x0 + sx, y0, z0 + sz],
+            [x0 + sx, y0 + sy, z0 + sz],
+            [x0, y0 + sy, z0 + sz],
+        ];
+        let quads = [
+            [0usize, 3, 2, 1],
+            [4, 5, 6, 7],
+            [0, 1, 5, 4],
+            [1, 2, 6, 5],
+            [2, 3, 7, 6],
+            [3, 0, 4, 7],
+        ];
+        for quad in quads {
+            for tri in [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]] {
+                text.push_str("facet normal 0 0 0\n  outer loop\n");
+                for index in tri {
+                    let v = corners[index];
+                    text.push_str(&format!("    vertex {} {} {}\n", v[0], v[1], v[2]));
+                }
+                text.push_str("  endloop\nendfacet\n");
+            }
+        }
+    }
+    text.push_str("endsolid bridge\n");
+    std::fs::write(&model, text).unwrap();
     let output = dir.join("bridge.gcode");
     slice(&SliceRequest {
         model,

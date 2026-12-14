@@ -89,6 +89,7 @@ pub struct Overrides {
     /// explicit choice wins in both directions.
     pub supports: Option<bool>,
     pub brim_width_mm: Option<f64>,
+    pub skirt_loops: Option<u32>,
     /// Run or skip the low-flow ironing pass. `None` keeps the profile value.
     pub ironing: Option<bool>,
     /// Print one object at a time. `None` keeps the profile value.
@@ -419,6 +420,12 @@ fn slice_impl(
             .brim_width_mm
             .unwrap_or(material.auto_brim_mm)
             .clamp(0.0, 20.0),
+        skirt_loops: request
+            .overrides
+            .skirt_loops
+            .unwrap_or(machine.profile.print.skirt_loops)
+            .min(10),
+        skirt_distance_mm: machine.profile.print.skirt_distance_mm.clamp(0.5, 25.0),
         first_layer_z_offset_mm: material.first_layer_z_offset_mm.clamp(-0.2, 0.2),
         avoid_crossing_perimeters: material.avoid_crossing_perimeters,
         plate: Some(machine.plate()),

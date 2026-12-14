@@ -603,6 +603,7 @@ impl<'a> Emitter<'a> {
             self.line(format!("{command} ; bed mesh"));
         }
         self.line("M83 ; relative extrusion for the whole print");
+        self.line("G92 E0");
         self.linear_advance();
         self.declare_objects();
 
@@ -631,6 +632,32 @@ impl<'a> Emitter<'a> {
                 self.comment(format!("AUTO_INFILL:{summary}"));
             }
             self.layer_walls = layer.walls.clone();
+            if self.pos.is_none() {
+                if let Some(first_pt) = layer.paths.first().and_then(|p| p.points.first()).copied()
+                {
+                    let x = round_coord(first_pt[0]);
+                    let y = round_coord(first_pt[1]);
+                    let check = Point3::new(x, y, layer_z);
+                    self.input.machine.check_point(check)?;
+                    let feed = self.travel_feed_mm_min();
+                    self.line(format!(
+                        "G0 X{} Y{} F{}",
+                        fmt_coord(x),
+                        fmt_coord(y),
+                        fmt_feed(feed)
+                    ));
+                    self.pos = Some(Point3::new(x, y, 0.0));
+                    let dist = (x * x + y * y).sqrt();
+                    self.stats.travel_moves += 1;
+                    self.stats.travel_mm += dist;
+                    self.stats.moves += 1;
+                    self.stats.print_seconds +=
+                        travel_seconds(dist, feed / 60.0, self.accel_mm_s2(), false);
+                    self.stats.max_radius_mm = self.stats.max_radius_mm.max(check.radius());
+                    self.stats.max_x_mm = self.stats.max_x_mm.max(x.abs());
+                    self.stats.max_y_mm = self.stats.max_y_mm.max(y.abs());
+                }
+            }
             self.set_layer(layer_z)?;
             let base_fan = self.fan_pct(print_index);
             self.set_fan(base_fan)?;
@@ -661,7 +688,7 @@ impl<'a> Emitter<'a> {
                     self.requested_feed_for(run.role),
                     run.width_mm,
                     layer.thickness_mm,
-                    self.input.flow.effective,
+                    self.input.flow.effective / self.material_flow(),
                 );
                 if throttle.limited() {
                     self.stats.flow_limited_paths += 1;
@@ -774,6 +801,7 @@ impl<'a> Emitter<'a> {
                     Role::Support => "support",
                     Role::SupportInterface => "support_interface",
                     Role::Ironing => "ironing",
+                    Role::Skirt => "skirt",
                     Role::Brim => "brim",
                     _ if run.bridge => "bridge",
                     Role::OuterPerimeter if run.overhang => "overhang",
@@ -805,7 +833,9 @@ impl<'a> Emitter<'a> {
                         Role::OuterPerimeter if run.overhang => {
                             accel_cfg.overhang_mm_s2.or(accel_cfg.outer_wall_mm_s2)
                         }
-                        Role::OuterPerimeter | Role::Brim => accel_cfg.outer_wall_mm_s2,
+                        Role::OuterPerimeter | Role::Skirt | Role::Brim => {
+                            accel_cfg.outer_wall_mm_s2
+                        }
                         Role::InnerPerimeter => accel_cfg.inner_wall_mm_s2,
                         Role::SolidInfill
                         | Role::SparseInfill
@@ -1213,10 +1243,23 @@ impl<'a> Emitter<'a> {
         if settings.avoid_crossing_perimeters {
             self.comment("travel: avoids crossing perimeters");
         }
-        self.comment(format!(
-            "extrusion: width {:.3} mm, first layer width {:.3} mm, filament {:.3} mm",
-            settings.width_mm, settings.first_layer_width_mm, machine.filament_diameter_mm
-        ));
+        if (self.input.material.flow_ratio - 1.0).abs() > 1e-4
+            || (self.input.material.first_layer_flow_ratio - 1.0).abs() > 1e-4
+        {
+            self.comment(format!(
+                "extrusion: width {:.3} mm, first layer width {:.3} mm, filament {:.3} mm, flow {:.0}% (first layer {:.0}%)",
+                settings.width_mm,
+                settings.first_layer_width_mm,
+                machine.filament_diameter_mm,
+                self.input.material.flow_ratio * 100.0,
+                self.input.material.flow_ratio * self.input.material.first_layer_flow_ratio * 100.0
+            ));
+        } else {
+            self.comment(format!(
+                "extrusion: width {:.3} mm, first layer width {:.3} mm, filament {:.3} mm",
+                settings.width_mm, settings.first_layer_width_mm, machine.filament_diameter_mm
+            ));
+        }
         self.comment(format!(
             "flow limit: {:.3} mm3/s (machine {:.3}, material {:.3})",
             self.input.flow.effective, self.input.flow.machine, self.input.flow.material
@@ -1452,12 +1495,16 @@ impl<'a> Emitter<'a> {
         }
         let extruder = &self.input.machine.profile.extruder;
         let retract_min = extruder.retract_min_travel_mm;
-        let wants_retract = !extruder.retract_on_crossing_only || crosses_boundary;
+        let first_layer_micro_step = self.layer_index == 0
+            && !crosses_boundary
+            && distance <= self.input.settings.first_layer_width_mm * 2.5;
+        let wants_retract =
+            (!extruder.retract_on_crossing_only || crosses_boundary) && !first_layer_micro_step;
         let motion = &self.input.machine.profile.motion;
         let hop_height = motion.hop_height_mm();
         // Choose the route before the hop: a sloped or spiral hop writes its own moves and
         // would otherwise leave the detour unused.
-        if self.input.settings.avoid_crossing_perimeters {
+        if self.input.settings.avoid_crossing_perimeters && self.had_extrusion {
             let target = Point3::new(to[0], to[1], self.layer_z);
             let waypoints = self.boundary_detour(from, target);
             if !waypoints.is_empty() {
@@ -1876,9 +1923,9 @@ impl<'a> Emitter<'a> {
             Role::Support | Role::SupportInterface | Role::Ironing => {
                 profile.speeds.solid_infill_mm_s
             }
-            // The brim is a first-layer wall, so it prints at the external perimeter
-            // speed and then drops to the first-layer ceiling like every other path.
-            Role::Brim => profile.speeds.external_perimeter_mm_s,
+            // The skirt and brim are first-layer priming/adhesion walls, so they print at the
+            // external perimeter speed and drop to the first-layer ceiling like every other path.
+            Role::Skirt | Role::Brim => profile.speeds.external_perimeter_mm_s,
         };
         let speed = base
             .min(profile.motion.max_print_speed_mm_s)
@@ -1900,6 +1947,16 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Material extrusion multiplier (base flow ratio, plus first-layer flow ratio on layer 0).
+    fn material_flow(&self) -> f64 {
+        let base = self.input.material.flow_ratio.clamp(0.5, 1.5);
+        if self.layer_index == 0 {
+            base * self.input.material.first_layer_flow_ratio.clamp(0.5, 1.5)
+        } else {
+            base
+        }
+    }
+
     /// Width one path prints at after the solver's flow scale.
     fn bead_width(&self, width: f64) -> f64 {
         flow_scaled_width(width, self.path_flow_scale)
@@ -1910,7 +1967,7 @@ impl<'a> Emitter<'a> {
             self.requested_feed_for(role),
             width,
             height,
-            self.input.flow.effective,
+            self.input.flow.effective / self.material_flow(),
         );
         let mut base = throttle.limited_mm_s.max(0.5);
         if let Some(cap) = self.path_speed_cap {
@@ -2176,7 +2233,10 @@ impl<'a> Emitter<'a> {
         self.input.machine.check_move(from, target)?;
         self.remember_extrusion(from, target);
         let width = self.bead_width(width);
-        let volume = length_mm * bead_cross_section_mm2(width, height) * self.role_flow(role);
+        let volume = length_mm
+            * bead_cross_section_mm2(width, height)
+            * self.role_flow(role)
+            * self.material_flow();
         let filament = volume / self.filament_area;
         let feed = self.feed_for(role, width, height);
         let code = match direction {
@@ -2236,7 +2296,8 @@ impl<'a> Emitter<'a> {
         let volume = length
             * bead_cross_section_mm2(width, height)
             * flow.clamp(0.0, 1.0)
-            * self.role_flow(role);
+            * self.role_flow(role)
+            * self.material_flow();
         let filament = volume / self.filament_area;
         let mut feed = self.feed_for(role, width, height);
         if dz.abs() > 1e-9 {
@@ -2526,7 +2587,7 @@ fn feature_pressure_advance(
     }
     match role {
         Role::OuterPerimeter if overhang => pa.overhang.or(pa.outer_wall),
-        Role::OuterPerimeter | Role::Brim => pa.outer_wall,
+        Role::OuterPerimeter | Role::Skirt | Role::Brim => pa.outer_wall,
         Role::InnerPerimeter => pa.inner_wall.or(pa.outer_wall),
         Role::SolidInfill
         | Role::SparseInfill
@@ -3029,5 +3090,168 @@ mod tests {
         // 1000 mm of 1.75 mm filament is 2.405 cm3; PLA at 1.24 g/cm3 is 2.98 g.
         let grams = filament_grams(1000.0, std::f64::consts::PI * 0.875 * 0.875, 1.24);
         assert!((grams - 2.982).abs() < 1e-3, "got {grams}");
+    }
+
+    fn emit_two_layer_box(flow_l0: f64, avoid_crossing: bool) -> String {
+        let profile =
+            crate::config::load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        let machine = Machine::new(profile).unwrap();
+        let mut material =
+            crate::config::load_materials(&crate::paths::config_file("materials.toml"))
+                .unwrap()
+                .get("pla")
+                .unwrap()
+                .resolved("bearpole");
+        material.flow_ratio = 1.0;
+        material.first_layer_flow_ratio = flow_l0;
+        material.avoid_crossing_perimeters = avoid_crossing;
+
+        let info = crate::mesh::ModelInfo {
+            name: "box.stl".to_string(),
+            triangles: 12,
+            size_mm: [20.0, 20.0, 0.45],
+        };
+        let settings = PlanSettings {
+            layer_height_mm: 0.2,
+            first_layer_height_mm: 0.25,
+            width_mm: 0.45,
+            first_layer_width_mm: 0.50,
+            perimeters: 1,
+            infill_density: 0.2,
+            infill_pattern: crate::config::InfillPattern::Rectilinear,
+            draft_auto_infill: false,
+            top_solid_layers: 1,
+            bottom_solid_layers: 1,
+            infill_overlap_pct: 25.0,
+            wall_ordering: crate::planner::WallOrdering::InnerOuter,
+            arachne: false,
+            nozzle_diameter_mm: 0.4,
+            min_feature_size_ratio: 0.65,
+            max_line_width_ratio: 1.35,
+            reverse_on_odd_overhangs: false,
+            elephant_foot_compensation_mm: 0.0,
+            extra_perimeters_on_overhangs: false,
+            ironing: false,
+            ironing_spacing_mm: 0.1,
+            ironing_flow_pct: 10.0,
+            scarf_seams: false,
+            seam_position: crate::planner::SeamPosition::Nearest,
+            scarf_length_mm: 12.0,
+            scarf_steps: 14,
+            scarf_z_ramp_start_ratio: 0.5,
+            support_interface_spacing_mm: 0.45,
+            auto_brim_mm: 0.0,
+            skirt_loops: 0,
+            skirt_distance_mm: 3.0,
+            first_layer_z_offset_mm: 0.0,
+            avoid_crossing_perimeters: avoid_crossing,
+            plate: Some(machine.plate()),
+            objects: Vec::new(),
+        };
+        let sq = vec![vec![
+            [-10.0, -10.0],
+            [10.0, -10.0],
+            [10.0, 10.0],
+            [-10.0, 10.0],
+        ]];
+        let raw = vec![
+            crate::slicer::RawLayer {
+                z: 0.25,
+                shapes: vec![sq.clone()],
+                open_chains: 0,
+            },
+            crate::slicer::RawLayer {
+                z: 0.45,
+                shapes: vec![sq],
+                open_chains: 0,
+            },
+        ];
+        let planned = crate::planner::plan(&raw, &settings, None);
+        let support = crate::support::SupportSettings::from_config(
+            &machine.profile,
+            &material,
+            settings.layer_height_mm,
+        );
+        let flow = crate::config::FlowLimit::resolve(
+            machine.profile.extruder.max_volumetric_flow_mm3_s,
+            material.max_volumetric_flow_mm3_s,
+        );
+        let input = GcodeInput {
+            machine: &machine,
+            material: &material,
+            preset: crate::preset::Preset::Functional,
+            flow,
+            model: &info,
+            settings: &settings,
+            adaptive: false,
+            overhang_cooling: false,
+            objects: &[],
+            support: &support,
+        };
+        emit(&input, &planned).unwrap().0
+    }
+
+    #[test]
+    fn first_layer_moves_xy_before_lowering_z() {
+        let gcode = emit_two_layer_box(1.0, false);
+        let m83 = gcode.find("M83").unwrap();
+        let g92 = gcode[m83..].find("G92 E0").map(|i| m83 + i).unwrap();
+        let l0 = gcode.find("; LAYER:0").unwrap();
+        assert!(
+            m83 < g92 && g92 < l0,
+            "G92 E0 must follow M83 before LAYER:0"
+        );
+        let first_xy = l0 + gcode[l0..].find("G0 X").unwrap();
+        let first_z = l0 + gcode[l0..].find("G0 Z").unwrap();
+        assert!(first_xy < first_z, "Layer 0 must move XY before lowering Z");
+    }
+
+    #[test]
+    fn first_layer_flow_ratio_boosts_layer_zero_only() {
+        let g100 = emit_two_layer_box(1.0, false);
+        let g110 = emit_two_layer_box(1.10, false);
+        let sum_e = |txt: &str, start: &str, end: Option<&str>| -> f64 {
+            let s = txt.find(start).unwrap();
+            let sub = match end.and_then(|e| txt[s..].find(e)) {
+                Some(len) => &txt[s..s + len],
+                None => &txt[s..],
+            };
+            sub.lines()
+                .filter(|l| l.starts_with("G1 ") && l.contains(" X") && l.contains(" E"))
+                .filter_map(|l| {
+                    l.split_whitespace()
+                        .find_map(|t| t.strip_prefix('E'))
+                        .and_then(|v| v.parse::<f64>().ok())
+                })
+                .sum()
+        };
+        let l0_100 = sum_e(&g100, "; LAYER:0", Some("; LAYER:1"));
+        let l0_110 = sum_e(&g110, "; LAYER:0", Some("; LAYER:1"));
+        let l1_100 = sum_e(&g100, "; LAYER:1", None);
+        let l1_110 = sum_e(&g110, "; LAYER:1", None);
+        assert!(
+            ((l0_110 / l0_100) - 1.10).abs() < 1e-3,
+            "expected 10% boost on layer 0: {l0_100} -> {l0_110}"
+        );
+        assert!(
+            (l1_110 - l1_100).abs() < 1e-3,
+            "layer 1 must remain unchanged: {l1_100} vs {l1_110}"
+        );
+    }
+
+    #[test]
+    fn avoid_crossing_does_not_detour_before_first_extrusion() {
+        let gcode = emit_two_layer_box(1.0, true);
+        let l0 = gcode.find("; LAYER:0").unwrap();
+        let first_extrude = l0 + gcode[l0..].find("G1 X").unwrap();
+        let pre_extrude = &gcode[l0..first_extrude];
+        let xy_travels = pre_extrude
+            .lines()
+            .filter(|l| l.starts_with("G0 X"))
+            .count();
+        assert_eq!(
+            xy_travels, 1,
+            "expected only the single initial XY approach before first extrusion:\n{pre_extrude}"
+        );
     }
 }

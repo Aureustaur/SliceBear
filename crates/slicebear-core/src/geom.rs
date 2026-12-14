@@ -536,6 +536,16 @@ impl IndexedShapes {
         })
     }
 
+    pub fn near_boundary(&self, point: Point, radius: f64) -> bool {
+        self.shapes.iter().any(|shape| {
+            shape.outer.edge_within_radius(point, radius)
+                || shape
+                    .holes
+                    .iter()
+                    .any(|hole| hole.edge_within_radius(point, radius))
+        })
+    }
+
     pub fn segment_crosses(&self, a: Point, b: Point) -> bool {
         self.shapes.iter().any(|shape| {
             shape.outer.crosses_segment(a, b)
