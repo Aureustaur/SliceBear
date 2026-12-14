@@ -6096,7 +6096,7 @@ impl SliceBearApp {
                             WorkspaceTab::PrintSettings => self.print_edits.dirty,
                             WorkspaceTab::Filaments => self.filament_edits.dirty,
                             WorkspaceTab::Printers => self.printer_edits.dirty,
-                            WorkspaceTab::Plater | WorkspaceTab::Spools | WorkspaceTab::Calibrate | WorkspaceTab::About => false,
+                            WorkspaceTab::Plater | WorkspaceTab::Spools | WorkspaceTab::Calibrate | WorkspaceTab::Settings | WorkspaceTab::About => false,
                         };
                         let label = if dirty {
                             format!("{} *", tab.label())
@@ -6111,6 +6111,7 @@ impl SliceBearApp {
                             WorkspaceTab::Spools => "Manage filament spools in stock and sync with BenchBear.",
                             WorkspaceTab::Printers => "Edit machine bounds, firmware, CPAP/duct airflow, and network upload settings.",
                             WorkspaceTab::Calibrate => "Generate calibration towers (Fingerprint, Temp, PA, Flow) and write results to profiles.",
+                            WorkspaceTab::Settings => "Configure the Spools tab, BenchBear integration, and local app preferences.",
                             WorkspaceTab::About => "Version information, license, and optional GitHub update checker.",
                         };
                         let tab_palette = UiPalette::from_visuals(ui.visuals());
@@ -6318,6 +6319,10 @@ impl eframe::App for SliceBearApp {
             WorkspaceTab::Calibrate => {
                 self.start_due_pack();
                 self.calibrate_page(ctx);
+            }
+            WorkspaceTab::Settings => {
+                self.start_due_pack();
+                self.settings_page(ctx);
             }
             WorkspaceTab::About => {
                 self.start_due_pack();

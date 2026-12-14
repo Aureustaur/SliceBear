@@ -72,7 +72,7 @@ impl Default for UiPrefs {
     }
 }
 
-fn prefs_path() -> Option<PathBuf> {
+pub fn prefs_path() -> Option<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         if !xdg.trim().is_empty() {
             return Some(PathBuf::from(xdg).join("slicebear").join("ui.toml"));

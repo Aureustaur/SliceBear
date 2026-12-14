@@ -18,17 +18,19 @@ pub enum WorkspaceTab {
     Spools,
     Printers,
     Calibrate,
+    Settings,
     About,
 }
 
 impl WorkspaceTab {
-    pub const ALL: [WorkspaceTab; 7] = [
+    pub const ALL: [WorkspaceTab; 8] = [
         WorkspaceTab::Plater,
         WorkspaceTab::PrintSettings,
         WorkspaceTab::Filaments,
         WorkspaceTab::Spools,
         WorkspaceTab::Printers,
         WorkspaceTab::Calibrate,
+        WorkspaceTab::Settings,
         WorkspaceTab::About,
     ];
 
@@ -40,6 +42,7 @@ impl WorkspaceTab {
             WorkspaceTab::Spools => "Spools",
             WorkspaceTab::Printers => "Printers",
             WorkspaceTab::Calibrate => "Calibrate",
+            WorkspaceTab::Settings => "Settings",
             WorkspaceTab::About => "About",
         }
     }
@@ -52,6 +55,7 @@ impl WorkspaceTab {
             WorkspaceTab::Spools => "spools",
             WorkspaceTab::Printers => "printers",
             WorkspaceTab::Calibrate => "calibrate",
+            WorkspaceTab::Settings => "settings",
             WorkspaceTab::About => "about",
         }
     }
@@ -63,6 +67,7 @@ impl WorkspaceTab {
             "spools" => WorkspaceTab::Spools,
             "printers" => WorkspaceTab::Printers,
             "calibrate" | "calibration" => WorkspaceTab::Calibrate,
+            "settings" => WorkspaceTab::Settings,
             "about" => WorkspaceTab::About,
             _ => WorkspaceTab::Plater,
         }
