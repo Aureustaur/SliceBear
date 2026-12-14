@@ -94,7 +94,6 @@ pub fn generate_temp_test(
         if z_layer == 0 {
             let _ = writeln!(out, "; QUICK_TUNE_ZONE={} TEMP={temp:.0}C", zone + 1);
             let _ = writeln!(out, "M104 S{temp:.0}");
-            let _ = writeln!(out, "M109 S{temp:.0}");
         }
 
         let _ = writeln!(out, "G0 Z{z:.3} F{z_f:.0}");
@@ -119,6 +118,10 @@ pub fn generate_temp_test(
         if retract_mm > 0.0 {
             let _ = writeln!(out, "G1 E-{retract_mm:.3} F{retract_f:.0}");
         }
+        let _ = writeln!(out, "G0 X{:.3} Y{:.3} F{travel_f:.0}", cx + 8.0, cy - 4.0);
+        if retract_mm > 0.0 {
+            let _ = writeln!(out, "G1 E{retract_mm:.3} F{retract_f:.0}");
+        }
 
         emit_post(
             &mut out,
@@ -132,12 +135,14 @@ pub fn generate_temp_test(
             travel_f,
             false,
         );
-        if retract_mm > 0.0 {
-            let _ = writeln!(out, "G1 E{retract_mm:.3} F{retract_f:.0}");
-        }
 
         if z_layer + 2 >= layers_per_zone {
-            let bridge_f = (speed * 0.7).max(15.0) * 60.0;
+            let bridge_fan = ((params.fan_pct(layer).max(50.0)).clamp(0.0, 100.0) * 2.55).round() as u8;
+            if last_fan != Some(bridge_fan) {
+                let _ = writeln!(out, "M106 S{bridge_fan}");
+                last_fan = Some(bridge_fan);
+            }
+            let bridge_f = speed.min(30.0).max(15.0) * 60.0;
             for line_i in 0..6 {
                 let y = cy - 2.5 + line_i as f64;
                 let (x0, x1) = if line_i % 2 == 0 {
@@ -145,10 +150,24 @@ pub fn generate_temp_test(
                 } else {
                     (cx + 8.0, cx - 8.0)
                 };
+                if retract_mm > 0.0 {
+                    let _ = writeln!(out, "G1 E-{retract_mm:.3} F{retract_f:.0}");
+                }
                 let _ = writeln!(out, "G0 X{x0:.3} Y{y:.3} F{travel_f:.0}");
+                if retract_mm > 0.0 {
+                    let _ = writeln!(out, "G1 E{retract_mm:.3} F{retract_f:.0}");
+                }
                 let e = (x1 - x0).abs() * e_per_mm;
                 let _ = writeln!(out, "G1 X{x1:.3} Y{y:.3} E{e:.5} F{bridge_f:.0}");
             }
+        }
+
+        if retract_mm > 0.0 {
+            let _ = writeln!(out, "G1 E-{retract_mm:.3} F{retract_f:.0}");
+        }
+        let _ = writeln!(out, "G0 X{:.3} Y{:.3} F{travel_f:.0}", cx - 16.0, cy - 4.0);
+        if retract_mm > 0.0 {
+            let _ = writeln!(out, "G1 E{retract_mm:.3} F{retract_f:.0}");
         }
     }
 
