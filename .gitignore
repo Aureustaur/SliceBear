@@ -27,3 +27,7 @@ __pycache__/
 
 # Local test models
 tests/*.STL
+
+# Scratch prints and models from local test runs: STL and G-code files kept on
+# disk only. The space in the name is part of the folder name.
+tests/new test/
