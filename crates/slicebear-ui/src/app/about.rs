@@ -82,7 +82,6 @@ impl SliceBearApp {
         }
     }
 
-
     pub(super) fn settings_page(&mut self, ctx: &egui::Context) {
         let palette = UiPalette::from_visuals(&ctx.style().visuals);
         egui::CentralPanel::default().show(ctx, |ui| {

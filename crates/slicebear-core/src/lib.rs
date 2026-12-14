@@ -7,7 +7,6 @@
 
 pub mod arc_fitting;
 pub mod calibration;
-pub mod quick_tune;
 pub mod config;
 pub mod dispatch;
 pub mod error;
@@ -23,6 +22,7 @@ pub mod physics;
 pub mod placement;
 pub mod planner;
 pub mod preset;
+pub mod quick_tune;
 mod roof;
 pub mod slicer;
 pub mod solver;

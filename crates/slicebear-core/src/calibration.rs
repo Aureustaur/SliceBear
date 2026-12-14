@@ -418,7 +418,9 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
                 .collect();
             (vals, step_h, 60.0, 25.0, "Hardware Fingerprint Tower")
         }
-        CalibrationKind::QuickTuneTemp { .. } | CalibrationKind::QuickTuneRetract { .. } => unreachable!(),
+        CalibrationKind::QuickTuneTemp { .. } | CalibrationKind::QuickTuneRetract { .. } => {
+            unreachable!()
+        }
     };
 
     let layers_per_band = (step_h / lh).round().max(1.0) as usize;

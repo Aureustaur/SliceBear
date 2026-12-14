@@ -81,7 +81,9 @@ pub fn generate_temp_test(
         if layer < base_layers {
             let _ = writeln!(out, "; LAYER:{layer} Z={z:.3} BASE");
             let _ = writeln!(out, "G0 Z{z:.3} F{z_f:.0}");
-            emit_chamfered_base(&mut out, cx, cy, 36.0, 16.0, width, e_per_mm, print_f, travel_f);
+            emit_chamfered_base(
+                &mut out, cx, cy, 36.0, 16.0, width, e_per_mm, print_f, travel_f,
+            );
             continue;
         }
 
@@ -89,7 +91,11 @@ pub fn generate_temp_test(
         let zone = (rel / layers_per_zone).min(ZONES - 1);
         let z_layer = rel % layers_per_zone;
         let temp = temps[zone];
-        let _ = writeln!(out, "; LAYER:{layer} Z={z:.3} ZONE={} TEMP={temp:.0}C", zone + 1);
+        let _ = writeln!(
+            out,
+            "; LAYER:{layer} Z={z:.3} ZONE={} TEMP={temp:.0}C",
+            zone + 1
+        );
 
         if z_layer == 0 {
             let _ = writeln!(out, "; QUICK_TUNE_ZONE={} TEMP={temp:.0}C", zone + 1);
@@ -98,9 +104,7 @@ pub fn generate_temp_test(
 
         let _ = writeln!(out, "G0 Z{z:.3} F{z_f:.0}");
 
-        let rib_active = z_layer >= 2
-            && (z_layer - 2) % 2 == 0
-            && ((z_layer - 2) / 2) <= zone;
+        let rib_active = z_layer >= 2 && (z_layer - 2) % 2 == 0 && ((z_layer - 2) / 2) <= zone;
 
         emit_post(
             &mut out,
@@ -137,7 +141,8 @@ pub fn generate_temp_test(
         );
 
         if z_layer + 2 >= layers_per_zone {
-            let bridge_fan = ((params.fan_pct(layer).max(50.0)).clamp(0.0, 100.0) * 2.55).round() as u8;
+            let bridge_fan =
+                ((params.fan_pct(layer).max(50.0)).clamp(0.0, 100.0) * 2.55).round() as u8;
             if last_fan != Some(bridge_fan) {
                 let _ = writeln!(out, "M106 S{bridge_fan}");
                 last_fan = Some(bridge_fan);
@@ -252,7 +257,9 @@ pub fn generate_retract_test(
         if layer < base_layers {
             let _ = writeln!(out, "; LAYER:{layer} Z={z:.3} BASE");
             let _ = writeln!(out, "G0 Z{z:.3} F{z_f:.0}");
-            emit_chamfered_base(&mut out, cx, cy, 32.0, 12.0, width, e_per_mm, print_f, travel_f);
+            emit_chamfered_base(
+                &mut out, cx, cy, 32.0, 12.0, width, e_per_mm, print_f, travel_f,
+            );
             continue;
         }
 
@@ -277,9 +284,7 @@ pub fn generate_retract_test(
 
         let _ = writeln!(out, "G0 Z{z:.3} F{z_f:.0}");
 
-        let rib_active = z_layer >= 1
-            && (z_layer - 1) % 2 == 0
-            && ((z_layer - 1) / 2) <= zone;
+        let rib_active = z_layer >= 1 && (z_layer - 1) % 2 == 0 && ((z_layer - 1) / 2) <= zone;
 
         emit_post(
             &mut out,
@@ -299,7 +304,11 @@ pub fn generate_retract_test(
         }
         if wipe > 0.0 {
             let wipe_x = (cx - 14.0 + wipe.min(5.0)).min(cx - 8.5);
-            let _ = writeln!(out, "G1 X{wipe_x:.3} Y{:.3} F{retract_f:.0} ; wipe", cy - 3.0);
+            let _ = writeln!(
+                out,
+                "G1 X{wipe_x:.3} Y{:.3} F{retract_f:.0} ; wipe",
+                cy - 3.0
+            );
         }
         let _ = writeln!(out, "G0 X{:.3} Y{:.3} F{travel_f:.0}", cx + 8.0, cy - 3.0);
         if retract > 0.0 {
@@ -324,7 +333,11 @@ pub fn generate_retract_test(
         }
         if wipe > 0.0 {
             let wipe_x = (cx + 8.0 + wipe.min(5.0)).min(cx + 13.5);
-            let _ = writeln!(out, "G1 X{wipe_x:.3} Y{:.3} F{retract_f:.0} ; wipe", cy - 3.0);
+            let _ = writeln!(
+                out,
+                "G1 X{wipe_x:.3} Y{:.3} F{retract_f:.0} ; wipe",
+                cy - 3.0
+            );
         }
         let _ = writeln!(out, "G0 X{:.3} Y{:.3} F{travel_f:.0}", cx - 14.0, cy - 3.0);
         if retract > 0.0 {
@@ -352,7 +365,11 @@ fn write_header(
 ) {
     let safe_z = (total_height_mm + 10.0).min(params.max_z_mm);
     let _ = writeln!(out, "; SliceBear {title}");
-    let _ = writeln!(out, "; machine={} material={}", params.machine_name, params.material_name);
+    let _ = writeln!(
+        out,
+        "; machine={} material={}",
+        params.machine_name, params.material_name
+    );
     for (i, v) in values.iter().enumerate() {
         let _ = writeln!(out, "; Zone {} ({} ribs): {:.2} {unit}", i + 1, i + 1, v);
     }
@@ -437,7 +454,11 @@ fn emit_chamfered_base(
         };
         let right_x = x1 - lw;
         if right_x > left_x {
-            let (ax, bx) = if flip { (right_x, left_x) } else { (left_x, right_x) };
+            let (ax, bx) = if flip {
+                (right_x, left_x)
+            } else {
+                (left_x, right_x)
+            };
             let _ = writeln!(out, "G0 X{ax:.3} Y{y:.3} F{travel_f:.0}");
             let e = (bx - ax).abs() * e_per_mm;
             let _ = writeln!(out, "G1 X{bx:.3} Y{y:.3} E{e:.5} F{print_f:.0}");
@@ -474,13 +495,7 @@ fn emit_post(
     }
 }
 
-fn emit_poly(
-    out: &mut String,
-    pts: &[[f64; 2]],
-    e_per_mm: f64,
-    print_f: f64,
-    travel_f: f64,
-) {
+fn emit_poly(out: &mut String, pts: &[[f64; 2]], e_per_mm: f64, print_f: f64, travel_f: f64) {
     let _ = writeln!(out, "G0 X{:.3} Y{:.3} F{travel_f:.0}", pts[0][0], pts[0][1]);
     for seg in pts.windows(2) {
         let dist = (seg[1][0] - seg[0][0]).hypot(seg[1][1] - seg[0][1]);
@@ -513,8 +528,12 @@ mod tests {
         let params = CalibrationParams::default();
         let out = generate_retract_test(&params, 235.0, 0.4, 0.3, 40.0, 0.0, 1.0);
         assert_eq!(out.steps, 5);
-        assert!(out.gcode.contains("QUICK_TUNE_ZONE=1 RETRACT=0.40mm WIPE=0.00mm"));
-        assert!(out.gcode.contains("QUICK_TUNE_ZONE=5 RETRACT=1.60mm WIPE=4.00mm"));
+        assert!(out
+            .gcode
+            .contains("QUICK_TUNE_ZONE=1 RETRACT=0.40mm WIPE=0.00mm"));
+        assert!(out
+            .gcode
+            .contains("QUICK_TUNE_ZONE=5 RETRACT=1.60mm WIPE=4.00mm"));
         assert!(out.gcode.contains("; wipe"));
         assert!(out.total_height_mm > 14.0 && out.total_height_mm < 17.0);
     }

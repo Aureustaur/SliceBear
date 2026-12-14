@@ -2781,7 +2781,11 @@ impl SliceBearApp {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| {
                 let u = self.benchbear_url.trim();
-                if u.is_empty() { "http://127.0.0.1:8090".to_string() } else { u.to_string() }
+                if u.is_empty() {
+                    "http://127.0.0.1:8090".to_string()
+                } else {
+                    u.to_string()
+                }
             });
         let base = base.trim_end_matches("/").to_string();
         let endpoint = if push_from_benchbear {
@@ -2814,7 +2818,9 @@ impl SliceBearApp {
                     let detail = resp.into_string().unwrap_or_default();
                     let detail = detail.trim();
                     if detail.is_empty() {
-                        Err(format!("BenchBear returned HTTP {code}. Local filament.toml was kept."))
+                        Err(format!(
+                            "BenchBear returned HTTP {code}. Local filament.toml was kept."
+                        ))
                     } else {
                         Err(format!("BenchBear HTTP {code}: {detail}"))
                     }

@@ -1055,7 +1055,9 @@ impl SliceBearApp {
             return;
         };
         if self.calibration.kind == CalibrationUiKind::QuickTemp {
-            let temp = (self.calibration.start + self.calibration.step * self.calibration.quick_zone as f64).clamp(150.0, 300.0);
+            let temp = (self.calibration.start
+                + self.calibration.step * self.calibration.quick_zone as f64)
+                .clamp(150.0, 300.0);
             match calibration::write_result(
                 &self.config_dir,
                 &profile,
@@ -1084,8 +1086,12 @@ impl SliceBearApp {
             return;
         }
         if self.calibration.kind == CalibrationUiKind::QuickRetract {
-            let ret = (self.calibration.start + self.calibration.step * self.calibration.quick_zone as f64).clamp(0.0, 5.0);
-            let wipe = (self.calibration.quick_wipe_start + self.calibration.quick_wipe_step * self.calibration.quick_zone as f64).clamp(0.0, 20.0);
+            let ret = (self.calibration.start
+                + self.calibration.step * self.calibration.quick_zone as f64)
+                .clamp(0.0, 5.0);
+            let wipe = (self.calibration.quick_wipe_start
+                + self.calibration.quick_wipe_step * self.calibration.quick_zone as f64)
+                .clamp(0.0, 20.0);
             let r1 = calibration::write_result(
                 &self.config_dir,
                 &profile,
