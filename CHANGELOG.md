@@ -4,6 +4,24 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## Unreleased
+
+### Slicer & CLI
+
+- **Wider tree support foot.** The flared foot at the bottom of each trunk is
+  2.5 mm tall and much wider, so a tall tree holds its place on the bed. The
+  planner tries the wide foot first and the plain trunk radius second, so a foot
+  that would touch the model does not cost the trunk its place.
+- **Finite bridge feedrate.** A bridge speed that is not a number now prints at
+  the top of the 15–30 mm/s band, so a feedrate word can never read `NaN`.
+  Every other value keeps the same feedrate.
+
+### Desktop app
+
+- **Quick tune save notices.** A save in **Quick Tune 2** now shows its result
+  in the notice line as well as in the panel. A failed write shows there too, as
+  an error.
+
 ## v1.20.1 — 2026-12-14
 
 Fixes the Model view and the drag clamp, corrects the Quick Filament Tune retract order, and ships the Settings, Spools and BenchBear work. The v1.20.0 release run failed, so these notes cover every change since v1.19.0.
