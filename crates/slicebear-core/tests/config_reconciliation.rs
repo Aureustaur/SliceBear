@@ -77,7 +77,7 @@ fn three_dls_matches_the_prusaslicer_printer_profile() {
     assert!((profile.cooling.fan_lead_time_ms - 350.0).abs() < 1e-9);
     assert!((profile.speeds.infill_mm_s - 85.0).abs() < 1e-9);
     assert!((profile.speeds.solid_infill_mm_s - 30.0).abs() < 1e-9);
-    assert!((profile.speeds.first_layer_mm_s - 30.0).abs() < 1e-9);
+    assert!((profile.speeds.first_layer_mm_s - 25.0).abs() < 1e-9);
 
     assert!((profile.machine.first_layer_extrusion_width_mm - 0.54).abs() < 1e-9);
     assert!((profile.machine.first_layer_height_mm - 0.2).abs() < 1e-9);
@@ -147,7 +147,7 @@ fn each_machine_keeps_its_own_print_profile_per_material() {
     // explicitly instead of inheriting whatever the PLA base happens to say.
     assert!((petg_3dls.speeds.external_perimeter_mm_s - 50.0).abs() < 1e-9);
     assert!((petg_3dls.speeds.solid_infill_mm_s - 30.0).abs() < 1e-9);
-    assert!((petg_3dls.speeds.first_layer_mm_s - 30.0).abs() < 1e-9);
+    assert!((petg_3dls.speeds.first_layer_mm_s - 25.0).abs() < 1e-9);
     assert!((petg_3dls.print.infill_overlap_pct - 10.0).abs() < 1e-9);
     assert!((petg_bearpole.print.infill_overlap_pct - 25.0).abs() < 1e-9);
 

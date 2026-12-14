@@ -75,13 +75,16 @@ height_mm = 0.3
 quantize_to_leadscrew = true
 leadscrew_step_mm = 0.04
 
+[motion.accel]
+first_layer_mm_s2 = 500.0
+
 [speeds]
 # [print:3DLS]
 perimeter_mm_s = 70.0                    # perimeter_speed
 external_perimeter_mm_s = 50.0           # external_perimeter_speed
 infill_mm_s = 85.0                       # infill_speed
 solid_infill_mm_s = 30.0                 # solid_infill_speed
-first_layer_mm_s = 30.0                  # first_layer_speed
+first_layer_mm_s = 25.0                  # first_layer_speed
 
 [extruder]
 drive_type = "direct"
@@ -127,7 +130,7 @@ perimeter_mm_s = 60.0                    # perimeter_speed
 external_perimeter_mm_s = 60.0           # external_perimeter_speed
 infill_mm_s = 100.0                      # infill_speed
 solid_infill_mm_s = 30.0                 # solid_infill_speed (top solid is 30 too)
-first_layer_mm_s = 30.0                  # first_layer_speed
+first_layer_mm_s = 25.0                  # first_layer_speed
 max_print_speed_mm_s = 80.0              # max_print_speed
 travel_speed_mm_s = 100.0                # travel_speed
 retract_on_crossing_only = true          # only_retract_when_crossing_perimeters = 1
@@ -144,7 +147,7 @@ perimeter_mm_s = 50.0                    # perimeter_speed
 infill_mm_s = 100.0                      # infill_speed
 external_perimeter_mm_s = 50.0           # external_perimeter_speed
 solid_infill_mm_s = 30.0                 # solid_infill_speed (top solid is 30 too)
-first_layer_mm_s = 30.0                  # first_layer_speed
+first_layer_mm_s = 25.0                  # first_layer_speed
 infill_overlap_pct = 10.0                # infill_overlap
 max_print_speed_mm_s = 80.0              # max_print_speed
 travel_speed_mm_s = 100.0                # travel_speed

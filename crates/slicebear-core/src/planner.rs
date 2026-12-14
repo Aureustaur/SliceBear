@@ -274,6 +274,15 @@ pub fn plan(
         } else {
             settings.width_mm
         };
+        let layer_h = if is_first {
+            settings.first_layer_height_mm
+        } else if index > 0 {
+            (layer.z - layers[index - 1].z).max(0.05)
+        } else {
+            settings.first_layer_height_mm
+        };
+        let bead_spacing =
+            (width - layer_h * (1.0 - std::f64::consts::PI / 4.0)).max(width * 0.5);
 
         let mut brim_paths: Vec<PlannedPath> = Vec::new();
         if is_first && settings.auto_brim_mm > 0.0 {
@@ -307,7 +316,7 @@ pub fn plan(
                         });
                     }
                 }
-                distance += width;
+                distance += bead_spacing;
                 loops += 1;
             }
         }
@@ -361,7 +370,7 @@ pub fn plan(
 
         let mut perimeter_groups = Vec::new();
         for ring in perimeter_order(settings.perimeters, settings.wall_ordering) {
-            let distance = width * 0.5 + ring as f64 * width;
+            let distance = width * 0.5 + ring as f64 * bead_spacing;
             let mut group = Vec::new();
             for shape in inset(&perimeter_shapes, distance) {
                 for contour in shape {
@@ -402,7 +411,7 @@ pub fn plan(
         if settings.extra_perimeters_on_overhangs && !overhang.is_empty() && settings.perimeters > 0
         {
             let extra_ring = settings.perimeters;
-            let distance = width * 0.5 + extra_ring as f64 * width;
+            let distance = width * 0.5 + extra_ring as f64 * bead_spacing;
             let mut extra_group = Vec::new();
             for shape in inset(&perimeter_shapes, distance) {
                 for contour in shape {
@@ -432,8 +441,13 @@ pub fn plan(
             }
         }
 
-        let distance =
-            settings.perimeters as f64 * width - width * (settings.infill_overlap_pct / 100.0);
+        let distance = if settings.perimeters > 0 {
+            width
+                + (settings.perimeters - 1) as f64 * bead_spacing
+                - width * (settings.infill_overlap_pct / 100.0)
+        } else {
+            0.0
+        };
         let region = if distance > 0.0 {
             inset(&layer.shapes, distance)
         } else {
@@ -454,7 +468,7 @@ pub fn plan(
                     std::f64::consts::FRAC_PI_2
                 };
             solid_infill_group = if area(&solid_region) > 0.01 {
-                let spacing = width;
+                let spacing = bead_spacing;
                 let segments = infill::scanlines(&solid_region, base_angle, spacing, width * 0.2);
                 chain_segments(segments, &solid_region, width, spacing)
                     .into_iter()

@@ -1070,7 +1070,7 @@ mod tests {
         assert_eq!(params.flow_limit_mm3_s, 14.1);
         assert_eq!(params.base_speed_mm_s, 120.0);
         assert_eq!(params.external_perimeter_speed_mm_s, 66.0);
-        assert_eq!(params.first_layer_speed_mm_s, 35.0);
+        assert_eq!(params.first_layer_speed_mm_s, 25.0);
         assert_eq!(params.travel_speed_mm_s, 280.0);
         assert_eq!(params.max_speed_mm_s, 350.0);
         assert_eq!(params.max_print_speed_mm_s, 180.0);
@@ -1140,7 +1140,7 @@ mod tests {
             .contains("; CALIBRATION_FLOW=25.5 mm3/s SPEED=150.0 mm/s"));
         assert!(!out.gcode.contains("target speed clipped"));
         let first_layer = out.gcode.split("; LAYER:1 ").next().unwrap();
-        assert!(first_layer.contains("F1800"), "{first_layer}");
+        assert!(first_layer.contains("F1500"), "{first_layer}");
     }
 
     #[test]
