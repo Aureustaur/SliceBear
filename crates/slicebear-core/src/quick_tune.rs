@@ -148,7 +148,14 @@ pub fn generate_temp_test(
                 let _ = writeln!(out, "M106 S{bridge_fan}");
                 last_fan = Some(bridge_fan);
             }
-            let bridge_f = speed.clamp(15.0, 30.0) * 60.0;
+            // The same value as min(30).max(15) for every input: a NaN speed stays at
+            // the top of the band, so a feedrate can never print as "NaN".
+            let bridge_speed = if speed.is_nan() {
+                30.0
+            } else {
+                speed.clamp(15.0, 30.0)
+            };
+            let bridge_f = bridge_speed * 60.0;
             for line_i in 0..6 {
                 let y = cy - 2.5 + line_i as f64;
                 let (x0, x1) = if line_i % 2 == 0 {

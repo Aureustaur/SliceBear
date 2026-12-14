@@ -740,9 +740,9 @@ fn grow_one(
             // z 0. The radius grows with it, so the tree tapers and never narrows down.
             let t = ((z_top - z) / z_top.max(1e-9)).clamp(0.0, 1.0);
             let taper = tip_radius + (trunk_radius - tip_radius) * t;
-            // A flared foot on the bottom 2 mm keeps the trunk steady on the bed.
-            let foot_t = ((2.0 - z) / 2.0).clamp(0.0, 1.0);
-            let radius = taper * (1.0 + 0.35 * foot_t * foot_t);
+            // A wide flared foot on the bottom 2.5 mm keeps the trunk steady on the bed.
+            let foot_t = ((2.5 - z) / 2.5).clamp(0.0, 1.0);
+            let flared_radius = taper + taper.max(2.0) * 1.2 * foot_t * foot_t;
 
             // Smooth step toward the shared trunk gather point, strictly limited per layer
             // to <= ~42° overhang so trunks never stair-step or teleport sideways.
@@ -810,13 +810,23 @@ fn grow_one(
             }
 
             let mut landed = None;
-            for candidate in candidates {
-                if !disc_hits_model(candidate, radius, &layers[plane], settings) {
-                    landed = Some(candidate);
+            let try_radii = if foot_t > 0.0 {
+                vec![flared_radius, taper]
+            } else {
+                vec![taper]
+            };
+            for try_radius in try_radii {
+                for &candidate in &candidates {
+                    if !disc_hits_model(candidate, try_radius, &layers[plane], settings) {
+                        landed = Some((candidate, try_radius));
+                        break;
+                    }
+                }
+                if landed.is_some() {
                     break;
                 }
             }
-            let Some(center) = landed else {
+            let Some((center, radius)) = landed else {
                 break;
             };
             prev_center = center;
@@ -1302,7 +1312,7 @@ mod tests {
         let z_top = layer_z[tree.stack[body].0];
         for &(plane, radius, _) in &tree.stack[body..] {
             let z = layer_z[plane];
-            if z > 2.0 {
+            if z > 2.5 {
                 let want = tip + (trunk - tip) * (z_top - z) / z_top;
                 assert!(
                     (radius - want).abs() < 1e-9,
