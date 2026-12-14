@@ -4,6 +4,38 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## v1.20.1 — 2026-12-14
+
+Fixes the Model view and the drag clamp, corrects the Quick Filament Tune retract order, and ships the Settings, Spools and BenchBear work. The v1.20.0 release run failed, so these notes cover every change since v1.19.0.
+
+### Desktop app
+
+- **Settings tab.** A new tab holds the interface, storage and update settings, and the BenchBear guide.
+- **Spools tab.** The filament inventory and the spool stock are saved between runs. The app can send them to BenchBear and fetch them back, by hand or automatically.
+- **Quick Filament Tune.** A two-pass tune builds the test towers, and **Send & Print Now** starts the print after the upload.
+- **Send safety.** The window stays open while a print is sending.
+- **Model view colours.** A part keeps its full opacity when you turn the plate, so the grid no longer shows through the body.
+
+### Model view
+
+- **Machine limits.** The view reads the envelope from the machine model that the slice audit uses, so the picture and the guard cannot disagree. A part that leaves the limits gets red faces and a line in the view.
+- **Pans and orbits.** Alt-drag orbits and Shift-drag pans in every view. The hint line has its own row, so its words are no longer cut off at the window edge.
+
+### Plater
+
+- **Round bed clamp.** A turned or scaled part keeps the real outline of its footprint on the bed, not only its centre.
+- **Drag margin.** A dragged part stops 2.5 mm before the rim of a round bed, the same margin the packer leaves, so the slice audit accepts it.
+- **Plate split.** A large job is split across build plates, each plate keeps its own slice result, and adding a model no longer clears the layout.
+- **Delta packing.** A round bed packs its parts in centred shelf layouts.
+
+### Slicer & CLI
+
+- **Quick tune retract order.** Pass 2 now retracts and unretracts in the right order and adds a wipe on the return. The M109 dwell is gone and the bridge fan runs higher.
+
+### Profiles
+
+- **PETG.** The profile follows the Lion print with no part fan.
+
 ## v1.19.0 — 2026-12-13
 
 Adds the optional Setup & Tune guide, labels the shipped profiles as examples, and syncs the Bearpole calibration.
