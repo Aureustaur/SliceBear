@@ -11,6 +11,14 @@ use crate::mesh::{Mesh, Vec3};
 
 pub const DEFAULT_PART_GAP_MM: f64 = 2.0;
 
+/// Space the packer keeps free between a part and the rim of a round bed. The G-code can
+/// leave the model outline: a support foot flares up to 2.4 mm past its trunk, and the
+/// wall and the arc fitter add a few hundredths of a millimetre. A part that touches the
+/// rim can therefore make the slicer refuse the program it just wrote (a 6-part Bearpole
+/// plate was refused at 130.039 mm on a 130 mm bed). Packing parts just inside the rim
+/// keeps that output inside the envelope.
+pub const DELTA_EDGE_MARGIN_MM: f64 = 2.5;
+
 #[derive(Debug, Clone)]
 pub struct Orientation {
     /// Column-vector rotation applied before the part is dropped onto the bed.
@@ -231,13 +239,13 @@ fn free_spot(
             )
         }
         Envelope::Delta(delta) => {
-            let radius = delta.bed_radius_mm;
-            if size[0] > 2.0 * radius + BED_EPS || size[1] > 2.0 * radius + BED_EPS {
+            let limit = (delta.bed_radius_mm - DELTA_EDGE_MARGIN_MM).max(0.0);
+            if size[0] > 2.0 * limit + BED_EPS || size[1] > 2.0 * limit + BED_EPS {
                 return None;
             }
             nearest_free_spot(
-                [-radius; 2],
-                [radius - size[0], radius - size[1]],
+                [-limit; 2],
+                [limit - size[0], limit - size[1]],
                 size,
                 occupied,
                 gap,
@@ -250,7 +258,7 @@ fn free_spot(
                         [spot[0] + size[0], spot[1] + size[1]],
                     ];
                     corners.iter().all(|corner| {
-                        corner[0] * corner[0] + corner[1] * corner[1] <= radius * radius + BED_EPS
+                        corner[0] * corner[0] + corner[1] * corner[1] <= limit * limit + BED_EPS
                     })
                 },
             )
@@ -773,12 +781,15 @@ fn pack_delta(parts: &mut [PackedPart], machine: &Machine, gap: f64) -> Result<V
     // A centre-out ring search put the biggest part at the centre and then could not fit
     // another big part around it, even when the group fits near one side. Shelf layouts
     // keep the parts close, then centre the whole group on the bed.
+    // Parts stop at the rim margin, so the G-code that strays past the outline stays on
+    // the bed.
+    let limit = (delta.bed_radius_mm - DELTA_EDGE_MARGIN_MM).max(0.0);
     for part in parts.iter() {
         let radius = bounding_radius(part);
-        if radius > delta.bed_radius_mm + BED_EPS {
+        if radius > limit + BED_EPS {
             return Err(Error::bounds(format!(
-                "{} needs a {:.1} mm footprint radius; the {} bed has {:.1} mm",
-                part.name, radius, machine.profile.machine.name, delta.bed_radius_mm
+                "{} needs a {:.1} mm footprint radius; the {} bed has {:.1} mm inside its rim",
+                part.name, radius, machine.profile.machine.name, limit
             )));
         }
     }
@@ -844,7 +855,7 @@ fn pack_delta(parts: &mut [PackedPart], machine: &Machine, gap: f64) -> Result<V
             }
             let group_radius = ((max_x - min_x) * 0.5).hypot((max_y - min_y) * 0.5);
             last_radius = group_radius;
-            if group_radius > radius + BED_EPS {
+            if group_radius > limit + BED_EPS {
                 continue;
             }
             let shift = [-(min_x + max_x) * 0.5, -(min_y + max_y) * 0.5];
@@ -866,8 +877,8 @@ fn pack_delta(parts: &mut [PackedPart], machine: &Machine, gap: f64) -> Result<V
         }
     }
     Err(Error::bounds(format!(
-        "the models need more room than the {:.1} mm radius of the {} bed (the closest group needs a {:.1} mm radius)",
-        radius, machine.profile.machine.name, last_radius
+        "the models need more room than the {:.1} mm usable radius of the {} bed (the closest group needs a {:.1} mm radius)",
+        limit, machine.profile.machine.name, last_radius
     )))
 }
 
@@ -1139,6 +1150,43 @@ mod tests {
             let radius = bounding_radius(part);
             assert!(part.position_mm[0].hypot(part.position_mm[1]) + radius <= 130.0 + 1e-6);
         }
+    }
+
+    #[test]
+    fn delta_packing_keeps_a_margin_at_the_rim() {
+        let machine = machine("bearpole.toml");
+        let square = |corner: f64| {
+            let half = corner / std::f64::consts::SQRT_2;
+            cuboid([-half, -half, 0.0], [half, half, 2.0])
+        };
+        // A part whose footprint corners touch the rim leaves the output no room, so the
+        // packer refuses it instead of letting the slice fail.
+        let refused = pack_parts(
+            vec![("rim".to_string(), square(130.0))],
+            &machine,
+            2.0,
+            false,
+        );
+        assert!(refused.is_err(), "a part on the rim must not pack");
+        // A part on the usable circle packs and sits the whole margin inside the rim.
+        let parts = pack_parts(
+            vec![("in".to_string(), square(130.0 - DELTA_EDGE_MARGIN_MM))],
+            &machine,
+            2.0,
+            false,
+        )
+        .unwrap();
+        let reach = parts[0]
+            .mesh
+            .triangles
+            .iter()
+            .flat_map(|triangle| triangle.iter())
+            .map(|v| v[0].hypot(v[1]))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            reach <= 130.0 - DELTA_EDGE_MARGIN_MM + 1e-6,
+            "the part must sit {DELTA_EDGE_MARGIN_MM} mm inside the rim, but it reaches {reach} mm"
+        );
     }
 
     #[test]

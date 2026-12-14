@@ -6,7 +6,7 @@
 
 use eframe::egui;
 use slicebear_core::mesh::Mesh;
-use slicebear_core::placement::{Orientation, PackedPart};
+use slicebear_core::placement::{Orientation, PackedPart, DELTA_EDGE_MARGIN_MM};
 
 /// A user transform on top of the packed placement. All parts start at identity.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -410,6 +410,28 @@ pub fn clamp_footprint_center(
     }
 }
 
+/// Offset for a dragged part, kept inside the usable plate area. On the round bed the
+/// clamp keeps the same rim margin the packer leaves, so a dragged part cannot reach
+/// the rim and make the slice audit refuse the G-code it just wrote.
+pub fn clamp_drag_offset(
+    base: [f64; 2],
+    footprint_mm: [f64; 2],
+    footprint_radius_mm: Option<f64>,
+    offset: [f64; 2],
+    bed: crate::preview::BedShape,
+) -> [f64; 2] {
+    let bed = match bed {
+        crate::preview::BedShape::Delta { radius_mm } => crate::preview::BedShape::Delta {
+            radius_mm: (radius_mm - DELTA_EDGE_MARGIN_MM).max(0.0),
+        },
+        boxed => boxed,
+    };
+    let half = [footprint_mm[0] * 0.5, footprint_mm[1] * 0.5];
+    let target = [base[0] + offset[0], base[1] + offset[1]];
+    let clamped = clamp_footprint_center(target, half, footprint_radius_mm, bed);
+    [clamped[0] - base[0], clamped[1] - base[1]]
+}
+
 /// World XY move that matches a screen drag on the bed plane.
 pub fn bed_drag_delta(delta: egui::Vec2, yaw: f32, pitch: f32, scale: f32) -> Option<[f64; 2]> {
     if !scale.is_finite() || scale <= 0.0 {
@@ -578,6 +600,42 @@ mod tests {
         let round = clamp_footprint_center([200.0, 0.0], [10.0, 10.0], Some(10.0), bed);
         assert!((round[0] - 100.0).abs() < 1e-9);
         assert!(round[0] > clamped[0] + 4.0);
+    }
+
+    #[test]
+    fn a_drag_past_the_rim_stops_at_the_rim_margin() {
+        let bed = crate::preview::BedShape::Delta { radius_mm: 130.0 };
+        let base = [40.0, -10.0];
+        let radius = 25.0;
+        let dragged = clamp_drag_offset(base, [50.0, 50.0], Some(radius), [500.0, 300.0], bed);
+        let centre = [base[0] + dragged[0], base[1] + dragged[1]];
+        let limit = 130.0 - DELTA_EDGE_MARGIN_MM - radius;
+        assert!((centre[0].hypot(centre[1]) - limit).abs() < 1e-9);
+        // The farthest point of the part now stops 2.5 mm inside the bed edge.
+        let farthest = centre[0].hypot(centre[1]) + radius;
+        assert!((farthest - (130.0 - DELTA_EDGE_MARGIN_MM)).abs() < 1e-9);
+        // The drag keeps its direction, so the part slides along the rim, not to one side.
+        assert!((centre[1] / centre[0] - 290.0 / 540.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_small_drag_on_the_round_plate_is_not_moved() {
+        let bed = crate::preview::BedShape::Delta { radius_mm: 130.0 };
+        let offset = [2.0, -3.0];
+        assert_eq!(
+            clamp_drag_offset([0.0; 2], [40.0, 40.0], Some(28.3), offset, bed),
+            offset
+        );
+    }
+
+    #[test]
+    fn the_rim_margin_does_not_apply_to_a_box_plate() {
+        let bed = crate::preview::BedShape::Box {
+            width_mm: 200.0,
+            height_mm: 200.0,
+        };
+        let dragged = clamp_drag_offset([0.0; 2], [20.0, 20.0], None, [500.0, 0.0], bed);
+        assert!((dragged[0] - 190.0).abs() < 1e-9);
     }
 
     #[test]

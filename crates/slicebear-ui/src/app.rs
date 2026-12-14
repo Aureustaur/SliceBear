@@ -31,7 +31,7 @@ use crate::preview::{draw_bed, BedShape, PreviewColor, ToolpathPreview};
 use crate::product_link::{self, ProductInfo};
 use crate::theme::{color_swatch, ThemeMode, UiPalette};
 use crate::transform::{
-    bed_drag_delta, clamp_footprint_center, compose, face_normal, footprint_radius,
+    bed_drag_delta, clamp_drag_offset, compose, face_normal, footprint_radius,
     largest_flat_face_normal, matrix_to_euler, ortho_ray, ray_hits_box, ray_hits_triangle,
     rotation_from_to, rotation_matrix, transformed_part, PartTransform,
 };
@@ -945,6 +945,13 @@ impl SliceBearApp {
         app
     }
 
+    /// The machine the model view draws its limits from, so a limit the plate breaks is
+    /// visible on the bed and not only in the error line. The view reads the same model
+    /// the slice audit uses, so the picture and the guard cannot disagree.
+    fn limits_view(&self) -> Option<&Machine> {
+        self.catalog.as_ref()?.machine(&self.machine_id)
+    }
+
     fn bed(&self) -> BedShape {
         let Some(catalog) = &self.catalog else {
             return BedShape::Box {
@@ -1317,42 +1324,19 @@ impl SliceBearApp {
     /// Re-bake one part after a drag frame, so moving a part does not re-transform
     /// every other part on the plate.
     fn apply_transform(&mut self, index: usize) {
-        let (Some(base), Some(mut transform)) = (
+        let (Some(base), Some(transform)) = (
             self.packed_base.get(index).cloned(),
             self.transforms.get(index).copied(),
         ) else {
             return;
         };
-        let mut part = match transformed_part(&base, &transform) {
+        let part = match transformed_part(&base, &transform) {
             Ok(part) => part,
             Err(error) => {
                 self.set_notice(Notice::Error(error));
                 return;
             }
         };
-        // A turn or a scale change moves the footprint too. Keep its real outline on
-        // the bed, not only the centre the user dragged.
-        let half = [part.footprint_mm[0] * 0.5, part.footprint_mm[1] * 0.5];
-        let radius = footprint_radius(&part.mesh, part.position_mm);
-        let clamped = clamp_footprint_center(part.position_mm, half, Some(radius), self.bed());
-        let shift = [
-            clamped[0] - part.position_mm[0],
-            clamped[1] - part.position_mm[1],
-        ];
-        if shift[0].abs() > 1e-9 || shift[1].abs() > 1e-9 {
-            transform.offset_mm[0] += shift[0];
-            transform.offset_mm[1] += shift[1];
-            if let Some(slot) = self.transforms.get_mut(index) {
-                *slot = transform;
-            }
-            part = match transformed_part(&base, &transform) {
-                Ok(part) => part,
-                Err(error) => {
-                    self.set_notice(Notice::Error(error));
-                    return;
-                }
-            };
-        }
         if let Some(slot) = self.packed.get_mut(index) {
             *slot = part;
         }
@@ -1573,29 +1557,20 @@ impl SliceBearApp {
         best.map(|(_, part, triangle, normal, hit)| (part, triangle, normal, hit))
     }
 
-    /// Keep a drag inside the printable area.
+    /// Keep a drag inside the printable area, with the same rim margin the packer
+    /// leaves. `clamp_drag_offset` holds the rule and its tests.
     fn clamp_offset(&self, bed: BedShape, index: usize, offset: [f64; 2]) -> [f64; 2] {
-        let Some(base) = self.packed_base.get(index) else {
+        let (Some(base), Some(part)) = (self.packed_base.get(index), self.packed.get(index)) else {
             return offset;
         };
-        let footprint = self
-            .packed
-            .get(index)
-            .map_or([0.0, 0.0], |part| part.footprint_mm);
-        let half = [footprint[0] * 0.5, footprint[1] * 0.5];
-        let radius = self
-            .packed
-            .get(index)
-            .map(|part| footprint_radius(&part.mesh, part.position_mm));
-        let target = [
-            base.position_mm[0] + offset[0],
-            base.position_mm[1] + offset[1],
-        ];
-        let clamped = clamp_footprint_center(target, half, radius, bed);
-        [
-            clamped[0] - base.position_mm[0],
-            clamped[1] - base.position_mm[1],
-        ]
+        let radius = footprint_radius(&part.mesh, part.position_mm);
+        clamp_drag_offset(
+            base.position_mm,
+            part.footprint_mm,
+            Some(radius),
+            offset,
+            bed,
+        )
     }
 
     /// Clear every transform and let the packer lay the plate out again.
@@ -4558,19 +4533,21 @@ impl SliceBearApp {
                         .small()
                         .color(Color32::from_gray(145)),
                 );
-                let hint = if layers_visible && self.layers_3d {
-                    "Drag orbit  ·  Shift/right-drag pan  ·  Wheel zoom  ·  Keys 0/1/3/4/5"
-                } else if layers_visible {
-                    "Drag or right-drag to pan  ·  Wheel to zoom  ·  Arrow keys change layer"
-                } else if self.packed.is_empty() {
-                    "Drag orbit  ·  Shift/right-drag pan  ·  Wheel zoom  ·  Keys 0/1/3/4/5"
-                } else if self.paint_mode != PaintMode::Off {
-                    "Drag on the model to paint  ·  Shift/right-drag orbits  ·  Wheel zoom"
-                } else {
-                    "Click a part to select  ·  Drag it to move  ·  M/R/S handles  ·  Alt/Shift-drag orbits"
-                };
-                ui.label(RichText::new(hint).small().color(Color32::from_gray(125)));
             });
+            // The drag hint has its own line. Inside the button row it ran past the edge
+            // of the default window, so the pan and orbit words were never visible.
+            let hint = if layers_visible && self.layers_3d {
+                "Drag orbit  ·  Shift/right-drag pan  ·  Wheel zoom  ·  Keys 0/1/3/4/5"
+            } else if layers_visible {
+                "Drag or right-drag to pan  ·  Wheel to zoom  ·  Arrow keys change layer"
+            } else if self.packed.is_empty() {
+                "Drag orbit  ·  Shift/right-drag pan  ·  Wheel zoom  ·  Keys 0/1/3/4/5"
+            } else if self.paint_mode != PaintMode::Off {
+                "Drag on the model to paint  ·  Alt/Shift/right-drag orbits  ·  Wheel zoom"
+            } else {
+                "Click a part to select  ·  Drag to move  ·  M/R/S keys  ·  Shift-drag pans  ·  Alt-drag orbits"
+            };
+            ui.label(RichText::new(hint).small().color(Color32::from_gray(125)));
             if !self.packed.is_empty() && !self.show_layers {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Edit").strong());
@@ -4683,7 +4660,7 @@ impl SliceBearApp {
                                     self.mark_settings_stale();
                                 }
                                 self.set_notice(Notice::Info(
-                                    "Drag on the model to paint. Shift-drag or right-drag orbits."
+                                    "Drag on the model to paint. Alt-drag, Shift-drag or right-drag orbits."
                                         .to_string(),
                                 ));
                             }
@@ -4791,7 +4768,11 @@ impl SliceBearApp {
                 }
                 let paint_active = self.paint_mode != PaintMode::Off && !show_layers;
                 let modifiers = ui.input(|input| input.modifiers);
-                let orbit_drag = modifiers.shift || modifiers.alt;
+                // Alt orbits and Shift pans in every view. A held modifier also keeps the
+                // primary button off a part, so the drag turns the camera instead.
+                let orbit_drag = modifiers.alt;
+                let pan_drag = modifiers.shift;
+                let camera_drag = orbit_drag || pan_drag;
                 if response.clicked() {
                     if let Some(pointer) = response.interact_pointer_pos() {
                         if paint_active {
@@ -4805,13 +4786,13 @@ impl SliceBearApp {
                     }
                 }
                 if response.drag_started_by(egui::PointerButton::Primary) {
-                    if paint_active && !orbit_drag {
+                    if paint_active && !camera_drag {
                         self.painting = true;
                         if let Some(pointer) = response.interact_pointer_pos() {
                             self.paint_at(pointer, rect, bed);
                         }
                     } else {
-                        let orbit = self.pending_face || orbit_drag;
+                        let orbit = self.pending_face || camera_drag;
                         let hit = if editable && is_3d && !orbit {
                             response
                                 .interact_pointer_pos()
@@ -4841,7 +4822,7 @@ impl SliceBearApp {
                         }
                     } else if let Some(index) = self.drag_part {
                         self.drag_transform(index, delta, rect, bed);
-                    } else if is_3d && (paint_active || !orbit_drag) {
+                    } else if is_3d && (paint_active || !pan_drag) {
                         if self.orbit_focus.is_none() {
                             self.orbit_focus = self.orbit_point(bed, rect);
                         }
@@ -4971,11 +4952,13 @@ impl SliceBearApp {
                     .filter_map(|index| self.models.get(*index))
                     .map(|model| model.paint.as_slice())
                     .collect();
-                crate::preview::draw_meshes_3d(
+                let limits = self.limits_view();
+                let outside = crate::preview::draw_meshes_3d(
                     ui.ctx(),
                     &painter,
                     rect,
                     bed,
+                    limits,
                     &self.packed,
                     &painted,
                     self.selected,
@@ -4987,6 +4970,35 @@ impl SliceBearApp {
                 );
                 if !self.pending_face && self.paint_mode == PaintMode::Off {
                     self.draw_transform_gizmo(&painter, rect, bed);
+                }
+                if let Some(limits) = limits {
+                    let mut lines = Vec::new();
+                    if !outside.is_empty() {
+                        let names: Vec<&str> = outside
+                            .iter()
+                            .filter_map(|index| self.packed.get(*index))
+                            .map(|part| part.name.as_str())
+                            .collect();
+                        lines.push((
+                            format!("Outside the machine limits: {}", names.join(", ")),
+                            Color32::from_rgb(255, 138, 124),
+                        ));
+                    }
+                    lines.push((
+                        format!("Limits: {}", limits.envelope_summary()),
+                        Color32::from_gray(150),
+                    ));
+                    let mut line_y = rect.bottom() - 10.0;
+                    for (text, colour) in lines.into_iter().rev() {
+                        painter.text(
+                            egui::pos2(rect.left() + 12.0, line_y),
+                            Align2::LEFT_BOTTOM,
+                            text,
+                            FontId::proportional(12.0),
+                            colour,
+                        );
+                        line_y -= 16.0;
+                    }
                 }
             } else {
                 draw_bed(&painter, rect, bed, self.view_zoom, self.view_pan);

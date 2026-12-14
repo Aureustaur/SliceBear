@@ -7,7 +7,9 @@ use std::collections::{HashMap, HashSet};
 
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, StrokeKind};
 use slicebear_core::arc_fitting::{sample_arc, ArcDirection};
+use slicebear_core::machine::{Envelope, Point3};
 use slicebear_core::placement::PackedPart;
+use slicebear_core::Machine;
 use slicebear_core::PaintKind;
 
 // The dark canvas stays dark so the light build plate stands out from it.
@@ -138,6 +140,144 @@ fn draw_bed_plate_3d(
 pub enum BedShape {
     Box { width_mm: f64, height_mm: f64 },
     Delta { radius_mm: f64 },
+}
+
+/// Scale a colour's brightness and keep it opaque. `Color32::gamma_multiply` scales the
+/// alpha too, which made the parts see-through: the bed grid and the axes then showed
+/// through the body, and the look changed as the camera turned.
+fn shade(color: Color32, factor: f32) -> Color32 {
+    let [r, g, b, _] = color.to_array();
+    let factor = factor.clamp(0.0, 1.0);
+    Color32::from_rgb(
+        (r as f32 * factor) as u8,
+        (g as f32 * factor) as u8,
+        (b as f32 * factor) as u8,
+    )
+}
+
+const LIMIT_LINE: Color32 = Color32::from_rgb(96, 148, 190);
+const LIMIT_VIOLATED_LINE: Color32 = Color32::from_rgb(236, 96, 88);
+
+/// Radius the effector may reach at `z`, read straight from the envelope the slicer
+/// audits every move against. This file keeps no cone formula of its own, so the
+/// picture cannot drift from the guard.
+pub fn limit_radius_at(envelope: &Envelope, z: f64) -> f64 {
+    match envelope {
+        Envelope::Delta(delta) => delta.allowed_radius(z),
+        // A box bound has no radius; the drawing uses its four upright edges instead.
+        Envelope::Box(_) => 0.0,
+    }
+}
+
+/// Highest Z the envelope allows.
+pub fn envelope_max_z(envelope: &Envelope) -> f64 {
+    match envelope {
+        Envelope::Delta(delta) => delta.max_z_mm,
+        Envelope::Box(boxed) => boxed.max_z_mm,
+    }
+}
+
+/// Wireframe of the machine limits above the plate: the upright wall, the delta cone
+/// rings and the top ring, or the box edges. Red when the plate breaks a limit.
+fn draw_envelope_3d(
+    painter: &egui::Painter,
+    project: &dyn Fn([f64; 3]) -> Pos2,
+    envelope: &Envelope,
+    violated: bool,
+    top_z_mm: f64,
+) {
+    let colour = if violated {
+        LIMIT_VIOLATED_LINE
+    } else {
+        LIMIT_LINE
+    };
+    let stroke = Stroke::new(if violated { 1.6_f32 } else { 1.0_f32 }, colour);
+    let faint = Stroke::new(0.6_f32, colour.gamma_multiply(0.65));
+    const SEGMENTS: usize = 96;
+    let ring = |radius: f64, z: f64| -> Vec<Pos2> {
+        (0..=SEGMENTS)
+            .map(|index| {
+                let angle = std::f64::consts::TAU * index as f64 / SEGMENTS as f64;
+                project([radius * angle.cos(), radius * angle.sin(), z])
+            })
+            .collect()
+    };
+    // The drawn limits stop just above the tallest part: the full 337 mm cone over a
+    // 60 mm part would only add lines that leave the canvas.
+    let top = top_z_mm.clamp(1.0, envelope_max_z(envelope));
+    match envelope {
+        Envelope::Delta(delta) => {
+            let bed_radius_mm = delta.bed_radius_mm;
+            let cone_start_z_mm = delta.cone_start_z_mm;
+            let wall_top = cone_start_z_mm.min(top);
+            let wall_radius = limit_radius_at(envelope, wall_top);
+            painter.add(egui::Shape::closed_line(
+                ring(bed_radius_mm, wall_top),
+                stroke,
+            ));
+            if top > cone_start_z_mm {
+                let tip = limit_radius_at(envelope, top);
+                painter.add(egui::Shape::closed_line(ring(tip, top), stroke));
+                // One ring per 20 mm of cone height shows the taper from every angle.
+                let span = top - cone_start_z_mm;
+                let steps = (span / 20.0).ceil().clamp(1.0, 12.0) as usize;
+                for step in 1..steps {
+                    let z = cone_start_z_mm + span * step as f64 / steps as f64;
+                    painter.add(egui::Shape::closed_line(
+                        ring(limit_radius_at(envelope, z), z),
+                        faint,
+                    ));
+                }
+            }
+            for index in 0..8 {
+                let angle = std::f64::consts::TAU * index as f64 / 8.0;
+                let (cos, sin) = (angle.cos(), angle.sin());
+                painter.line_segment(
+                    [
+                        project([bed_radius_mm * cos, bed_radius_mm * sin, 0.0]),
+                        project([wall_radius * cos, wall_radius * sin, wall_top]),
+                    ],
+                    faint,
+                );
+                if top > cone_start_z_mm {
+                    let tip = limit_radius_at(envelope, top);
+                    painter.line_segment(
+                        [
+                            project([wall_radius * cos, wall_radius * sin, wall_top]),
+                            project([tip * cos, tip * sin, top]),
+                        ],
+                        stroke,
+                    );
+                }
+            }
+        }
+        Envelope::Box(boxed) => {
+            let width_mm = boxed.bed_x_mm;
+            let height_mm = boxed.bed_y_mm;
+            let corners = [
+                [0.0, 0.0],
+                [width_mm, 0.0],
+                [width_mm, height_mm],
+                [0.0, height_mm],
+            ];
+            painter.add(egui::Shape::closed_line(
+                corners
+                    .iter()
+                    .map(|[x, y]| project([*x, *y, top]))
+                    .collect(),
+                stroke,
+            ));
+            for corner in corners {
+                painter.line_segment(
+                    [
+                        project([corner[0], corner[1], 0.0]),
+                        project([corner[0], corner[1], top]),
+                    ],
+                    stroke,
+                );
+            }
+        }
+    }
 }
 
 /// Colour of an extruded arc move. Arcs are G2/G3 and need their own colour so a
@@ -888,12 +1028,29 @@ fn candidate_face_planes(triangles: &[[[f64; 3]; 3]]) -> HashSet<PlaneBucket> {
     result
 }
 
+/// True when the guard rejects the point, so a red face means the same thing as a
+/// refused move in the slice audit.
+fn outside_point(machine: &Machine, v: &[f64; 3]) -> bool {
+    machine.check_point(Point3::new(v[0], v[1], v[2])).is_err()
+}
+
+fn vertex_out_of_bed(v: [f64; 3], bed: BedShape) -> bool {
+    match bed {
+        BedShape::Delta { radius_mm } => v[0].hypot(v[1]) > radius_mm + 1e-6,
+        BedShape::Box {
+            width_mm,
+            height_mm,
+        } => v[0] < -1e-6 || v[0] > width_mm + 1e-6 || v[1] < -1e-6 || v[1] > height_mm + 1e-6,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_meshes_3d(
     ctx: &egui::Context,
     painter: &egui::Painter,
     rect: Rect,
     bed: BedShape,
+    limits: Option<&Machine>,
     parts: &[PackedPart],
     paint: &[&[Option<PaintKind>]],
     selected: Option<usize>,
@@ -902,7 +1059,7 @@ pub fn draw_meshes_3d(
     pitch: f32,
     zoom: f32,
     pan: egui::Vec2,
-) {
+) -> Vec<usize> {
     let painter = painter.with_clip_rect(rect);
     painter.rect_filled(rect, 6.0, CANVAS_FILL);
     let (bed_min, bed_dims) = match bed {
@@ -924,6 +1081,39 @@ pub fn draw_meshes_3d(
         project_mesh_point(v, center, yaw, pitch, scale, rect.center(), pan)
     };
     draw_bed_plate_3d(&painter, &|v| project(v).0, bed, bed_min, bed_dims);
+    // Parts with a vertex past a machine limit. The check looks at vertices only, which
+    // is enough to point at the part that the slice audit rejects.
+    let outside: Vec<usize> = match limits {
+        Some(machine) => parts
+            .iter()
+            .enumerate()
+            .filter(|(_, part)| {
+                part.mesh
+                    .triangles
+                    .iter()
+                    .any(|triangle| triangle.iter().any(|v| outside_point(machine, v)))
+            })
+            .map(|(index, _)| index)
+            .collect(),
+        None => Vec::new(),
+    };
+    if let Some(machine) = limits {
+        let scene_top = parts
+            .iter()
+            .map(|part| part.mesh.bounds().1[2])
+            .fold(0.0_f64, f64::max);
+        draw_envelope_3d(
+            &painter,
+            &|v| project(v).0,
+            &machine.envelope,
+            !outside.is_empty(),
+            (scene_top * 1.25).max(15.0),
+        );
+    }
+    let past_limit = |triangle: &[[f64; 3]; 3]| match limits {
+        Some(machine) => triangle.iter().any(|v| outside_point(machine, v)),
+        None => triangle.iter().any(|&v| vertex_out_of_bed(v, bed)),
+    };
     // A light neutral body reads better against the dark bed than a saturated green.
     // Selection uses a warm outline so the body shading stays neutral.
     let base = Color32::from_rgb(158, 180, 196);
@@ -1025,26 +1215,28 @@ pub fn draw_meshes_3d(
             let painted = paint
                 .get(part_index)
                 .and_then(|labels| labels.get(triangle_index).copied().flatten());
+            let lit = lit.clamp(0.0, 1.0);
             let tri_color = if is_hovered {
-                Color32::from_rgb(255, 168, 56).gamma_multiply(0.45 + 0.55 * lit.clamp(0.0, 1.0))
+                shade(Color32::from_rgb(255, 168, 56), 0.45 + 0.55 * lit)
             } else if let Some(kind) = painted {
                 let colour = match kind {
                     PaintKind::Support => Color32::from_rgb(72, 208, 132),
                     PaintKind::Block => Color32::from_rgb(236, 104, 76),
                 };
-                colour.gamma_multiply(0.35 + 0.65 * lit.clamp(0.0, 1.0))
+                shade(colour, 0.35 + 0.65 * lit)
             } else if is_face_target {
                 let is_candidate = candidate_planes
                     .as_ref()
                     .is_some_and(|planes| planes.contains(&plane_bucket(unit_normal, tri[0])));
                 if is_candidate {
-                    Color32::from_rgb(225, 240, 255)
-                        .gamma_multiply(0.35 + 0.65 * lit.clamp(0.0, 1.0))
+                    shade(Color32::from_rgb(225, 240, 255), 0.35 + 0.65 * lit)
                 } else {
-                    base.gamma_multiply((0.12 + 0.88 * lit.clamp(0.0, 1.0)) * 0.62)
+                    shade(base, (0.12 + 0.88 * lit) * 0.62)
                 }
+            } else if past_limit(tri) {
+                shade(Color32::from_rgb(232, 68, 68), 0.25 + 0.75 * lit)
             } else {
-                base.gamma_multiply(0.12 + 0.88 * lit.clamp(0.0, 1.0))
+                shade(base, 0.12 + 0.88 * lit)
             };
             rasterize_triangle(
                 &mut image,
@@ -1133,6 +1325,7 @@ pub fn draw_meshes_3d(
         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
         Color32::WHITE,
     );
+    outside
 }
 
 /// Draw the dark canvas background and 3D bed grid used behind the GPU toolpath pass.
@@ -1761,6 +1954,44 @@ G1 X20 Y0 E3
         assert_eq!(bed_grid_stroke(50.0).width, 0.9);
         assert_eq!(bed_grid_stroke(-50.0).width, 0.9);
         assert_eq!(bed_grid_stroke(70.0).width, 0.5);
+    }
+
+    #[test]
+    fn the_drawn_limits_match_the_machine_guard() {
+        let configs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+        let profile = slicebear_core::config::load_machine(&configs.join("bearpole.toml"))
+            .expect("the bearpole example profile");
+        let machine = Machine::new(profile).expect("a valid machine");
+        let envelope = &machine.envelope;
+
+        // The red-face test goes through the guard itself.
+        assert!(!outside_point(&machine, &[0.0, 0.0, 0.2]));
+        assert!(!outside_point(&machine, &[129.0, 0.0, 0.2]));
+        assert!(
+            outside_point(&machine, &[130.5, 0.0, 0.2]),
+            "past the bed radius"
+        );
+        assert!(
+            outside_point(&machine, &[60.0, 0.0, 320.0]),
+            "past the cone"
+        );
+        assert!(
+            outside_point(&machine, &[0.0, 0.0, 337.5]),
+            "past the ceiling"
+        );
+
+        // The drawn radius is the guard's own value at every height, not a copy of the
+        // cone formula that a later edit could drift away from.
+        let Envelope::Delta(delta) = envelope else {
+            panic!("the bearpole example is a delta");
+        };
+        for z in [0.0, 150.0, 298.0, 310.0, 320.0, 330.0, 336.9] {
+            assert!(
+                (limit_radius_at(envelope, z) - delta.allowed_radius(z)).abs() < 1e-12,
+                "the drawn radius must follow the guard at z {z}"
+            );
+        }
+        assert!((envelope_max_z(envelope) - delta.max_z_mm).abs() < 1e-12);
     }
 
     #[test]
