@@ -104,7 +104,8 @@ pub fn generate_temp_test(
 
         let _ = writeln!(out, "G0 Z{z:.3} F{z_f:.0}");
 
-        let rib_active = z_layer >= 2 && (z_layer - 2) % 2 == 0 && ((z_layer - 2) / 2) <= zone;
+        let rib_active =
+            z_layer >= 2 && (z_layer - 2).is_multiple_of(2) && ((z_layer - 2) / 2) <= zone;
 
         emit_post(
             &mut out,
@@ -147,7 +148,7 @@ pub fn generate_temp_test(
                 let _ = writeln!(out, "M106 S{bridge_fan}");
                 last_fan = Some(bridge_fan);
             }
-            let bridge_f = speed.min(30.0).max(15.0) * 60.0;
+            let bridge_f = speed.clamp(15.0, 30.0) * 60.0;
             for line_i in 0..6 {
                 let y = cy - 2.5 + line_i as f64;
                 let (x0, x1) = if line_i % 2 == 0 {
@@ -284,7 +285,8 @@ pub fn generate_retract_test(
 
         let _ = writeln!(out, "G0 Z{z:.3} F{z_f:.0}");
 
-        let rib_active = z_layer >= 1 && (z_layer - 1) % 2 == 0 && ((z_layer - 1) / 2) <= zone;
+        let rib_active =
+            z_layer >= 1 && (z_layer - 1).is_multiple_of(2) && ((z_layer - 1) / 2) <= zone;
 
         emit_post(
             &mut out,
@@ -418,6 +420,7 @@ fn write_footer(out: &mut String, params: &CalibrationParams, total_height_mm: f
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_chamfered_base(
     out: &mut String,
     cx: f64,
