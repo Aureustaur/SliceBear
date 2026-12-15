@@ -9,7 +9,7 @@ use crate::slicer::RawLayer;
 use crate::support::SupportRegions;
 
 /// Width of the support anchor brim on the first layer, in millimetres.
-pub const SUPPORT_BRIM_MM: f64 = 4.0;
+pub const SUPPORT_BRIM_MM: f64 = 5.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -526,7 +526,7 @@ pub fn plan(
             };
         if area(&region) > 0.01 {
             let (solid_region, sparse_region) =
-                split_skin_and_sparse(layers, index, settings, &region);
+                split_skin_and_sparse(layers, index, settings, width, &region);
             solid_region_for_gap = solid_region.clone();
             solid_infill_group = if area(&solid_region) > 0.01 {
                 let spacing = bead_spacing;
@@ -715,7 +715,10 @@ pub fn plan(
         let is_solid_layer = is_first
             || index < settings.bottom_solid_layers as usize
             || index >= count.saturating_sub(settings.top_solid_layers as usize);
-        if is_solid_layer && settings.perimeters > 0 && !perimeter_shapes.is_empty() {
+        if (is_solid_layer || area(&solid_region_for_gap) > 0.01)
+            && settings.perimeters > 0
+            && !perimeter_shapes.is_empty()
+        {
             let mut covered_perims: Shapes = Vec::new();
             for r in &ring_shapes {
                 let band = difference(&outset(r, width * 0.5), &inset(r, width * 0.5));
@@ -741,6 +744,12 @@ pub fn plan(
                 perimeter_shapes.clone()
             } else {
                 difference(&perimeter_shapes, &covered)
+            };
+            let gap_shapes = if is_solid_layer || gap_shapes.is_empty() {
+                gap_shapes
+            } else {
+                let skin_zone = outset(&solid_region_for_gap, width * 2.5);
+                intersection(&gap_shapes, &skin_zone)
             };
             if !gap_shapes.is_empty() {
                 let outer_keepin = inset(&perimeter_shapes, width * 0.45);
@@ -779,79 +788,93 @@ pub fn plan(
         // Always anchor tree support bases with a dedicated bed-adhesion brim on the
         // first layer, trimmed clear of the part footprint so it never fuses to the model.
         if is_first && !support_body.is_empty() {
+            let keepout_gap = (width * 1.2).max(0.6) + settings.auto_brim_mm.max(0.0);
             let model_keepout = if layer.shapes.is_empty() {
                 Vec::new()
             } else {
-                outset(&layer.shapes, width * 0.75)
+                outset(&layer.shapes, keepout_gap)
             };
+            let mut brim_region = outset(&support_body, SUPPORT_BRIM_MM);
+            if let Some(plate) = settings.plate {
+                brim_region = intersection(&brim_region, &[plate.shape()]);
+            }
+            if !model_keepout.is_empty() {
+                brim_region = difference(&brim_region, &model_keepout);
+            }
+            let brim_band = difference(&brim_region, &support_body);
             let mut brim_group = Vec::new();
-            let mut distance = width * 0.5;
+            let mut inset_dist = width * 0.5;
             let mut loops = 0;
-            while distance <= SUPPORT_BRIM_MM + 1e-9 && loops < 16 {
-                let mut expanded = outset(&support_body, distance);
-                if let Some(plate) = settings.plate {
-                    expanded = intersection(&expanded, &[plate.shape()]);
+            while inset_dist <= SUPPORT_BRIM_MM + 1e-9 && loops < 16 {
+                let ring = inset(&brim_band, inset_dist);
+                if ring.is_empty() {
+                    break;
                 }
-                if !model_keepout.is_empty() {
-                    expanded = difference(&expanded, &model_keepout);
-                }
-                for shape in expanded {
+                for shape in ring {
                     for contour in shape {
-                        let points = geom::clean_contour(&contour);
-                        if points.len() < 3 || geom::signed_area(&points).abs() < 1e-4 {
-                            continue;
+                        if let Some(path) = ring_path(&contour, Role::Support, width) {
+                            brim_group.push(path);
                         }
-                        brim_group.push(PlannedPath {
-                            role: Role::Support,
-                            points,
-                            closed: true,
-                            width_mm: width,
-                            crosses_boundary: false,
-                            overhang: false,
-                            bridge: false,
-                            scarf_seam: false,
-                            object: None,
-                            overhang_ratio: 0.0,
-                            point_overhang: Vec::new(),
-                            point_widths_mm: Vec::new(),
-                            point_z_mm: Vec::new(),
-                        });
                     }
                 }
-                distance += width;
+                inset_dist += width;
                 loops += 1;
             }
             if !brim_group.is_empty() {
                 support_groups.push(brim_group);
             }
         }
-        // Print tree support trunks and branches as hollow organic perimeter shells,
+        // Print tree support trunks and branches as hollow organic perimeter shells
+        // (two walls on trunks >= 2.0 mm^2 interior, one wall on slim tips),
         // with a solid first-layer pad for bed adhesion.
         if !support_body.is_empty() {
-            // One wall ring keeps the branch easy to remove; its footprint carries the load.
+            let keep_hole = |contour: &[Point]| -> bool {
+                !layer.shapes.is_empty()
+                    && !intersection(&geom::normalize(&[contour.to_vec()]), &layer.shapes)
+                        .is_empty()
+            };
             let mut body_paths = Vec::new();
-            for shape in inset(&support_body, width * 0.5) {
-                for contour in shape {
-                    if let Some(path) = ring_path(&contour, Role::Support, width) {
+            let outer_region = inset(&support_body, width * 0.5);
+            for shape in &outer_region {
+                for (contour_idx, contour) in shape.iter().enumerate() {
+                    if contour_idx > 0 && !keep_hole(contour) {
+                        continue;
+                    }
+                    if let Some(path) = ring_path(contour, Role::Support, width) {
                         body_paths.push(path);
                     }
                 }
             }
             if is_first {
-                let pad_region = inset(&support_body, width * 0.5);
-                if area(&pad_region) > 0.05 {
+                if area(&outer_region) > 0.05 {
                     let rows = infill::scanline_rows(
-                        &pad_region,
+                        &outer_region,
                         std::f64::consts::FRAC_PI_4,
                         width,
                         width * 0.2,
                         0.0,
                     );
                     body_paths.extend(
-                        chain_scanline_rows(rows, &pad_region, width, width)
+                        chain_scanline_rows(rows, &outer_region, width, width)
                             .into_iter()
                             .map(|points| infill_path(points, Role::Support, width)),
                     );
+                }
+            } else {
+                // Reinforce thick trunks with a second wall while leaving narrow upper tips
+                // single-walled for easy breakaway.
+                for shape in inset(&support_body, width * 1.5) {
+                    if area(std::slice::from_ref(&shape)) < 2.0 {
+                        continue;
+                    }
+                    for (contour_idx, contour) in shape.iter().enumerate() {
+                        if contour_idx > 0 && !keep_hole(contour) {
+                            continue;
+                        }
+                        if let Some(path) = ring_path(contour, Role::Support, width) {
+                            body_paths.push(path);
+                        }
+                    }
                 }
             }
             if !body_paths.is_empty() {
@@ -1574,12 +1597,13 @@ fn mark_boundary_crossings_indexed(paths: &mut [PlannedPath], shapes: &geom::Ind
 }
 
 /// Split `region` into local solid top/bottom skin areas and remaining sparse infill,
-/// so a small chamfer or ledge only prints solid skin where the surface is actually
-/// exposed instead of turning the entire layer into 100% solid plastic.
+/// honoring the full configured `top_solid_layers` and `bottom_solid_layers` shell depth
+/// above/below any exposed surface or overhang while anchoring skin into sparse infill.
 fn split_skin_and_sparse(
     layers: &[RawLayer],
     index: usize,
     settings: &PlanSettings,
+    width: f64,
     region: &Shapes,
 ) -> (Shapes, Shapes) {
     let count = layers.len();
@@ -1590,26 +1614,68 @@ fn split_skin_and_sparse(
     }
     let mut solid_parts: Shapes = Vec::new();
     if top_n > 0 {
-        let immediate_top = difference(region, &layers[index + 1].shapes);
-        if area(&immediate_top) > 0.5 {
-            solid_parts.extend(immediate_top);
+        let mut covered_above = region.clone();
+        for k in 1..=top_n {
+            covered_above = intersection(&covered_above, &layers[index + k].shapes);
+            if covered_above.is_empty() {
+                break;
+            }
+        }
+        let top_skin = if covered_above.is_empty() {
+            region.clone()
+        } else {
+            difference(region, &covered_above)
+        };
+        if area(&top_skin) > 0.05 {
+            solid_parts.extend(top_skin);
         }
     }
     if bottom_n > 0 {
-        let immediate_bottom = difference(region, &layers[index - 1].shapes);
-        if area(&immediate_bottom) > 0.5 {
-            solid_parts.extend(immediate_bottom);
+        let mut covered_below = region.clone();
+        for k in 1..=bottom_n {
+            covered_below = intersection(&covered_below, &layers[index - k].shapes);
+            if covered_below.is_empty() {
+                break;
+            }
+        }
+        let bottom_skin = if covered_below.is_empty() {
+            region.clone()
+        } else {
+            difference(region, &covered_below)
+        };
+        if area(&bottom_skin) > 0.05 {
+            solid_parts.extend(bottom_skin);
         }
     }
     if solid_parts.is_empty() {
         return (Vec::new(), region.clone());
     }
-    let solid_region = union(&solid_parts, &[]);
-    if area(&solid_region) <= 0.5 {
+    let raw_solid = union(&solid_parts, &[]);
+    let raw_solid_area = area(&raw_solid);
+    if raw_solid_area <= 0.05 {
         return (Vec::new(), region.clone());
     }
-    let sparse_region = difference(region, &solid_region);
-    if area(&sparse_region) < 2.0 {
+    let skin_expand = (width * 2.5).max(1.0);
+    let expanded = intersection(&outset(&raw_solid, skin_expand), region);
+    let mut solid_region = if area(&expanded) > raw_solid_area {
+        expanded
+    } else {
+        raw_solid
+    };
+    let raw_sparse = difference(region, &solid_region);
+    let mut sparse_region: Shapes = Vec::new();
+    let mut small_slivers: Shapes = Vec::new();
+    for shape in raw_sparse {
+        if geom::shape_area(&shape) >= 4.0 {
+            sparse_region.push(shape);
+        } else {
+            small_slivers.push(shape);
+        }
+    }
+    if !small_slivers.is_empty() {
+        solid_region = union(&solid_region, &small_slivers);
+    }
+    if sparse_region.is_empty() || area(&sparse_region) < 4.0 {
         return (region.clone(), Vec::new());
     }
     (solid_region, sparse_region)
@@ -3362,5 +3428,225 @@ mod tests {
             "skirt must be skipped when brim is active"
         );
         assert_eq!(planned_brim[0].paths[0].role, Role::Brim);
+    }
+
+    #[test]
+    fn thick_support_trunk_gets_double_wall_and_thin_tip_stays_single_wall() {
+        let circle = |r: f64| -> Vec<Point> {
+            (0..64)
+                .map(|i| {
+                    let a = std::f64::consts::TAU * i as f64 / 64.0;
+                    [r * a.cos(), r * a.sin()]
+                })
+                .collect()
+        };
+        let empty = RawLayer {
+            z: 0.2,
+            shapes: Vec::new(),
+            open_chains: 0,
+        };
+        let trunk_layer = RawLayer {
+            z: 0.4,
+            shapes: Vec::new(),
+            open_chains: 0,
+        };
+        let mut s = settings();
+        s.skirt_loops = 0;
+
+        let thick_support = SupportRegions {
+            body: vec![vec![vec![circle(3.0)]], vec![vec![circle(3.0)]]],
+            interface: vec![Vec::new(), Vec::new()],
+        };
+        let planned_thick = plan(
+            &[empty.clone(), trunk_layer.clone()],
+            &s,
+            Some(&thick_support),
+        );
+        let thick_rings: Vec<_> = planned_thick[1]
+            .paths
+            .iter()
+            .filter(|p| p.role == Role::Support && p.closed)
+            .collect();
+        assert_eq!(
+            thick_rings.len(),
+            2,
+            "6 mm support trunk on layer 1 should print two closed walls"
+        );
+
+        let thin_support = SupportRegions {
+            body: vec![vec![vec![circle(1.1)]], vec![vec![circle(1.1)]]],
+            interface: vec![Vec::new(), Vec::new()],
+        };
+        let planned_thin = plan(&[empty, trunk_layer], &s, Some(&thin_support));
+        let thin_rings: Vec<_> = planned_thin[1]
+            .paths
+            .iter()
+            .filter(|p| p.role == Role::Support && p.closed)
+            .collect();
+        assert_eq!(
+            thin_rings.len(),
+            1,
+            "2.2 mm narrow tip should stay single-walled"
+        );
+    }
+
+    #[test]
+    fn support_brim_keeps_clear_of_model_and_never_stacks_on_keepout() {
+        let model = normalize(&[vec![
+            [-10.0, -10.0],
+            [0.0, -10.0],
+            [0.0, 10.0],
+            [-10.0, 10.0],
+        ]]);
+        let support_sq = normalize(&[vec![[0.8, -5.0], [10.8, -5.0], [10.8, 5.0], [0.8, 5.0]]]);
+        let layer = RawLayer {
+            z: 0.25,
+            shapes: model,
+            open_chains: 0,
+        };
+        let support = SupportRegions {
+            body: vec![support_sq],
+            interface: vec![Vec::new()],
+        };
+        let mut s = settings();
+        s.first_layer_width_mm = 0.50;
+        s.skirt_loops = 0;
+        let width = s.first_layer_width_mm;
+
+        let planned = plan(&[layer], &s, Some(&support));
+        let sup_paths: Vec<_> = planned[0]
+            .paths
+            .iter()
+            .filter(|p| p.role == Role::Support)
+            .collect();
+        assert!(!sup_paths.is_empty(), "expected Layer 0 support brim paths");
+
+        let min_allowed_x = (width * 1.2).max(0.6) + width * 0.5 - 0.01;
+        let mut keepout_strip_len = 0.0;
+        for path in &sup_paths {
+            for pt in &path.points {
+                if pt[1] >= -10.5 && pt[1] <= 10.5 && pt[0] < 1.2 {
+                    assert!(
+                        pt[0] >= min_allowed_x,
+                        "support point {pt:?} encroached on model keepout (< {min_allowed_x})"
+                    );
+                }
+            }
+            for seg in path.points.windows(2) {
+                let mx = 0.5 * (seg[0][0] + seg[1][0]);
+                if (0.80..=1.05).contains(&mx) {
+                    keepout_strip_len += geom::distance(seg[0], seg[1]);
+                }
+            }
+            if path.closed && path.points.len() >= 2 {
+                let a = *path.points.last().unwrap();
+                let b = path.points[0];
+                let mx = 0.5 * (a[0] + b[0]);
+                if (0.80..=1.05).contains(&mx) {
+                    keepout_strip_len += geom::distance(a, b);
+                }
+            }
+        }
+        assert!(
+            keepout_strip_len <= 22.0,
+            "brim stacked excessively along keepout boundary: {keepout_strip_len:.1} mm"
+        );
+    }
+
+    #[test]
+    fn local_top_and_bottom_skins_honor_configured_solid_layer_counts() {
+        let mut layers = Vec::new();
+        for i in 0..20 {
+            layers.push(square_layer_size(0.2 * (i + 1) as f64, 12.0));
+        }
+        for i in 20..35 {
+            layers.push(square_layer_size(0.2 * (i + 1) as f64, 4.0));
+        }
+        for i in 35..45 {
+            layers.push(square_layer_size(0.2 * (i + 1) as f64, 12.0));
+        }
+        let mut s = settings();
+        s.top_solid_layers = 4;
+        s.bottom_solid_layers = 3;
+        s.infill_density = 0.20;
+        s.perimeters = 2;
+
+        let planned = plan(&layers, &s, None);
+        let solid_count = |l: usize| {
+            planned[l]
+                .paths
+                .iter()
+                .filter(|p| p.role == Role::SolidInfill)
+                .count()
+        };
+        let sparse_count = |l: usize| {
+            planned[l]
+                .paths
+                .iter()
+                .filter(|p| p.role == Role::SparseInfill)
+                .count()
+        };
+
+        assert_eq!(
+            solid_count(14),
+            0,
+            "layer 14 (6 layers below shelf) should stay sparse"
+        );
+        assert!(sparse_count(14) > 0, "layer 14 should emit sparse infill");
+        for l in 16..=19 {
+            assert!(
+                solid_count(l) > 0,
+                "local top layer {l} below shelf must emit solid skin"
+            );
+        }
+        for l in 35..=37 {
+            assert!(
+                solid_count(l) > 0,
+                "local bottom layer {l} above overhang ceiling must emit solid skin"
+            );
+        }
+        assert!(
+            sparse_count(39) > 0,
+            "layer 39 above local bottom skin band should return to sparse infill"
+        );
+    }
+
+    #[test]
+    fn shallow_sloped_top_gets_multi_layer_solid_backing() {
+        let mut layers = Vec::new();
+        for i in 0..10 {
+            layers.push(square_layer_size(0.2 * (i + 1) as f64, 12.0));
+        }
+        for i in 10..20 {
+            let x_max = 12.0 - (i - 9) as f64 * 0.5;
+            layers.push(RawLayer {
+                z: 0.2 * (i + 1) as f64,
+                shapes: normalize(&[vec![
+                    [-12.0, -12.0],
+                    [x_max, -12.0],
+                    [x_max, 12.0],
+                    [-12.0, 12.0],
+                ]]),
+                open_chains: 0,
+            });
+        }
+        let mut s = settings();
+        s.top_solid_layers = 5;
+        s.bottom_solid_layers = 3;
+        s.perimeters = 3;
+        s.infill_density = 0.20;
+
+        let planned = plan(&layers, &s, None);
+        for (l, layer) in planned.iter().enumerate().take(16).skip(10) {
+            let solid = layer
+                .paths
+                .iter()
+                .filter(|p| p.role == Role::SolidInfill)
+                .count();
+            assert!(
+                solid > 0,
+                "shallow sloped layer {l} must receive multi-layer solid backing"
+            );
+        }
     }
 }

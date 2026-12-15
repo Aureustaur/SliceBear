@@ -465,11 +465,11 @@ fn default_tree_branch_spacing() -> f64 {
 }
 
 fn default_tree_trunk_diameter() -> f64 {
-    3.0
+    6.0
 }
 
 fn default_tree_max_tip_drift() -> f64 {
-    8.0
+    20.0
 }
 
 fn default_tree_clearance() -> f64 {

@@ -128,14 +128,14 @@ fn each_machine_keeps_its_own_print_profile_per_material() {
     );
     assert_eq!(bearpole.for_material("pla").print.top_solid_layers, 4);
 
-    // [print:FLSun Super Racer PETG Speed]
+    // Tuned Bearpole PETG speeds (stays within Bearpole's 14.1 mm3/s melt ceiling).
     let petg_bearpole = bearpole.for_material("petg");
-    assert_eq!(petg_bearpole.print.top_solid_layers, 6);
-    assert_eq!(petg_bearpole.print.bottom_solid_layers, 6);
+    assert_eq!(petg_bearpole.print.top_solid_layers, 5);
+    assert_eq!(petg_bearpole.print.bottom_solid_layers, 4);
     assert!((petg_bearpole.motion.travel_speed_mm_s - 200.0).abs() < 1e-9);
-    assert!((petg_bearpole.speeds.perimeter_mm_s - 50.0).abs() < 1e-9);
-    assert!((petg_bearpole.speeds.solid_infill_mm_s - 20.0).abs() < 1e-9);
-    assert!((petg_bearpole.motion.max_print_speed_mm_s - 80.0).abs() < 1e-9);
+    assert!((petg_bearpole.speeds.perimeter_mm_s - 80.0).abs() < 1e-9);
+    assert!((petg_bearpole.speeds.solid_infill_mm_s - 60.0).abs() < 1e-9);
+    assert!((petg_bearpole.motion.max_print_speed_mm_s - 120.0).abs() < 1e-9);
 
     // [print:3DLS PETG] flips the retraction policy that PLA on the same machine uses.
     let petg_3dls = three_dls.for_material("petg");

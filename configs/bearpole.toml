@@ -197,20 +197,21 @@ travel_speed_mm_s = 200.0                # travel_speed
 # Per-material print profiles. Speeds, skin and retraction policy belong to the machine
 # *and* the filament, so PETG and TPU each carry their own tuned values here.
 [print.materials.petg]
-# [print:FLSun Super Racer PETG Speed]: half the speeds, twice the skin, 15% fill, three
-# walls whatever preset is selected.
-top_solid_layers = 6
-bottom_solid_layers = 6
+# Tuned for Bearpole (BIQU H2 V2S, 14.1 mm3/s melt ceiling): 100 mm/s * 0.20 * 0.45 = 9.0 mm3/s
+# stays well inside the hotend flow limit while avoiding the slow 20 mm/s bottom-skin crawl
+# from the old [print:FLSun Super Racer PETG Speed] profile.
+top_solid_layers = 5
+bottom_solid_layers = 4
 perimeters = 3
 infill_density_pct = 15.0
 infill_pattern = "grid"                  # honeycomb in the INI; grid is the closest supported pattern
-perimeter_mm_s = 50.0                    # perimeter_speed
-infill_mm_s = 50.0                       # infill_speed
-external_perimeter_mm_s = 25.0           # external_perimeter_speed = 50% of 50
-solid_infill_mm_s = 20.0                 # solid_infill_speed (INI top_solid_infill_speed = 15; Phase 1 has one solid role)
+perimeter_mm_s = 80.0
+infill_mm_s = 100.0
+external_perimeter_mm_s = 45.0
+solid_infill_mm_s = 60.0
 first_layer_mm_s = 25.0                  # first_layer_speed
 infill_overlap_pct = 25.0                # infill_overlap
-max_print_speed_mm_s = 80.0              # max_print_speed
+max_print_speed_mm_s = 120.0
 travel_speed_mm_s = 200.0                # travel_speed
 
 [print.materials.tpu]

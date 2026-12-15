@@ -31,6 +31,9 @@ use crate::slicer::RawLayer;
 /// Overhang regions narrower than this in both X and Y are bridges and do not need
 /// support; anything wider in either direction is classified as an overhang.
 pub const BRIDGE_SPAN_MM: f64 = 5.0;
+/// Maximum radial/lateral projection of a wall-anchored lip or hose barb that prints
+/// cleanly without support.
+const CANTILEVER_LIMIT_MM: f64 = 1.5;
 
 /// Overhang regions on one layer that need support, after bridge exclusion.
 #[derive(Debug, Clone, Default)]
@@ -61,17 +64,6 @@ pub struct SupportTree {
     pub interface_count: usize,
     /// The layer index the tree's interface disc supports.
     pub top_layer: usize,
-}
-
-impl SupportTree {
-    /// A tree that was dropped before it could print anything.
-    fn empty(top_layer: usize) -> Self {
-        Self {
-            stack: Vec::new(),
-            interface_count: 0,
-            top_layer,
-        }
-    }
 }
 
 /// Support regions split by role. Interface layers print dense paths; body layers use
@@ -265,6 +257,8 @@ fn layer_overhangs(
     }
     if let Some((min, max)) = bounds(&over) {
         let indexed_over = crate::geom::IndexedShapes::build(&over);
+        let indexed_base =
+            crate::geom::IndexedShapes::build(&layers[index.saturating_sub(8)].shapes);
         let cols = (((max[0] - min[0]) / PROBE).ceil() as i64).max(1);
         let rows = (((max[1] - min[1]) / PROBE).ceil() as i64).max(1);
         for row in 0..rows {
@@ -275,7 +269,8 @@ fn layer_overhangs(
                 ];
                 if indexed_over.contains(p)
                     && (needs_support(p, &indexed_over, &indexed_prev, bridge_span_mm)
-                        || step_repeats(steps, index, p, bridge_span_mm))
+                        || (!indexed_base.intersects_disc(p, CANTILEVER_LIMIT_MM)
+                            && step_repeats(steps, index, p, bridge_span_mm)))
                 {
                     probes.push(p);
                 }
@@ -368,7 +363,6 @@ fn needs_support(
     prev: &crate::geom::IndexedShapes,
     bridge_span_mm: f64,
 ) -> bool {
-    const CANTILEVER_LIMIT_MM: f64 = 1.5;
     let limit = bridge_span_mm + 1.0;
     let (px, anc_px) = free_run_anchored(p, region, prev, [1.0, 0.0], limit);
     let (nx, anc_nx) = free_run_anchored(p, region, prev, [-1.0, 0.0], limit);
@@ -381,6 +375,24 @@ fn needs_support(
     let run_y = py + ny;
     if anc_py && anc_ny && run_y <= bridge_span_mm {
         return false;
+    }
+    // Narrow wall-hugging lips and circular hose barbs (<= CANTILEVER_LIMIT_MM radially)
+    // stay self-supporting at all compass angles even when their tangent chord is long.
+    if ((anc_px || anc_nx) && run_x <= CANTILEVER_LIMIT_MM)
+        || ((anc_py || anc_ny) && run_y <= CANTILEVER_LIMIT_MM)
+    {
+        return false;
+    }
+    let diag = std::f64::consts::FRAC_1_SQRT_2;
+    for (d1, d2) in [
+        ([diag, diag], [-diag, -diag]),
+        ([diag, -diag], [-diag, diag]),
+    ] {
+        let (a, anc_a) = free_run_anchored(p, region, prev, d1, CANTILEVER_LIMIT_MM + 0.5);
+        let (b, anc_b) = free_run_anchored(p, region, prev, d2, CANTILEVER_LIMIT_MM + 0.5);
+        if (anc_a || anc_b) && (a + b) <= CANTILEVER_LIMIT_MM {
+            return false;
+        }
     }
     if run_x > bridge_span_mm || run_y > bridge_span_mm {
         return true;
@@ -397,7 +409,7 @@ fn free_run_anchored(
     limit: f64,
 ) -> (f64, bool) {
     let mut t = 0.0;
-    let step = 0.25;
+    let step = 0.15;
     let max_steps = ((limit / step).ceil() as usize).clamp(1, 400);
     for _ in 0..max_steps {
         let q = [p[0] + dir[0] * t, p[1] + dir[1] * t];
@@ -559,25 +571,85 @@ fn probe_shape(shape: &Shape) -> Vec<Point> {
     probes
 }
 
-/// Grow tapering trees under the classified overhangs.
+/// Radial growth per millimetre of vertical drop (~3.7 degree half-angle).
+const BRANCH_ANGLE_SLOPE: f64 = 0.065;
+/// Height above the build plate over which trunk bases flare into an anchor foot.
+const FOOT_FLARE_HEIGHT_MM: f64 = 4.0;
+
+#[derive(Clone, Copy)]
+struct TreeSeed {
+    top_layer: usize,
+    tip_center: Point,
+    forced: bool,
+}
+
+#[derive(Clone)]
+struct ActiveNode {
+    center: Point,
+    radius: f64,
+    body_radius: f64,
+    members: Vec<usize>,
+    age: usize,
+    alive: bool,
+}
+
+fn single_branch_radius(
+    z_top: f64,
+    z: f64,
+    tip_radius: f64,
+    trunk_radius: f64,
+    max_single_radius: f64,
+) -> f64 {
+    let drop = (z_top - z).max(0.0);
+    let t = (drop / z_top.max(1e-9)).clamp(0.0, 1.0);
+    let linear = tip_radius + (trunk_radius - tip_radius) * t;
+    let angled = (tip_radius + drop * BRANCH_ANGLE_SLOPE).min(max_single_radius);
+    linear.max(angled)
+}
+
+/// Grow tapering organic trees under the classified overhangs.
 ///
-/// Seeds are the overhang probe points, thinned to one per branch-spacing cell, so every
-/// part of an overhang is covered even when it is thin. The possible trunks sit on a
-/// coarser lattice, `4 x branch spacing` apart, and every seed leans toward the nearest
-/// trunk point with a smooth curve as it descends, so a whole overhang converges into a
-/// few trunks instead of a rigid grid of columns. Each tree keeps its tip under
-/// the overhang it carries. The lean never exceeds the `max_tip_drift_mm` budget, and a
-/// leaning disc that would enter the model backs off before the tree is cut short.
+/// Overhangs are traversed top-down so redundant seeds on nearly vertical or gently
+/// sloped stacked ledges are deduplicated once a higher tree already covers the column.
+/// Branches then descend plane-by-plane together: nearby tips attract toward shared
+/// trunks, merge their cross-sectional areas when they meet, widen smoothly with height,
+/// and flare into sturdy feet on the build plate while keeping clear of the model.
 pub fn grow_trees(
     layers: &[RawLayer],
     overhangs: &[OverhangLayer],
     machine: &Machine,
     settings: &SupportSettings,
 ) -> Vec<SupportTree> {
+    if layers.is_empty() || overhangs.is_empty() {
+        return Vec::new();
+    }
     let spacing = settings.branch_spacing_mm.max(0.5);
-    let mut tasks: Vec<(usize, Point, Point, bool)> = Vec::new();
-    for over in overhangs {
-        if over.shapes.is_empty() || over.index == 0 {
+    let gap_planes = (settings.z_gap_mm / settings.layer_height_mm.max(1e-6)).floor() as usize;
+    let trunk_radius = settings.trunk_diameter_mm * 0.5;
+    let tip_radius = (trunk_radius * 0.35)
+        .min(0.95)
+        .max(settings.extrusion_width_mm)
+        .min(trunk_radius);
+    let max_single_radius = (trunk_radius * 1.6).max(trunk_radius);
+    let max_merged_radius = (trunk_radius * 2.5).clamp(trunk_radius, 9.0);
+
+    let indexed_layers = crate::geom::par_map(layers, |_, layer| {
+        crate::geom::IndexedShapes::build(&layer.shapes)
+    });
+    let layer_zs: Vec<f64> = layers.iter().map(|layer| layer.z).collect();
+
+    // Traverse overhangs highest-first so lower sloped repeats reuse higher trunks.
+    let mut order: Vec<usize> = (0..overhangs.len()).collect();
+    order.sort_by_key(|&idx| std::cmp::Reverse(overhangs[idx].index));
+
+    let dedup_xy = (tip_radius * 2.5).min(spacing * 0.45).max(tip_radius * 1.5);
+    let dedup_z = (spacing * 0.45).clamp(1.2, 2.5);
+    let mut accepted_history: Vec<(usize, f64, Point)> = Vec::new();
+    let mut seeds: Vec<TreeSeed> = Vec::new();
+
+    for over_idx in order {
+        let over = &overhangs[over_idx];
+        if over.shapes.is_empty() || over.index == 0 || over.index >= layers.len() {
             continue;
         }
         let kept_shapes: Shapes = if !over.forced && settings.min_overhang_area_mm2 > 0.0 {
@@ -594,268 +666,594 @@ pub fn grow_trees(
         if kept_shapes.is_empty() {
             continue;
         }
-        let Some((min, max)) = bounds(&kept_shapes) else {
-            continue;
-        };
-        // Seeds are the classifier's own probe points, thinned to one per `spacing` cell.
-        // A rigid lattice over the bounding box missed thin and small overhangs (no point
-        // fell inside them, so they got no support) and put other seeds in the inflated
-        // rim of `shapes`, where the tree stood beside the ledge instead of under it.
-        let mut seeds: Vec<Point> = Vec::new();
-        for probe in &over.probes {
+
+        let body_check = over.index.saturating_sub(2 + gap_planes);
+        let mut clear_probes = Vec::with_capacity(over.probes.len());
+        let mut wall_probes = Vec::new();
+        for &probe in &over.probes {
+            let pt = clamp_to_bed(probe, machine);
+            if !indexed_layers[body_check].intersects_disc(pt, tip_radius) {
+                clear_probes.push(probe);
+            } else {
+                wall_probes.push(probe);
+            }
+        }
+        clear_probes.extend(wall_probes);
+
+        let mut layer_seeds: Vec<Point> = Vec::new();
+        for probe in &clear_probes {
             if !over.forced
                 && settings.min_overhang_area_mm2 > 0.0
                 && !crate::geom::point_in_shapes(*probe, &kept_shapes)
             {
                 continue;
             }
-            if seeds
+            let pt = clamp_to_bed(*probe, machine);
+            if layer_seeds
                 .iter()
-                .any(|seed| (seed[0] - probe[0]).hypot(seed[1] - probe[1]) < spacing)
+                .any(|seed| (seed[0] - pt[0]).hypot(seed[1] - pt[1]) < spacing)
             {
                 continue;
             }
-            seeds.push(clamp_to_bed(*probe, machine));
+            if !over.forced
+                && accepted_history.iter().any(|&(hi_layer, hi_z, hi_pt)| {
+                    if hi_z <= over.z || (hi_z - over.z) > dedup_z {
+                        return false;
+                    }
+                    if (hi_pt[0] - pt[0]).hypot(hi_pt[1] - pt[1]) >= dedup_xy {
+                        return false;
+                    }
+                    let top_check = hi_layer
+                        .saturating_sub(1 + gap_planes)
+                        .max(over.index)
+                        .min(indexed_layers.len().saturating_sub(1));
+                    let bot_check = over.index.saturating_sub(1 + gap_planes);
+                    (bot_check..=top_check).all(|m| !indexed_layers[m].contains(hi_pt))
+                })
+            {
+                continue;
+            }
+            layer_seeds.push(pt);
         }
-        if seeds.is_empty() {
-            continue;
-        }
-        let gathers = gather_targets(&seeds, min, max, spacing * 4.0, machine);
-        for (seed, gather) in seeds.into_iter().zip(gathers) {
-            tasks.push((over.index, seed, gather, over.forced));
-        }
-    }
-    if tasks.is_empty() {
-        return Vec::new();
-    }
-    let indexed_layers = crate::geom::par_map(layers, |_, layer| {
-        crate::geom::IndexedShapes::build(&layer.shapes)
-    });
-    let layer_zs: Vec<f64> = layers.iter().map(|layer| layer.z).collect();
-    let mut trees = crate::geom::par_map(&tasks, |_, &(top_layer, seed, gather, forced)| {
-        grow_one(
-            &indexed_layers,
-            &layer_zs,
-            top_layer,
-            seed,
-            gather,
-            settings,
-            forced,
-        )
-    });
-    // `grow_one` returns an empty stack for a trunk that would hang in the air.
-    trees.retain(|tree| !tree.stack.is_empty());
-    trees
-}
 
-/// Where each seed's trunk should stand: the nearest point of the coarse trunk lattice.
-/// The lattice is laid over the overhang's bounding box, so a small overhang gets one
-/// trunk and a wide one gets a few, and every branch in a cell fans from its tip to the
-/// same trunk point. The lean is clamped later by `max_tip_drift_mm`.
-fn gather_targets(
-    seeds: &[Point],
-    min: Point,
-    max: Point,
-    pitch: f64,
-    machine: &Machine,
-) -> Vec<Point> {
-    let pitch = pitch.max(1.0);
-    let mut points = Vec::new();
-    let mut y = min[1] + pitch * 0.5;
-    while y <= max[1] + pitch * 0.5 {
-        let mut x = min[0] + pitch * 0.5;
-        while x <= max[0] + pitch * 0.5 {
-            points.push(clamp_to_bed([x, y], machine));
-            x += pitch;
-        }
-        y += pitch;
-    }
-    if points.is_empty() {
-        return seeds.to_vec();
-    }
-    seeds
-        .iter()
-        .map(|seed| {
-            let mut best = points[0];
-            let mut closest = f64::INFINITY;
-            for point in &points {
-                let distance = (point[0] - seed[0]).hypot(point[1] - seed[1]);
-                if distance < closest {
-                    closest = distance;
-                    best = *point;
+        // Cover free overhang edges with greedy farthest-point sampling so curved rims
+        // (such as semicircular collars) never stay cantilevered beyond `edge_cover_limit`.
+        let edge_cover_limit = (spacing * 0.55).clamp(2.5, 3.3).max(tip_radius * 2.2);
+        let indexed_over = crate::geom::IndexedShapes::build(&kept_shapes);
+        let indexed_prev = &indexed_layers[over.index - 1];
+        let bot_check = over.index.saturating_sub(1 + gap_planes);
+        let free_edge_probes: Vec<(Point, bool)> = clear_probes
+            .iter()
+            .filter_map(|&probe| {
+                if !over.forced
+                    && settings.min_overhang_area_mm2 > 0.0
+                    && !crate::geom::point_in_shapes(probe, &kept_shapes)
+                {
+                    return None;
+                }
+                let on_free_edge = (0..8).any(|k| {
+                    let (s, c) = (std::f64::consts::TAU * k as f64 / 8.0).sin_cos();
+                    let q = [probe[0] + c * 1.5, probe[1] + s * 1.5];
+                    !indexed_over.contains(q) && !indexed_prev.intersects_disc(q, 0.75)
+                });
+                if !on_free_edge {
+                    return None;
+                }
+                let pt = clamp_to_bed(probe, machine);
+                let is_clear = !indexed_layers[body_check].intersects_disc(pt, tip_radius);
+                Some((pt, is_clear))
+            })
+            .collect();
+        let covering_higher: Vec<Point> = if over.forced {
+            Vec::new()
+        } else {
+            accepted_history
+                .iter()
+                .filter_map(|&(hi_layer, hi_z, hi_pt)| {
+                    if hi_z <= over.z || (hi_z - over.z) > dedup_z {
+                        return None;
+                    }
+                    let top_check = hi_layer
+                        .saturating_sub(1 + gap_planes)
+                        .max(over.index)
+                        .min(indexed_layers.len().saturating_sub(1));
+                    if (bot_check..=top_check).all(|m| !indexed_layers[m].contains(hi_pt)) {
+                        Some(hi_pt)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        for _ in 0..free_edge_probes.len() {
+            let mut best_clear: Option<(f64, Point)> = None;
+            let mut best_any: Option<(f64, Point)> = None;
+            for &(pt, is_clear) in &free_edge_probes {
+                let mut min_dist = f64::INFINITY;
+                for seed in layer_seeds.iter().chain(covering_higher.iter()) {
+                    let d = (seed[0] - pt[0]).hypot(seed[1] - pt[1]);
+                    if d < min_dist {
+                        min_dist = d;
+                    }
+                }
+                if min_dist <= edge_cover_limit {
+                    continue;
+                }
+                let slot = if is_clear {
+                    &mut best_clear
+                } else {
+                    &mut best_any
+                };
+                if slot.is_none_or(|(best_d, _)| min_dist > best_d) {
+                    *slot = Some((min_dist, pt));
                 }
             }
-            best
-        })
-        .collect()
-}
-
-fn grow_one(
-    layers: &[crate::geom::IndexedShapes],
-    layer_zs: &[f64],
-    top_layer: usize,
-    tip_center: Point,
-    gather: Point,
-    settings: &SupportSettings,
-    forced: bool,
-) -> SupportTree {
-    let trunk_radius = settings.trunk_diameter_mm * 0.5;
-    // A tip is two fifths of its trunk radius, capped slender so thick trunks fit near walls.
-    let tip_radius = (trunk_radius * 0.4)
-        .min(0.85)
-        .max(settings.extrusion_width_mm)
-        .min(trunk_radius);
-    // The interface disc prints below the overhang with the material's z gap,
-    // rounded down to whole planes so the clearance is never thinner than asked.
-    let gap_planes = (settings.z_gap_mm / settings.layer_height_mm.max(1e-6)).floor() as usize;
-    let interface_top = top_layer.saturating_sub(1 + gap_planes);
-    let mut stack = Vec::new();
-    for offset in 0..settings.interface_layers as usize {
-        let Some(plane) = interface_top.checked_sub(offset) else {
-            break;
-        };
-        // The uppermost contact disc is always kept; lower interface discs stop only when
-        // they directly enter model geometry (model subtraction enforces XY clearance).
-        if offset > 0 && layers[plane].intersects_disc(tip_center, tip_radius) {
-            break;
+            if let Some((_, pt)) = best_clear.or(best_any) {
+                layer_seeds.push(pt);
+            } else {
+                break;
+            }
         }
-        stack.push((plane, tip_radius, tip_center));
+
+        // Guarantee every distinct overhang island gets at least one anchor if no higher
+        // tree covers it directly.
+        for shape in &kept_shapes {
+            let has_local = layer_seeds.iter().any(|&s| point_in_shape(s, shape));
+            if has_local {
+                continue;
+            }
+            let shape_probes: Vec<Point> = over
+                .probes
+                .iter()
+                .copied()
+                .filter(|&p| point_in_shape(p, shape))
+                .collect();
+            let covered_by_higher = !over.forced
+                && accepted_history.iter().any(|&(hi_layer, hi_z, hi_pt)| {
+                    if hi_z <= over.z || (hi_z - over.z) > dedup_z {
+                        return false;
+                    }
+                    let near_island = point_in_shape(hi_pt, shape)
+                        || shape_probes
+                            .iter()
+                            .any(|&p| (p[0] - hi_pt[0]).hypot(p[1] - hi_pt[1]) <= tip_radius);
+                    if !near_island {
+                        return false;
+                    }
+                    let top_check = hi_layer
+                        .saturating_sub(1 + gap_planes)
+                        .max(over.index)
+                        .min(indexed_layers.len().saturating_sub(1));
+                    (over.index..=top_check).all(|m| !indexed_layers[m].contains(hi_pt))
+                });
+            if !covered_by_higher {
+                if let Some(&probe) = shape_probes.first() {
+                    let pt = clamp_to_bed(probe, machine);
+                    if !layer_seeds
+                        .iter()
+                        .any(|s| (s[0] - pt[0]).hypot(s[1] - pt[1]) < 1e-6)
+                    {
+                        layer_seeds.push(pt);
+                    }
+                }
+            }
+        }
+
+        for pt in layer_seeds {
+            accepted_history.push((over.index, over.z, pt));
+            seeds.push(TreeSeed {
+                top_layer: over.index,
+                tip_center: pt,
+                forced: over.forced,
+            });
+        }
     }
-    let interface_count = stack.len();
-    let body_start = stack
-        .last()
-        .map(|entry| entry.0.saturating_sub(1))
-        .unwrap_or(0);
-    if interface_count > 0 && stack.last().is_some_and(|entry| entry.0 > 0) {
-        let mut prev_center = tip_center;
-        let z_top = layer_zs.get(body_start).copied().unwrap_or(0.0);
-        for plane in (0..=body_start).rev() {
+
+    if seeds.is_empty() {
+        return Vec::new();
+    }
+
+    let seed_count = seeds.len();
+    let seed_tips: Vec<Point> = seeds.iter().map(|s| s.tip_center).collect();
+    let mut stacks: Vec<Vec<(usize, f64, Point)>> = vec![Vec::new(); seed_count];
+    let mut interface_counts: Vec<usize> = vec![0; seed_count];
+    let mut seed_z_top: Vec<f64> = vec![0.0; seed_count];
+    let mut spawns_by_plane: Vec<Vec<usize>> = vec![Vec::new(); layers.len()];
+    let mut max_body_start: Option<usize> = None;
+
+    for (id, seed) in seeds.iter().enumerate() {
+        let interface_top = seed.top_layer.saturating_sub(1 + gap_planes);
+        for offset in 0..settings.interface_layers as usize {
+            let Some(plane) = interface_top.checked_sub(offset) else {
+                break;
+            };
+            // The uppermost contact disc is always kept; lower interface discs stop only when
+            // they directly enter model geometry (model subtraction enforces XY clearance).
+            if offset > 0 && indexed_layers[plane].intersects_disc(seed.tip_center, tip_radius) {
+                break;
+            }
+            stacks[id].push((plane, tip_radius, seed.tip_center));
+        }
+        interface_counts[id] = stacks[id].len();
+        if interface_counts[id] > 0 {
+            if let Some(&(last_plane, _, _)) = stacks[id].last() {
+                if last_plane > 0 {
+                    let body_start = last_plane - 1;
+                    seed_z_top[id] = layer_zs.get(body_start).copied().unwrap_or(0.0);
+                    spawns_by_plane[body_start].push(id);
+                    max_body_start = Some(match max_body_start {
+                        Some(m) => m.max(body_start),
+                        None => body_start,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(top_body_plane) = max_body_start {
+        let mut active: Vec<ActiveNode> = Vec::new();
+        let merge_reach = (spacing * 3.5)
+            .min(settings.max_tip_drift_mm * 1.8)
+            .max(spacing * 1.5);
+
+        for plane in (0..=top_body_plane).rev() {
+            for &id in &spawns_by_plane[plane] {
+                active.push(ActiveNode {
+                    center: seed_tips[id],
+                    radius: tip_radius,
+                    body_radius: tip_radius,
+                    members: vec![id],
+                    age: 0,
+                    alive: true,
+                });
+            }
+            if active.is_empty() {
+                continue;
+            }
+
             let z = layer_zs.get(plane).copied().unwrap_or(0.0);
             let prev_z = layer_zs
                 .get(plane + 1)
                 .copied()
                 .unwrap_or(z + settings.layer_height_mm);
             let dz = (prev_z - z).max(0.05);
-            // How far below the top of the body this disc sits: 0 at the top and 1 at
-            // z 0. The radius grows with it, so the tree tapers and never narrows down.
-            let t = ((z_top - z) / z_top.max(1e-9)).clamp(0.0, 1.0);
-            let taper = tip_radius + (trunk_radius - tip_radius) * t;
-            // A wide flared foot on the bottom 2.5 mm keeps the trunk steady on the bed.
-            let foot_t = ((2.5 - z) / 2.5).clamp(0.0, 1.0);
-            let flared_radius = taper + taper.max(2.0) * 1.2 * foot_t * foot_t;
-
-            // Smooth step toward the shared trunk gather point, strictly limited per layer
-            // to <= ~42° overhang so trunks never stair-step or teleport sideways.
-            let u = t.powf(0.65);
-            let lean = u * u * (3.0 - 2.0 * u);
-            let desired = clamp_drift(
-                tip_center,
-                [
-                    tip_center[0] + (gather[0] - tip_center[0]) * lean,
-                    tip_center[1] + (gather[1] - tip_center[1]) * lean,
-                ],
-                settings.max_tip_drift_mm,
-            );
             let max_step = (dz * 0.90).max(0.08);
-            let dx = desired[0] - prev_center[0];
-            let dy = desired[1] - prev_center[1];
-            let dist = dx.hypot(dy);
-            let (ux, uy) = if dist > 1e-9 {
-                (dx / dist, dy / dist)
-            } else {
-                (0.0, 0.0)
-            };
-            let step_len = dist.min(max_step);
+            let max_dr = (dz * 0.80).max(0.05);
+            let foot_t = ((FOOT_FLARE_HEIGHT_MM - z) / FOOT_FLARE_HEIGHT_MM).clamp(0.0, 1.0);
 
-            // Try smooth step toward gather, half step, straight drop, then gentle
-            // angular deflections to glide around curved model walls without jumping.
-            let mut candidates = Vec::with_capacity(8);
-            if step_len > 1e-9 {
-                candidates.push([
-                    prev_center[0] + ux * step_len,
-                    prev_center[1] + uy * step_len,
-                ]);
-                candidates.push([
-                    prev_center[0] + ux * step_len * 0.5,
-                    prev_center[1] + uy * step_len * 0.5,
-                ]);
+            // Snapshot centers and member counts so attraction is order-independent.
+            let snap: Vec<(Point, f64, bool)> = active
+                .iter()
+                .map(|n| {
+                    let w = (n.members.len() as f64).powf(1.5);
+                    (n.center, w, n.alive)
+                })
+                .collect();
+
+            let mut targets: Vec<Point> = Vec::with_capacity(active.len());
+            for (i, node) in active.iter().enumerate() {
+                if !node.alive || settings.max_tip_drift_mm <= 0.0 {
+                    targets.push(node.center);
+                    continue;
+                }
+                let self_w = snap[i].1;
+                let mut sum_x = node.center[0] * self_w;
+                let mut sum_y = node.center[1] * self_w;
+                let mut total_w = self_w;
+                for (j, &(other_center, other_w, other_alive)) in snap.iter().enumerate() {
+                    if i == j || !other_alive {
+                        continue;
+                    }
+                    let d =
+                        (other_center[0] - node.center[0]).hypot(other_center[1] - node.center[1]);
+                    if d > merge_reach || d < 1e-6 {
+                        continue;
+                    }
+                    let toward = clamp_to_all_tips(
+                        node.center,
+                        other_center,
+                        &node.members,
+                        &seed_tips,
+                        settings.max_tip_drift_mm,
+                    );
+                    if (toward[0] - node.center[0]).hypot(toward[1] - node.center[1]) < 1e-3 {
+                        continue;
+                    }
+                    sum_x += other_center[0] * other_w;
+                    sum_y += other_center[1] * other_w;
+                    total_w += other_w;
+                }
+                let raw_target = [sum_x / total_w, sum_y / total_w];
+                targets.push(clamp_to_all_tips(
+                    node.center,
+                    raw_target,
+                    &node.members,
+                    &seed_tips,
+                    settings.max_tip_drift_mm,
+                ));
             }
-            candidates.push(prev_center);
-            if settings.max_tip_drift_mm > 0.0 && max_step > 1e-9 {
-                let (ax, ay) = if dist > 1e-9 { (ux, uy) } else { (1.0, 0.0) };
-                // A ring of headings around the straight-ahead direction, at the normal
-                // step and at twice it. The five fixed deflections used to be too short
-                // and too sparse: a trunk one clearance-width from a wall stopped in the
-                // air instead of stepping the few hundredths of a millimetre that clears
-                // it. The wide ring is a steeper move, so it comes last.
-                let scales: &[f64] = if body_start.saturating_sub(plane) < 4 {
-                    &[1.0, 2.0, 4.0]
+
+            // Advance every alive node downward onto `plane`.
+            for (i, node) in active.iter_mut().enumerate() {
+                if !node.alive {
+                    continue;
+                }
+                let sum_sq: f64 = node
+                    .members
+                    .iter()
+                    .map(|&m| {
+                        let r = single_branch_radius(
+                            seed_z_top[m],
+                            z,
+                            tip_radius,
+                            trunk_radius,
+                            max_single_radius,
+                        );
+                        r * r
+                    })
+                    .sum();
+                let target_radius = sum_sq.sqrt().min(max_merged_radius);
+                let new_body_radius = if target_radius > node.body_radius {
+                    (node.body_radius + max_dr).min(target_radius)
                 } else {
-                    &[1.0, 2.0]
+                    node.body_radius
                 };
-                for &scale in scales {
-                    let reach = max_step * scale;
-                    for heading in 0..16 {
-                        let angle = std::f64::consts::TAU * heading as f64 / 16.0;
-                        let (s, c) = angle.sin_cos();
-                        let rx = ax * c - ay * s;
-                        let ry = ax * s + ay * c;
-                        candidates.push(clamp_drift(
-                            tip_center,
-                            [prev_center[0] + rx * reach, prev_center[1] + ry * reach],
-                            settings.max_tip_drift_mm,
-                        ));
+                let desired_radius = new_body_radius.max(node.radius);
+                let raw_flared =
+                    desired_radius + (desired_radius * 0.55).clamp(1.2, 2.8) * foot_t * foot_t;
+                let flared_radius = if plane > 0 {
+                    raw_flared.min(node.radius + (dz * 0.85).max(0.05))
+                } else {
+                    raw_flared
+                };
+
+                let target = targets[i];
+                let dx = target[0] - node.center[0];
+                let dy = target[1] - node.center[1];
+                let dist = dx.hypot(dy);
+                let (ux, uy) = if dist > 1e-9 {
+                    (dx / dist, dy / dist)
+                } else {
+                    (0.0, 0.0)
+                };
+                let step_len = dist.min(max_step);
+
+                let mut candidates = Vec::with_capacity(40);
+                if step_len > 1e-9 {
+                    candidates.push(clamp_to_all_tips(
+                        node.center,
+                        [
+                            node.center[0] + ux * step_len,
+                            node.center[1] + uy * step_len,
+                        ],
+                        &node.members,
+                        &seed_tips,
+                        settings.max_tip_drift_mm,
+                    ));
+                    candidates.push(clamp_to_all_tips(
+                        node.center,
+                        [
+                            node.center[0] + ux * step_len * 0.5,
+                            node.center[1] + uy * step_len * 0.5,
+                        ],
+                        &node.members,
+                        &seed_tips,
+                        settings.max_tip_drift_mm,
+                    ));
+                }
+                candidates.push(node.center);
+                if settings.max_tip_drift_mm > 0.0 && max_step > 1e-9 {
+                    let (ax, ay) = if dist > 1e-9 { (ux, uy) } else { (1.0, 0.0) };
+                    let scales: &[f64] = if node.age < 4 {
+                        &[1.0, 2.0, 4.0]
+                    } else {
+                        &[1.0, 2.0]
+                    };
+                    for &scale in scales {
+                        let reach = max_step * scale;
+                        for heading in 0..16 {
+                            let angle = std::f64::consts::TAU * heading as f64 / 16.0;
+                            let (s, c) = angle.sin_cos();
+                            let rx = ax * c - ay * s;
+                            let ry = ax * s + ay * c;
+                            candidates.push(clamp_to_all_tips(
+                                node.center,
+                                [node.center[0] + rx * reach, node.center[1] + ry * reach],
+                                &node.members,
+                                &seed_tips,
+                                settings.max_tip_drift_mm,
+                            ));
+                        }
                     }
                 }
-            }
 
-            let mut landed = None;
-            let try_radii = if foot_t > 0.0 {
-                vec![flared_radius, taper]
-            } else {
-                vec![taper]
-            };
-            for try_radius in try_radii {
-                for &candidate in &candidates {
-                    if !disc_hits_model(candidate, try_radius, &layers[plane], settings) {
-                        landed = Some((candidate, try_radius));
+                let can_flare = foot_t > 0.0 && flared_radius > desired_radius + 1e-9;
+                let mut try_radii = Vec::with_capacity(3);
+                if can_flare {
+                    try_radii.push(flared_radius);
+                }
+                try_radii.push(desired_radius);
+                if node.radius + 1e-9 < desired_radius {
+                    try_radii.push(node.radius);
+                }
+
+                let mut landed = None;
+                for try_radius in &try_radii {
+                    let is_flare = can_flare && (*try_radius - flared_radius).abs() < 1e-9;
+                    for &candidate in &candidates {
+                        if disc_hits_model(candidate, *try_radius, &indexed_layers[plane], settings)
+                        {
+                            continue;
+                        }
+                        if is_flare
+                            && disc_hits_model(candidate, *try_radius, &indexed_layers[0], settings)
+                        {
+                            continue;
+                        }
+                        landed = Some((candidate, *try_radius, is_flare));
+                        break;
+                    }
+                    if landed.is_some() {
                         break;
                     }
                 }
-                if landed.is_some() {
-                    break;
+
+                if let Some((center, radius, is_flare)) = landed {
+                    node.center = center;
+                    node.radius = radius;
+                    node.body_radius = if is_flare {
+                        new_body_radius
+                    } else {
+                        new_body_radius.min(radius)
+                    };
+                    node.age += 1;
+                    for &m in &node.members {
+                        stacks[m].push((plane, radius, center));
+                    }
+                } else {
+                    node.alive = false;
                 }
             }
-            let Some((center, radius)) = landed else {
-                break;
-            };
-            prev_center = center;
-            stack.push((plane, radius, center));
+
+            // Merge converged nodes on `plane`.
+            if settings.max_tip_drift_mm > 0.0 {
+                let merge_dist = (max_step * 2.2).max(0.40);
+                let len = active.len();
+                for i in 0..len {
+                    if !active[i].alive {
+                        continue;
+                    }
+                    for j in (i + 1)..len {
+                        if !active[j].alive {
+                            continue;
+                        }
+                        let ci = active[i].center;
+                        let cj = active[j].center;
+                        let ri = active[i].radius;
+                        let rj = active[j].radius;
+                        let dist = (ci[0] - cj[0]).hypot(ci[1] - cj[1]);
+                        if dist > merge_dist.min((ri + rj) * 0.5) {
+                            continue;
+                        }
+                        let wi = ri * ri;
+                        let wj = rj * rj;
+                        let w_sum = (wi + wj).max(1e-9);
+                        let mid = [
+                            (ci[0] * wi + cj[0] * wj) / w_sum,
+                            (ci[1] * wi + cj[1] * wj) / w_sum,
+                        ];
+                        let r_join = ri.max(rj);
+                        let mut combined = active[i].members.clone();
+                        combined.extend_from_slice(&active[j].members);
+                        if !within_all_tips(mid, &combined, &seed_tips, settings.max_tip_drift_mm) {
+                            continue;
+                        }
+                        if disc_hits_model(mid, r_join, &indexed_layers[plane], settings) {
+                            continue;
+                        }
+                        active[i].center = mid;
+                        active[i].radius = r_join;
+                        active[i].body_radius = active[i].body_radius.max(active[j].body_radius);
+                        active[i].members = combined;
+                        for &m in &active[i].members {
+                            if let Some(last) = stacks[m].last_mut() {
+                                if last.0 == plane {
+                                    *last = (plane, r_join, mid);
+                                }
+                            }
+                        }
+                        active[j].alive = false;
+                        active[j].members.clear();
+                    }
+                }
+            }
+
+            active.retain(|node| node.alive);
         }
     }
-    // A trunk that ran out of free space is only useful when it stands on the bed or on
-    // the part. Otherwise every disc below the stop hangs in the air, so the tree supports
-    // nothing: drop it rather than print a floating column.
-    let Some(&(plane, radius, centre)) = stack.last() else {
-        return SupportTree::empty(top_layer);
-    };
-    let rests = plane == 0
-        || (!settings.build_plate_only && layers[plane - 1].intersects_disc(centre, radius));
-    if !rests {
-        return SupportTree::empty(top_layer);
+
+    let mut trees = Vec::new();
+    for (id, seed) in seeds.iter().enumerate() {
+        let stack = std::mem::take(&mut stacks[id]);
+        let interface_count = interface_counts[id];
+        // A trunk that ran out of free space is only useful when it stands on the bed or on
+        // the part. Otherwise every disc below the stop hangs in the air, so the tree supports
+        // nothing: drop it rather than print a floating column.
+        let Some(&(plane, radius, centre)) = stack.last() else {
+            continue;
+        };
+        let rests = plane == 0
+            || (!settings.build_plate_only
+                && disc_rests_on_model(centre, radius, &indexed_layers[plane - 1]));
+        if !rests {
+            continue;
+        }
+        // A tree with no body is only a contact pad. Under a small ledge it prints its dense
+        // interface layers straight onto the part and fuses there. Keep that pad on the bed,
+        // where it leaves no mark, or where a painted face asked for it; a tree that stands on
+        // the part without a request needs a real trunk.
+        if !seed.forced && plane > 0 && stack.len() == interface_count {
+            continue;
+        }
+        trees.push(SupportTree {
+            stack,
+            interface_count,
+            top_layer: seed.top_layer,
+        });
     }
-    // A tree with no body is only a contact pad. Under a small ledge it prints its dense
-    // interface layers straight onto the part and fuses there. Keep that pad on the bed,
-    // where it leaves no mark, or where a painted face asked for it; a tree that stands on
-    // the part without a request needs a real trunk.
-    if !forced && plane > 0 && stack.len() == interface_count {
-        return SupportTree::empty(top_layer);
+    trees
+}
+
+/// True when `point` lies within `budget` of every tip in `members`.
+fn within_all_tips(point: Point, members: &[usize], tips: &[Point], budget: f64) -> bool {
+    if !budget.is_finite() || budget <= 0.0 {
+        return members.iter().all(|&m| {
+            (point[0] - tips[m][0]).abs() <= 1e-9 && (point[1] - tips[m][1]).abs() <= 1e-9
+        });
     }
-    SupportTree {
-        stack,
-        interface_count,
-        top_layer,
+    members
+        .iter()
+        .all(|&m| (point[0] - tips[m][0]).hypot(point[1] - tips[m][1]) <= budget + 1e-9)
+}
+
+/// Clamp `target` along the segment from `from` so every member stays within `budget` of its tip.
+fn clamp_to_all_tips(
+    from: Point,
+    target: Point,
+    members: &[usize],
+    tips: &[Point],
+    budget: f64,
+) -> Point {
+    if !budget.is_finite() || budget <= 0.0 {
+        return from;
     }
+    if within_all_tips(target, members, tips, budget) {
+        return target;
+    }
+    if !within_all_tips(from, members, tips, budget) {
+        if members.len() == 1 {
+            return clamp_drift(tips[members[0]], target, budget);
+        }
+        return from;
+    }
+    let mut lo = 0.0;
+    let mut hi = 1.0;
+    for _ in 0..20 {
+        let mid = 0.5 * (lo + hi);
+        let p = [
+            from[0] + (target[0] - from[0]) * mid,
+            from[1] + (target[1] - from[1]) * mid,
+        ];
+        if within_all_tips(p, members, tips, budget) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    [
+        from[0] + (target[0] - from[0]) * lo,
+        from[1] + (target[1] - from[1]) * lo,
+    ]
 }
 
 /// Keep the lateral travel from the tip within the configured budget.
@@ -880,6 +1278,24 @@ fn disc_hits_model(
     settings: &SupportSettings,
 ) -> bool {
     model.intersects_disc(center, radius + settings.clearance_mm)
+}
+
+/// True when the support trunk base sits solidly on the model below rather than grazing
+/// a vertical wall with most of its base hanging in mid-air.
+fn disc_rests_on_model(center: Point, radius: f64, below: &crate::geom::IndexedShapes) -> bool {
+    if !below.contains(center) {
+        return false;
+    }
+    let ring_r = (radius * 0.80).max(0.2);
+    let mut hits = 0usize;
+    for k in 0..8 {
+        let angle = std::f64::consts::TAU * k as f64 / 8.0;
+        let (s, c) = angle.sin_cos();
+        if below.contains([center[0] + ring_r * c, center[1] + ring_r * s]) {
+            hits += 1;
+        }
+    }
+    hits >= 6
 }
 
 /// Keep a disc centre where the machine can reach it: 0..width / 0..height on a
@@ -913,12 +1329,24 @@ pub fn support_regions_per_layer(
 ) -> SupportRegions {
     let mut body: Vec<Shapes> = vec![Vec::new(); layers.len()];
     let mut interface: Vec<Shapes> = vec![Vec::new(); layers.len()];
+    let mut seen_discs: Vec<std::collections::HashSet<(bool, i64, i64, i64)>> =
+        vec![std::collections::HashSet::new(); layers.len()];
     for tree in trees {
         for (position, &(plane, radius, center)) in tree.stack.iter().enumerate() {
             if plane >= body.len() {
                 continue;
             }
-            let target = if position < tree.interface_count {
+            let is_iface = position < tree.interface_count;
+            let key = (
+                is_iface,
+                (radius * 100.0).round() as i64,
+                (center[0] * 100.0).round() as i64,
+                (center[1] * 100.0).round() as i64,
+            );
+            if !seen_discs[plane].insert(key) {
+                continue;
+            }
+            let target = if is_iface {
                 &mut interface[plane]
             } else {
                 &mut body[plane]
@@ -926,10 +1354,39 @@ pub fn support_regions_per_layer(
             target.push(vec![circle_contour(center, radius)]);
         }
     }
+    let tree_anchors_merged: Vec<Shapes> = (0..layers.len())
+        .map(|p| {
+            if body[p].is_empty() && interface[p].is_empty() {
+                Vec::new()
+            } else if body[p].is_empty() {
+                union(&interface[p], &[])
+            } else if interface[p].is_empty() {
+                union(&body[p], &[])
+            } else {
+                union(&body[p], &interface[p])
+            }
+        })
+        .collect();
+    let roof_reach = (settings.branch_spacing_mm * 0.85).max(3.5);
+    let plane_anchors = |p: usize| -> Shapes {
+        let cur = &tree_anchors_merged[p];
+        if p > 0 {
+            let below = &tree_anchors_merged[p - 1];
+            if cur.is_empty() {
+                below.clone()
+            } else if below.is_empty() {
+                cur.clone()
+            } else {
+                union(cur, below)
+            }
+        } else {
+            cur.clone()
+        }
+    };
     // Branches stand a whole branch spacing apart, so their discs leave most of a wide
-    // overhang printing on air. Cover the contact plane with the classified overhang
-    // itself, and let the trunks below carry that roof. The model subtraction keeps the
-    // roof clear of the part, exactly like the discs.
+    // overhang printing on air. Cover the contact planes within `roof_reach` of real tree
+    // anchors with the classified overhang, and taper lower interface layers inward so the
+    // roof itself stays supported by the trunks below.
     let gap_planes = (settings.z_gap_mm / settings.layer_height_mm.max(1e-6)).floor() as usize;
     for over in overhangs {
         if over.shapes.is_empty() || over.index == 0 {
@@ -938,30 +1395,45 @@ pub fn support_regions_per_layer(
         if settings.build_plate_only && !trees.iter().any(|t| t.top_layer == over.index) {
             continue;
         }
-        let plane = over.index.saturating_sub(1 + gap_planes);
-        if plane < interface.len() {
-            let below = plane.saturating_sub(1);
-            let mut support_anchors: Shapes = Vec::new();
-            support_anchors.extend_from_slice(&body[plane]);
-            if below != plane {
-                support_anchors.extend_from_slice(&body[below]);
-            }
-            support_anchors.extend_from_slice(&interface[plane]);
-            if support_anchors.is_empty() {
+        let top_plane = over.index.saturating_sub(1 + gap_planes);
+        if top_plane >= interface.len() {
+            continue;
+        }
+        let top_anchors = plane_anchors(top_plane);
+        if top_anchors.is_empty() {
+            continue;
+        }
+        let top_mask = crate::geom::outset(&top_anchors, roof_reach);
+        let mut top_roofs: Shapes = Vec::new();
+        for shape in &over.shapes {
+            if !over.forced
+                && settings.min_overhang_area_mm2 > 0.0
+                && crate::geom::area(std::slice::from_ref(shape)) < settings.min_overhang_area_mm2
+            {
                 continue;
             }
-            for shape in &over.shapes {
-                if !over.forced
-                    && settings.min_overhang_area_mm2 > 0.0
-                    && crate::geom::area(std::slice::from_ref(shape))
-                        < settings.min_overhang_area_mm2
-                {
-                    continue;
-                }
-                let one_shape: Shapes = vec![shape.clone()];
-                if !crate::geom::intersection(&one_shape, &support_anchors).is_empty() {
-                    interface[plane].push(shape.clone());
-                }
+            top_roofs.extend(crate::geom::intersection(
+                std::slice::from_ref(shape),
+                &top_mask,
+            ));
+        }
+        if top_roofs.is_empty() {
+            continue;
+        }
+        interface[top_plane].extend(top_roofs.clone());
+        for offset in 1..settings.interface_layers as usize {
+            let Some(p) = top_plane.checked_sub(offset) else {
+                break;
+            };
+            let anchors_p = plane_anchors(p);
+            if anchors_p.is_empty() {
+                break;
+            }
+            let reach_p = (roof_reach - offset as f64 * 0.6).max(1.5);
+            let mask_p = crate::geom::outset(&anchors_p, reach_p);
+            let sub_roof = crate::geom::intersection(&top_roofs, &mask_p);
+            if !sub_roof.is_empty() {
+                interface[p].extend(sub_roof);
             }
         }
     }
@@ -977,10 +1449,17 @@ pub fn support_regions_per_layer(
     };
     let indices: Vec<usize> = (0..layers.len()).collect();
     let results = crate::geom::par_map(&indices, |_, &i| {
-        (
-            finish(&body[i], &layers[i]),
-            finish(&interface[i], &layers[i]),
-        )
+        let body_i = finish(&body[i], &layers[i]);
+        let iface_i = finish(&interface[i], &layers[i]);
+        let body_i = if !body_i.is_empty() && !iface_i.is_empty() {
+            difference(&body_i, &iface_i)
+                .into_iter()
+                .filter(|shape| crate::geom::area(std::slice::from_ref(shape)) >= 0.20)
+                .collect()
+        } else {
+            body_i
+        };
+        (body_i, iface_i)
     });
     let mut out_body = Vec::with_capacity(layers.len());
     let mut out_interface = Vec::with_capacity(layers.len());
@@ -1288,6 +1767,35 @@ mod tests {
             .collect();
         let s = settings(6.0);
         let overhangs = classify_overhangs(&layers, &s);
+        let trunk = s.trunk_diameter_mm * 0.5;
+        let max_single = (trunk * 1.6).max(trunk);
+
+        // First verify height-based (not layer-count-based) taper on an unmerged straight
+        // branch across the adaptive 0.1 mm / 0.3 mm height transition.
+        let mut straight_s = s;
+        straight_s.max_tip_drift_mm = 0.0;
+        let straight_trees = grow_trees(&layers, &overhangs, &test_machine(), &straight_s);
+        let straight = straight_trees
+            .iter()
+            .filter(|tree| tree.stack.len() > tree.interface_count)
+            .max_by_key(|tree| tree.stack.len())
+            .expect("a tall straight tree");
+        let s_body = straight.interface_count;
+        let s_tip = straight.stack[s_body].1;
+        let z_top = layer_z[straight.stack[s_body].0];
+        for &(plane, radius, _) in &straight.stack[s_body..] {
+            let z = layer_z[plane];
+            if z > FOOT_FLARE_HEIGHT_MM {
+                let want = single_branch_radius(z_top, z, s_tip, trunk, max_single);
+                assert!(
+                    (radius - want).abs() < 1e-9,
+                    "plane {plane} at z {z:.2}: {radius:.4} mm, want {want:.4}"
+                );
+            }
+        }
+
+        // Now verify merging branches also start thin, grow monotonically, and reach at
+        // least `trunk` radius at the base.
         let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
         let tree = trees
             .iter()
@@ -1297,7 +1805,6 @@ mod tests {
         // The first body disc is the tip; the contact discs above it share its radius.
         let body = tree.interface_count;
         let (tip, base) = (tree.stack[body].1, tree.stack.last().unwrap().1);
-        let trunk = s.trunk_diameter_mm * 0.5;
         assert!(tip <= trunk * 0.5, "the tip must be thin, got {tip} mm");
         assert!(
             tip >= s.extrusion_width_mm,
@@ -1307,19 +1814,6 @@ mod tests {
             base >= trunk,
             "the trunk must reach {trunk} mm, got {base} mm"
         );
-        // Above the flared foot the radius follows the height below the tip, not the
-        // number of layers between them.
-        let z_top = layer_z[tree.stack[body].0];
-        for &(plane, radius, _) in &tree.stack[body..] {
-            let z = layer_z[plane];
-            if z > 2.5 {
-                let want = tip + (trunk - tip) * (z_top - z) / z_top;
-                assert!(
-                    (radius - want).abs() < 1e-9,
-                    "plane {plane} at z {z:.2}: {radius:.4} mm, want {want:.4}"
-                );
-            }
-        }
         for pair in tree.stack.windows(2) {
             assert!(pair[0].1 <= pair[1].1 + 1e-9, "the radius fell: {pair:?}");
         }
@@ -1886,13 +2380,18 @@ mod tests {
         let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
         assert!(!trees.is_empty(), "the shelf needs support");
         for tree in &trees {
-            assert_eq!(tree.stack.len(), tree.interface_count);
             assert_eq!(
                 tree.stack.last().unwrap().0,
                 0,
-                "the pad must reach the bed"
+                "every tree under the shelf must reach the bed"
             );
         }
+        assert!(
+            trees
+                .iter()
+                .any(|tree| tree.stack.len() == tree.interface_count),
+            "outer bed-reaching contact pads must be kept"
+        );
         let regions = support_regions_per_layer(&trees, &overhangs, &layers, &s);
         assert!(
             !regions.interface[0].is_empty(),
@@ -2009,5 +2508,303 @@ mod tests {
         );
         let regions = support_regions_per_layer(&trees, &overhangs, &layers, &s);
         assert!(regions.interface.iter().all(|shapes| shapes.is_empty()));
+    }
+
+    #[test]
+    fn nearby_branches_merge_into_a_thicker_shared_trunk() {
+        let mut layers = Vec::new();
+        for i in 0..120 {
+            let z = i as f64 * 0.2 + 0.2;
+            layers.push(RawLayer {
+                z,
+                shapes: Vec::new(),
+                open_chains: 0,
+            });
+        }
+        for i in 120..126 {
+            let z = i as f64 * 0.2 + 0.2;
+            layers.push(square_at_xy(z, 110.0, 110.0, 10.0));
+        }
+        let mut s = settings(6.0);
+        s.trunk_diameter_mm = 6.0;
+        s.max_tip_drift_mm = 20.0;
+        let overhangs = classify_overhangs(&layers, &s);
+        let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
+        assert!(trees.len() >= 4, "need multiple tips under 20x20 cap");
+
+        let mut unique_bases: Vec<(f64, f64)> = Vec::new();
+        let mut max_base_radius = 0.0_f64;
+        for tree in &trees {
+            let &(plane, radius, center) = tree.stack.last().unwrap();
+            assert_eq!(plane, 0);
+            max_base_radius = max_base_radius.max(radius);
+            if !unique_bases
+                .iter()
+                .any(|&(x, y)| (x - center[0]).hypot(y - center[1]) < 0.05)
+            {
+                unique_bases.push((center[0], center[1]));
+            }
+        }
+        assert!(
+            unique_bases.len() < trees.len(),
+            "branches must merge ({} tips -> {} bases)",
+            trees.len(),
+            unique_bases.len()
+        );
+        let single_max = (s.trunk_diameter_mm * 0.5) * 1.6;
+        assert!(
+            max_base_radius > single_max,
+            "merged trunk radius ({max_base_radius:.2} mm) must exceed single branch max ({single_max:.2} mm)"
+        );
+    }
+
+    #[test]
+    fn sloped_overhang_deduplicates_redundant_layer_seeds() {
+        // A steep sloped cantilever shifting outward 0.6 mm per 0.2 mm layer over 12 layers.
+        let mut layers = Vec::new();
+        for i in 0..8 {
+            layers.push(square_at_xy(i as f64 * 0.2 + 0.2, 110.0, 110.0, 2.0));
+        }
+        for i in 8..20 {
+            let shift = (i - 7) as f64 * 0.6;
+            layers.push(RawLayer {
+                z: i as f64 * 0.2 + 0.2,
+                shapes: normalize(&[vec![
+                    [108.0, 108.0],
+                    [112.0 + shift, 108.0],
+                    [112.0 + shift, 112.0],
+                    [108.0, 112.0],
+                ]]),
+                open_chains: 0,
+            });
+        }
+        let mut s = settings(6.0);
+        s.trunk_diameter_mm = 6.0;
+        s.max_tip_drift_mm = 20.0;
+        let overhangs = classify_overhangs(&layers, &s);
+        let active_over_layers = overhangs.iter().filter(|o| !o.probes.is_empty()).count();
+        assert!(active_over_layers >= 4, "expected multi-layer overhang");
+        let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
+        assert!(!trees.is_empty(), "sloped overhang must remain supported");
+        assert!(
+            trees.len() < active_over_layers,
+            "dedup should yield fewer trees ({}) than overhanging layers ({active_over_layers})",
+            trees.len()
+        );
+    }
+
+    #[test]
+    fn side_grazing_trunk_in_midair_is_dropped() {
+        // An overhang cap hangs out over empty air, and at z=1.0 a wide lower block sits
+        // off to the side so a straight descending trunk's outer edge grazes the block
+        // while its center remains in open air. It must be dropped rather than floating.
+        let mut layers = Vec::new();
+        for i in 0..5 {
+            layers.push(square_at_xy(i as f64 * 0.2 + 0.2, 95.0, 110.0, 2.0));
+        }
+        for i in 5..10 {
+            layers.push(square_at_xy(i as f64 * 0.2 + 0.2, 105.0, 110.0, 4.0));
+        }
+        for i in 10..20 {
+            layers.push(square_at_xy(i as f64 * 0.2 + 0.2, 108.0, 110.0, 1.5));
+        }
+        for i in 20..24 {
+            layers.push(square_at_xy(i as f64 * 0.2 + 0.2, 110.0, 110.0, 6.0));
+        }
+        let mut s = settings(6.0);
+        s.max_tip_drift_mm = 0.0;
+        s.trunk_diameter_mm = 6.0;
+        let overhangs = classify_overhangs(&layers, &s);
+        let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
+        let below_index: Vec<_> = layers
+            .iter()
+            .map(|l| crate::geom::IndexedShapes::build(&l.shapes))
+            .collect();
+        for tree in &trees {
+            let &(plane, radius, centre) = tree.stack.last().unwrap();
+            assert!(
+                plane == 0 || disc_rests_on_model(centre, radius, &below_index[plane - 1]),
+                "non-bed tree at plane {plane} hangs off-center over air: c={centre:?}, r={radius}"
+            );
+        }
+    }
+
+    #[test]
+    fn foot_flare_does_not_trap_trunk_above_bed() {
+        // Tall overhang at z=20 mm whose straight trunk passes ~0.8 mm clear of a wall
+        // running down to plane 0. Flaring at z<=4 mm must not collide with the wall and
+        // strand the trunk above the bed.
+        let wall = normalize(&[vec![
+            [100.0, 100.0],
+            [104.0, 100.0],
+            [104.0, 120.0],
+            [100.0, 120.0],
+        ]]);
+        let roof = normalize(&[vec![
+            [100.0, 105.0],
+            [109.0, 105.0],
+            [109.0, 115.0],
+            [100.0, 115.0],
+        ]]);
+        let mut layers = Vec::new();
+        for i in 0..100 {
+            layers.push(RawLayer {
+                z: i as f64 * 0.2 + 0.2,
+                shapes: wall.clone(),
+                open_chains: 0,
+            });
+        }
+        for i in 100..105 {
+            layers.push(RawLayer {
+                z: i as f64 * 0.2 + 0.2,
+                shapes: roof.clone(),
+                open_chains: 0,
+            });
+        }
+        let mut s = settings(6.0);
+        s.trunk_diameter_mm = 6.0;
+        s.max_tip_drift_mm = 0.0;
+        let overhangs = classify_overhangs(&layers, &s);
+        let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
+        assert!(!trees.is_empty(), "cantilever roof must generate trees");
+        for tree in &trees {
+            let &(plane, _, centre) = tree.stack.last().unwrap();
+            assert_eq!(
+                plane, 0,
+                "trunk near wall was trapped at plane {plane} instead of reaching bed (center={centre:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_circular_hose_barb_lip_gets_no_support() {
+        let cyl = |r: f64| -> Shapes {
+            normalize(&[(0..48)
+                .map(|k| {
+                    let a = std::f64::consts::TAU * k as f64 / 48.0;
+                    [100.0 + r * a.cos(), 100.0 + r * a.sin()]
+                })
+                .collect()])
+        };
+        let mut layers = Vec::new();
+        for i in 0..100 {
+            let r = match i {
+                80 => 10.4,
+                81 => 10.8,
+                82 => 11.2,
+                _ => 10.0,
+            };
+            layers.push(RawLayer {
+                z: i as f64 * 0.2 + 0.2,
+                shapes: cyl(r),
+                open_chains: 0,
+            });
+        }
+        let s = settings(6.0);
+        let overhangs = classify_overhangs(&layers, &s);
+        assert!(
+            overhangs.iter().all(|o| o.probes.is_empty()),
+            "1.2 mm circular hose-barb lip must not trigger overhang probes"
+        );
+        let trees = grow_trees(&layers, &overhangs, &test_machine(), &s);
+        assert!(
+            trees.is_empty(),
+            "1.2 mm hose-barb lip must spawn zero support trees, got {}",
+            trees.len()
+        );
+    }
+
+    #[test]
+    fn semicircular_overhang_gets_multi_branch_and_multi_layer_interface_support() {
+        let wall = normalize(&[vec![
+            [-10.0, -12.0],
+            [12.0, -12.0],
+            [12.0, -2.5],
+            [-10.0, -2.5],
+        ]]);
+        let mut c_poly = Vec::new();
+        c_poly.push([6.0, -3.0]);
+        for k in 0..=24 {
+            let a = std::f64::consts::PI * k as f64 / 24.0;
+            c_poly.push([1.0 + 5.0 * a.cos(), 5.0 * a.sin()]);
+        }
+        c_poly.push([-4.0, -3.0]);
+        c_poly.push([-1.5, -3.0]);
+        for k in (0..=24).rev() {
+            let a = std::f64::consts::PI * k as f64 / 24.0;
+            c_poly.push([1.0 + 2.5 * a.cos(), 2.5 * a.sin()]);
+        }
+        c_poly.push([3.5, -3.0]);
+        let collar = union(&wall, &normalize(&[c_poly]));
+
+        let mut layers = Vec::new();
+        for i in 0..35 {
+            layers.push(RawLayer {
+                z: i as f64 * 0.2 + 0.2,
+                shapes: if i < 30 { wall.clone() } else { collar.clone() },
+                open_chains: 0,
+            });
+        }
+        let mut s = settings(6.0);
+        s.trunk_diameter_mm = 6.0;
+        s.max_tip_drift_mm = 20.0;
+        s.interface_layers = 3;
+        let machine = Machine::new(
+            crate::config::load_machine(&crate::paths::config_file("bearpole.toml")).unwrap(),
+        )
+        .unwrap();
+
+        let overhangs = classify_overhangs(&layers, &s);
+        let trees = grow_trees(&layers, &overhangs, &machine, &s);
+        let top_trees: Vec<&SupportTree> = trees.iter().filter(|t| t.top_layer == 30).collect();
+        assert!(
+            top_trees.len() >= 3,
+            "semicircular overhang needs >= 3 supporting branches, got {}",
+            top_trees.len()
+        );
+        let tips: Vec<Point> = top_trees.iter().map(|t| t.stack[0].2).collect();
+        assert!(
+            tips.iter().any(|p| p[0] < -1.0),
+            "missing left branch: {tips:?}"
+        );
+        assert!(
+            tips.iter().any(|p| p[1] > 2.0),
+            "missing front branch: {tips:?}"
+        );
+        assert!(
+            tips.iter().any(|p| p[0] > 3.0),
+            "missing right branch: {tips:?}"
+        );
+        for tree in &trees {
+            assert_eq!(
+                tree.stack.last().unwrap().0,
+                0,
+                "every support tree must reach the bed"
+            );
+        }
+
+        let regions = support_regions_per_layer(&trees, &overhangs, &layers, &s);
+        let area_28 = area(&regions.interface[28]);
+        let area_27 = area(&regions.interface[27]);
+        let area_26 = area(&regions.interface[26]);
+        assert!(
+            area_28 >= 30.0,
+            "interface plane 28 must cover the full semicircular roof, got {area_28:.2} mm2"
+        );
+        assert!(
+            area_27 >= 0.5 * area_28,
+            "interface plane 27 ({area_27:.2}) should be >= 50% of plane 28 ({area_28:.2})"
+        );
+        assert!(
+            area_26 >= 0.4 * area_28,
+            "interface plane 26 ({area_26:.2}) should be >= 40% of plane 28 ({area_28:.2})"
+        );
+        let (b25_min_x, b25_max_x) = bounds(&regions.body[25])
+            .map(|(lo, hi)| (lo[0], hi[0]))
+            .expect("body plane 25 must exist");
+        assert!(
+            b25_min_x < 0.0 && b25_max_x > 2.5,
+            "body plane 25 must support both left and right sides, got x=[{b25_min_x:.2}, {b25_max_x:.2}]"
+        );
     }
 }

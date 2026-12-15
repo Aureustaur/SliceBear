@@ -1172,9 +1172,10 @@ impl<'a> Emitter<'a> {
                 support.critical_overhang_deg
             ));
             self.comment(format!(
-                "support body: hollow shell, one {:.3} mm line, solid first-layer pad + {:.1} mm brim; interface {} layer(s) at {:.2} mm spacing; speed {:.1} mm/s",
+                "support body: hollow shell (2 walls on trunks, 1 wall on tips, {:.3} mm line), solid first-layer pad + {:.1} mm brim; body speed {:.1} mm/s; interface {} layer(s) at {:.2} mm spacing ({:.1} mm/s)",
                 support.extrusion_width_mm,
                 SUPPORT_BRIM_MM,
+                speeds.perimeter_mm_s,
                 support.interface_layers,
                 support.interface_spacing_mm,
                 speeds.solid_infill_mm_s
@@ -1918,11 +1919,10 @@ impl<'a> Emitter<'a> {
             Role::InnerPerimeter => profile.speeds.perimeter_mm_s,
             Role::SolidInfill => profile.speeds.solid_infill_mm_s,
             Role::SparseInfill => profile.speeds.infill_mm_s,
-            // Support structures print slowly, like solid infill, so the thin tree
-            // branches do not get ripped off the plate by inertial cornering.
-            Role::Support | Role::SupportInterface | Role::Ironing => {
-                profile.speeds.solid_infill_mm_s
-            }
+            // Tree trunks print at perimeter speed; only the dense contact roof and ironing
+            // print at the slower solid-infill speed for clean overhang landing.
+            Role::Support => profile.speeds.perimeter_mm_s,
+            Role::SupportInterface | Role::Ironing => profile.speeds.solid_infill_mm_s,
             // The skirt and brim are first-layer priming/adhesion walls, so they print at the
             // external perimeter speed and drop to the first-layer ceiling like every other path.
             Role::Skirt | Role::Brim => profile.speeds.external_perimeter_mm_s,
@@ -3252,6 +3252,129 @@ mod tests {
         assert_eq!(
             xy_travels, 1,
             "expected only the single initial XY approach before first extrusion:\n{pre_extrude}"
+        );
+    }
+
+    #[test]
+    fn support_body_uses_perimeter_speed_while_interface_uses_solid_speed() {
+        let mut raw_profile =
+            crate::config::load_machine(&crate::paths::config_file("bearpole.toml"))
+                .unwrap()
+                .for_material("petg");
+        raw_profile.speeds.perimeter_mm_s = 80.0;
+        raw_profile.speeds.solid_infill_mm_s = 45.0;
+        raw_profile.speeds.first_layer_mm_s = 25.0;
+        raw_profile.extruder.max_volumetric_flow_mm3_s = 25.0;
+        let machine = Machine::new(raw_profile).unwrap();
+        let material = crate::config::load_materials(&crate::paths::config_file("materials.toml"))
+            .unwrap()
+            .get("petg")
+            .unwrap()
+            .resolved("bearpole");
+        let support =
+            crate::support::SupportSettings::from_config(&machine.profile, &material, 0.2);
+        let settings = PlanSettings {
+            layer_height_mm: 0.2,
+            first_layer_height_mm: 0.25,
+            width_mm: 0.45,
+            first_layer_width_mm: 0.50,
+            perimeters: 1,
+            infill_density: 0.2,
+            infill_pattern: crate::config::InfillPattern::Rectilinear,
+            draft_auto_infill: false,
+            top_solid_layers: 1,
+            bottom_solid_layers: 1,
+            infill_overlap_pct: 25.0,
+            wall_ordering: crate::planner::WallOrdering::InnerOuter,
+            arachne: false,
+            nozzle_diameter_mm: 0.4,
+            min_feature_size_ratio: 0.65,
+            max_line_width_ratio: 1.35,
+            reverse_on_odd_overhangs: false,
+            elephant_foot_compensation_mm: 0.0,
+            extra_perimeters_on_overhangs: false,
+            ironing: false,
+            ironing_spacing_mm: 0.1,
+            ironing_flow_pct: 10.0,
+            scarf_seams: false,
+            seam_position: crate::planner::SeamPosition::Nearest,
+            scarf_length_mm: 12.0,
+            scarf_steps: 14,
+            scarf_z_ramp_start_ratio: 0.5,
+            support_interface_spacing_mm: 0.45,
+            auto_brim_mm: 0.0,
+            skirt_loops: 0,
+            skirt_distance_mm: 3.0,
+            first_layer_z_offset_mm: 0.0,
+            avoid_crossing_perimeters: false,
+            plate: Some(machine.plate()),
+            objects: Vec::new(),
+        };
+        let raw = vec![
+            crate::slicer::RawLayer {
+                z: 0.25,
+                shapes: Vec::new(),
+                open_chains: 0,
+            },
+            crate::slicer::RawLayer {
+                z: 0.45,
+                shapes: Vec::new(),
+                open_chains: 0,
+            },
+        ];
+        let body_sq = vec![vec![[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]];
+        let iface_sq = vec![vec![[30.0, 0.0], [40.0, 0.0], [40.0, 10.0], [30.0, 10.0]]];
+        let sup_regions = crate::support::SupportRegions {
+            body: vec![vec![body_sq.clone()], vec![body_sq]],
+            interface: vec![vec![iface_sq.clone()], vec![iface_sq]],
+        };
+        let planned = crate::planner::plan(&raw, &settings, Some(&sup_regions));
+        let info = crate::mesh::ModelInfo {
+            name: "sup-speed".to_string(),
+            triangles: 12,
+            size_mm: [40.0, 20.0, 0.45],
+        };
+        let input = GcodeInput {
+            machine: &machine,
+            material: &material,
+            preset: crate::preset::Preset::Functional,
+            flow: crate::config::FlowLimit::resolve(25.0, 25.0),
+            model: &info,
+            settings: &settings,
+            adaptive: false,
+            overhang_cooling: false,
+            objects: &[],
+            support: &support,
+        };
+        let (gcode, _) = emit(&input, &planned).unwrap();
+        let l0_end = gcode.find("; LAYER:1").unwrap();
+        let l0 = &gcode[gcode.find("; LAYER:0").unwrap()..l0_end];
+        let l1 = &gcode[l0_end..];
+
+        // Layer 0 clamps both to first_layer_mm_s (25 * 60 = F1500).
+        let l0_sup = l0.split("; TYPE:support\n").nth(1).unwrap();
+        assert!(
+            l0_sup.contains("F1500"),
+            "layer 0 support must clamp to F1500:\n{l0_sup}"
+        );
+
+        // Layer 1 prints support body at perimeter speed (80 * 60 = F4800)
+        // and support interface at solid infill speed (45 * 60 = F2700).
+        let l1_sup = l1
+            .split("; TYPE:support\n")
+            .nth(1)
+            .unwrap()
+            .split("; TYPE:")
+            .next()
+            .unwrap();
+        let l1_iface = l1.split("; TYPE:support_interface\n").nth(1).unwrap();
+        assert!(
+            l1_sup.contains("F4800"),
+            "layer 1 support must use F4800:\n{l1_sup}"
+        );
+        assert!(
+            l1_iface.contains("F2700"),
+            "layer 1 support interface must use F2700:\n{l1_iface}"
         );
     }
 }
