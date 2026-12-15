@@ -216,12 +216,10 @@ pub fn repair(mesh: &Mesh) -> (Mesh, RepairReport) {
     }
 
     if clean_faces.is_empty() {
+        // The input is returned untouched, so report no applied repairs.
         let report = RepairReport {
             before: before.clone(),
             after: before,
-            welded_vertices: welded.welded_vertices,
-            removed_degenerate,
-            removed_duplicates,
             ..RepairReport::default()
         };
         return (mesh.clone(), report);
@@ -665,34 +663,9 @@ fn triangulate_hole_loop(vertices: &[Vec3], cycle: &[usize]) -> Vec<[usize; 3]> 
     if k == 3 {
         return vec![[cycle[0], cycle[1], cycle[2]]];
     }
-    if k == 4 {
-        let a = vertices[cycle[0]];
-        let b = vertices[cycle[1]];
-        let c = vertices[cycle[2]];
-        let d = vertices[cycle[3]];
-        let d02 = dist_sq(a, c);
-        let d13 = dist_sq(b, d);
-        let tri_02 = [
-            [cycle[0], cycle[1], cycle[2]],
-            [cycle[0], cycle[2], cycle[3]],
-        ];
-        let tri_13 = [
-            [cycle[1], cycle[2], cycle[3]],
-            [cycle[1], cycle[3], cycle[0]],
-        ];
-        let valid_pair = |pair: [[usize; 3]; 2]| {
-            pair.iter().all(|&[i, j, m]| {
-                let cr = tri_cross(vertices[i], vertices[j], vertices[m]);
-                dot(cr, cr) > MIN_CROSS_SQ
-            })
-        };
-        if (d02 <= d13 && valid_pair(tri_02)) || !valid_pair(tri_13) {
-            return tri_02.to_vec();
-        }
-        return tri_13.to_vec();
-    }
 
-    // Newell average normal for general N-gon loops.
+    // Newell average normal for the loop. Ear clipping also covers quads and picks the
+    // shortest valid diagonal, including on concave loops.
     let mut newell = [0.0f64; 3];
     for i in 0..k {
         let p = vertices[cycle[i]];
@@ -702,42 +675,70 @@ fn triangulate_hole_loop(vertices: &[Vec3], cycle: &[usize]) -> Vec<[usize; 3]> 
         newell[2] += (p[0] - q[0]) * (p[1] + q[1]);
     }
     let norm_len = dot(newell, newell).sqrt();
-    if norm_len > 1e-12 {
-        let n = [
-            newell[0] / norm_len,
-            newell[1] / norm_len,
-            newell[2] / norm_len,
-        ];
-        let ref_axis = if n[0].abs() < 0.8 {
-            [1.0, 0.0, 0.0]
-        } else {
-            [0.0, 1.0, 0.0]
-        };
-        let u_raw = cross(ref_axis, n);
-        let u_len = dot(u_raw, u_raw).sqrt();
-        if u_len > 1e-12 {
-            let u_axis = [u_raw[0] / u_len, u_raw[1] / u_len, u_raw[2] / u_len];
-            let v_axis = cross(n, u_axis);
-            let pts: Vec<[f64; 2]> = cycle
-                .iter()
-                .map(|&idx| {
-                    let p = vertices[idx];
-                    [dot(p, u_axis), dot(p, v_axis)]
-                })
-                .collect();
-            if let Some(tris) = ear_clip_polygon(cycle, &pts, vertices) {
-                return tris;
-            }
-        }
+    if norm_len <= 1e-12 {
+        return Vec::new();
     }
-
-    // Fallback for wildly non-planar boundary loops: fan around the lowest vertex index
-    // if edges allow, else drop cleanly rather than introducing out-of-vertex-list coordinates.
+    let n = [
+        newell[0] / norm_len,
+        newell[1] / norm_len,
+        newell[2] / norm_len,
+    ];
+    let ref_axis = if n[0].abs() < 0.8 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let u_raw = cross(ref_axis, n);
+    let u_len = dot(u_raw, u_raw).sqrt();
+    if u_len <= 1e-12 {
+        return Vec::new();
+    }
+    let u_axis = [u_raw[0] / u_len, u_raw[1] / u_len, u_raw[2] / u_len];
+    let v_axis = cross(n, u_axis);
+    let pts: Vec<[f64; 2]> = cycle
+        .iter()
+        .map(|&idx| {
+            let p = vertices[idx];
+            [dot(p, u_axis), dot(p, v_axis)]
+        })
+        .collect();
+    if let Some(tris) = ear_clip_polygon(cycle, &pts, vertices) {
+        return tris;
+    }
+    // Ear clipping declined this loop. Only fan a convex loop, where a fan cannot add
+    // overlapping or outside-facing caps; otherwise leave the hole open so diagnostics
+    // report it instead of emitting bad geometry.
+    if !is_convex_2d(&pts) {
+        return Vec::new();
+    }
     let mut out = Vec::with_capacity(k - 2);
     for i in 1..(k - 1) {
         out.push([cycle[0], cycle[i], cycle[i + 1]]);
     }
     out
+}
+
+fn is_convex_2d(pts: &[[f64; 2]]) -> bool {
+    let k = pts.len();
+    if k < 3 {
+        return false;
+    }
+    let mut sign = 0.0f64;
+    for i in 0..k {
+        let a = pts[i];
+        let b = pts[(i + 1) % k];
+        let c = pts[(i + 2) % k];
+        let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        if cross.abs() <= 1e-12 {
+            continue;
+        }
+        if sign == 0.0 {
+            sign = cross;
+        } else if sign * cross < 0.0 {
+            return false;
+        }
+    }
+    sign != 0.0
 }
 
 fn ear_clip_polygon(
@@ -1097,6 +1098,50 @@ mod tests {
             / 6.0;
         // Expected area = 20*8 + 8*12 = 256 mm^2 -> volume = 2560 mm^3
         assert!((vol - 2560.0).abs() < 1e-6, "volume={vol}");
+    }
+
+    #[test]
+    fn all_degenerate_mesh_reports_no_applied_repair() {
+        let mesh = Mesh::new(vec![
+            [[0.0, 0.0, 0.0], [10.0, 10.0, 10.0], [5.0, 5.0, 5.0]],
+            [[0.0, 0.0, 0.0], [10.0, 0.0, 10.0], [5.0, 0.0, 5.0]],
+        ])
+        .unwrap();
+        let (repaired, report) = repair(&mesh);
+        assert!(!report.changed());
+        assert_eq!(repaired.triangles, mesh.triangles);
+        assert_eq!(report.after.degenerate_triangles, 2);
+    }
+
+    #[test]
+    fn fills_concave_quad_hole_with_an_inside_diagonal() {
+        // Arrow-head prism: one reflex corner on the missing top cap.
+        let pts = [[0.0, 0.0], [20.0, 0.0], [8.0, 8.0], [0.0, 20.0]];
+        let h = 10.0;
+        let bot: Vec<Vec3> = pts.iter().map(|&[x, y]| [x, y, 0.0]).collect();
+        let top: Vec<Vec3> = pts.iter().map(|&[x, y]| [x, y, h]).collect();
+        let mut tris = Vec::new();
+        for &[i, j, k] in &[[0usize, 2, 1], [0, 3, 2]] {
+            tris.push([bot[i], bot[j], bot[k]]);
+        }
+        for i in 0..pts.len() {
+            let j = (i + 1) % pts.len();
+            tris.push([bot[i], bot[j], top[j]]);
+            tris.push([bot[i], top[j], top[i]]);
+        }
+        let mesh = Mesh::new(tris).unwrap();
+        let (repaired, report) = repair(&mesh);
+        assert_eq!(report.holes_filled, 1);
+        assert!(report.after.is_manifold());
+        let vol: f64 = repaired
+            .triangles
+            .iter()
+            .map(|t| dot(t[0], cross(t[1], t[2])))
+            .sum::<f64>()
+            / 6.0;
+        // Area = 20*20/2 - (12*12/2 at the notch? no: triangle (0,0)-(20,0)-(8,8)
+        // plus (0,0)-(8,8)-(0,20)) = 80 + 80 = 160 mm^2, so volume = 1600 mm^3.
+        assert!((vol - 1600.0).abs() < 1e-6, "volume={vol}");
     }
 
     #[test]

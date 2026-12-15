@@ -409,7 +409,14 @@ fn print_report(report: &SliceReport) {
         report.model.size_mm[2]
     );
     if let Some(repair) = &report.mesh_repair {
-        println!("repaired   {}", repair.summary());
+        if repair.changed() {
+            println!("repaired   {}", repair.summary());
+        } else {
+            println!(
+                "mesh       {} (needs repair; automatic repair made no changes)",
+                repair.after.summary()
+            );
+        }
     }
     if report.adaptive {
         println!(

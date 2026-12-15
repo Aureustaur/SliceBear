@@ -174,7 +174,66 @@ pub fn slice_mesh(
     model: mesh::Mesh,
     file_name: impl Into<String>,
 ) -> Result<SliceReport> {
-    slice_impl(request, model, file_name, true, None, None)
+    let (model, mesh_repair) = repair_mesh_for_slice(request, model);
+    slice_impl(request, model, file_name, true, None, None, mesh_repair)
+}
+
+/// Repair one mesh before slicing when automatic repair is on. A clean manifold takes
+/// the no-op fast path. Unfixable defects are kept so callers can report them.
+fn repair_mesh_for_slice(
+    request: &SliceRequest,
+    mesh: mesh::Mesh,
+) -> (mesh::Mesh, Option<RepairReport>) {
+    if !request.overrides.auto_repair.unwrap_or(true) {
+        return (mesh, None);
+    }
+    let (repaired, report) = mesh.repair();
+    let keep = report.changed() || report.after.needs_repair();
+    (repaired, keep.then_some(report))
+}
+
+/// Repair each packed part before merging, so object bounds and painted faces describe
+/// the geometry that is actually sliced.
+fn repair_parts_for_slice(
+    request: &SliceRequest,
+    parts: &[placement::PackedPart],
+) -> (Vec<placement::PackedPart>, Option<RepairReport>) {
+    if !request.overrides.auto_repair.unwrap_or(true) {
+        return (parts.to_vec(), None);
+    }
+    let mut repaired_parts = parts.to_vec();
+    let mut combined = RepairReport::default();
+    let mut keep = false;
+    for part in &mut repaired_parts {
+        let (repaired, report) = part.mesh.repair();
+        if report.changed() {
+            part.mesh = repaired;
+        }
+        keep |= report.changed() || report.after.needs_repair();
+        combined.before = add_diagnostics(&combined.before, &report.before);
+        combined.after = add_diagnostics(&combined.after, &report.after);
+        combined.welded_vertices += report.welded_vertices;
+        combined.removed_degenerate += report.removed_degenerate;
+        combined.removed_duplicates += report.removed_duplicates;
+        combined.flipped_triangles += report.flipped_triangles;
+        combined.holes_filled += report.holes_filled;
+        combined.added_triangles += report.added_triangles;
+    }
+    (repaired_parts, keep.then_some(combined))
+}
+
+fn add_diagnostics(a: &MeshDiagnostics, b: &MeshDiagnostics) -> MeshDiagnostics {
+    MeshDiagnostics {
+        triangles: a.triangles + b.triangles,
+        degenerate_triangles: a.degenerate_triangles + b.degenerate_triangles,
+        duplicate_triangles: a.duplicate_triangles + b.duplicate_triangles,
+        boundary_edges: a.boundary_edges + b.boundary_edges,
+        non_manifold_edges: a.non_manifold_edges + b.non_manifold_edges,
+        inconsistent_edges: a.inconsistent_edges + b.inconsistent_edges,
+        open_loops: a.open_loops + b.open_loops,
+        components: a.components + b.components,
+        inverted_components: a.inverted_components + b.inverted_components,
+    }
 }
 
 /// Slice a mesh whose parts are already positioned on the bed. Auto-orientation and
@@ -186,7 +245,16 @@ pub fn slice_packed(
     model: mesh::Mesh,
     file_name: impl Into<String>,
 ) -> Result<SliceReport> {
-    slice_impl(request, model, file_name, false, Some(Vec::new()), None)
+    let (model, mesh_repair) = repair_mesh_for_slice(request, model);
+    slice_impl(
+        request,
+        model,
+        file_name,
+        false,
+        Some(Vec::new()),
+        None,
+        mesh_repair,
+    )
 }
 
 /// Slice a packed plate and keep the identity of each part, so the firmware can cancel
@@ -196,14 +264,16 @@ pub fn slice_plate(
     parts: &[placement::PackedPart],
     file_name: impl Into<String>,
 ) -> Result<SliceReport> {
-    let model = placement::merge_parts(parts)?;
+    let (parts, mesh_repair) = repair_parts_for_slice(request, parts);
+    let model = placement::merge_parts(&parts)?;
     slice_impl(
         request,
         model,
         file_name,
         false,
-        Some(objects::from_parts(parts)),
+        Some(objects::from_parts(&parts)),
         None,
+        mesh_repair,
     )
 }
 
@@ -216,7 +286,8 @@ pub fn slice_plate_painted(
     paint: &[Vec<Option<PaintKind>>],
     file_name: impl Into<String>,
 ) -> Result<SliceReport> {
-    let model = placement::merge_parts(parts)?;
+    let (parts, mesh_repair) = repair_parts_for_slice(request, parts);
+    let model = placement::merge_parts(&parts)?;
     let painted: Vec<PaintedFace> = parts
         .iter()
         .zip(paint.iter())
@@ -233,8 +304,9 @@ pub fn slice_plate_painted(
         model,
         file_name,
         false,
-        Some(objects::from_parts(parts)),
+        Some(objects::from_parts(&parts)),
         painted,
+        mesh_repair,
     )
 }
 
@@ -248,14 +320,8 @@ fn slice_impl(
     place: bool,
     objects: Option<Vec<objects::PlateObject>>,
     painted: Option<&[PaintedFace]>,
+    mesh_repair: Option<RepairReport>,
 ) -> Result<SliceReport> {
-    let mesh_repair = if request.overrides.auto_repair.unwrap_or(true) {
-        let (repaired, report) = model.repair();
-        model = repaired;
-        report.changed().then_some(report)
-    } else {
-        None
-    };
     let profile = config::load_machine(&config::machine_path(
         &request.config_dir,
         &request.machine_id,

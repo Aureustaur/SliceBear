@@ -2834,6 +2834,159 @@ fn scarf_seams_ramp_z_within_every_layer() {
     );
 }
 
+/// An ASCII STL box with its top face removed, so the mesh has an open boundary.
+fn write_open_top_cube(path: &PathBuf, size: f64) {
+    let s = size;
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [s, 0.0, 0.0],
+        [s, s, 0.0],
+        [0.0, s, 0.0],
+        [0.0, 0.0, s],
+        [s, 0.0, s],
+        [s, s, s],
+        [0.0, s, s],
+    ];
+    let quads = [
+        [0usize, 3, 2, 1],
+        [0, 1, 5, 4],
+        [1, 2, 6, 5],
+        [2, 3, 7, 6],
+        [3, 0, 4, 7],
+    ];
+    let mut text = String::from("solid open_top\n");
+    for quad in quads {
+        for tri in [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]] {
+            text.push_str("facet normal 0 0 0\n  outer loop\n");
+            for index in tri {
+                let v = corners[index];
+                text.push_str(&format!("    vertex {} {} {}\n", v[0], v[1], v[2]));
+            }
+            text.push_str("  endloop\nendfacet\n");
+        }
+    }
+    text.push_str("endsolid open_top\n");
+    std::fs::write(path, text).unwrap();
+}
+
+#[test]
+fn auto_repair_heals_a_broken_cube_and_no_repair_opts_out() {
+    let dir = work_dir("mesh-repair-pipeline");
+    let clean_path = dir.join("clean20.stl");
+    write_ascii_cube(&clean_path, 20.0);
+    let broken_path = dir.join("broken20.stl");
+    write_open_top_cube(&broken_path, 20.0);
+
+    let request = |model: &PathBuf, output: PathBuf, overrides: Overrides| SliceRequest {
+        model: model.clone(),
+        config_dir: paths::config_dir(),
+        machine_id: "3dls".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output,
+        overrides,
+        dispatch: false,
+    };
+
+    let clean_out = dir.join("clean.gcode");
+    let clean = slice(&request(
+        &clean_path,
+        clean_out.clone(),
+        Overrides::default(),
+    ))
+    .unwrap();
+    assert!(clean.mesh_repair.is_none());
+    assert_eq!(clean.open_chains, 0);
+
+    let clean_raw_out = dir.join("clean-raw.gcode");
+    let clean_raw = slice(&request(
+        &clean_path,
+        clean_raw_out.clone(),
+        Overrides {
+            auto_repair: Some(false),
+            ..Overrides::default()
+        },
+    ))
+    .unwrap();
+    assert!(clean_raw.mesh_repair.is_none());
+    assert_eq!(
+        std::fs::read_to_string(&clean_out).unwrap(),
+        std::fs::read_to_string(&clean_raw_out).unwrap(),
+        "a clean manifold must produce identical G-code with repair on or off"
+    );
+
+    let broken_out = dir.join("broken.gcode");
+    let broken = slice(&request(&broken_path, broken_out, Overrides::default())).unwrap();
+    let repair = broken.mesh_repair.as_ref().expect("repair report");
+    assert!(repair.changed());
+    assert_eq!(repair.holes_filled, 1);
+    assert_eq!(repair.before.boundary_edges, 4);
+    assert!(repair.after.is_manifold());
+    assert_eq!(broken.open_chains, 0);
+    assert_eq!(broken.layers, clean.layers);
+
+    let raw_out = dir.join("broken-raw.gcode");
+    let raw = slice(&request(
+        &broken_path,
+        raw_out,
+        Overrides {
+            auto_repair: Some(false),
+            ..Overrides::default()
+        },
+    ))
+    .unwrap();
+    assert!(raw.mesh_repair.is_none());
+    assert_ne!(
+        std::fs::read_to_string(dir.join("broken-raw.gcode")).unwrap(),
+        std::fs::read_to_string(dir.join("broken.gcode")).unwrap(),
+        "--no-repair must slice the raw open mesh, not the healed one"
+    );
+}
+
+#[test]
+fn plate_repair_runs_before_merging_and_keeps_object_tags() {
+    let dir = work_dir("plate-repair");
+    let broken_path = dir.join("broken20.stl");
+    write_open_top_cube(&broken_path, 20.0);
+    let clean_path = dir.join("clean20.stl");
+    write_ascii_cube(&clean_path, 20.0);
+    let broken = Mesh::load(&broken_path).unwrap();
+    let clean = Mesh::load(&clean_path).unwrap();
+    let machine = Machine::new(load_machine(&paths::config_file("3dls.toml")).unwrap()).unwrap();
+    let parts = pack_parts(
+        vec![("healed".to_string(), broken), ("solid".to_string(), clean)],
+        &machine,
+        2.0,
+        true,
+    )
+    .unwrap();
+    let output = dir.join("plate.gcode");
+    let report = slice_plate(
+        &SliceRequest {
+            model: clean_path,
+            config_dir: paths::config_dir(),
+            machine_id: "3dls".to_string(),
+            material_id: "pla".to_string(),
+            preset: Preset::Draft,
+            output: output.clone(),
+            overrides: Overrides::default(),
+            dispatch: false,
+        },
+        &parts,
+        "two parts",
+    )
+    .unwrap();
+    let repair = report.mesh_repair.as_ref().expect("plate repair report");
+    assert!(repair.changed());
+    assert!(repair.after.is_manifold());
+    assert_eq!(report.model.triangles, 24);
+    assert_eq!(report.open_chains, 0);
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    assert!(gcode.contains("; objects: 2 (part_1, part_2)"));
+    assert!(gcode.contains("M486 S0"));
+    assert_clean_gcode(&gcode);
+}
+
 #[test]
 fn machine_builder_rejects_a_mismatched_kinematics_pair() {
     let mut profile = load_machine(&paths::config_file("3dls.toml")).unwrap();

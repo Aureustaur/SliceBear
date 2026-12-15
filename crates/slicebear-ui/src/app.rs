@@ -1628,6 +1628,7 @@ impl SliceBearApp {
             return;
         };
         let name = model.name();
+        let had_paint = model.paint.iter().any(|paint| paint.is_some());
         let (repaired, report) = model.mesh.repair();
         if report.changed() {
             model.mesh = repaired;
@@ -1639,7 +1640,14 @@ impl SliceBearApp {
             self.refresh_auto_output();
             self.queue_repack(true);
             self.mark_settings_stale();
-            self.set_notice(Notice::Info(format!("Repaired {name}: {summary}")));
+            let paint_note = if had_paint {
+                "; support paint was cleared"
+            } else {
+                ""
+            };
+            self.set_notice(Notice::Info(format!(
+                "Repaired {name}: {summary}{paint_note}"
+            )));
         } else {
             model.diagnostics = report.after;
             let summary = model.diagnostics.summary();
