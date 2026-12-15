@@ -4,6 +4,21 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## v1.23.0 — 2026-12-15
+
+Adds native 3D mesh diagnostics and automatic repair in `slicebear-core`, a `--no-repair` CLI opt-out, and mesh health badges and repair actions in the desktop app.
+
+### Slicer & CLI
+
+- **Native 3D mesh diagnostics and auto-repair.** Adds `mesh_repair.rs` with a deterministic five-pass pipeline: weld micro-crack vertices at `5e-5` mm, remove degenerate and duplicate triangles, propagate consistent winding across manifold edges, extract boundary loops and fill holes (triangles, quads and ear-clipped polygons), and orient closed manifold shells to positive outward volume. Clean manifolds take a no-op fast path so their G-code stays byte-for-byte unchanged.
+- **Repair before plate metadata.** `slice_mesh`, `slice_packed`, `slice_plate` and `slice_plate_painted` repair geometry before merging parts and building object bounds and painted faces, so object tags and paint stay aligned with the sliced mesh.
+- **CLI controls and reporting.** Adds `--no-repair` to skip automatic repair, prints the repair summary in the post-slice report, and reports remaining unfixable mesh issues instead of hiding them.
+
+### Desktop app & Model view
+
+- **Mesh health badges and repair action.** The Models list shows **OK**, **Repaired**, or **! Mesh** with the remaining issue summary. The right-click part menu gains **Repair mesh**, which warns when support paint is cleared by a geometry repair.
+- **Auto-repair toggle.** Adds **Auto-repair meshes** to Quick settings, the Settings tab, and saved UI preferences; it is on by default and applies on import and before slicing.
+
 ## v1.22.0 — 2026-12-15
 
 Adds a pre-slice overhang heatmap, right-click part menu, smooth camera easing, a streamlined Slice → Save to Drive / Send to Printer flow, and per-machine filament spool calibration synced with BenchBear `v1.9.0`.

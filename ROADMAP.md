@@ -1,14 +1,14 @@
 # SliceBear Roadmap
 
-Updated: **2026-12-15** (post `v1.22.0`, with native 3D mesh diagnostics & auto-repair implemented for `v1.23.0`).
+Updated: **2026-12-15** (shipped through `v1.23.0`, with native 3D mesh diagnostics & auto-repair).
 `state.md` tracks shipped release history and local build state; this file tracks upcoming goals, implementation plans, and acceptance criteria.
 
 ---
 
-## Current Baseline (`v1.22.0` + in-tree `v1.23.0` work)
+## Current Baseline (`v1.23.0`)
 
 - **Shipped through `v1.22.0`:** Deterministic delta/Cartesian & Klipper/Marlin slicing, adaptive layers, organic tree supports & support painting, `auto` per-island infill, slicer profile importer, Printer Setup Wizard + Printer × Material starting baselines (`docs/BEST_PRACTICES.md`), GPU 3D viewport with overhang heatmap (`H`), circular 6-axis orientation gizmo, right-click part menu, streamlined **Slice → Save to Drive / Send to Printer** footer, and per-machine filament spool calibration (`[spools.machines.<machine_id>]`) synced two-way with BenchBear (`v1.9.0+`).
-- **Completed in tree (next release `v1.23.0`):** Native Rust 3D mesh diagnostics and automatic repair ([`crates/slicebear-core/src/mesh_repair.rs`](crates/slicebear-core/src/mesh_repair.rs)), CLI `--no-repair`, UI health badges (`OK` / `Repaired` / `! Mesh` + `Repair`), and **Auto-repair meshes** toggles.
+- **Shipped in `v1.23.0`:** Native Rust 3D mesh diagnostics and automatic repair ([`crates/slicebear-core/src/mesh_repair.rs`](crates/slicebear-core/src/mesh_repair.rs)), CLI `--no-repair`, UI health badges (`OK` / `Repaired` / `! Mesh` + `Repair mesh`), and **Auto-repair meshes** toggles.
 
 ---
 
@@ -16,7 +16,7 @@ Updated: **2026-12-15** (post `v1.22.0`, with native 3D mesh diagnostics & auto-
 
 **Goal:** Eliminate everyday broken-STL failures and give Plater users complete geometric prep and hole/fit calibration without leaving SliceBear.
 
-### 1.1 Native 3D Mesh Diagnostics & Auto-Repair *(Done in tree)*
+### 1.1 Native 3D Mesh Diagnostics & Auto-Repair *(Done in `v1.23.0`)*
 - **Plan:** 5-pass deterministic pipeline (`weld_mesh` at `5e-5` mm → degenerate/duplicate removal → consistent winding BFS → boundary loop extraction & tri/quad/ear-clipping hole fill → signed-volume outward shell orientation), strict no-op fast path on clean manifolds, `--no-repair` CLI opt-out, UI **Auto-repair meshes** toggle, and per-model health badges + **Repair** actions.
 - **Done when:** Clean manifolds stay bit-for-bit identical, broken cubes/L-prisms heal to `open_chains == 0`, and all workspace tests + clippy pass.
 

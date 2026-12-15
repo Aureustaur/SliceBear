@@ -1,11 +1,31 @@
 # SliceBear project state
 
 Date: 2026-12-15 (UTC)
-Branch: `main` at `c57bd2c` for the tag; v1.22.0 is released
-Version: 1.22.0 (tag `v1.22.0` pushed; the release workflow published from the tag)
-Last batch commit: `c57bd2c chore(release): prepare v1.22.0`
-Local install: `~/.local/bin/{slicebear,slicebear-ui,slicebear-import}` (released v1.22.0; UI updated with 1.22.0 changes)
-Since v1.21.0 (now in v1.22.0): added runtime per-spool calibration overrides in `slicebear-core`, pre-slice overhang heatmap (`H`), right-click part context menu, ~140 ms cubic-ease camera transitions, streamlined Slice → Save to Drive / Send to Printer footer (removing automatic save-to-path output), and per-machine filament spool calibration (`[spools.machines.<machine_id>]`) synced with BenchBear `v1.9.0`.
+Branch: `main` for the `v1.23.0` tag; v1.23.0 is released
+Version: 1.23.0 (tag `v1.23.0` pushed; the release workflow publishes from the tag)
+Last batch commit: `chore(release): prepare v1.23.0`
+Local install: `~/.local/bin/{slicebear,slicebear-ui,slicebear-import}` (rebuilt and installed from v1.23.0)
+Since v1.22.0 (now in v1.23.0): adds native 3D mesh diagnostics and automatic repair in `slicebear-core`, `--no-repair` on the CLI, mesh health badges and **Repair mesh** in the desktop app, and **Auto-repair meshes** toggles; a code review fixed false repair reports, moved per-part repair before object/paint metadata, surfaced unfixable mesh issues, and hardened concave hole filling.
+
+## Release v1.23.0
+
+Tag `v1.23.0` adds:
+
+- **Native 3D mesh diagnostics and auto-repair.** `slicebear-core/src/mesh_repair.rs` runs a deterministic five-pass pipeline: weld micro-crack vertices (`5e-5` mm), remove degenerate/duplicate triangles, propagate consistent winding, fill boundary holes (tri/quad/ear-clipped polygons), and orient closed shells outward. Clean manifolds take a no-op fast path and keep byte-identical G-code.
+- **Repair before plate metadata.** `slice_mesh`, `slice_packed`, `slice_plate` and `slice_plate_painted` repair geometry before merging parts and building object bounds and painted faces. Unfixable defects are reported instead of hidden.
+- **CLI.** `--no-repair` skips the pass; the post-slice report prints the repair summary (`repaired   ...`) or the remaining mesh issues.
+- **Desktop app.** Models list health badges (`OK` / `Repaired` / `! Mesh`), **Repair mesh** in the right-click part menu (warns when support paint is cleared), and **Auto-repair meshes** in Quick settings, Settings and saved UI preferences.
+
+### Code review fixes in this release
+
+- `repair()` no longer reports applied changes when it returns the input untouched (all-degenerate mesh).
+- Plate slices repair each part before `objects::from_parts` and painted-face capture, so object tags and paint match the sliced geometry.
+- Non-manifold or otherwise unfixable meshes now surface diagnostics in the CLI report and slice `SliceReport.mesh_repair` instead of falling silent.
+- Concave quad/polygon hole caps always ear-clip; the fan fallback is limited to convex loops so it cannot emit overlapping or outside caps.
+- Manual UI repair warns when it clears support paint.
+- Added pipeline tests: broken-cube heal, `--no-repair` opt-out, clean-mesh byte-identical output, and plate repair preserving object tags.
+
+Since v1.21.0 (in v1.22.0): added runtime per-spool calibration overrides in `slicebear-core`, pre-slice overhang heatmap (`H`), right-click part context menu, ~140 ms cubic-ease camera transitions, streamlined Slice → Save to Drive / Send to Printer footer (removing automatic save-to-path output), and per-machine filament spool calibration (`[spools.machines.<machine_id>]`) synced with BenchBear `v1.9.0`.
 Since v1.19.0 (in v1.21.0): overhauls first-layer reliability, organic tree supports, and solid skin backing; adds the Printer × Material best-practices matrix (`docs/BEST_PRACTICES.md`); upgrades the 3D viewport with GPU rendering, interactive transform gizmos, smart plate packing, and a circular 6-axis 3D orientation gizmo.
 
 ## Release v1.22.0
@@ -198,6 +218,8 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 bash scripts/check-release-metadata.sh
 ```
+
+v1.23.0 tree: **539** tests in 12 suites (11, 324, 12, 4, 61, 2, 5, 0, 12, 6, 102, 0; no doc tests). fmt, clippy with `-D warnings`, the workspace tests, the release metadata check, and the local install all passed before the tag.
 
 The metadata check also compares the README badge, the README intro line and the
 four workspace entries in `Cargo.lock` with the version in `Cargo.toml`.

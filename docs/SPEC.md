@@ -211,4 +211,9 @@ blocker removes support from the column below. Remaining work is physical print 
   `motion.gantry_clearance_mm`; tree supports are rejected in this mode.
 * **Ironing:** `[print].ironing = true` or `--ironing` adds a low-flow pass over exposed top
   skins.
+* **Mesh diagnostics and auto-repair:** `mesh_repair.rs` detects and repairs broken meshes
+  before slicing (vertex weld, degenerate/duplicate removal, consistent winding, boundary
+  hole fill, outward shell orientation). Clean manifolds stay untouched. `--no-repair`
+  skips the pass; the desktop app shows **OK** / **Repaired** / **! Mesh** badges and a
+  **Repair mesh** action.
 

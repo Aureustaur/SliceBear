@@ -746,6 +746,29 @@ On slice, spool calibration resolves in precedence order:
 
 In `slicebear-ui`, open the **Spools** tab and use the **Printer scope** selector (`Default (all printers)` or a specific printer) to inspect or edit overrides; the Plater sidebar displays the resolved summary as `Spool tuning (<machine_id>)`. Use **Send to BenchBear** and **Get from BenchBear** in the **Spools** tab for manual two-way sync with BenchBear (`v1.9.0+`), which stores the same per-printer map in SQLite and preserves `[spools.machines.<machine_id>]` entries on round-trip push.
 
+## Mesh health and repair
+
+SliceBear checks each mesh before slicing and repairs common STL defects with a
+deterministic five-pass pipeline in `slicebear-core` (`mesh_repair.rs`):
+
+1. Weld micro-crack vertices within `5e-5` mm.
+2. Remove degenerate (zero-area) and duplicate triangles.
+3. Propagate consistent face winding across manifold edges.
+4. Extract boundary loops and fill holes with triangles, quads, or ear-clipped polygons.
+5. Orient each closed manifold shell to positive outward signed volume.
+
+A clean watertight manifold takes a no-op fast path, so its G-code is byte-identical
+to a `--no-repair` slice. Repair runs per packed part before object bounds and painted
+faces are built, so object tags and paint stay aligned with the sliced geometry.
+
+The CLI reports the applied repairs as `repaired   <summary>`. When a defect cannot be
+fixed automatically (for example non-manifold edges, or an open loop with more than 512
+vertices), the report states the remaining mesh issues and slicing continues with the
+raw geometry. Use `--no-repair` to skip the pass entirely. In `slicebear-ui`, each model
+shows an **OK**, **Repaired**, or **! Mesh** badge in the Models list, **Repair mesh** in
+the part context menu runs the pass on demand, and **Auto-repair meshes** toggles the
+automatic pass on import and before slicing.
+
 ## Common errors
 
 | Message | Cause |
