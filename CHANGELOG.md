@@ -4,10 +4,21 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
-## Unreleased
+## v1.21.0 — 2026-12-14
+
+Overhauls first-layer reliability, organic tree supports, and solid skin backing, adds a Printer × Material best-practices matrix across wizards and tuning, and upgrades the 3D viewport with hardware-accelerated GPU rendering, interactive transform gizmos, and smarter plate packing.
 
 ### Slicer & CLI
 
+- **First-layer reliability overhaul.** Sets a 0.50 mm first-layer extrusion
+  width with rounded-bead spacing, 25 mm/s speed, 500 mm/s² acceleration,
+  first-layer height percentage scaling in imported profiles, improved extrusion
+  chaining, wall-fill bonding, calibrated flow, and reliable skirt priming.
+- **Organic tree supports & solid skins.** Overhauls tree supports with top-down
+  branch deduplication and merging, 2-wall trunks with 1-wall tips, support body
+  moves at perimeter speed and interfaces at solid speed, hose-barb/lip
+  exclusion, local top/bottom skins honoring solid layer counts, shallow sloped
+  top solid backing, and updated Bearpole PETG defaults.
 - **Wider tree support foot.** The flared foot at the bottom of each trunk is
   2.5 mm tall and much wider, so a tall tree holds its place on the bed. The
   planner tries the wide foot first and the plain trunk radius second, so a foot
@@ -15,12 +26,31 @@ checksums.
 - **Finite bridge feedrate.** A bridge speed that is not a number now prints at
   the top of the 15–30 mm/s band, so a feedrate word can never read `NaN`.
   Every other value keeps the same feedrate.
+- **Printer × Material best-practices matrix.** Introduces starter baseline
+  presets across `Cartesian` / `CoreXY` / `Delta` × `PLA` / `PETG` / `ABS` /
+  `ASA` / `TPU` / `PA` / `PC`, driving starter profiles, Quick Filament Tune
+  sweeps, Calibration generators, example configs, and `docs/BEST_PRACTICES.md`.
 
-### Desktop app
+### Desktop app & Model view
 
-- **Quick tune save notices.** A save in **Quick Tune 2** now shows its result
-  in the notice line as well as in the panel. A failed write shows there too, as
-  an error.
+- **OpenGL 3D model renderer.** Adds a hardware-accelerated `ModelGlRenderer`
+  with shaded solid geometry, ruler ticks and a `FRONT` bed marker, footprint
+  outlines, and an interactive view compass.
+- **Interactive 3D transform gizmos.** Adds 3D Move, Rotate (angle-from-center
+  with 15° snap), and Scale gizmos with hover highlights, a live drag HUD pill,
+  `Ctrl+D` duplicate, Center / Drop / +90° / Reset actions, `Esc` to exit paint
+  mode, and a live overlap/bounds/size HUD.
+- **Wizards, tuning & notices.** Updates the Add Printer Wizard, Setup & Tune
+  reference table, and Calibration tabs from the Printer × Material
+  best-practices matrix, adds Settings/pages polish, and shows **Quick Tune 2**
+  save results (and write errors) in the notice line as well as the panel.
+
+### Plater
+
+- **Smart orientation & plate packing.** Unifies `position_mm` around the
+  footprint center, adds tilted flat-face auto-orientation, MaxRects 0°/90°
+  rectangular bed packing, per-vertex circle-aware Delta packing with radial
+  fallback, fast exact-candidate `add_parts`, and `overlapping_pairs` detection.
 
 ## v1.20.1 — 2026-12-14
 
