@@ -9,7 +9,7 @@ Updated: **2026-12-15** (shipped through `v1.23.0`, with native 3D mesh diagnost
 
 - **Shipped through `v1.22.0`:** Deterministic delta/Cartesian & Klipper/Marlin slicing, adaptive layers, organic tree supports & support painting, `auto` per-island infill, slicer profile importer, Printer Setup Wizard + Printer × Material starting baselines (`docs/BEST_PRACTICES.md`), GPU 3D viewport with overhang heatmap (`H`), circular 6-axis orientation gizmo, right-click part menu, streamlined **Slice → Save to Drive / Send to Printer** footer, and per-machine filament spool calibration (`[spools.machines.<machine_id>]`) synced two-way with BenchBear (`v1.9.0+`).
 - **Shipped in `v1.23.0`:** Native Rust 3D mesh diagnostics and automatic repair ([`crates/slicebear-core/src/mesh_repair.rs`](crates/slicebear-core/src/mesh_repair.rs)), CLI `--no-repair`, UI health badges (`OK` / `Repaired` / `! Mesh` + `Repair mesh`), and **Auto-repair meshes** toggles.
-- **On `main` after `v1.23.0`:** Roadmap item 1.2 (**Split to objects**) splits multi-shell meshes into independent plate parts with one-step Undo (`7f6461c`).
+- **On `main` after `v1.23.0`:** Roadmap item 1.2 (**Split to objects**) splits multi-shell meshes into independent plate parts with one-step Undo and Redo (`7f6461c`).
 
 ---
 
@@ -26,7 +26,7 @@ Updated: **2026-12-15** (shipped through `v1.23.0`, with native 3D mesh diagnost
 - **Plan:**
   - Expose `split_components(mesh: &Mesh) -> Vec<Mesh>` in `slicebear-core` reusing connected-component topology from `mesh_repair`.
   - Add **Split to objects** to the **Models** list and 3D viewport right-click context menu (`slicebear-ui`) + undo/redo support.
-- **Implemented:** `split_components` in `mesh_repair.rs` (re-exported from `slicebear-core`, plus `Mesh::split_components`) returns one mesh per connected shell in input order with the original triangle coordinates. **Split to objects** is in both the Models list and viewport right-click menus, names pieces `name (1/N)`, clears support paint with a notice, and uses the existing one-step **Undo** action to restore the unsplit model.
+- **Implemented:** `split_components` in `mesh_repair.rs` (re-exported from `slicebear-core`, plus `Mesh::split_components`) returns one mesh per connected shell in input order with the original triangle coordinates. `split_components_indexed` also returns each piece's source triangle indices so per-triangle data can follow. **Split to objects** is in both the Models list and viewport right-click menus, names pieces `name (1/N)`, keeps support paint on each piece, and supports one-step **Undo** and **Redo** (Ctrl+Z / Ctrl+Y), as do remove and clear.
 - **Done when:** A multi-body STL splits deterministically into `N` individual `LoadedModel` items that pack cleanly and keep combined part count & geometry exact.
 
 ### 1.3 Mirror (`X` / `Y` / `Z`) & Non-Uniform Scale

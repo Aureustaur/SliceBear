@@ -363,18 +363,22 @@ enum UndoAction {
 
 impl UndoAction {
     /// Put the model list back the way it was before remove, clear, or split.
-    fn restore(self, models: &mut Vec<LoadedModel>) -> &'static str {
+    /// Returns the notice text and the matching redo action.
+    fn restore(self, models: &mut Vec<LoadedModel>) -> (&'static str, Option<RedoAction>) {
         match self {
             UndoAction::Remove { index, model } => {
                 let index = index.min(models.len());
                 models.insert(index, *model);
-                "Restored the removed part"
+                (
+                    "Restored the removed part",
+                    Some(RedoAction::Remove { index }),
+                )
             }
             UndoAction::Clear {
                 models: cleared_models,
             } => {
                 *models = cleared_models;
-                "Restored the cleared plate"
+                ("Restored the cleared plate", Some(RedoAction::Clear))
             }
             UndoAction::Split {
                 index,
@@ -383,33 +387,99 @@ impl UndoAction {
             } => {
                 let index = index.min(models.len());
                 let end = index.saturating_add(pieces).min(models.len());
-                if end > index {
-                    models.splice(index..end, std::iter::once(*original));
+                let redo = if end > index {
+                    let removed: Vec<LoadedModel> = models
+                        .splice(index..end, std::iter::once(*original))
+                        .collect();
+                    Some(RedoAction::Split {
+                        index,
+                        pieces: removed,
+                    })
                 } else {
                     models.insert(index, *original);
+                    None
+                };
+                ("Restored the unsplit part", redo)
+            }
+        }
+    }
+}
+
+enum RedoAction {
+    Remove {
+        index: usize,
+    },
+    Clear,
+    Split {
+        index: usize,
+        pieces: Vec<LoadedModel>,
+    },
+}
+
+impl RedoAction {
+    /// Reapply a model-list action after undo. Returns the notice text and the
+    /// matching undo action when the model list still fits the action.
+    fn apply(self, models: &mut Vec<LoadedModel>) -> Option<(&'static str, UndoAction)> {
+        match self {
+            RedoAction::Remove { index } => {
+                if index >= models.len() {
+                    return None;
                 }
-                "Restored the unsplit part"
+                let model = Box::new(models.remove(index));
+                Some((
+                    "Removed the part again",
+                    UndoAction::Remove { index, model },
+                ))
+            }
+            RedoAction::Clear => {
+                let cleared = std::mem::take(models);
+                Some((
+                    "Cleared the plate again",
+                    UndoAction::Clear { models: cleared },
+                ))
+            }
+            RedoAction::Split { index, pieces } => {
+                if index >= models.len() || pieces.is_empty() {
+                    return None;
+                }
+                let original = Box::new(models.remove(index));
+                let count = pieces.len();
+                models.splice(index..index, pieces);
+                Some((
+                    "Split the part again",
+                    UndoAction::Split {
+                        index,
+                        original,
+                        pieces: count,
+                    },
+                ))
             }
         }
     }
 }
 
 /// Replace one model with one model per connected shell. Each piece keeps the source
-/// path, gets a numbered label, and starts with empty paint (labels are per triangle).
+/// path, gets a numbered label, and keeps the support paint for its triangles.
 fn split_loaded_model(model: &LoadedModel) -> Vec<LoadedModel> {
-    let parts = slicebear_core::split_components(&model.mesh);
+    let parts = slicebear_core::split_components_indexed(&model.mesh);
     let total = parts.len();
     let base_name = model.name();
     parts
         .into_iter()
         .enumerate()
-        .map(|(index, mesh)| LoadedModel {
-            path: model.path.clone(),
-            label: Some(format!("{base_name} ({}/{total})", index + 1)),
-            paint: vec![None; mesh.triangles.len()],
-            diagnostics: mesh.diagnose(),
-            repair_report: None,
-            mesh,
+        .map(|(index, (mesh, sources))| {
+            let paint = sources
+                .into_iter()
+                .map(|source| model.paint.get(source).copied().flatten())
+                .collect();
+            LoadedModel {
+                path: model.path.clone(),
+                label: Some(format!("{base_name} ({}/{total})", index + 1)),
+                paint,
+                diagnostics: mesh.diagnose(),
+                repair_report: None,
+                mesh,
+            }
         })
         .collect()
 }
@@ -768,6 +838,7 @@ pub struct SliceBearApp {
     firmware_sync: crate::views::firmware_sync::FirmwareSyncState,
     mod_wizard: crate::views::mod_wizard::ModWizardState,
     undo: Option<UndoAction>,
+    redo: Option<RedoAction>,
     focus_add_path: bool,
     notice: Option<Notice>,
     /// True while the keyboard-shortcut sheet is open.
@@ -791,7 +862,10 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ),
     ("Ctrl+O", "Focus the mesh path field"),
     ("Ctrl+D", "Duplicate the selected model"),
-    ("Ctrl+Z / Ctrl+Y", "Undo or redo a move, rotate or scale"),
+    (
+        "Ctrl+Z / Ctrl+Y",
+        "Undo or redo a transform, split, remove or clear",
+    ),
     ("Delete", "Remove the selected model"),
     ("F", "Fit the whole view"),
     ("Z", "Fit the selected model"),
@@ -1091,6 +1165,7 @@ impl SliceBearApp {
             firmware_sync: crate::views::firmware_sync::FirmwareSyncState::default(),
             mod_wizard: crate::views::mod_wizard::ModWizardState::default(),
             undo: None,
+            redo: None,
             focus_add_path: false,
             notice: None,
             seen_prefs: UiPrefs::default(),
@@ -1502,6 +1577,7 @@ impl SliceBearApp {
             if index < self.models.len() {
                 let model = Box::new(self.models.remove(index));
                 self.undo = Some(UndoAction::Remove { index, model });
+                self.redo = None;
                 self.drop_plate_view();
                 self.refresh_auto_output();
                 self.queue_repack(true);
@@ -1699,6 +1775,7 @@ impl SliceBearApp {
             diagnostics: src.diagnostics.clone(),
             repair_report: src.repair_report.clone(),
         };
+        self.redo = None;
         self.add_loaded_model(copy);
     }
 
@@ -1753,21 +1830,14 @@ impl SliceBearApp {
             return;
         };
         let name = model.name();
-        let had_paint = model.paint.iter().any(|paint| paint.is_some());
         match split_models_at(&mut self.models, index) {
             Some((count, action)) => {
                 self.undo = Some(action);
+                self.redo = None;
                 self.drop_plate_view();
                 self.refresh_auto_output();
                 self.queue_repack(true);
-                let paint_note = if had_paint {
-                    "; support paint was cleared"
-                } else {
-                    ""
-                };
-                self.set_notice(Notice::Info(format!(
-                    "Split {name} into {count} objects{paint_note}"
-                )));
+                self.set_notice(Notice::Info(format!("Split {name} into {count} objects")));
             }
             None => self.set_notice(Notice::Info(format!("{name} has one connected object"))),
         }
@@ -2772,10 +2842,10 @@ impl SliceBearApp {
         if duplicate {
             self.duplicate_selected();
         }
-        if undo && !self.undo_transform() {
+        if undo && !self.undo_transform() && !self.apply_undo() {
             self.set_notice(Notice::Info("Nothing to undo".to_string()));
         }
-        if redo && !self.redo_transform() {
+        if redo && !self.redo_transform() && !self.apply_redo() {
             self.set_notice(Notice::Info("Nothing to redo".to_string()));
         }
     }
@@ -2946,15 +3016,32 @@ impl SliceBearApp {
         }
     }
 
-    fn apply_undo(&mut self) {
+    fn apply_undo(&mut self) -> bool {
         let Some(action) = self.undo.take() else {
-            return;
+            return false;
         };
-        let message = action.restore(&mut self.models);
+        let (message, redo) = action.restore(&mut self.models);
+        self.redo = redo;
         self.drop_plate_view();
         self.refresh_auto_output();
         self.set_notice(Notice::Info(message.to_string()));
         self.queue_repack(true);
+        true
+    }
+
+    fn apply_redo(&mut self) -> bool {
+        let Some(action) = self.redo.take() else {
+            return false;
+        };
+        let Some((message, undo)) = action.apply(&mut self.models) else {
+            return false;
+        };
+        self.undo = Some(undo);
+        self.drop_plate_view();
+        self.refresh_auto_output();
+        self.set_notice(Notice::Info(message.to_string()));
+        self.queue_repack(true);
+        true
     }
 
     /// Name the Z limits, flow cap and endstops that differ from the profile this build
@@ -3096,6 +3183,7 @@ impl SliceBearApp {
             return;
         }
         self.undo = None;
+        self.redo = None;
         if self.plates.is_empty() || self.packing || self.pack_due.is_some() {
             self.models.extend(loaded);
             self.drop_plate_view();
@@ -5227,6 +5315,7 @@ impl SliceBearApp {
             if !models.is_empty() {
                 self.undo = Some(UndoAction::Clear { models });
             }
+            self.redo = None;
             self.selected = None;
             self.plates.clear();
             self.active_plate = 0;
@@ -5262,6 +5351,7 @@ impl SliceBearApp {
             } else if index < self.models.len() {
                 let model = Box::new(self.models.remove(index));
                 self.undo = Some(UndoAction::Remove { index, model });
+                self.redo = None;
                 self.drop_plate_view();
                 repack = true;
             }
@@ -7330,8 +7420,10 @@ impl SliceBearApp {
         });
         let mut dismiss_notice = false;
         let mut undo_clicked = false;
+        let mut redo_clicked = false;
         if notice.is_some()
             || self.undo.is_some()
+            || self.redo.is_some()
             || self.pending_loads > 0
             || self.pack_error.is_some()
         {
@@ -7352,6 +7444,9 @@ impl SliceBearApp {
                 if self.undo.is_some() && ui.small_button("Undo").clicked() {
                     undo_clicked = true;
                 }
+                if self.redo.is_some() && ui.small_button("Redo").clicked() {
+                    redo_clicked = true;
+                }
                 if self.pending_loads > 0 {
                     ui.spinner();
                     ui.label(format!("Importing {} file(s)", self.pending_loads));
@@ -7364,6 +7459,9 @@ impl SliceBearApp {
         }
         if undo_clicked {
             self.apply_undo();
+        }
+        if redo_clicked {
+            self.apply_redo();
         }
     }
 
@@ -8188,11 +8286,9 @@ mod tests {
         tris
     }
 
-    fn test_loaded_model(mesh: slicebear_core::mesh::Mesh, painted: bool) -> LoadedModel {
+    fn test_loaded_model(mesh: slicebear_core::mesh::Mesh) -> LoadedModel {
         let diagnostics = mesh.diagnose();
-        let paint = (0..mesh.triangles.len())
-            .map(|index| (painted && index == 0).then_some(slicebear_core::PaintKind::Support))
-            .collect();
+        let paint = vec![None; mesh.triangles.len()];
         LoadedModel {
             path: std::path::PathBuf::from("/tmp/multi.stl"),
             label: None,
@@ -8204,10 +8300,13 @@ mod tests {
     }
 
     #[test]
-    fn split_loaded_model_keeps_geometry_and_clears_paint() {
+    fn split_loaded_model_keeps_geometry_and_paint() {
         let tris = two_shell_tris();
         let mesh = slicebear_core::mesh::Mesh::new(tris.clone()).unwrap();
-        let model = test_loaded_model(mesh, true);
+        let mut model = test_loaded_model(mesh);
+        model.paint[0] = Some(slicebear_core::PaintKind::Support);
+        model.paint[7] = Some(slicebear_core::PaintKind::Block);
+        model.paint[15] = Some(slicebear_core::PaintKind::Support);
         let pieces = split_loaded_model(&model);
         assert_eq!(pieces.len(), 2);
         assert_eq!(pieces[0].name(), "multi.stl (1/2)");
@@ -8217,9 +8316,17 @@ mod tests {
             .flat_map(|piece| piece.mesh.triangles.clone())
             .collect();
         assert_eq!(combined, tris);
+        let combined_paint: Vec<_> = pieces
+            .iter()
+            .flat_map(|piece| piece.paint.clone())
+            .collect();
+        assert_eq!(combined_paint, model.paint);
+        assert_eq!(pieces[0].paint[0], Some(slicebear_core::PaintKind::Support));
+        assert_eq!(pieces[0].paint[7], Some(slicebear_core::PaintKind::Block));
+        assert_eq!(pieces[1].paint[3], Some(slicebear_core::PaintKind::Support));
         assert!(pieces
             .iter()
-            .all(|piece| piece.paint.iter().all(Option::is_none)));
+            .all(|piece| piece.paint.len() == piece.mesh.triangles.len()));
         assert!(pieces
             .iter()
             .all(|piece| piece.diagnostics.components == 1 && piece.diagnostics.is_manifold()));
@@ -8230,7 +8337,7 @@ mod tests {
     fn split_models_replaces_one_part_and_undo_restores_it() {
         let tris = two_shell_tris();
         let mesh = slicebear_core::mesh::Mesh::new(tris.clone()).unwrap();
-        let original = test_loaded_model(mesh, false);
+        let original = test_loaded_model(mesh);
         let mut models = vec![original];
         let (count, action) = split_models_at(&mut models, 0).expect("two shells split");
         assert_eq!(count, 2);
@@ -8243,17 +8350,76 @@ mod tests {
                 ..
             }
         ));
-        let message = action.restore(&mut models);
+        let (message, redo) = action.restore(&mut models);
         assert_eq!(message, "Restored the unsplit part");
+        let redo = redo.expect("the split undo can redo");
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].mesh.triangles, tris);
         assert_eq!(models[0].name(), "multi.stl");
+
+        let (message, undo) = redo.apply(&mut models).expect("the split redo applies");
+        assert_eq!(message, "Split the part again");
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].name(), "multi.stl (1/2)");
+        assert_eq!(models[1].name(), "multi.stl (2/2)");
+
+        let (message, _) = undo.restore(&mut models);
+        assert_eq!(message, "Restored the unsplit part");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].mesh.triangles, tris);
+    }
+
+    #[test]
+    fn model_undo_and_redo_round_trip_remove_and_clear() {
+        let mesh = slicebear_core::mesh::Mesh::new(cube_tris(10.0, 0.0)).unwrap();
+        let original = test_loaded_model(mesh);
+        let tris = original.mesh.triangles.clone();
+        let mut models = vec![original];
+
+        let removed = models.remove(0);
+        let undo = UndoAction::Remove {
+            index: 0,
+            model: Box::new(removed),
+        };
+        let (message, redo) = undo.restore(&mut models);
+        assert_eq!(message, "Restored the removed part");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].mesh.triangles, tris);
+        let (message, undo) = redo
+            .expect("remove redo")
+            .apply(&mut models)
+            .expect("remove redo applies");
+        assert_eq!(message, "Removed the part again");
+        assert!(models.is_empty());
+        assert!(matches!(undo, UndoAction::Remove { index: 0, .. }));
+
+        let (message, _) = undo.restore(&mut models);
+        assert_eq!(message, "Restored the removed part");
+        assert_eq!(models.len(), 1);
+
+        let cleared = std::mem::take(&mut models);
+        let undo = UndoAction::Clear { models: cleared };
+        let (message, redo) = undo.restore(&mut models);
+        assert_eq!(message, "Restored the cleared plate");
+        assert_eq!(models.len(), 1);
+        let (message, undo) = redo
+            .expect("clear redo")
+            .apply(&mut models)
+            .expect("clear redo applies");
+        assert_eq!(message, "Cleared the plate again");
+        assert!(models.is_empty());
+        assert!(matches!(undo, UndoAction::Clear { .. }));
+
+        let (message, _) = undo.restore(&mut models);
+        assert_eq!(message, "Restored the cleared plate");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].mesh.triangles, tris);
     }
 
     #[test]
     fn split_models_ignores_a_single_shell() {
         let mesh = slicebear_core::mesh::Mesh::new(cube_tris(10.0, 0.0)).unwrap();
-        let mut models = vec![test_loaded_model(mesh, false)];
+        let mut models = vec![test_loaded_model(mesh)];
         assert!(split_models_at(&mut models, 0).is_none());
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].name(), "multi.stl");

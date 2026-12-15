@@ -178,6 +178,15 @@ pub fn diagnose(mesh: &Mesh) -> MeshDiagnostics {
 /// Split a mesh into one [`Mesh`] per connected shell. Components are ordered by
 /// their first triangle in the input, and keep the original triangle coordinates.
 pub fn split_components(mesh: &Mesh) -> Vec<Mesh> {
+    split_components_indexed(mesh)
+        .into_iter()
+        .map(|(mesh, _)| mesh)
+        .collect()
+}
+
+/// Like [`split_components`], but also returns the source triangle index for each
+/// triangle in each piece, so per-triangle data such as support paint can follow.
+pub fn split_components_indexed(mesh: &Mesh) -> Vec<(Mesh, Vec<usize>)> {
     let welded = weld_mesh(mesh);
     let mut faces = Vec::with_capacity(welded.faces.len());
     let mut sources = Vec::with_capacity(welded.faces.len());
@@ -197,11 +206,12 @@ pub fn split_components(mesh: &Mesh) -> Vec<Mesh> {
         .into_iter()
         .map(|mut component| {
             component.sort_unstable();
-            let triangles = component
-                .into_iter()
-                .map(|face| mesh.triangles[sources[face]])
+            let originals: Vec<usize> = component.iter().map(|&face| sources[face]).collect();
+            let triangles = originals
+                .iter()
+                .map(|&source| mesh.triangles[source])
                 .collect();
-            Mesh { triangles }
+            (Mesh { triangles }, originals)
         })
         .collect()
 }
@@ -1208,6 +1218,23 @@ mod tests {
         tris.extend(offset.clone());
         let mesh = Mesh::new(tris).unwrap();
         assert_eq!(diagnose(&mesh).components, 2);
+
+        let indexed = split_components_indexed(&mesh);
+        assert_eq!(indexed.len(), 2);
+        assert_eq!(
+            indexed[0].1,
+            (0..second_start).collect::<Vec<_>>(),
+            "first piece maps to the first shell's triangles"
+        );
+        assert_eq!(
+            indexed[1].1,
+            (second_start..mesh.triangles.len()).collect::<Vec<_>>(),
+            "second piece maps to the second shell's triangles"
+        );
+        for (part, sources) in &indexed {
+            let expected: Vec<_> = sources.iter().map(|&index| mesh.triangles[index]).collect();
+            assert_eq!(part.triangles, expected);
+        }
 
         let parts = split_components(&mesh);
         assert_eq!(parts.len(), 2);

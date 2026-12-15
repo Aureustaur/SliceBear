@@ -39,7 +39,7 @@ pub use error::{Error, Result};
 pub use gcode::{Audit, Stats};
 pub use machine::{Machine, Point3};
 pub use mesh::{Mesh, ModelInfo};
-pub use mesh_repair::{split_components, MeshDiagnostics, RepairReport};
+pub use mesh_repair::{split_components, split_components_indexed, MeshDiagnostics, RepairReport};
 pub use paint::{PaintKind, PaintedFace};
 pub use placement::{orient, overlapping_pairs, pack_parts, pack_plates, PackedPart, PackedPlate};
 pub use planner::{InfillPattern, PlanSettings, PlannedLayer};
