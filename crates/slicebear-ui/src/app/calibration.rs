@@ -373,7 +373,6 @@ impl SliceBearApp {
         self.preview = Some(preview);
         self.show_layers = true;
         self.preview_generation = self.preview_generation.wrapping_add(1);
-        self.output = target.display().to_string();
 
         let summary = format!(
             "Saved {} ({} bands, {} layers, {:.1} mm tall)",
@@ -1128,12 +1127,13 @@ impl SliceBearApp {
                                 ui.checkbox(
                                     &mut self.calibration.save_to_spool,
                                     format!(
-                                        "Also save calibrated value to active spool ({})",
-                                        short_message(&spool_name, 28)
+                                        "Also save calibrated value to active spool ({}) for {}",
+                                        short_message(&spool_name, 26),
+                                        self.calibration.base.machine_name
                                     ),
                                 )
                                 .on_hover_text(
-                                    "Stores this spool's tuned setting in filament.toml so switching spools applies its calibration automatically.",
+                                    "Stores this spool's tuned setting under this printer in filament.toml so each printer keeps its own calibration.",
                                 );
                             }
                         }
@@ -1166,9 +1166,13 @@ impl SliceBearApp {
 
     fn apply_calibration_to_active_spool(
         &mut self,
-        update: impl FnOnce(&mut Spool),
+        update: impl FnOnce(&mut crate::inventory::SpoolCalibration),
     ) -> Option<String> {
         if !self.calibration.save_to_spool {
+            return None;
+        }
+        let machine_id = self.machine_id.trim().to_string();
+        if machine_id.is_empty() {
             return None;
         }
         let id = self.inventory.selected?;
@@ -1177,14 +1181,15 @@ impl SliceBearApp {
             if !spool.material.eq_ignore_ascii_case(&self.material_id) {
                 return None;
             }
-            update(&mut spool);
+            let entry = spool.machines.entry(machine_id.clone()).or_default();
+            update(entry);
             spool.normalize();
             let name = spool.name.clone();
             self.inventory.update(spool);
             name
         };
         self.persist_inventory();
-        Some(name)
+        Some(format!("{name} [{machine_id}]"))
     }
 
     fn write_calibration_result(&mut self) {

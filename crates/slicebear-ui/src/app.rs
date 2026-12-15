@@ -8,6 +8,7 @@ mod settings;
 mod setup;
 mod wizard;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -24,7 +25,7 @@ use slicebear_core::{
     PaintKind, Preset, SliceReport, SliceRequest,
 };
 
-use crate::inventory::{Inventory, Spool};
+use crate::inventory::{Inventory, Spool, SpoolCalibration};
 use crate::pages::{FilamentEdits, PrintEdits, PrinterEdits, WorkspaceTab};
 use crate::prefs::{load_prefs, save_prefs, UiPrefs};
 use crate::preview::{
@@ -425,9 +426,9 @@ fn status_text(status: &dispatch::PrinterStatus) -> String {
     }
 }
 
-/// Copy the saved slice to a new path and remove the old path. The old file stays in
-/// place when the copy fails, so a failed rename cannot lose the slice.
-fn prepare_saved_target(saved: &Path, target: &Path) -> Result<(), String> {
+/// Copy a staged slice file to a user-chosen destination on drive without deleting
+/// the staged copy, so the user can both Save to Drive and Send to Printer in any order.
+fn copy_slice_to_target(saved: &Path, target: &Path) -> Result<(), String> {
     if saved == target {
         return Ok(());
     }
@@ -440,7 +441,6 @@ fn prepare_saved_target(saved: &Path, target: &Path) -> Result<(), String> {
     }
     std::fs::copy(saved, target)
         .map_err(|error| format!("Cannot save {}: {error}", target.display()))?;
-    let _ = std::fs::remove_file(saved);
     Ok(())
 }
 
@@ -460,17 +460,13 @@ struct SpoolEdit {
     full_g: f64,
     remaining_g: f64,
     link: String,
-    nozzle_temp_c: Option<f64>,
-    bed_temp_c: Option<f64>,
-    flow_ratio: Option<f64>,
-    max_volumetric_flow_mm3_s: Option<f64>,
-    pressure_advance: Option<f64>,
-    retract_mm: Option<f64>,
-    wipe_mm: Option<f64>,
+    defaults: SpoolCalibration,
+    machines: BTreeMap<String, SpoolCalibration>,
+    edit_scope: String,
 }
 
 impl SpoolEdit {
-    fn new(material: &str) -> Self {
+    fn new(material: &str, machine_id: &str) -> Self {
         let base = Spool::default();
         Self {
             id: None,
@@ -481,17 +477,13 @@ impl SpoolEdit {
             full_g: base.full_g,
             remaining_g: base.remaining_g,
             link: String::new(),
-            nozzle_temp_c: None,
-            bed_temp_c: None,
-            flow_ratio: None,
-            max_volumetric_flow_mm3_s: None,
-            pressure_advance: None,
-            retract_mm: None,
-            wipe_mm: None,
+            defaults: SpoolCalibration::default(),
+            machines: BTreeMap::new(),
+            edit_scope: machine_id.to_string(),
         }
     }
 
-    fn from_spool(spool: &Spool) -> Self {
+    fn from_spool(spool: &Spool, machine_id: &str) -> Self {
         Self {
             id: Some(spool.id),
             name: spool.name.clone(),
@@ -501,13 +493,9 @@ impl SpoolEdit {
             full_g: spool.full_g,
             remaining_g: spool.remaining_g,
             link: spool.link.clone(),
-            nozzle_temp_c: spool.nozzle_temp_c,
-            bed_temp_c: spool.bed_temp_c,
-            flow_ratio: spool.flow_ratio,
-            max_volumetric_flow_mm3_s: spool.max_volumetric_flow_mm3_s,
-            pressure_advance: spool.pressure_advance,
-            retract_mm: spool.retract_mm,
-            wipe_mm: spool.wipe_mm,
+            defaults: spool.default_calibration(),
+            machines: spool.machines.clone(),
+            edit_scope: machine_id.to_string(),
         }
     }
 
@@ -521,15 +509,10 @@ impl SpoolEdit {
             full_g: self.full_g,
             remaining_g: self.remaining_g,
             link: self.link.trim().to_string(),
-            nozzle_temp_c: self.nozzle_temp_c,
-            bed_temp_c: self.bed_temp_c,
-            flow_ratio: self.flow_ratio,
-            max_volumetric_flow_mm3_s: self.max_volumetric_flow_mm3_s,
-            pressure_advance: self.pressure_advance,
-            retract_mm: self.retract_mm,
-            wipe_mm: self.wipe_mm,
+            machines: self.machines,
             ..Spool::default()
         };
+        spool.set_default_calibration(self.defaults);
         if spool.name.is_empty() {
             spool.name = "Unnamed spool".to_string();
         }
@@ -571,8 +554,6 @@ pub struct SliceBearApp {
     view_rect: egui::Rect,
     logo: Option<egui::TextureHandle>,
     gap_mm: f64,
-    output: String,
-    output_auto: bool,
     add_path: String,
     models: Vec<LoadedModel>,
     /// The automatic split. Empty while a new pack is running.
@@ -839,11 +820,6 @@ impl SliceBearApp {
                     "nearest".to_string(),
                 )
             });
-        let output = std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join("slicebear-output.gcode")
-            .display()
-            .to_string();
         let (load_tx, load_rx) = mpsc::channel();
         let (pack_tx, pack_rx) = mpsc::channel();
         let theme_mode = prefs.theme;
@@ -900,8 +876,6 @@ impl SliceBearApp {
             view_rect: egui::Rect::NOTHING,
             logo,
             gap_mm: DEFAULT_PART_GAP_MM,
-            output,
-            output_auto: true,
             add_path: String::new(),
             models: Vec::new(),
             plates: Vec::new(),
@@ -1185,17 +1159,11 @@ impl SliceBearApp {
         self.transform_undo.clear();
         self.transform_redo.clear();
         if let Some(report) = &self.report {
-            self.output = report.output.display().to_string();
             if let Some(name) = report.output.file_name() {
                 self.browse_name = name.to_string_lossy().to_string();
             }
-        } else if let Some(path) = self.auto_output_path() {
-            // Give a new plate its own suggested name, even when another plate used a
-            // custom name, so a later slice cannot overwrite that other file.
-            self.output = path.display().to_string();
-            if let Some(name) = path.file_name() {
-                self.browse_name = name.to_string_lossy().to_string();
-            }
+        } else {
+            self.browse_name = self.suggested_file_name();
         }
         self.fit_view(self.bed());
         self.set_notice(Notice::Info(format!(
@@ -3045,22 +3013,26 @@ impl SliceBearApp {
         }
     }
 
-    fn auto_output_path(&self) -> Option<PathBuf> {
-        let model = self
+    fn suggested_file_name(&self) -> String {
+        let stem = self
             .active_models()
             .first()
             .and_then(|index| self.models.get(*index))
-            .or_else(|| self.models.first())?;
-        let stem = model.path.file_stem()?.to_string_lossy();
-        let mut clean = String::with_capacity(stem.len());
-        for character in stem.chars() {
-            if matches!(
-                character,
-                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
-            ) {
-                clean.push('_');
-            } else {
-                clean.push(character);
+            .or_else(|| self.models.first())
+            .and_then(|model| model.path.file_stem())
+            .map(|s| s.to_string_lossy().into_owned());
+        let mut clean = String::new();
+        if let Some(stem) = stem {
+            clean.reserve(stem.len());
+            for character in stem.chars() {
+                if matches!(
+                    character,
+                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                ) {
+                    clean.push('_');
+                } else {
+                    clean.push(character);
+                }
             }
         }
         let clean = clean.trim().trim_matches('.');
@@ -3070,20 +3042,19 @@ impl SliceBearApp {
         } else {
             String::new()
         };
-        let folder = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        Some(folder.join(format!("{clean}{suffix}.gcode")))
+        format!("{clean}{suffix}.gcode")
+    }
+
+    fn staged_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("slicebear-staged-{}", std::process::id()))
+    }
+
+    fn staged_slice_path(&self) -> PathBuf {
+        Self::staged_dir().join(self.suggested_file_name())
     }
 
     fn refresh_auto_output(&mut self) {
-        if !self.output_auto {
-            return;
-        }
-        if let Some(path) = self.auto_output_path() {
-            self.output = path.display().to_string();
-            if let Some(name) = path.file_name() {
-                self.browse_name = name.to_string_lossy().to_string();
-            }
-        }
+        self.browse_name = self.suggested_file_name();
     }
 
     fn last_sliced_path(&self) -> Option<PathBuf> {
@@ -3106,28 +3077,20 @@ impl SliceBearApp {
 
     fn open_export_prompt(&mut self) {
         let Some(saved) = self.last_sliced_path() else {
-            self.set_notice(Notice::Error("Slice a plate before exporting".to_string()));
+            self.set_notice(Notice::Error("Slice a plate before saving".to_string()));
             return;
         };
         let target = self
-            .slice_target()
-            .unwrap_or_else(|| saved.clone())
+            .browse_dir
+            .join(self.suggested_file_name())
             .display()
             .to_string();
+        self.browse_name = self.suggested_file_name();
         self.save_prompt = Some(SavePrompt {
             saved,
             target,
             error: None,
         });
-    }
-
-    fn slice_target(&self) -> Option<PathBuf> {
-        let text = self.output.trim();
-        if text.is_empty() {
-            return None;
-        }
-        let path = PathBuf::from(text);
-        path.file_name().is_some().then_some(path)
     }
 
     fn request_slice(&mut self, ctx: &egui::Context, send_after: bool) {
@@ -3140,15 +3103,8 @@ impl SliceBearApp {
             ));
             return;
         }
-        if self.output_auto {
-            self.refresh_auto_output();
-        }
-        let Some(output) = self.slice_target() else {
-            self.set_notice(Notice::Error(
-                "Choose a save name before slicing".to_string(),
-            ));
-            return;
-        };
+        self.refresh_auto_output();
+        let output = self.staged_slice_path();
         self.start_slice(ctx, output, send_after);
     }
 
@@ -3215,7 +3171,11 @@ impl SliceBearApp {
             std::process::id(),
             self.slice_seq
         ));
-        let spool_cal = self.inventory.selected().cloned();
+        let spool_cal = self
+            .inventory
+            .selected()
+            .map(|spool| spool.resolved_calibration(&self.machine_id))
+            .unwrap_or_default();
         let request = SliceRequest {
             model: self.models[model_index].path.clone(),
             config_dir: self.config_dir.clone(),
@@ -3257,15 +3217,13 @@ impl SliceBearApp {
                 scarf_length_mm: Some(self.scarf_length_mm),
                 scarf_steps: Some(self.scarf_steps),
                 seam_position: Some(self.seam_position.clone()),
-                nozzle_temp_c: spool_cal.as_ref().and_then(|s| s.nozzle_temp_c),
-                bed_temp_c: spool_cal.as_ref().and_then(|s| s.bed_temp_c),
-                flow_ratio: spool_cal.as_ref().and_then(|s| s.flow_ratio),
-                max_volumetric_flow_mm3_s: spool_cal
-                    .as_ref()
-                    .and_then(|s| s.max_volumetric_flow_mm3_s),
-                pressure_advance: spool_cal.as_ref().and_then(|s| s.pressure_advance),
-                retract_override_mm: spool_cal.as_ref().and_then(|s| s.retract_mm),
-                wipe_mm: spool_cal.as_ref().and_then(|s| s.wipe_mm),
+                nozzle_temp_c: spool_cal.nozzle_temp_c,
+                bed_temp_c: spool_cal.bed_temp_c,
+                flow_ratio: spool_cal.flow_ratio,
+                max_volumetric_flow_mm3_s: spool_cal.max_volumetric_flow_mm3_s,
+                pressure_advance: spool_cal.pressure_advance,
+                retract_override_mm: spool_cal.retract_mm,
+                wipe_mm: spool_cal.wipe_mm,
             },
             dispatch: false,
         };
@@ -3699,7 +3657,14 @@ impl SliceBearApp {
                     );
                     if let Some(summary) = spool.calibration_summary() {
                         ui.label(
-                            RichText::new(format!("Tuned: {summary}"))
+                            RichText::new(format!("Default: {summary}"))
+                                .small()
+                                .color(palette.ok_text),
+                        );
+                    }
+                    for (machine_id, summary) in spool.machine_summaries() {
+                        ui.label(
+                            RichText::new(format!("{machine_id}: {summary}"))
                                 .small()
                                 .color(palette.ok_text),
                         );
@@ -3738,7 +3703,7 @@ impl SliceBearApp {
             ui.separator();
         }
         if let Some(spool) = edit {
-            self.spool_edit = Some(SpoolEdit::from_spool(&spool));
+            self.spool_edit = Some(SpoolEdit::from_spool(&spool, &self.machine_id));
             self.link_error = None;
         }
         if let Some(id) = delete {
@@ -3764,7 +3729,7 @@ impl SliceBearApp {
         }
         ui.add_space(4.0);
         if self.spool_edit.is_none() && ui.button("+ Add spool").clicked() {
-            self.spool_edit = Some(SpoolEdit::new(&self.material_id));
+            self.spool_edit = Some(SpoolEdit::new(&self.material_id, &self.machine_id));
             self.link_error = None;
         }
         if let Some(draft) = self.spool_edit.take() {
@@ -3897,10 +3862,48 @@ impl SliceBearApp {
             .id_salt(("spool-cal", draft.id.unwrap_or(0)))
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new("When set, these tuned values override the base material profile whenever this spool is active.")
-                        .small()
-                        .color(palette.muted_text),
+                    RichText::new(
+                        "Tune settings per printer (recommended) or as a spool-wide fallback.",
+                    )
+                    .small()
+                    .color(palette.muted_text),
                 );
+                let mut scopes: Vec<(String, String)> =
+                    vec![(String::new(), "All printers (spool default)".to_string())];
+                if let Some(catalog) = &self.catalog {
+                    for machine in &catalog.machines {
+                        scopes.push((
+                            machine.id.clone(),
+                            format!("{} ({})", machine.name, machine.id),
+                        ));
+                    }
+                }
+                for key in draft.machines.keys() {
+                    if !scopes.iter().any(|(id, _)| id == key) {
+                        scopes.push((key.clone(), key.clone()));
+                    }
+                }
+                let scope_label = scopes
+                    .iter()
+                    .find(|(id, _)| *id == draft.edit_scope)
+                    .map(|(_, lbl)| lbl.clone())
+                    .unwrap_or_else(|| draft.edit_scope.clone());
+                ui.horizontal(|ui| {
+                    ui.label("Printer scope");
+                    egui::ComboBox::from_id_salt(("spool-cal-scope", draft.id.unwrap_or(0)))
+                        .selected_text(scope_label)
+                        .show_ui(ui, |ui| {
+                            for (id, lbl) in &scopes {
+                                ui.selectable_value(&mut draft.edit_scope, id.clone(), lbl);
+                            }
+                        });
+                });
+                let scope = draft.edit_scope.clone();
+                let mut current = if scope.is_empty() {
+                    draft.defaults.clone()
+                } else {
+                    draft.machines.get(&scope).cloned().unwrap_or_default()
+                };
                 let mut edit_opt = |label: &str,
                                     slot: &mut Option<f64>,
                                     default_val: f64,
@@ -3924,21 +3927,70 @@ impl SliceBearApp {
                         }
                     });
                 };
-                edit_opt("Nozzle temp", &mut draft.nozzle_temp_c, 210.0, 150.0..=300.0, 1.0, " °C", 0);
-                edit_opt("Bed temp", &mut draft.bed_temp_c, 60.0, 0.0..=130.0, 1.0, " °C", 0);
-                edit_opt("Flow ratio", &mut draft.flow_ratio, 1.0, 0.5..=1.5, 0.01, "", 2);
-                edit_opt("Max volumetric flow", &mut draft.max_volumetric_flow_mm3_s, 14.0, 0.1..=60.0, 0.2, " mm³/s", 1);
-                edit_opt("Pressure advance", &mut draft.pressure_advance, 0.04, 0.0..=2.0, 0.002, "", 3);
-                edit_opt("Retract", &mut draft.retract_mm, 1.0, 0.0..=5.0, 0.1, " mm", 2);
-                edit_opt("Wipe", &mut draft.wipe_mm, 1.0, 0.0..=20.0, 0.1, " mm", 1);
-                if ui.small_button("Clear overrides").clicked() {
-                    draft.nozzle_temp_c = None;
-                    draft.bed_temp_c = None;
-                    draft.flow_ratio = None;
-                    draft.max_volumetric_flow_mm3_s = None;
-                    draft.pressure_advance = None;
-                    draft.retract_mm = None;
-                    draft.wipe_mm = None;
+                edit_opt(
+                    "Nozzle temp",
+                    &mut current.nozzle_temp_c,
+                    210.0,
+                    150.0..=300.0,
+                    1.0,
+                    " °C",
+                    0,
+                );
+                edit_opt(
+                    "Bed temp",
+                    &mut current.bed_temp_c,
+                    60.0,
+                    0.0..=130.0,
+                    1.0,
+                    " °C",
+                    0,
+                );
+                edit_opt(
+                    "Flow ratio",
+                    &mut current.flow_ratio,
+                    1.0,
+                    0.5..=1.5,
+                    0.01,
+                    "",
+                    2,
+                );
+                edit_opt(
+                    "Max volumetric flow",
+                    &mut current.max_volumetric_flow_mm3_s,
+                    14.0,
+                    0.1..=60.0,
+                    0.2,
+                    " mm³/s",
+                    1,
+                );
+                edit_opt(
+                    "Pressure advance",
+                    &mut current.pressure_advance,
+                    0.04,
+                    0.0..=2.0,
+                    0.002,
+                    "",
+                    3,
+                );
+                edit_opt(
+                    "Retract",
+                    &mut current.retract_mm,
+                    1.0,
+                    0.0..=5.0,
+                    0.1,
+                    " mm",
+                    2,
+                );
+                edit_opt("Wipe", &mut current.wipe_mm, 1.0, 0.0..=20.0, 0.1, " mm", 1);
+                if ui.small_button("Clear scope overrides").clicked() {
+                    current = SpoolCalibration::default();
+                }
+                if scope.is_empty() {
+                    draft.defaults = current;
+                } else if current.is_empty() {
+                    draft.machines.remove(&scope);
+                } else {
+                    draft.machines.insert(scope, current);
                 }
             });
         let mut save = false;
@@ -4044,17 +4096,22 @@ impl SliceBearApp {
                             .iter()
                             .rposition(|layer| !layer.segments.is_empty())
                             .unwrap_or(0);
+                        let file_name = target
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "slice".to_string());
+                        if let Some(prev) = self.report.as_ref().map(|r| r.output.clone()) {
+                            if prev != target && prev.starts_with(Self::staged_dir()) {
+                                let _ = std::fs::remove_file(prev);
+                            }
+                        }
                         self.set_notice(Notice::Info(format!(
-                            "Wrote {} ({} layers, {} in {})",
-                            target.display(),
+                            "Sliced {file_name} ({} layers, {} in {})",
                             report.layers,
                             format_bytes(report.output_bytes),
                             elapsed
                         )));
-                        self.output = target.display().to_string();
-                        if let Some(name) = target.file_name() {
-                            self.browse_name = name.to_string_lossy().to_string();
-                        }
+                        self.browse_name = file_name;
                         self.report = Some(report);
                         self.preview = Some(preview);
                         self.preview_generation = self.preview_generation.wrapping_add(1);
@@ -4174,7 +4231,6 @@ impl SliceBearApp {
     fn side_panel(&mut self, ctx: &egui::Context) -> (bool, bool, bool, bool) {
         let mut repack = false;
         let mut slice = false;
-        let mut slice_and_send = false;
         let mut export_gcode = false;
         let mut clear = false;
         let mut reload = false;
@@ -4276,19 +4332,22 @@ impl SliceBearApp {
                             if let Some(dest) = &destination {
                                 let spacing = ui.spacing().item_spacing.x;
                                 let half = ((ui.available_width() - spacing) * 0.5).max(80.0);
-                                ui.checkbox(&mut self.auto_start_on_send, "Start print immediately after upload");
+                                ui.checkbox(
+                                    &mut self.auto_start_on_send,
+                                    "Send and print immediately",
+                                );
                                 ui.horizontal(|ui| {
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("Export G-code...")
+                                                RichText::new("Save to Drive")
                                                     .strong()
                                                     .color(Color32::WHITE),
                                             )
                                             .fill(export_fill)
                                             .min_size(egui::vec2(half, 36.0)),
                                         )
-                                        .on_hover_text("Save or rename the sliced G-code file")
+                                        .on_hover_text("Choose a folder on disk to save this sliced G-code file")
                                         .clicked()
                                     {
                                         export_gcode = true;
@@ -4298,7 +4357,7 @@ impl SliceBearApp {
                                     } else if self.auto_start_on_send {
                                         "Send & Print Now"
                                     } else {
-                                        "Send to printer"
+                                        "Send to Printer"
                                     };
                                     let offline =
                                         self.printer_status.is_none() && self.printer_error.is_some();
@@ -4340,14 +4399,14 @@ impl SliceBearApp {
                             } else if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Export G-code...")
+                                        RichText::new("Save to Drive")
                                             .strong()
                                             .color(Color32::WHITE),
                                     )
                                     .fill(export_fill)
                                     .min_size(egui::vec2(ui.available_width(), 36.0)),
                                 )
-                                .on_hover_text("Save or rename the sliced G-code file")
+                                .on_hover_text("Choose a folder on disk to save this sliced G-code file")
                                 .clicked()
                             {
                                 export_gcode = true;
@@ -4361,80 +4420,14 @@ impl SliceBearApp {
                             } else if self.plates.len() > 1 {
                                 "Slice plate"
                             } else {
-                                "Slice now"
+                                "Slice"
                             };
                             let slice_fill = if can_slice {
                                 Color32::from_rgb(38, 128, 224)
                             } else {
                                 Color32::from_gray(52)
                             };
-                            let printer_offline =
-                                self.printer_status.is_none() && self.printer_error.is_some();
-                            let send_enabled =
-                                can_slice && self.dispatch_rx.is_none() && !printer_offline;
-                            let send_fill = if send_enabled {
-                                Color32::from_rgb(218, 108, 32)
-                            } else {
-                                Color32::from_gray(70)
-                            };
-                            if let Some(dest) = &destination {
-                                let spacing = ui.spacing().item_spacing.x;
-                                let half = ((ui.available_width() - spacing) * 0.5).max(80.0);
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .add_enabled(
-                                            can_slice,
-                                            egui::Button::new(
-                                                RichText::new(slice_label)
-                                                    .strong()
-                                                    .color(if can_slice {
-                                                        Color32::WHITE
-                                                    } else {
-                                                        Color32::from_gray(145)
-                                                    }),
-                                            )
-                                            .fill(slice_fill)
-                                            .min_size(egui::vec2(half, 36.0)),
-                                        )
-                                        .on_hover_text("Slice the plate and preview layers (Ctrl+Enter)")
-                                        .clicked()
-                                    {
-                                        slice = true;
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            send_enabled,
-                                            egui::Button::new(
-                                                RichText::new("Slice & Send")
-                                                    .strong()
-                                                    .color(if send_enabled {
-                                                        Color32::WHITE
-                                                    } else {
-                                                        Color32::from_gray(145)
-                                                    }),
-                                            )
-                                            .fill(send_fill)
-                                            .min_size(egui::vec2(half, 36.0)),
-                                        )
-                                        .on_hover_text(if printer_offline {
-                                            format!(
-                                                "Printer offline: {}. Choose Refresh to try again.",
-                                                short_message(
-                                                    self.printer_error.as_deref().unwrap_or(""),
-                                                    90
-                                                )
-                                            )
-                                        } else {
-                                            format!(
-                                                "Slice the plate and send to {dest} (Ctrl+Shift+Enter)"
-                                            )
-                                        })
-                                        .clicked()
-                                    {
-                                        slice_and_send = true;
-                                    }
-                                });
-                            } else if ui
+                            if ui
                                 .add_enabled(
                                     can_slice,
                                     egui::Button::new(
@@ -4595,13 +4588,16 @@ impl SliceBearApp {
                     if let Some(summary) = self
                         .inventory
                         .selected()
-                        .and_then(Spool::calibration_summary)
+                        .and_then(|spool| spool.calibration_summary_for(&self.machine_id))
                     {
                         let palette = UiPalette::from_visuals(ui.visuals());
                         ui.label(
-                            RichText::new(format!("Spool tuning: {summary}"))
-                                .small()
-                                .color(palette.ok_text),
+                            RichText::new(format!(
+                                "Spool tuning ({}): {summary}",
+                                self.machine_id
+                            ))
+                            .small()
+                            .color(palette.ok_text),
                         );
                     }
                     if choice != self.inventory.selected {
@@ -4956,11 +4952,6 @@ impl SliceBearApp {
                             "The slicer writes a line for each move. Dense infill and many short paths make a large file.",
                         );
                     }
-                    ui.label(
-                        RichText::new(report.output.display().to_string())
-                            .small()
-                            .color(Color32::from_gray(145)),
-                    );
                 }
                 ui.add_space(10.0);
                 ui.label(
@@ -4979,65 +4970,6 @@ impl SliceBearApp {
                     ui.separator();
                     transform_inputs = self.transform_inputs(ui, index);
                 }
-                ui.add_space(4.0);
-                ui.separator();
-                ui.label(RichText::new("Output").strong());
-                if ui.text_edit_singleline(&mut self.output).changed() {
-                    self.output_auto = false;
-                }
-                ui.horizontal_wrapped(|ui| {
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                    if ui
-                        .button("Part name")
-                        .on_hover_text("Use the first model name as the save name")
-                        .clicked()
-                    {
-                        self.output_auto = true;
-                        self.refresh_auto_output();
-                    }
-                    if ui.button("Browse...").clicked() {
-                        if let Some(path) = self.slice_target() {
-                            if let Some(parent) = path
-                                .parent()
-                                .filter(|parent| !parent.as_os_str().is_empty())
-                            {
-                                self.browse_dir = parent.to_path_buf();
-                            }
-                            if let Some(name) = path.file_name() {
-                                self.browse_name = name.to_string_lossy().to_string();
-                            }
-                        }
-                        self.browse_open = true;
-                    }
-                    let has_output = self.slice_target().is_some();
-                    if ui
-                        .add_enabled(has_output, egui::Button::new("Open folder"))
-                        .clicked()
-                    {
-                        if let Some(folder) = self
-                            .slice_target()
-                            .and_then(|path| path.parent().map(Path::to_path_buf))
-                        {
-                            match std::process::Command::new("xdg-open")
-                                .arg(&folder)
-                                .spawn()
-                            {
-                                Ok(_) => {}
-                                Err(error) => self.set_notice(Notice::Error(format!(
-                                    "Cannot open {}: {error}",
-                                    folder.display()
-                                ))),
-                            }
-                        }
-                    }
-                    if ui
-                        .add_enabled(has_output, egui::Button::new("Copy path"))
-                        .clicked()
-                    {
-                        ctx.copy_text(self.output.clone());
-                        self.set_notice(Notice::Info("Output path copied".to_string()));
-                    }
-                });
                 ui.add_space(4.0);
                     });
             });
@@ -5090,9 +5022,6 @@ impl SliceBearApp {
         }
         if export_gcode {
             self.open_export_prompt();
-        }
-        if slice_and_send {
-            self.request_slice(ctx, true);
         }
         if send_slice {
             self.send_current_slice(ctx);
@@ -6659,8 +6588,18 @@ impl SliceBearApp {
             self.browse_dir = directory;
         }
         if let Some(path) = choose {
-            self.output = path.display().to_string();
-            self.output_auto = false;
+            if let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                self.browse_dir = parent.to_path_buf();
+            }
+            if let Some(name) = path.file_name() {
+                self.browse_name = name.to_string_lossy().to_string();
+            }
+            if let Some(prompt) = self.save_prompt.as_mut() {
+                prompt.target = path.display().to_string();
+            }
             self.browse_open = false;
         } else if close {
             self.browse_open = false;
@@ -6866,105 +6805,37 @@ impl SliceBearApp {
         self.save_prompt = Some(prompt);
     }
 
-    fn remember_saved_target(&mut self, target: &Path) {
-        if let Some(report) = &mut self.report {
-            report.output = target.to_path_buf();
-        }
-        self.output = target.display().to_string();
-        self.output_auto = false;
-        if let Some(name) = target.file_name() {
-            self.browse_name = name.to_string_lossy().to_string();
-        }
-    }
-
     fn save_as(&mut self, prompt: SavePrompt, ctx: &egui::Context) {
         let target = match resolve_save_target(&prompt) {
             Ok(target) => target,
             Err(error) => return self.fail_save(prompt, error),
         };
-        if let Err(error) = prepare_saved_target(&prompt.saved, &target) {
+        if let Err(error) = copy_slice_to_target(&prompt.saved, &target) {
             return self.fail_save(prompt, error);
         }
-        self.remember_saved_target(&target);
+        if let Some(parent) = target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            self.browse_dir = parent.to_path_buf();
+        }
+        if let Some(name) = target.file_name() {
+            self.browse_name = name.to_string_lossy().to_string();
+        }
         self.save_prompt = None;
         self.set_notice(Notice::Info(format!("Saved {}", target.display())));
         ctx.request_repaint();
-    }
-
-    fn send_as(&mut self, mut prompt: SavePrompt, ctx: &egui::Context) {
-        let Some(profile) = self
-            .catalog
-            .as_ref()
-            .and_then(|catalog| catalog.machine(&self.machine_id))
-            .map(|machine| machine.profile.clone())
-        else {
-            return self.fail_save(prompt, "The selected machine profile is not loaded");
-        };
-        if self.dispatch_rx.is_some() {
-            return self.fail_save(prompt, "Wait for the current send to finish");
-        }
-        let target = match resolve_save_target(&prompt) {
-            Ok(target) => target,
-            Err(error) => return self.fail_save(prompt, error),
-        };
-        if let Err(error) = prepare_saved_target(&prompt.saved, &target) {
-            return self.fail_save(prompt, error);
-        }
-        self.remember_saved_target(&target);
-        prompt.saved = target.clone();
-        let gcode = match std::fs::read_to_string(&target) {
-            Ok(gcode) => gcode,
-            Err(error) => {
-                return self.fail_save(prompt, format!("Cannot read {}: {error}", target.display()))
-            }
-        };
-        let file_name = target
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| target.display().to_string());
-        self.pending_stock = self.spool_usage();
-        let (tx, rx) = mpsc::channel();
-        prompt.error = None;
-        self.dispatch_rx = Some(rx);
-        self.dispatch_saved = Some(target.clone());
-        self.save_prompt = Some(prompt);
-        self.notice = Some(Notice::Info(format!("Sending {file_name}...")));
-        let ctx = ctx.clone();
-        let auto_start = self.auto_start_on_send;
-        let mut profile = profile;
-        if let Some(net) = profile.network.as_mut() {
-            net.auto_start_print = auto_start;
-        }
-        std::thread::spawn(move || {
-            let result =
-                dispatch::send(&profile, &gcode, &target).map_err(|error| error.to_string());
-            let _ = tx.send(result);
-            ctx.request_repaint();
-        });
     }
 
     fn draw_save_window(&mut self, ctx: &egui::Context) {
         let Some(mut prompt) = self.save_prompt.take() else {
             return;
         };
-        let destination = self
-            .catalog
-            .as_ref()
-            .and_then(|catalog| catalog.machine(&self.machine_id))
-            .and_then(|machine| machine.profile.network.as_ref())
-            .and_then(network_destination);
-        let sending = self.dispatch_rx.is_some();
         let mut save = false;
-        let mut send = false;
+        let mut browse = false;
         let mut close = false;
         let mut open_folder = false;
-        let mut copy_path = false;
-        let title = if destination.is_some() {
-            "Save or send slice"
-        } else {
-            "Save slice (save only)"
-        };
-        egui::Window::new(title)
+        egui::Window::new("Save G-code to Drive")
             .id(Id::new("save-slice"))
             .collapsible(false)
             .resizable(false)
@@ -6972,69 +6843,31 @@ impl SliceBearApp {
             .order(Order::Foreground)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                let intro = if destination.is_some() {
-                    "The slice is saved. Change the name or folder and click Save as. Click Send as to save and send it. Click Keep this name to keep the current file."
-                } else {
-                    "The slice is saved. Change the name or folder and click Save as. Click Keep this name to keep the current file."
-                };
-                ui.label(intro);
-                if let Some(destination) = &destination {
-                    ui.label(
-                        RichText::new(format!("Send destination: {destination}"))
-                            .small()
-                            .color(Color32::from_gray(185)),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new(
-                            "Save only: this machine profile has no send destination.",
-                        )
-                        .small()
-                        .color(Color32::from_gray(185)),
-                    );
-                }
-                ui.label(
-                    RichText::new(prompt.saved.display().to_string())
-                        .small()
-                        .color(Color32::from_gray(145)),
-                );
+                ui.label("Choose where to save the sliced G-code file on your computer.");
                 ui.add_space(5.0);
-                ui.label(RichText::new("Save as").strong());
-                ui.add(
-                    egui::TextEdit::singleline(&mut prompt.target)
-                        .hint_text("part name.gcode")
-                        .desired_width(460.0),
-                );
+                ui.label(RichText::new("Save path").strong());
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut prompt.target)
+                            .hint_text("part name.gcode")
+                            .desired_width(400.0),
+                    );
+                    if ui.button("Browse...").clicked() {
+                        browse = true;
+                    }
+                });
                 if let Some(error) = &prompt.error {
                     ui.colored_label(Color32::from_rgb(255, 125, 125), error);
                 }
-                if sending {
-                    ui.label(RichText::new("Sending...").small());
-                }
                 ui.add_space(5.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!sending, egui::Button::new("Save as"))
-                        .clicked()
-                    {
+                    if ui.button("Save").clicked() {
                         save = true;
-                    }
-                    if let Some(destination) = &destination {
-                        if ui
-                            .add_enabled(!sending, egui::Button::new("Send as"))
-                            .on_hover_text(format!("Save and send to {destination}"))
-                            .clicked()
-                        {
-                            send = true;
-                        }
                     }
                     if ui.button("Open folder").clicked() {
                         open_folder = true;
                     }
-                    if ui.button("Copy path").clicked() {
-                        copy_path = true;
-                    }
-                    if ui.button("Keep this name").clicked() {
+                    if ui.button("Cancel").clicked() {
                         close = true;
                     }
                 });
@@ -7043,13 +6876,18 @@ impl SliceBearApp {
             self.save_as(prompt, ctx);
             return;
         }
-        if send {
-            self.send_as(prompt, ctx);
-            return;
-        }
-        if copy_path {
-            ctx.copy_text(prompt.target.clone());
-            self.set_notice(Notice::Info("Save path copied".to_string()));
+        if browse {
+            let current = PathBuf::from(prompt.target.trim());
+            if let Some(parent) = current
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty() && parent.is_dir())
+            {
+                self.browse_dir = parent.to_path_buf();
+            }
+            if let Some(name) = current.file_name() {
+                self.browse_name = name.to_string_lossy().to_string();
+            }
+            self.browse_open = true;
         }
         if open_folder {
             if let Some(folder) = Path::new(&prompt.target).parent() {
@@ -7641,13 +7479,13 @@ fn preset_label(preset: Preset) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        camera_screen_offset, fit_transform, format_bytes, format_filament, format_slice_time,
-        format_travel, format_volume, network_destination, orbit_focus_from_pan,
-        orbit_pan_for_focus, orientation_lines, prepare_saved_target, resolve_machine,
-        resolve_material, resolve_save_target, saved_print_settings, status_text,
-        trim_stored_previews, view_preset_for_key, Catalog, Plate, PlateSlice, Preset, PrintEdits,
-        SavePrompt, UiPrefs, ViewPreset, BOTTOM_PITCH, FRONT_PITCH, MAX_STORED_PREVIEWS, PITCH_MAX,
-        PITCH_MIN, SIDE_YAW, TOP_PITCH,
+        camera_screen_offset, copy_slice_to_target, fit_transform, format_bytes, format_filament,
+        format_slice_time, format_travel, format_volume, network_destination, orbit_focus_from_pan,
+        orbit_pan_for_focus, orientation_lines, resolve_machine, resolve_material,
+        resolve_save_target, saved_print_settings, status_text, trim_stored_previews,
+        view_preset_for_key, Catalog, Plate, PlateSlice, Preset, PrintEdits, SavePrompt, UiPrefs,
+        ViewPreset, BOTTOM_PITCH, FRONT_PITCH, MAX_STORED_PREVIEWS, PITCH_MAX, PITCH_MIN, SIDE_YAW,
+        TOP_PITCH,
     };
     use eframe::egui;
     use slicebear_core::dispatch::PrinterStatus;
@@ -7902,10 +7740,13 @@ mod tests {
         let target = dir.join("nested/new.gcode");
         std::fs::write(&old, "G28\n").unwrap();
 
-        prepare_saved_target(&old, &old).unwrap();
+        copy_slice_to_target(&old, &old).unwrap();
         assert!(old.exists(), "keeping the same path must not move the file");
-        prepare_saved_target(&old, &target).unwrap();
-        assert!(!old.exists(), "the old file must be removed after the copy");
+        copy_slice_to_target(&old, &target).unwrap();
+        assert!(
+            old.exists(),
+            "staged file must remain available for sending after Save to Drive"
+        );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "G28\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7920,7 +7761,7 @@ mod tests {
         std::fs::write(&old, "G28\n").unwrap();
         std::fs::write(&blocker, "blocker").unwrap();
 
-        let error = prepare_saved_target(&old, &blocker.join("new.gcode")).unwrap_err();
+        let error = copy_slice_to_target(&old, &blocker.join("new.gcode")).unwrap_err();
         assert!(!error.is_empty());
         assert!(old.exists(), "a failed save must keep the source file");
         let _ = std::fs::remove_dir_all(&dir);

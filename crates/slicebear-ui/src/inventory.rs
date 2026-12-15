@@ -4,6 +4,7 @@
 //! prints, a spool says how much of a colour is left. The file lives next to
 //! `ui.toml`, so it follows the same XDG config directory.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -11,21 +12,9 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_FULL_G: f64 = 1000.0;
 pub const DEFAULT_COLOR: &str = "#C9CDD4";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Spool {
-    pub id: u64,
-    pub name: String,
-    /// Material profile id, for example `pla` or `petg`.
-    pub material: String,
-    pub color_name: String,
-    /// `#RRGGBB`. The picker shows this colour.
-    pub color: String,
-    pub full_g: f64,
-    pub remaining_g: f64,
-    pub link: String,
-    #[serde(default)]
-    pub notes: String,
+pub struct SpoolCalibration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nozzle_temp_c: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,50 +31,8 @@ pub struct Spool {
     pub wipe_mm: Option<f64>,
 }
 
-impl Default for Spool {
-    fn default() -> Self {
-        Self {
-            id: 0,
-            name: String::new(),
-            material: String::new(),
-            color_name: String::new(),
-            color: DEFAULT_COLOR.to_string(),
-            full_g: DEFAULT_FULL_G,
-            remaining_g: DEFAULT_FULL_G,
-            link: String::new(),
-            notes: String::new(),
-            nozzle_temp_c: None,
-            bed_temp_c: None,
-            flow_ratio: None,
-            max_volumetric_flow_mm3_s: None,
-            pressure_advance: None,
-            retract_mm: None,
-            wipe_mm: None,
-        }
-    }
-}
-
-impl Spool {
-    pub fn color32(&self) -> eframe::egui::Color32 {
-        let [r, g, b] = hex_to_rgb(&self.color).unwrap_or([201, 205, 212]);
-        eframe::egui::Color32::from_rgb(r, g, b)
-    }
-
-    /// How much of the spool is left, 0..=1.
-    pub fn percent_left(&self) -> f32 {
-        if self.full_g <= 0.0 {
-            return 0.0;
-        }
-        (self.remaining_g / self.full_g).clamp(0.0, 1.0) as f32
-    }
-
-    /// Clamp values that could come from a hand-edited file or an old version.
+impl SpoolCalibration {
     pub fn normalize(&mut self) {
-        self.full_g = self.full_g.clamp(1.0, 100_000.0);
-        self.remaining_g = self.remaining_g.clamp(0.0, self.full_g);
-        if normalize_hex(&self.color).is_none() {
-            self.color = DEFAULT_COLOR.to_string();
-        }
         self.nozzle_temp_c = self
             .nozzle_temp_c
             .filter(|v| v.is_finite())
@@ -116,7 +63,31 @@ impl Spool {
             .map(|v| v.clamp(0.0, 20.0));
     }
 
-    pub fn calibration_summary(&self) -> Option<String> {
+    pub fn is_empty(&self) -> bool {
+        self.nozzle_temp_c.is_none()
+            && self.bed_temp_c.is_none()
+            && self.flow_ratio.is_none()
+            && self.max_volumetric_flow_mm3_s.is_none()
+            && self.pressure_advance.is_none()
+            && self.retract_mm.is_none()
+            && self.wipe_mm.is_none()
+    }
+
+    pub fn merged_with(&self, over: &Self) -> Self {
+        Self {
+            nozzle_temp_c: over.nozzle_temp_c.or(self.nozzle_temp_c),
+            bed_temp_c: over.bed_temp_c.or(self.bed_temp_c),
+            flow_ratio: over.flow_ratio.or(self.flow_ratio),
+            max_volumetric_flow_mm3_s: over
+                .max_volumetric_flow_mm3_s
+                .or(self.max_volumetric_flow_mm3_s),
+            pressure_advance: over.pressure_advance.or(self.pressure_advance),
+            retract_mm: over.retract_mm.or(self.retract_mm),
+            wipe_mm: over.wipe_mm.or(self.wipe_mm),
+        }
+    }
+
+    pub fn summary(&self) -> Option<String> {
         let mut parts = Vec::new();
         if let Some(v) = self.nozzle_temp_c {
             parts.push(format!("{v:.0}°C"));
@@ -140,6 +111,148 @@ impl Spool {
             parts.push(format!("Wipe {v:.1} mm"));
         }
         (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Spool {
+    pub id: u64,
+    pub name: String,
+    /// Material profile id, for example `pla` or `petg`.
+    pub material: String,
+    pub color_name: String,
+    /// `#RRGGBB`. The picker shows this colour.
+    pub color: String,
+    pub full_g: f64,
+    pub remaining_g: f64,
+    pub link: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nozzle_temp_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bed_temp_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_volumetric_flow_mm3_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_advance: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retract_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wipe_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub machines: BTreeMap<String, SpoolCalibration>,
+}
+
+impl Default for Spool {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: String::new(),
+            material: String::new(),
+            color_name: String::new(),
+            color: DEFAULT_COLOR.to_string(),
+            full_g: DEFAULT_FULL_G,
+            remaining_g: DEFAULT_FULL_G,
+            link: String::new(),
+            notes: String::new(),
+            nozzle_temp_c: None,
+            bed_temp_c: None,
+            flow_ratio: None,
+            max_volumetric_flow_mm3_s: None,
+            pressure_advance: None,
+            retract_mm: None,
+            wipe_mm: None,
+            machines: BTreeMap::new(),
+        }
+    }
+}
+
+impl Spool {
+    pub fn color32(&self) -> eframe::egui::Color32 {
+        let [r, g, b] = hex_to_rgb(&self.color).unwrap_or([201, 205, 212]);
+        eframe::egui::Color32::from_rgb(r, g, b)
+    }
+
+    /// How much of the spool is left, 0..=1.
+    pub fn percent_left(&self) -> f32 {
+        if self.full_g <= 0.0 {
+            return 0.0;
+        }
+        (self.remaining_g / self.full_g).clamp(0.0, 1.0) as f32
+    }
+
+    /// Clamp values that could come from a hand-edited file or an old version.
+    pub fn normalize(&mut self) {
+        self.full_g = self.full_g.clamp(1.0, 100_000.0);
+        self.remaining_g = self.remaining_g.clamp(0.0, self.full_g);
+        if normalize_hex(&self.color).is_none() {
+            self.color = DEFAULT_COLOR.to_string();
+        }
+        let mut defaults = self.default_calibration();
+        defaults.normalize();
+        self.set_default_calibration(defaults);
+
+        let existing = std::mem::take(&mut self.machines);
+        for (raw_id, mut cal) in existing {
+            let key = raw_id.trim().to_string();
+            if key.is_empty() {
+                continue;
+            }
+            cal.normalize();
+            if !cal.is_empty() {
+                self.machines.insert(key, cal);
+            }
+        }
+    }
+
+    pub fn default_calibration(&self) -> SpoolCalibration {
+        SpoolCalibration {
+            nozzle_temp_c: self.nozzle_temp_c,
+            bed_temp_c: self.bed_temp_c,
+            flow_ratio: self.flow_ratio,
+            max_volumetric_flow_mm3_s: self.max_volumetric_flow_mm3_s,
+            pressure_advance: self.pressure_advance,
+            retract_mm: self.retract_mm,
+            wipe_mm: self.wipe_mm,
+        }
+    }
+
+    pub fn set_default_calibration(&mut self, cal: SpoolCalibration) {
+        self.nozzle_temp_c = cal.nozzle_temp_c;
+        self.bed_temp_c = cal.bed_temp_c;
+        self.flow_ratio = cal.flow_ratio;
+        self.max_volumetric_flow_mm3_s = cal.max_volumetric_flow_mm3_s;
+        self.pressure_advance = cal.pressure_advance;
+        self.retract_mm = cal.retract_mm;
+        self.wipe_mm = cal.wipe_mm;
+    }
+
+    pub fn resolved_calibration(&self, machine_id: &str) -> SpoolCalibration {
+        let base = self.default_calibration();
+        if let Some(over) = self.machines.get(machine_id) {
+            base.merged_with(over)
+        } else {
+            base
+        }
+    }
+
+    pub fn calibration_summary(&self) -> Option<String> {
+        self.default_calibration().summary()
+    }
+
+    pub fn calibration_summary_for(&self, machine_id: &str) -> Option<String> {
+        self.resolved_calibration(machine_id).summary()
+    }
+
+    pub fn machine_summaries(&self) -> Vec<(String, String)> {
+        self.machines
+            .iter()
+            .filter_map(|(id, cal)| cal.summary().map(|summary| (id.clone(), summary)))
+            .collect()
     }
 }
 
@@ -392,5 +505,46 @@ material = "pla"
         let legacy_inv: Inventory = toml::from_str(legacy).expect("legacy parse");
         assert_eq!(legacy_inv.spools.len(), 1);
         assert!(legacy_inv.spools[0].calibration_summary().is_none());
+    }
+
+    #[test]
+    fn per_machine_spool_calibration_overrides_defaults_and_prunes_empty() {
+        let mut s = spool("Multi-printer PETG");
+        s.nozzle_temp_c = Some(238.0);
+        s.bed_temp_c = Some(80.0);
+        s.machines.insert(
+            "bearpole".to_string(),
+            SpoolCalibration {
+                nozzle_temp_c: Some(242.0),
+                pressure_advance: Some(0.042),
+                retract_mm: Some(3.0),
+                ..SpoolCalibration::default()
+            },
+        );
+        s.machines
+            .insert("empty-printer".to_string(), SpoolCalibration::default());
+        s.normalize();
+        assert!(!s.machines.contains_key("empty-printer"));
+
+        let bear = s.resolved_calibration("bearpole");
+        assert_eq!(bear.nozzle_temp_c, Some(242.0));
+        assert_eq!(bear.bed_temp_c, Some(80.0));
+        assert_eq!(bear.pressure_advance, Some(0.042));
+        assert_eq!(bear.retract_mm, Some(3.0));
+
+        let other = s.resolved_calibration("3dls");
+        assert_eq!(other.nozzle_temp_c, Some(238.0));
+        assert_eq!(other.bed_temp_c, Some(80.0));
+        assert_eq!(other.pressure_advance, None);
+
+        let mut inv = Inventory::default();
+        inv.add(s);
+        let text = toml::to_string_pretty(&inv).expect("serialize per-machine");
+        let mut back: Inventory = toml::from_str(&text).expect("parse per-machine");
+        back.normalize();
+        assert_eq!(
+            back.spools[0].resolved_calibration("bearpole").retract_mm,
+            Some(3.0)
+        );
     }
 }
