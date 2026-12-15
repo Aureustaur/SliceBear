@@ -351,6 +351,11 @@ impl Mesh {
     pub fn repair(&self) -> (Self, crate::mesh_repair::RepairReport) {
         crate::mesh_repair::repair(self)
     }
+
+    /// Split the mesh into one mesh per connected shell.
+    pub fn split_components(&self) -> Vec<Self> {
+        crate::mesh_repair::split_components(self)
+    }
 }
 
 type Transform3mf = [f64; 12];

@@ -2988,6 +2988,41 @@ fn plate_repair_runs_before_merging_and_keeps_object_tags() {
 }
 
 #[test]
+fn split_components_separates_multi_body_mesh_and_packs_cleanly() {
+    let mesh = offset_boxes_mesh(&[
+        (0.0, 0.0, 10.0, 10.0, 10.0, 0.0),
+        (30.0, 0.0, 15.0, 15.0, 15.0, 0.0),
+    ]);
+    let parts = slicebear_core::split_components(&mesh);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].triangles.len(), 12);
+    assert_eq!(parts[1].triangles.len(), 12);
+    let combined: Vec<_> = parts
+        .iter()
+        .flat_map(|part| part.triangles.clone())
+        .collect();
+    assert_eq!(combined, mesh.triangles);
+    assert!(parts.iter().all(|part| part.diagnose().is_manifold()));
+    assert!(parts.iter().all(|part| part.diagnose().components == 1));
+
+    let machine = Machine::new(load_machine(&paths::config_file("3dls.toml")).unwrap()).unwrap();
+    let named: Vec<(String, Mesh)> = parts
+        .into_iter()
+        .enumerate()
+        .map(|(index, part)| (format!("part_{}", index + 1), part))
+        .collect();
+    let packed = pack_parts(named, &machine, 2.0, true).unwrap();
+    assert_eq!(packed.len(), 2);
+    assert_eq!(
+        packed
+            .iter()
+            .map(|part| part.mesh.triangles.len())
+            .sum::<usize>(),
+        mesh.triangles.len()
+    );
+}
+
+#[test]
 fn machine_builder_rejects_a_mismatched_kinematics_pair() {
     let mut profile = load_machine(&paths::config_file("3dls.toml")).unwrap();
     profile.machine.kinematics = slicebear_core::config::Kinematics::Delta;

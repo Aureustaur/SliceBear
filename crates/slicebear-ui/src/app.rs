@@ -262,6 +262,8 @@ fn saved_print_settings(
 
 struct LoadedModel {
     path: PathBuf,
+    /// A custom label for pieces made by Split to objects. Normal models use the path.
+    label: Option<String>,
     mesh: Mesh,
     /// One support paint label per mesh triangle.
     paint: Vec<Option<PaintKind>>,
@@ -271,6 +273,9 @@ struct LoadedModel {
 
 impl LoadedModel {
     fn name(&self) -> String {
+        if let Some(label) = &self.label {
+            return label.clone();
+        }
         self.path
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
@@ -349,6 +354,85 @@ enum UndoAction {
     Clear {
         models: Vec<LoadedModel>,
     },
+    Split {
+        index: usize,
+        original: Box<LoadedModel>,
+        pieces: usize,
+    },
+}
+
+impl UndoAction {
+    /// Put the model list back the way it was before remove, clear, or split.
+    fn restore(self, models: &mut Vec<LoadedModel>) -> &'static str {
+        match self {
+            UndoAction::Remove { index, model } => {
+                let index = index.min(models.len());
+                models.insert(index, *model);
+                "Restored the removed part"
+            }
+            UndoAction::Clear {
+                models: cleared_models,
+            } => {
+                *models = cleared_models;
+                "Restored the cleared plate"
+            }
+            UndoAction::Split {
+                index,
+                original,
+                pieces,
+            } => {
+                let index = index.min(models.len());
+                let end = index.saturating_add(pieces).min(models.len());
+                if end > index {
+                    models.splice(index..end, std::iter::once(*original));
+                } else {
+                    models.insert(index, *original);
+                }
+                "Restored the unsplit part"
+            }
+        }
+    }
+}
+
+/// Replace one model with one model per connected shell. Each piece keeps the source
+/// path, gets a numbered label, and starts with empty paint (labels are per triangle).
+fn split_loaded_model(model: &LoadedModel) -> Vec<LoadedModel> {
+    let parts = slicebear_core::split_components(&model.mesh);
+    let total = parts.len();
+    let base_name = model.name();
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(index, mesh)| LoadedModel {
+            path: model.path.clone(),
+            label: Some(format!("{base_name} ({}/{total})", index + 1)),
+            paint: vec![None; mesh.triangles.len()],
+            diagnostics: mesh.diagnose(),
+            repair_report: None,
+            mesh,
+        })
+        .collect()
+}
+
+/// Apply Split to objects to a model list. Returns the piece count and the undo action
+/// when the model has at least two connected shells.
+fn split_models_at(models: &mut Vec<LoadedModel>, index: usize) -> Option<(usize, UndoAction)> {
+    let model = models.get(index)?;
+    let pieces = split_loaded_model(model);
+    if pieces.len() <= 1 {
+        return None;
+    }
+    let original = models.remove(index);
+    let count = pieces.len();
+    models.splice(index..index, pieces);
+    Some((
+        count,
+        UndoAction::Split {
+            index,
+            original: Box::new(original),
+            pieces: count,
+        },
+    ))
 }
 
 struct SavePrompt {
@@ -1609,6 +1693,7 @@ impl SliceBearApp {
         };
         let copy = LoadedModel {
             path: src.path.clone(),
+            label: src.label.clone(),
             mesh: src.mesh.clone(),
             paint: src.paint.clone(),
             diagnostics: src.diagnostics.clone(),
@@ -1645,13 +1730,46 @@ impl SliceBearApp {
             } else {
                 ""
             };
-            self.set_notice(Notice::Info(format!(
+            // A repair replaces the old mesh issue, so drop a stale error notice.
+            self.notice = Some(Notice::Info(format!(
                 "Repaired {name}: {summary}{paint_note}"
             )));
         } else {
             model.diagnostics = report.after;
             let summary = model.diagnostics.summary();
-            self.set_notice(Notice::Info(format!("{name}: {summary}")));
+            self.notice = Some(Notice::Info(format!("{name}: {summary}")));
+        }
+    }
+
+    /// Split the chosen model into one part per connected shell (with one-step Undo).
+    fn split_model(&mut self, index: usize) {
+        if self.slicing {
+            self.set_notice(Notice::Error(
+                "Cancel the slice before splitting a mesh".to_string(),
+            ));
+            return;
+        }
+        let Some(model) = self.models.get(index) else {
+            return;
+        };
+        let name = model.name();
+        let had_paint = model.paint.iter().any(|paint| paint.is_some());
+        match split_models_at(&mut self.models, index) {
+            Some((count, action)) => {
+                self.undo = Some(action);
+                self.drop_plate_view();
+                self.refresh_auto_output();
+                self.queue_repack(true);
+                let paint_note = if had_paint {
+                    "; support paint was cleared"
+                } else {
+                    ""
+                };
+                self.set_notice(Notice::Info(format!(
+                    "Split {name} into {count} objects{paint_note}"
+                )));
+            }
+            None => self.set_notice(Notice::Info(format!("{name} has one connected object"))),
         }
     }
 
@@ -2832,20 +2950,10 @@ impl SliceBearApp {
         let Some(action) = self.undo.take() else {
             return;
         };
-        match action {
-            UndoAction::Remove { index, model } => {
-                let index = index.min(self.models.len());
-                self.models.insert(index, *model);
-                self.drop_plate_view();
-                self.set_notice(Notice::Info("Restored the removed part".to_string()));
-            }
-            UndoAction::Clear { models } => {
-                self.models = models;
-                self.drop_plate_view();
-                self.set_notice(Notice::Info("Restored the cleared plate".to_string()));
-            }
-        }
+        let message = action.restore(&mut self.models);
+        self.drop_plate_view();
         self.refresh_auto_output();
+        self.set_notice(Notice::Info(message.to_string()));
         self.queue_repack(true);
     }
 
@@ -2925,6 +3033,7 @@ impl SliceBearApp {
                         let paint = vec![None; mesh.triangles.len()];
                         LoadedModel {
                             path,
+                            label: None,
                             mesh,
                             paint,
                             diagnostics,
@@ -4318,6 +4427,7 @@ impl SliceBearApp {
         let mut reset_view = false;
         let mut remove_part = None;
         let mut repair_part = None;
+        let mut split_part = None;
         let mut transform_inputs = false;
         let mut send_slice = false;
         let mut refresh_status = false;
@@ -4937,6 +5047,13 @@ impl SliceBearApp {
                                 repair_part = Some(global);
                                 ui.close_menu();
                             }
+                            if ui
+                                .add_enabled(!self.slicing, egui::Button::new("Split to objects"))
+                                .clicked()
+                            {
+                                split_part = Some(global);
+                                ui.close_menu();
+                            }
                             if ui.button("Remove part").clicked() {
                                 remove_part = Some(global);
                                 ui.close_menu();
@@ -5133,6 +5250,9 @@ impl SliceBearApp {
         }
         if let Some(index) = repair_part {
             self.repair_model(index);
+        }
+        if let Some(index) = split_part {
+            self.split_model(index);
         }
         if let Some(index) = remove_part {
             if self.slicing {
@@ -6533,7 +6653,7 @@ impl SliceBearApp {
         let part_name = self.packed[part_index].name.clone();
         let palette = UiPalette::from_visuals(&ctx.style().visuals);
         let menu_w = 178.0_f32;
-        let menu_h = 250.0_f32;
+        let menu_h = 276.0_f32;
         let pos = egui::pos2(
             anchor.x.clamp(
                 viewport.left() + 6.0,
@@ -6603,6 +6723,12 @@ impl SliceBearApp {
                     if btn(ui, "Repair mesh") {
                         if let Some(global) = self.active_model_index(part_index) {
                             self.repair_model(global);
+                        }
+                        close = true;
+                    }
+                    if btn(ui, "Split to objects") {
+                        if let Some(global) = self.active_model_index(part_index) {
+                            self.split_model(global);
                         }
                         close = true;
                     }
@@ -7621,10 +7747,10 @@ mod tests {
         camera_screen_offset, copy_slice_to_target, fit_transform, format_bytes, format_filament,
         format_slice_time, format_travel, format_volume, network_destination, orbit_focus_from_pan,
         orbit_pan_for_focus, orientation_lines, resolve_machine, resolve_material,
-        resolve_save_target, saved_print_settings, status_text, trim_stored_previews,
-        view_preset_for_key, Catalog, Plate, PlateSlice, Preset, PrintEdits, SavePrompt, UiPrefs,
-        ViewPreset, BOTTOM_PITCH, FRONT_PITCH, MAX_STORED_PREVIEWS, PITCH_MAX, PITCH_MIN, SIDE_YAW,
-        TOP_PITCH,
+        resolve_save_target, saved_print_settings, split_loaded_model, split_models_at,
+        status_text, trim_stored_previews, view_preset_for_key, Catalog, LoadedModel, Plate,
+        PlateSlice, Preset, PrintEdits, SavePrompt, UiPrefs, UndoAction, ViewPreset, BOTTOM_PITCH,
+        FRONT_PITCH, MAX_STORED_PREVIEWS, PITCH_MAX, PITCH_MIN, SIDE_YAW, TOP_PITCH,
     };
     use eframe::egui;
     use slicebear_core::dispatch::PrinterStatus;
@@ -8027,5 +8153,109 @@ mod tests {
         assert!((end_pitch - 0.02).abs() < 1e-5);
         assert!((end_zoom - 1.5).abs() < 1e-5);
         assert_eq!(end_pan, egui::vec2(20.0, -10.0));
+    }
+
+    fn cube_tris(size: f64, x_offset: f64) -> Vec<[[f64; 3]; 3]> {
+        let p = [
+            [x_offset, 0.0, 0.0],
+            [x_offset + size, 0.0, 0.0],
+            [x_offset + size, size, 0.0],
+            [x_offset, size, 0.0],
+            [x_offset, 0.0, size],
+            [x_offset + size, 0.0, size],
+            [x_offset + size, size, size],
+            [x_offset, size, size],
+        ];
+        let quads = [
+            [0usize, 3, 2, 1],
+            [4, 5, 6, 7],
+            [0, 1, 5, 4],
+            [1, 2, 6, 5],
+            [2, 3, 7, 6],
+            [3, 0, 4, 7],
+        ];
+        let mut tris = Vec::new();
+        for quad in quads {
+            tris.push([p[quad[0]], p[quad[1]], p[quad[2]]]);
+            tris.push([p[quad[0]], p[quad[2]], p[quad[3]]]);
+        }
+        tris
+    }
+
+    fn two_shell_tris() -> Vec<[[f64; 3]; 3]> {
+        let mut tris = cube_tris(10.0, 0.0);
+        tris.extend(cube_tris(15.0, 40.0));
+        tris
+    }
+
+    fn test_loaded_model(mesh: slicebear_core::mesh::Mesh, painted: bool) -> LoadedModel {
+        let diagnostics = mesh.diagnose();
+        let paint = (0..mesh.triangles.len())
+            .map(|index| (painted && index == 0).then_some(slicebear_core::PaintKind::Support))
+            .collect();
+        LoadedModel {
+            path: std::path::PathBuf::from("/tmp/multi.stl"),
+            label: None,
+            mesh,
+            paint,
+            diagnostics,
+            repair_report: None,
+        }
+    }
+
+    #[test]
+    fn split_loaded_model_keeps_geometry_and_clears_paint() {
+        let tris = two_shell_tris();
+        let mesh = slicebear_core::mesh::Mesh::new(tris.clone()).unwrap();
+        let model = test_loaded_model(mesh, true);
+        let pieces = split_loaded_model(&model);
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(pieces[0].name(), "multi.stl (1/2)");
+        assert_eq!(pieces[1].name(), "multi.stl (2/2)");
+        let combined: Vec<_> = pieces
+            .iter()
+            .flat_map(|piece| piece.mesh.triangles.clone())
+            .collect();
+        assert_eq!(combined, tris);
+        assert!(pieces
+            .iter()
+            .all(|piece| piece.paint.iter().all(Option::is_none)));
+        assert!(pieces
+            .iter()
+            .all(|piece| piece.diagnostics.components == 1 && piece.diagnostics.is_manifold()));
+        assert!(pieces.iter().all(|piece| piece.repair_report.is_none()));
+    }
+
+    #[test]
+    fn split_models_replaces_one_part_and_undo_restores_it() {
+        let tris = two_shell_tris();
+        let mesh = slicebear_core::mesh::Mesh::new(tris.clone()).unwrap();
+        let original = test_loaded_model(mesh, false);
+        let mut models = vec![original];
+        let (count, action) = split_models_at(&mut models, 0).expect("two shells split");
+        assert_eq!(count, 2);
+        assert_eq!(models.len(), 2);
+        assert!(matches!(
+            action,
+            UndoAction::Split {
+                index: 0,
+                pieces: 2,
+                ..
+            }
+        ));
+        let message = action.restore(&mut models);
+        assert_eq!(message, "Restored the unsplit part");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].mesh.triangles, tris);
+        assert_eq!(models[0].name(), "multi.stl");
+    }
+
+    #[test]
+    fn split_models_ignores_a_single_shell() {
+        let mesh = slicebear_core::mesh::Mesh::new(cube_tris(10.0, 0.0)).unwrap();
+        let mut models = vec![test_loaded_model(mesh, false)];
+        assert!(split_models_at(&mut models, 0).is_none());
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].name(), "multi.stl");
     }
 }

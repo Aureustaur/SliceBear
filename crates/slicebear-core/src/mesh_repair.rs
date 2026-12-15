@@ -175,6 +175,37 @@ pub fn diagnose(mesh: &Mesh) -> MeshDiagnostics {
     diagnose_welded(&welded.vertices, &welded.faces)
 }
 
+/// Split a mesh into one [`Mesh`] per connected shell. Components are ordered by
+/// their first triangle in the input, and keep the original triangle coordinates.
+pub fn split_components(mesh: &Mesh) -> Vec<Mesh> {
+    let welded = weld_mesh(mesh);
+    let mut faces = Vec::with_capacity(welded.faces.len());
+    let mut sources = Vec::with_capacity(welded.faces.len());
+    for (index, &face) in welded.faces.iter().enumerate() {
+        let [a, b, c] = face;
+        if a == b || b == c || c == a {
+            continue;
+        }
+        let cross = tri_cross(welded.vertices[a], welded.vertices[b], welded.vertices[c]);
+        if dot(cross, cross) <= MIN_CROSS_SQ {
+            continue;
+        }
+        faces.push(face);
+        sources.push(index);
+    }
+    face_components(&faces)
+        .into_iter()
+        .map(|mut component| {
+            component.sort_unstable();
+            let triangles = component
+                .into_iter()
+                .map(|face| mesh.triangles[sources[face]])
+                .collect();
+            Mesh { triangles }
+        })
+        .collect()
+}
+
 /// Deterministically repair vertex cracks, degenerate/duplicate faces, inconsistent
 /// face winding, boundary holes, and inside-out closed shells.
 pub fn repair(mesh: &Mesh) -> (Mesh, RepairReport) {
@@ -376,6 +407,46 @@ fn build_edge_map(faces: &[[usize; 3]]) -> EdgeMap {
     edges
 }
 
+/// Group faces into connected components through shared edges. Face order and
+/// component order both follow the input, so the result is deterministic.
+fn face_components(faces: &[[usize; 3]]) -> Vec<Vec<usize>> {
+    let edge_map = build_edge_map(faces);
+    let mut face_adj: Vec<Vec<usize>> = vec![Vec::new(); faces.len()];
+    for inc in edge_map.values() {
+        for i in 0..inc.len() {
+            for j in (i + 1)..inc.len() {
+                let f0 = inc[i].0;
+                let f1 = inc[j].0;
+                if f0 != f1 {
+                    face_adj[f0].push(f1);
+                    face_adj[f1].push(f0);
+                }
+            }
+        }
+    }
+    let mut visited_faces = vec![false; faces.len()];
+    let mut components = Vec::new();
+    for start in 0..faces.len() {
+        if visited_faces[start] {
+            continue;
+        }
+        visited_faces[start] = true;
+        let mut comp_faces = Vec::new();
+        let mut queue = VecDeque::from([start]);
+        while let Some(f) = queue.pop_front() {
+            comp_faces.push(f);
+            for &nbr in &face_adj[f] {
+                if !visited_faces[nbr] {
+                    visited_faces[nbr] = true;
+                    queue.push_back(nbr);
+                }
+            }
+        }
+        components.push(comp_faces);
+    }
+    components
+}
+
 fn diagnose_welded(vertices: &[Vec3], faces: &[[usize; 3]]) -> MeshDiagnostics {
     let mut degenerate_triangles = 0usize;
     let mut duplicate_triangles = 0usize;
@@ -404,7 +475,6 @@ fn diagnose_welded(vertices: &[Vec3], faces: &[[usize; 3]]) -> MeshDiagnostics {
     let mut non_manifold_edges = 0usize;
     let mut inconsistent_edges = 0usize;
     let mut boundary_adj: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    let mut face_adj: Vec<Vec<usize>> = vec![Vec::new(); valid_faces.len()];
 
     for (&(u, v), inc) in &edge_map {
         match inc.len() {
@@ -417,25 +487,9 @@ fn diagnose_welded(vertices: &[Vec3], faces: &[[usize; 3]]) -> MeshDiagnostics {
                 if inc[0].1 == inc[1].1 {
                     inconsistent_edges += 1;
                 }
-                let f0 = inc[0].0;
-                let f1 = inc[1].0;
-                if f0 != f1 {
-                    face_adj[f0].push(f1);
-                    face_adj[f1].push(f0);
-                }
             }
             _ => {
                 non_manifold_edges += 1;
-                for i in 0..inc.len() {
-                    for j in (i + 1)..inc.len() {
-                        let f0 = inc[i].0;
-                        let f1 = inc[j].0;
-                        if f0 != f1 {
-                            face_adj[f0].push(f1);
-                            face_adj[f1].push(f0);
-                        }
-                    }
-                }
             }
         }
     }
@@ -462,28 +516,12 @@ fn diagnose_welded(vertices: &[Vec3], faces: &[[usize; 3]]) -> MeshDiagnostics {
     }
 
     // Count face components and closed inverted shells.
-    let mut components = 0usize;
+    let component_faces = face_components(&valid_faces);
+    let components = component_faces.len();
     let mut inverted_components = 0usize;
-    let mut visited_faces = vec![false; valid_faces.len()];
-    for start in 0..valid_faces.len() {
-        if visited_faces[start] {
-            continue;
-        }
-        components += 1;
-        let mut comp_faces = Vec::new();
-        visited_faces[start] = true;
-        let mut queue = VecDeque::from([start]);
-        while let Some(f) = queue.pop_front() {
-            comp_faces.push(f);
-            for &nbr in &face_adj[f] {
-                if !visited_faces[nbr] {
-                    visited_faces[nbr] = true;
-                    queue.push_back(nbr);
-                }
-            }
-        }
-        if is_closed_manifold_component(&comp_faces, &valid_faces, &edge_map) {
-            let vol = component_signed_volume(vertices, &comp_faces, &valid_faces);
+    for comp_faces in &component_faces {
+        if is_closed_manifold_component(comp_faces, &valid_faces, &edge_map) {
+            let vol = component_signed_volume(vertices, comp_faces, &valid_faces);
             if vol < -1e-9 {
                 inverted_components += 1;
             }
@@ -1155,5 +1193,48 @@ mod tests {
         let (b, rb) = repair(&mesh);
         assert_eq!(a.triangles, b.triangles);
         assert_eq!(ra, rb);
+    }
+
+    #[test]
+    fn split_components_separates_disjoint_shells_in_input_order() {
+        let mut tris = unit_cube_tris(10.0);
+        let second_start = tris.len();
+        let mut offset = unit_cube_tris(15.0);
+        for tri in &mut offset {
+            for vertex in tri {
+                vertex[0] += 40.0;
+            }
+        }
+        tris.extend(offset.clone());
+        let mesh = Mesh::new(tris).unwrap();
+        assert_eq!(diagnose(&mesh).components, 2);
+
+        let parts = split_components(&mesh);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].triangles.len(), 12);
+        assert_eq!(parts[1].triangles.len(), 12);
+        assert_eq!(parts[0].triangles, mesh.triangles[..second_start]);
+        assert_eq!(parts[1].triangles, offset);
+        let (min0, max0) = parts[0].bounds();
+        let (min1, _) = parts[1].bounds();
+        assert!(min0[0].abs() < 1e-9);
+        assert!((max0[0] - 10.0).abs() < 1e-9);
+        assert!((min1[0] - 40.0).abs() < 1e-9);
+        assert!(parts.iter().all(|part| part.diagnose().is_manifold()));
+        assert!(parts.iter().all(|part| part.diagnose().components == 1));
+
+        let again = split_components(&mesh);
+        assert_eq!(parts.len(), again.len());
+        for (a, b) in parts.iter().zip(&again) {
+            assert_eq!(a.triangles, b.triangles);
+        }
+    }
+
+    #[test]
+    fn split_components_keeps_a_single_shell_whole() {
+        let mesh = Mesh::new(unit_cube_tris(20.0)).unwrap();
+        let parts = split_components(&mesh);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].triangles, mesh.triangles);
     }
 }
