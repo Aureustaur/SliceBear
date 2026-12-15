@@ -4,6 +4,43 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## v1.22.0 — 2026-12-15
+
+Adds a pre-slice overhang heatmap, right-click part menu, smooth camera easing, a streamlined Slice → Save to Drive / Send to Printer flow, and per-machine filament spool calibration synced with BenchBear `v1.9.0`.
+
+### Slicer & CLI
+
+- **Per-spool runtime calibration overrides.** Extends `Overrides` and
+  `slice_impl` with optional `nozzle_temp_c`, `bed_temp_c`, `flow_ratio`,
+  `max_volumetric_flow_mm3_s`, `pressure_advance`, `retract_override_mm`, and
+  `wipe_mm` so spool-calibrated tuning applies cleanly on slice without editing
+  base material profiles.
+
+### Desktop app & Model view
+
+- **Pre-slice overhang heatmap.** Adds an **Overhangs** toggle (`H` key) and
+  threshold HUD legend shading downward-facing overhangs above the critical
+  angle across both the OpenGL GPU renderer (`ModelGlRenderer`) and CPU
+  fallback while ignoring vertical walls and bed-contact faces.
+- **Right-click part menu & smooth camera easing.** Adds a right-click part
+  context menu (**Duplicate**, **Place on face...**, **Largest face down**,
+  **Center on bed**, **Drop to bed**, **Rotate Z +90°**, **Fit selected**,
+  **Reset transform**, **Remove part**) plus ~140 ms cubic-ease camera
+  transitions on view snaps and fits.
+- **Streamlined Slice → Save to Drive / Send to Printer.** Removes automatic
+  save-to-path output on slice and the sidebar Output path box, staging slices
+  in a managed temp directory until saved. Once sliced, the footer offers
+  **Slice again**, a **Send and print immediately** toggle, **Save to Drive**,
+  and **Send to Printer**.
+- **Per-machine filament spool calibration.** Stores calibrated overrides per
+  printer (`[spools.machines.<machine_id>]`) alongside optional spool-wide
+  defaults in `filament.toml`, adds a **Printer scope** selector in the **Spools**
+  editor, shows active printer tuning in the Plater sidebar, writes Quick Tune /
+  Calibrate results back to the active printer scope, and matches BenchBear
+  `v1.9.0` two-way sync.
+- **Updated screenshot script.** Updates `scripts/capture-screenshots.fish` for
+  the Model view, Setup & Tune matrix, Spools, and Calibrate screens.
+
 ## v1.21.0 — 2026-12-14
 
 Overhauls first-layer reliability, organic tree supports, and solid skin backing, adds a Printer × Material best-practices matrix across wizards and tuning, and upgrades the 3D viewport with hardware-accelerated GPU rendering, interactive transform gizmos, and smarter plate packing.
