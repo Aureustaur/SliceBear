@@ -62,8 +62,6 @@ jobs:
           # into a pinned container when the runner image is retired.
           - os: ubuntu-22.04
             platform: linux-x86_64
-          - os: macos-latest
-            platform: macos-aarch64
           - os: windows-latest
             platform: windows-x86_64
     runs-on: ${{ matrix.os }}
