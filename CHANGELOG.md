@@ -35,7 +35,7 @@ Overhauls first-layer reliability, organic tree supports, and solid skin backing
 
 - **OpenGL 3D model renderer.** Adds a hardware-accelerated `ModelGlRenderer`
   with shaded solid geometry, ruler ticks and a `FRONT` bed marker, footprint
-  outlines, and an interactive view compass.
+  outlines, and an interactive 6-axis 3D orientation gizmo.
 - **Interactive 3D transform gizmos.** Adds 3D Move, Rotate (angle-from-center
   with 15° snap), and Scale gizmos with hover highlights, a live drag HUD pill,
   `Ctrl+D` duplicate, Center / Drop / +90° / Reset actions, `Esc` to exit paint

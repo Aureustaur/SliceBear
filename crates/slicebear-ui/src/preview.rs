@@ -172,9 +172,12 @@ pub(crate) fn draw_bed_plate_3d(
                 (project([radius_mm, 0.0, 0.0]) - project([-radius_mm, 0.0, 0.0])).length();
             if span_px > 140.0 {
                 for (pt, text) in [
-                    ([radius_mm + 5.0, 0.0, 0.0], format!("+{:.0}", radius_mm)),
-                    ([-radius_mm - 5.0, 0.0, 0.0], format!("-{:.0}", radius_mm)),
-                    ([0.0, radius_mm + 6.0, 0.0], format!("+{:.0}", radius_mm)),
+                    ([radius_mm + 14.0, 0.0, 0.0], format!("+X {:.0}", radius_mm)),
+                    (
+                        [-radius_mm - 14.0, 0.0, 0.0],
+                        format!("-X {:.0}", radius_mm),
+                    ),
+                    ([0.0, radius_mm + 14.0, 0.0], format!("+Y {:.0}", radius_mm)),
                 ] {
                     painter.text(
                         project(pt),
@@ -1249,8 +1252,116 @@ pub fn draw_part_footprints_3d(
     }
 }
 
-/// Interactive 3D orientation compass and quick view buttons in the top-right corner of
-/// the viewport. Returns `Some((yaw, pitch))` when the user clicks a preset button.
+struct CompassAxisSpec {
+    index: usize,
+    dir: [f32; 3],
+    positive: bool,
+    color: Color32,
+    label: &'static str,
+    tip: &'static str,
+    primary_view: (f32, f32),
+    opposite_view: (f32, f32),
+}
+
+const COMPASS_TOP_PITCH: f32 = 0.02;
+const COMPASS_FRONT_PITCH: f32 = 1.54;
+const COMPASS_SIDE_YAW: f32 = -std::f32::consts::FRAC_PI_2;
+const COMPASS_BOTTOM_PITCH: f32 = std::f32::consts::PI - 0.02;
+
+const COMPASS_AXES: [CompassAxisSpec; 6] = [
+    CompassAxisSpec {
+        index: 0,
+        dir: [1.0, 0.0, 0.0],
+        positive: true,
+        color: Color32::from_rgb(232, 88, 88),
+        label: "X",
+        tip: "Right view (+X)",
+        primary_view: (COMPASS_SIDE_YAW, COMPASS_FRONT_PITCH),
+        opposite_view: (-COMPASS_SIDE_YAW, COMPASS_FRONT_PITCH),
+    },
+    CompassAxisSpec {
+        index: 1,
+        dir: [-1.0, 0.0, 0.0],
+        positive: false,
+        color: Color32::from_rgb(232, 88, 88),
+        label: "-X",
+        tip: "Left view (-X)",
+        primary_view: (-COMPASS_SIDE_YAW, COMPASS_FRONT_PITCH),
+        opposite_view: (COMPASS_SIDE_YAW, COMPASS_FRONT_PITCH),
+    },
+    CompassAxisSpec {
+        index: 2,
+        dir: [0.0, 1.0, 0.0],
+        positive: true,
+        color: Color32::from_rgb(98, 205, 114),
+        label: "Y",
+        tip: "Back view (+Y)",
+        primary_view: (std::f32::consts::PI, COMPASS_FRONT_PITCH),
+        opposite_view: (0.0, COMPASS_FRONT_PITCH),
+    },
+    CompassAxisSpec {
+        index: 3,
+        dir: [0.0, -1.0, 0.0],
+        positive: false,
+        color: Color32::from_rgb(98, 205, 114),
+        label: "-Y",
+        tip: "Front view (-Y)",
+        primary_view: (0.0, COMPASS_FRONT_PITCH),
+        opposite_view: (std::f32::consts::PI, COMPASS_FRONT_PITCH),
+    },
+    CompassAxisSpec {
+        index: 4,
+        dir: [0.0, 0.0, 1.0],
+        positive: true,
+        color: Color32::from_rgb(102, 158, 245),
+        label: "Z",
+        tip: "Top view (+Z)",
+        primary_view: (0.0, COMPASS_TOP_PITCH),
+        opposite_view: (0.0, COMPASS_BOTTOM_PITCH),
+    },
+    CompassAxisSpec {
+        index: 5,
+        dir: [0.0, 0.0, -1.0],
+        positive: false,
+        color: Color32::from_rgb(102, 158, 245),
+        label: "-Z",
+        tip: "Bottom view (-Z)",
+        primary_view: (0.0, COMPASS_BOTTOM_PITCH),
+        opposite_view: (0.0, COMPASS_TOP_PITCH),
+    },
+];
+
+/// Bounding rect of the circular 6-axis orientation gizmo in the top-right corner of
+/// `rect`, or `None` when the viewport is too small to display it without crowding.
+pub fn view_compass_rect(rect: Rect) -> Option<Rect> {
+    if rect.width() < 200.0 || rect.height() < 160.0 {
+        return None;
+    }
+    let radius = 34.0;
+    let margin = 14.0;
+    let center = egui::pos2(rect.right() - margin - radius, rect.top() + margin + radius);
+    Some(Rect::from_center_size(
+        center,
+        egui::vec2(radius * 2.0, radius * 2.0),
+    ))
+}
+
+fn compass_snap_view(current_yaw: f32, current_pitch: f32, axis_index: usize) -> (f32, f32) {
+    let spec = &COMPASS_AXES[axis_index.min(COMPASS_AXES.len() - 1)];
+    let (target_yaw, target_pitch) = spec.primary_view;
+    let yaw_diff = ((current_yaw - target_yaw + std::f32::consts::PI)
+        .rem_euclid(std::f32::consts::TAU))
+        - std::f32::consts::PI;
+    let pitch_diff = current_pitch - target_pitch;
+    if yaw_diff.abs() < 0.08 && pitch_diff.abs() < 0.08 {
+        spec.opposite_view
+    } else {
+        spec.primary_view
+    }
+}
+
+/// Interactive circular 6-axis 3D orientation gizmo in the top-right corner of the
+/// viewport. Returns `Some((yaw, pitch))` when the user clicks one of the axis orbs.
 pub fn draw_view_compass(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
@@ -1258,84 +1369,110 @@ pub fn draw_view_compass(
     yaw: f32,
     pitch: f32,
 ) -> Option<(f32, f32)> {
-    if rect.width() < 220.0 || rect.height() < 160.0 {
-        return None;
-    }
-    let widget_rect = Rect::from_min_size(
-        egui::pos2(rect.right() - 102.0, rect.top() + 10.0),
-        egui::vec2(92.0, 92.0),
-    );
-    painter.rect_filled(
-        widget_rect,
-        8.0,
-        Color32::from_rgba_unmultiplied(16, 20, 27, 195),
-    );
-    painter.rect_stroke(
-        widget_rect,
-        8.0,
-        Stroke::new(1.0_f32, Color32::from_rgb(56, 68, 84)),
-        StrokeKind::Inside,
+    let compass_rect = view_compass_rect(rect)?;
+    let painter = painter.with_clip_rect(rect);
+    let resp = ui.interact(
+        compass_rect,
+        ui.id().with("view_compass"),
+        egui::Sense::click(),
     );
 
-    let center = egui::pos2(widget_rect.center().x, widget_rect.top() + 34.0);
+    let center = compass_rect.center();
+    let bg_radius = compass_rect.width() * 0.5;
+    let pointer_pos = resp.hover_pos();
+    let is_widget_hovered = pointer_pos.is_some_and(|p| p.distance(center) <= bg_radius);
+    let bg_fill = if is_widget_hovered {
+        Color32::from_rgba_unmultiplied(24, 30, 40, 170)
+    } else {
+        Color32::from_rgba_unmultiplied(16, 20, 27, 130)
+    };
+    let bg_stroke = if is_widget_hovered {
+        Color32::from_rgba_unmultiplied(92, 110, 134, 180)
+    } else {
+        Color32::from_rgba_unmultiplied(56, 68, 84, 140)
+    };
+    painter.circle(center, bg_radius, bg_fill, Stroke::new(1.0_f32, bg_stroke));
+
     let len = 22.0_f32;
     let (sy, cy) = yaw.sin_cos();
     let (sp, cp) = pitch.sin_cos();
-    let mut axes = [
-        ([1.0_f32, 0.0, 0.0], Color32::from_rgb(232, 88, 88), "X"),
-        ([0.0, 1.0, 0.0], Color32::from_rgb(98, 205, 114), "Y"),
-        ([0.0, 0.0, 1.0], Color32::from_rgb(102, 158, 245), "Z"),
-    ]
-    .map(|(v, col, lbl)| {
-        let rx = v[0] * cy - v[1] * sy;
-        let ry = v[0] * sy + v[1] * cy;
-        let py = ry * cp + v[2] * sp;
-        let depth = v[2] * cp - ry * sp;
-        let tip = egui::pos2(center.x + rx * len, center.y - py * len);
-        (depth, tip, col, lbl)
-    });
-    axes.sort_by(|a, b| a.0.total_cmp(&b.0));
-    painter.circle_filled(center, 2.5, Color32::from_gray(190));
-    for (_, tip, col, lbl) in axes {
-        painter.line_segment([center, tip], Stroke::new(1.8_f32, col));
-        painter.circle_filled(tip, 6.0, col);
-        painter.text(
-            tip,
-            egui::Align2::CENTER_CENTER,
-            lbl,
-            egui::FontId::monospace(8.5),
-            Color32::from_rgb(14, 18, 24),
-        );
+    let mut projected: Vec<(&CompassAxisSpec, f32, Pos2)> = COMPASS_AXES
+        .iter()
+        .map(|spec| {
+            let v = spec.dir;
+            let rx = v[0] * cy - v[1] * sy;
+            let ry = v[0] * sy + v[1] * cy;
+            let py = ry * cp + v[2] * sp;
+            let depth = v[2] * cp - ry * sp;
+            let tip = egui::pos2(center.x + rx * len, center.y - py * len);
+            (spec, depth, tip)
+        })
+        .collect();
+    // Draw back-to-front so nearer axes and orbs naturally overlap farther ones.
+    projected.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+    let hit_axis = |pos: Pos2| -> Option<usize> {
+        projected
+            .iter()
+            .rev()
+            .find(|(_, _, tip)| pos.distance(*tip) <= 10.5)
+            .map(|(spec, _, _)| spec.index)
+    };
+    let hovered_axis = pointer_pos.and_then(hit_axis);
+    if hovered_axis.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    let mut chosen: Option<(f32, f32)> = None;
-    let row = Rect::from_min_max(
-        egui::pos2(widget_rect.left() + 5.0, widget_rect.bottom() - 24.0),
-        egui::pos2(widget_rect.right() - 5.0, widget_rect.bottom() - 5.0),
-    );
-    ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
-            for (lbl, target_yaw, target_pitch, tip) in [
-                ("T", 0.0_f32, 1.56_f32, "Top view (1)"),
-                ("F", 0.0, 0.02, "Front view (3)"),
-                ("R", -std::f32::consts::FRAC_PI_2, 0.02, "Right view (4)"),
-                ("Iso", 0.65, 0.75, "Isometric view (0)"),
-            ] {
-                if ui
-                    .add(
-                        egui::Button::new(egui::RichText::new(lbl).small())
-                            .min_size(egui::vec2(19.0, 18.0)),
-                    )
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    chosen = Some((target_yaw, target_pitch));
-                }
+    painter.circle_filled(center, 2.2, Color32::from_gray(180));
+    for (spec, _depth, tip) in &projected {
+        let hovered = hovered_axis == Some(spec.index);
+        if spec.positive {
+            painter.line_segment([center, *tip], Stroke::new(2.0_f32, spec.color));
+            let orb_r = if hovered { 8.5 } else { 7.5 };
+            painter.circle_filled(*tip, orb_r, spec.color);
+            painter.text(
+                *tip,
+                egui::Align2::CENTER_CENTER,
+                spec.label,
+                egui::FontId::monospace(9.5),
+                Color32::from_rgb(14, 18, 24),
+            );
+        } else {
+            let orb_r = if hovered { 7.0 } else { 5.5 };
+            painter.circle(
+                *tip,
+                orb_r,
+                Color32::from_rgb(20, 25, 33),
+                Stroke::new(1.5_f32, spec.color),
+            );
+            if hovered {
+                painter.text(
+                    *tip,
+                    egui::Align2::CENTER_CENTER,
+                    spec.label,
+                    egui::FontId::monospace(8.5),
+                    Color32::WHITE,
+                );
             }
-        });
-    });
-    chosen
+        }
+        if hovered {
+            let ring_r = if spec.positive { 9.5 } else { 8.0 };
+            painter.circle_stroke(*tip, ring_r, Stroke::new(1.6_f32, Color32::WHITE));
+        }
+    }
+
+    let tooltip = hovered_axis
+        .and_then(|idx| COMPASS_AXES.get(idx))
+        .map(|spec| spec.tip)
+        .unwrap_or("Click an axis to snap camera view");
+    let resp = resp.on_hover_text(tooltip);
+    if resp.clicked() {
+        let click_pos = resp.interact_pointer_pos().or(pointer_pos);
+        if let Some(idx) = click_pos.and_then(hit_axis) {
+            return Some(compass_snap_view(yaw, pitch, idx));
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2442,5 +2579,42 @@ G1 X50 Y40 E4
         let index = image.size[0] + 1;
         assert_eq!(depths[index], 2.0);
         assert!(image.pixels[index].g() > image.pixels[index].r());
+    }
+
+    #[test]
+    fn view_compass_rect_stays_inside_viewport_with_margin() {
+        let viewport = Rect::from_min_size(Pos2::new(100.0, 50.0), egui::vec2(800.0, 600.0));
+        let compass = view_compass_rect(viewport).expect("large viewport has compass rect");
+        assert!(viewport.contains_rect(compass));
+        assert!(compass.left() >= viewport.left());
+        assert!(compass.right() <= viewport.right() - 10.0);
+        assert!(compass.top() >= viewport.top() + 10.0);
+        assert!(compass.bottom() <= viewport.bottom());
+
+        let tiny = Rect::from_min_size(Pos2::ZERO, egui::vec2(150.0, 120.0));
+        assert!(view_compass_rect(tiny).is_none());
+    }
+
+    #[test]
+    fn compass_snap_view_matches_presets_and_flips_when_aligned() {
+        // +Z snaps to Top (0.0, 0.02), and clicking again flips to Bottom.
+        let top = compass_snap_view(0.65, 0.75, 4);
+        assert!((top.0 - 0.0).abs() < 1e-5);
+        assert!((top.1 - 0.02).abs() < 1e-5);
+        let flipped_bottom = compass_snap_view(top.0, top.1, 4);
+        assert!((flipped_bottom.1 - (std::f32::consts::PI - 0.02)).abs() < 1e-5);
+
+        // -Y snaps to Front (0.0, 1.54), and clicking again flips to Back (PI, 1.54).
+        let front = compass_snap_view(0.65, 0.75, 3);
+        assert!((front.0 - 0.0).abs() < 1e-5);
+        assert!((front.1 - 1.54).abs() < 1e-5);
+        let flipped_back = compass_snap_view(front.0, front.1, 3);
+        assert!((flipped_back.0 - std::f32::consts::PI).abs() < 1e-5);
+        assert!((flipped_back.1 - 1.54).abs() < 1e-5);
+
+        // +X snaps to Right (-PI/2, 1.54).
+        let right = compass_snap_view(0.65, 0.75, 0);
+        assert!((right.0 + std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert!((right.1 - 1.54).abs() < 1e-5);
     }
 }

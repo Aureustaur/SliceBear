@@ -28,8 +28,8 @@ use crate::inventory::{Inventory, Spool};
 use crate::pages::{FilamentEdits, PrintEdits, PrinterEdits, WorkspaceTab};
 use crate::prefs::{load_prefs, save_prefs, UiPrefs};
 use crate::preview::{
-    compute_outside_parts, draw_empty_bed_3d, draw_view_compass, BedShape, PreviewColor,
-    ToolpathPreview,
+    compute_outside_parts, draw_empty_bed_3d, draw_view_compass, view_compass_rect, BedShape,
+    PreviewColor, ToolpathPreview,
 };
 use crate::product_link::{self, ProductInfo};
 use crate::theme::{color_swatch, ThemeMode, UiPalette};
@@ -5311,13 +5311,9 @@ impl SliceBearApp {
             self.view_rect = rect;
             let has_view = true;
             let is_3d = !show_layers || self.layers_3d;
-            let compass_rect = egui::Rect::from_min_size(
-                egui::pos2(rect.right() - 106.0, rect.top() + 6.0),
-                egui::vec2(100.0, 100.0),
-            );
-            let over_compass = response
-                .hover_pos()
-                .is_some_and(|p| compass_rect.contains(p));
+            let over_compass = is_3d
+                && view_compass_rect(rect)
+                    .is_some_and(|r| response.hover_pos().is_some_and(|p| r.contains(p)));
             if has_view && is_3d && !ui.ctx().wants_keyboard_input() {
                 self.apply_view_keys(ui, bed);
             }
@@ -5710,28 +5706,28 @@ impl SliceBearApp {
                 );
             }
             if self.packed.is_empty() && self.pending_loads == 0 && !self.packing {
-                let (title, color) = if self.pack_error.is_some() {
-                    (
-                        "The models do not fit on the build plate",
-                        Color32::from_rgb(255, 150, 120),
-                    )
-                } else {
-                    ("Drop STL / 3MF / OBJ files here", Color32::from_gray(120))
-                };
-                painter.text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    title,
-                    FontId::proportional(22.0),
-                    color,
-                );
                 if self.pack_error.is_some() {
+                    painter.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        "The models do not fit on the build plate",
+                        FontId::proportional(22.0),
+                        Color32::from_rgb(255, 150, 120),
+                    );
                     painter.text(
                         rect.center() + egui::vec2(0.0, 30.0),
                         Align2::CENTER_CENTER,
                         "Remove or resize a model, or use a larger machine",
                         FontId::proportional(14.0),
                         Color32::from_gray(155),
+                    );
+                } else {
+                    painter.text(
+                        rect.center_top() + egui::vec2(0.0, 26.0),
+                        Align2::CENTER_TOP,
+                        "Drop STL / 3MF / OBJ files here",
+                        FontId::proportional(16.0),
+                        Color32::from_gray(145),
                     );
                 }
             }
