@@ -1,11 +1,21 @@
 # SliceBear project state
 
 Date: 2026-12-15 (UTC)
-Branch: `main` for the `v1.23.0` tag; v1.23.0 is released
+Branch: `main` at `7f6461c`; v1.23.0 is released
 Version: 1.23.0 (tag `v1.23.0` pushed; the release workflow publishes from the tag)
-Last batch commit: `chore(release): prepare v1.23.0`
+Last batch commit: `feat(ui): add Split to objects with undo and refresh repair notice` (`7f6461c`)
 Local install: `~/.local/bin/{slicebear,slicebear-ui,slicebear-import}` (rebuilt and installed from v1.23.0)
 Since v1.22.0 (now in v1.23.0): adds native 3D mesh diagnostics and automatic repair in `slicebear-core`, `--no-repair` on the CLI, mesh health badges and **Repair mesh** in the desktop app, and **Auto-repair meshes** toggles; a code review fixed false repair reports, moved per-part repair before object/paint metadata, surfaced unfixable mesh issues, and hardened concave hole filling.
+
+## Roadmap item 1.2: Split to objects
+
+`7f6461c` is on `main` and pushed. It finishes roadmap item 1.2 and includes the manual-repair notice fix.
+
+- **Core.** `split_components(mesh)` in `mesh_repair.rs` reuses the repair connected-component topology. It returns one `Mesh` per shell, ordered by the first triangle in the input, and keeps the original triangle coordinates. It is exported from `slicebear-core` and as `Mesh::split_components`.
+- **Desktop app.** **Split to objects** is in the Models list context menu and the 3D viewport right-click menu. It replaces one model with numbered pieces (`name (1/N)`), clears support paint with a notice, and uses the existing one-step **Undo** action to restore the unsplit model.
+- **Repair notice fix.** Manual mesh repair now replaces a stale load error notice with the repair summary.
+- **Tests added.** Core: `split_components_separates_disjoint_shells_in_input_order`, `split_components_keeps_a_single_shell_whole`. Pipeline: `split_components_separates_multi_body_mesh_and_packs_cleanly`. UI: `split_loaded_model_keeps_geometry_and_clears_paint`, `split_models_replaces_one_part_and_undo_restores_it`, `split_models_ignores_a_single_shell`.
+- **Checks.** A headless run on a virtual display checked the `OK` / `! Mesh` / `Repaired` badges, both repair paths, and the **Auto-repair meshes** toggle. CI run [49591685214](https://github.com/Aureustaur/SliceBear/actions/runs/49591685214) passed all jobs.
 
 ## Release v1.23.0
 
@@ -220,6 +230,8 @@ bash scripts/check-release-metadata.sh
 ```
 
 v1.23.0 tree: **539** tests in 12 suites (11, 324, 12, 4, 61, 2, 5, 0, 12, 6, 102, 0; no doc tests). fmt, clippy with `-D warnings`, the workspace tests, the release metadata check, and the local install all passed before the tag.
+
+Current `main` tree after `7f6461c`: **545** tests in 12 suites (11, 326, 12, 4, 62, 2, 5, 0, 12, 6, 105, 0; no doc tests). fmt, clippy with `-D warnings`, and the workspace tests passed, and CI run 49591685214 passed.
 
 The metadata check also compares the README badge, the README intro line and the
 four workspace entries in `Cargo.lock` with the version in `Cargo.toml`.
