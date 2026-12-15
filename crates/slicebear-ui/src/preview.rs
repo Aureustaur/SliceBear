@@ -60,8 +60,8 @@ fn draw_bed_axes_3d(painter: &egui::Painter, project: &dyn Fn([f64; 3]) -> Pos2,
     }
 }
 
-/// Paint the light bed plate and its grid in the tilted 3D views.
-fn draw_bed_plate_3d(
+/// Paint the light bed plate, ruler ticks, FRONT label, and its grid in tilted 3D views.
+pub(crate) fn draw_bed_plate_3d(
     painter: &egui::Painter,
     project: &dyn Fn([f64; 3]) -> Pos2,
     bed: BedShape,
@@ -69,6 +69,9 @@ fn draw_bed_plate_3d(
     bed_dims: [f64; 2],
 ) {
     let outline = Stroke::new(1.5_f32, BED_OUTLINE);
+    let tick_color = Color32::from_rgb(138, 160, 180);
+    let front_color = Color32::from_rgb(185, 206, 224);
+    let label_font = egui::FontId::monospace(10.0);
     match bed {
         BedShape::Box { .. } => {
             let corners = [
@@ -103,6 +106,40 @@ fn draw_bed_plate_3d(
                 );
             }
             painter.add(egui::Shape::closed_line(corners.to_vec(), outline));
+            if (corners[1] - corners[0]).length() > 140.0 {
+                for mm in (0..=bed_dims[0] as usize).step_by(50) {
+                    let x = bed_min[0] + mm as f64;
+                    let p = project([x, bed_min[1] - 4.0, 0.0]);
+                    painter.text(
+                        p,
+                        egui::Align2::CENTER_TOP,
+                        format!("{mm}"),
+                        label_font.clone(),
+                        tick_color,
+                    );
+                }
+            }
+            if (corners[3] - corners[0]).length() > 140.0 {
+                for mm in (50..=bed_dims[1] as usize).step_by(50) {
+                    let y = bed_min[1] + mm as f64;
+                    let p = project([bed_min[0] - 4.0, y, 0.0]);
+                    painter.text(
+                        p,
+                        egui::Align2::RIGHT_CENTER,
+                        format!("{mm}"),
+                        label_font.clone(),
+                        tick_color,
+                    );
+                }
+            }
+            let front_pos = project([bed_min[0] + bed_dims[0] * 0.5, bed_min[1] - 14.0, 0.0]);
+            painter.text(
+                front_pos,
+                egui::Align2::CENTER_TOP,
+                "FRONT",
+                egui::FontId::proportional(10.5),
+                front_color,
+            );
         }
         BedShape::Delta { radius_mm } => {
             let ring = || -> Vec<Pos2> {
@@ -131,6 +168,31 @@ fn draw_bed_plate_3d(
                 );
             }
             painter.add(egui::Shape::closed_line(ring(), outline));
+            let span_px =
+                (project([radius_mm, 0.0, 0.0]) - project([-radius_mm, 0.0, 0.0])).length();
+            if span_px > 140.0 {
+                for (pt, text) in [
+                    ([radius_mm + 5.0, 0.0, 0.0], format!("+{:.0}", radius_mm)),
+                    ([-radius_mm - 5.0, 0.0, 0.0], format!("-{:.0}", radius_mm)),
+                    ([0.0, radius_mm + 6.0, 0.0], format!("+{:.0}", radius_mm)),
+                ] {
+                    painter.text(
+                        project(pt),
+                        egui::Align2::CENTER_CENTER,
+                        text,
+                        label_font.clone(),
+                        tick_color,
+                    );
+                }
+            }
+            let front_pos = project([0.0, -radius_mm - 10.0, 0.0]);
+            painter.text(
+                front_pos,
+                egui::Align2::CENTER_TOP,
+                "FRONT",
+                egui::FontId::proportional(10.5),
+                front_color,
+            );
         }
     }
     draw_bed_axes_3d(painter, project, bed);
@@ -179,7 +241,7 @@ pub fn envelope_max_z(envelope: &Envelope) -> f64 {
 
 /// Wireframe of the machine limits above the plate: the upright wall, the delta cone
 /// rings and the top ring, or the box edges. Red when the plate breaks a limit.
-fn draw_envelope_3d(
+pub(crate) fn draw_envelope_3d(
     painter: &egui::Painter,
     project: &dyn Fn([f64; 3]) -> Pos2,
     envelope: &Envelope,
@@ -976,9 +1038,9 @@ pub struct FaceOverlay {
     pub hovered_triangle: Option<usize>,
 }
 
-type PlaneBucket = (i32, i32, i32, i32);
+pub(crate) type PlaneBucket = (i32, i32, i32, i32);
 
-fn plane_bucket(normal: [f32; 3], v0: [f64; 3]) -> PlaneBucket {
+pub(crate) fn plane_bucket(normal: [f32; 3], v0: [f64; 3]) -> PlaneBucket {
     let dist = normal[0] * v0[0] as f32 + normal[1] * v0[1] as f32 + normal[2] * v0[2] as f32;
     (
         (normal[0] * 16.0).round() as i32,
@@ -988,7 +1050,7 @@ fn plane_bucket(normal: [f32; 3], v0: [f64; 3]) -> PlaneBucket {
     )
 }
 
-fn candidate_face_planes(triangles: &[[[f64; 3]; 3]]) -> HashSet<PlaneBucket> {
+pub(crate) fn candidate_face_planes(triangles: &[[[f64; 3]; 3]]) -> HashSet<PlaneBucket> {
     let mut areas: HashMap<PlaneBucket, f64> = HashMap::new();
     let mut total_area = 0.0_f64;
     for tri in triangles {
@@ -1030,11 +1092,11 @@ fn candidate_face_planes(triangles: &[[[f64; 3]; 3]]) -> HashSet<PlaneBucket> {
 
 /// True when the guard rejects the point, so a red face means the same thing as a
 /// refused move in the slice audit.
-fn outside_point(machine: &Machine, v: &[f64; 3]) -> bool {
+pub(crate) fn outside_point(machine: &Machine, v: &[f64; 3]) -> bool {
     machine.check_point(Point3::new(v[0], v[1], v[2])).is_err()
 }
 
-fn vertex_out_of_bed(v: [f64; 3], bed: BedShape) -> bool {
+pub(crate) fn vertex_out_of_bed(v: [f64; 3], bed: BedShape) -> bool {
     match bed {
         BedShape::Delta { radius_mm } => v[0].hypot(v[1]) > radius_mm + 1e-6,
         BedShape::Box {
@@ -1042,6 +1104,238 @@ fn vertex_out_of_bed(v: [f64; 3], bed: BedShape) -> bool {
             height_mm,
         } => v[0] < -1e-6 || v[0] > width_mm + 1e-6 || v[1] < -1e-6 || v[1] > height_mm + 1e-6,
     }
+}
+
+/// Return indices of parts with at least one vertex outside `limits`.
+pub fn compute_outside_parts(limits: Option<&Machine>, parts: &[PackedPart]) -> Vec<usize> {
+    match limits {
+        Some(machine) => parts
+            .iter()
+            .enumerate()
+            .filter(|(_, part)| {
+                part.mesh
+                    .triangles
+                    .iter()
+                    .any(|triangle| triangle.iter().any(|v| outside_point(machine, v)))
+            })
+            .map(|(index, _)| index)
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Draw an empty 3D build plate with its machine volume wireframe so the Plater is
+/// immediately spatial and orbitable before any models are loaded.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_empty_bed_3d(
+    painter: &egui::Painter,
+    rect: Rect,
+    bed: BedShape,
+    limits: Option<&Machine>,
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+    pan: egui::Vec2,
+) {
+    let painter = painter.with_clip_rect(rect);
+    painter.rect_filled(rect, 6.0, CANVAS_FILL);
+    let (bed_min, bed_dims) = match bed {
+        BedShape::Box {
+            width_mm,
+            height_mm,
+        } => ([0.0, 0.0], [width_mm, height_mm]),
+        BedShape::Delta { radius_mm } => {
+            ([-radius_mm, -radius_mm], [2.0 * radius_mm, 2.0 * radius_mm])
+        }
+    };
+    let center = [
+        bed_min[0] + bed_dims[0] * 0.5,
+        bed_min[1] + bed_dims[1] * 0.5,
+    ];
+    let extent = bed_dims[0].max(bed_dims[1]) as f32;
+    let scale = (rect.width().min(rect.height()) * 0.68 / extent.max(1.0)) * zoom;
+    let project = |v: [f64; 3]| -> Pos2 {
+        project_mesh_point(v, center, yaw, pitch, scale, rect.center(), pan).0
+    };
+    draw_bed_plate_3d(&painter, &project, bed, bed_min, bed_dims);
+    if let Some(machine) = limits {
+        draw_envelope_3d(&painter, &project, &machine.envelope, false, 60.0);
+    }
+}
+
+/// Draw grounded Z=0 footprint shadows, selection boxes, overlap highlights, and the
+/// delta edge-margin guide ring underneath the 3D parts.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_part_footprints_3d(
+    painter: &egui::Painter,
+    rect: Rect,
+    bed: BedShape,
+    parts: &[PackedPart],
+    selected: Option<usize>,
+    outside: &[usize],
+    overlapping: &[(usize, usize)],
+    show_delta_margin: bool,
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+    pan: egui::Vec2,
+) {
+    let painter = painter.with_clip_rect(rect);
+    let (bed_min, bed_dims) = match bed {
+        BedShape::Box {
+            width_mm,
+            height_mm,
+        } => ([0.0, 0.0], [width_mm, height_mm]),
+        BedShape::Delta { radius_mm } => {
+            ([-radius_mm, -radius_mm], [2.0 * radius_mm, 2.0 * radius_mm])
+        }
+    };
+    let center = [
+        bed_min[0] + bed_dims[0] * 0.5,
+        bed_min[1] + bed_dims[1] * 0.5,
+    ];
+    let extent = bed_dims[0].max(bed_dims[1]) as f32;
+    let scale = (rect.width().min(rect.height()) * 0.68 / extent.max(1.0)) * zoom;
+    let project = |v: [f64; 3]| -> Pos2 {
+        project_mesh_point(v, center, yaw, pitch, scale, rect.center(), pan).0
+    };
+
+    if show_delta_margin {
+        if let BedShape::Delta { radius_mm } = bed {
+            let safe_r = (radius_mm - slicebear_core::placement::DELTA_EDGE_MARGIN_MM).max(0.0);
+            let ring: Vec<Pos2> = (0..=72)
+                .map(|i| {
+                    let a = std::f64::consts::TAU * i as f64 / 72.0;
+                    project([safe_r * a.cos(), safe_r * a.sin(), 0.0])
+                })
+                .collect();
+            painter.add(egui::Shape::closed_line(
+                ring,
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(245, 195, 95, 130)),
+            ));
+        }
+    }
+
+    for (index, part) in parts.iter().enumerate() {
+        let (min, max) = part.mesh.bounds();
+        let corners = [
+            project([min[0], min[1], 0.0]),
+            project([max[0], min[1], 0.0]),
+            project([max[0], max[1], 0.0]),
+            project([min[0], max[1], 0.0]),
+        ];
+        let is_selected = selected == Some(index);
+        let is_outside = outside.contains(&index);
+        let is_overlap = overlapping.iter().any(|&(a, b)| a == index || b == index);
+        let fill = if is_outside {
+            Color32::from_rgba_unmultiplied(220, 60, 60, 48)
+        } else if is_overlap {
+            Color32::from_rgba_unmultiplied(235, 130, 60, 48)
+        } else if is_selected {
+            Color32::from_rgba_unmultiplied(255, 174, 76, 36)
+        } else {
+            Color32::from_rgba_unmultiplied(12, 16, 22, 68)
+        };
+        let stroke = if is_outside {
+            Stroke::new(1.6_f32, Color32::from_rgb(240, 88, 88))
+        } else if is_overlap {
+            Stroke::new(1.6_f32, Color32::from_rgb(245, 150, 75))
+        } else if is_selected {
+            Stroke::new(1.4_f32, Color32::from_rgb(255, 180, 84))
+        } else {
+            Stroke::NONE
+        };
+        painter.add(egui::Shape::convex_polygon(corners.to_vec(), fill, stroke));
+    }
+}
+
+/// Interactive 3D orientation compass and quick view buttons in the top-right corner of
+/// the viewport. Returns `Some((yaw, pitch))` when the user clicks a preset button.
+pub fn draw_view_compass(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    yaw: f32,
+    pitch: f32,
+) -> Option<(f32, f32)> {
+    if rect.width() < 220.0 || rect.height() < 160.0 {
+        return None;
+    }
+    let widget_rect = Rect::from_min_size(
+        egui::pos2(rect.right() - 102.0, rect.top() + 10.0),
+        egui::vec2(92.0, 92.0),
+    );
+    painter.rect_filled(
+        widget_rect,
+        8.0,
+        Color32::from_rgba_unmultiplied(16, 20, 27, 195),
+    );
+    painter.rect_stroke(
+        widget_rect,
+        8.0,
+        Stroke::new(1.0_f32, Color32::from_rgb(56, 68, 84)),
+        StrokeKind::Inside,
+    );
+
+    let center = egui::pos2(widget_rect.center().x, widget_rect.top() + 34.0);
+    let len = 22.0_f32;
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    let mut axes = [
+        ([1.0_f32, 0.0, 0.0], Color32::from_rgb(232, 88, 88), "X"),
+        ([0.0, 1.0, 0.0], Color32::from_rgb(98, 205, 114), "Y"),
+        ([0.0, 0.0, 1.0], Color32::from_rgb(102, 158, 245), "Z"),
+    ]
+    .map(|(v, col, lbl)| {
+        let rx = v[0] * cy - v[1] * sy;
+        let ry = v[0] * sy + v[1] * cy;
+        let py = ry * cp + v[2] * sp;
+        let depth = v[2] * cp - ry * sp;
+        let tip = egui::pos2(center.x + rx * len, center.y - py * len);
+        (depth, tip, col, lbl)
+    });
+    axes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    painter.circle_filled(center, 2.5, Color32::from_gray(190));
+    for (_, tip, col, lbl) in axes {
+        painter.line_segment([center, tip], Stroke::new(1.8_f32, col));
+        painter.circle_filled(tip, 6.0, col);
+        painter.text(
+            tip,
+            egui::Align2::CENTER_CENTER,
+            lbl,
+            egui::FontId::monospace(8.5),
+            Color32::from_rgb(14, 18, 24),
+        );
+    }
+
+    let mut chosen: Option<(f32, f32)> = None;
+    let row = Rect::from_min_max(
+        egui::pos2(widget_rect.left() + 5.0, widget_rect.bottom() - 24.0),
+        egui::pos2(widget_rect.right() - 5.0, widget_rect.bottom() - 5.0),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+            for (lbl, target_yaw, target_pitch, tip) in [
+                ("T", 0.0_f32, 1.56_f32, "Top view (1)"),
+                ("F", 0.0, 0.02, "Front view (3)"),
+                ("R", -std::f32::consts::FRAC_PI_2, 0.02, "Right view (4)"),
+                ("Iso", 0.65, 0.75, "Isometric view (0)"),
+            ] {
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new(lbl).small())
+                            .min_size(egui::vec2(19.0, 18.0)),
+                    )
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    chosen = Some((target_yaw, target_pitch));
+                }
+            }
+        });
+    });
+    chosen
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1623,7 +1917,7 @@ fn rasterize_bead_segment(
     }
 }
 
-fn project_mesh_point(
+pub(crate) fn project_mesh_point(
     point: [f64; 3],
     center: [f64; 2],
     yaw: f32,

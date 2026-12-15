@@ -6,6 +6,7 @@
 //! infill planning with `i_overlay` -> envelope-checked G-code -> audit.
 
 pub mod arc_fitting;
+pub mod best_practices;
 pub mod calibration;
 pub mod config;
 pub mod dispatch;
@@ -38,7 +39,7 @@ pub use gcode::{Audit, Stats};
 pub use machine::{Machine, Point3};
 pub use mesh::{Mesh, ModelInfo};
 pub use paint::{PaintKind, PaintedFace};
-pub use placement::{orient, pack_parts, pack_plates, PackedPart, PackedPlate};
+pub use placement::{orient, overlapping_pairs, pack_parts, pack_plates, PackedPart, PackedPlate};
 pub use planner::{InfillPattern, PlanSettings, PlannedLayer};
 pub use preset::{Preset, PresetParams};
 

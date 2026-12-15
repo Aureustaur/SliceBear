@@ -5,6 +5,9 @@
 //! out of the application shell.
 
 use super::*;
+use slicebear_core::best_practices::{
+    material_practice, DriveKind, MaterialKind, PrinterArchetype,
+};
 use slicebear_core::calibration::{self, CalibrationKind, CalibrationParams};
 use slicebear_core::config::Firmware;
 
@@ -77,6 +80,8 @@ pub(super) struct CalibrationState {
     quick_zone: usize,
     quick_wipe_start: f64,
     quick_wipe_step: f64,
+    archetype: PrinterArchetype,
+    drive: DriveKind,
     output_path: String,
     status: Option<String>,
     base: CalibrationParams,
@@ -108,6 +113,8 @@ impl Default for CalibrationState {
             quick_zone: 2,
             quick_wipe_start: 0.0,
             quick_wipe_step: 1.0,
+            archetype: PrinterArchetype::BedSlinger,
+            drive: DriveKind::Direct,
             output_path: format!("{home}/slicebear-calibration.gcode"),
             status: None,
             base: CalibrationParams::default(),
@@ -123,6 +130,8 @@ impl CalibrationState {
         material: &slicebear_core::Material,
         preset_id: &str,
     ) {
+        self.archetype = PrinterArchetype::infer_from_profile(profile);
+        self.drive = DriveKind::infer_from_profile(profile);
         self.base = CalibrationParams::from_profiles(profile, material, preset_id);
         self.nozzle_temp_c = self.base.nozzle_temp_c;
         self.bed_temp_c = self.base.bed_temp_c;
@@ -148,6 +157,9 @@ impl CalibrationState {
     }
 
     fn apply_kind_defaults(&mut self) {
+        let practice = MaterialKind::from_id(&self.base.material_id)
+            .or_else(|| MaterialKind::from_id(&self.base.material_name))
+            .map(|mat| material_practice(self.archetype, self.drive, mat));
         let (start, end, step) = match self.kind {
             CalibrationUiKind::Temp => self.base.suggested_temp_range(),
             CalibrationUiKind::Pa => self.base.suggested_pa_range(),
@@ -161,7 +173,23 @@ impl CalibrationState {
                 let s = (self.nozzle_temp_c - 10.0).clamp(150.0, 280.0);
                 (s, s + 20.0, 5.0)
             }
-            CalibrationUiKind::QuickRetract => (0.4, 1.6, 0.3),
+            CalibrationUiKind::QuickRetract => {
+                if let Some(p) = practice {
+                    self.quick_wipe_start = p.tuning.quick_wipe_start_mm;
+                    self.quick_wipe_step = p.tuning.quick_wipe_step_mm;
+                    let s = p.tuning.quick_retract_start_mm;
+                    let st = p.tuning.quick_retract_step_mm;
+                    (s, (s + st * 4.0).min(5.0), st)
+                } else if self.drive == DriveKind::Bowden {
+                    self.quick_wipe_start = 0.0;
+                    self.quick_wipe_step = 0.5;
+                    (2.0, 5.0, 0.75)
+                } else {
+                    self.quick_wipe_start = 0.0;
+                    self.quick_wipe_step = 0.5;
+                    (0.4, 1.6, 0.3)
+                }
+            }
         };
         self.start = start;
         self.end = end;
@@ -172,7 +200,7 @@ impl CalibrationState {
             CalibrationUiKind::Flow => self.base.flow_limit_mm3_s,
             CalibrationUiKind::Fingerprint => self.fp_flow_z,
             CalibrationUiKind::QuickTemp => self.nozzle_temp_c,
-            CalibrationUiKind::QuickRetract => 1.0,
+            CalibrationUiKind::QuickRetract => (start + step * 2.0).min(5.0),
         };
     }
 
@@ -241,14 +269,14 @@ impl CalibrationState {
             CalibrationUiKind::QuickTemp => CalibrationKind::QuickTuneTemp {
                 start_c: self.start,
                 step_c: self.step,
-                retract_mm: 0.8,
-                retract_speed_mm_s: 40.0,
+                retract_mm: self.base.retract_mm,
+                retract_speed_mm_s: self.base.retract_speed_mm_s,
             },
             CalibrationUiKind::QuickRetract => CalibrationKind::QuickTuneRetract {
                 nozzle_temp_c: self.nozzle_temp_c,
                 start_retract_mm: self.start,
                 step_retract_mm: self.step,
-                retract_speed_mm_s: 40.0,
+                retract_speed_mm_s: self.base.retract_speed_mm_s,
                 start_wipe_mm: self.quick_wipe_start,
                 step_wipe_mm: self.quick_wipe_step,
             },
@@ -292,14 +320,21 @@ impl SliceBearApp {
     ) -> String {
         self.load_calibration_profile();
         self.calibration.kind = kind;
-        if kind == CalibrationUiKind::Fingerprint {
-            if let Some((flow_z, accel_z, fan_band)) = fingerprint {
-                self.calibration.fp_flow_z = flow_z;
-                self.calibration.fp_accel_z = accel_z;
-                self.calibration.fp_fan_band = fan_band;
+        self.calibration.apply_kind_defaults();
+        match kind {
+            CalibrationUiKind::Fingerprint => {
+                if let Some((flow_z, accel_z, fan_band)) = fingerprint {
+                    self.calibration.fp_flow_z = flow_z;
+                    self.calibration.fp_accel_z = accel_z;
+                    self.calibration.fp_fan_band = fan_band;
+                }
             }
-        } else {
-            self.calibration.result = value;
+            CalibrationUiKind::QuickTemp | CalibrationUiKind::QuickRetract => {
+                self.calibration.quick_zone = (value.round() as usize).min(4);
+            }
+            _ => {
+                self.calibration.result = value;
+            }
         }
         self.write_calibration_result();
         self.calibration
@@ -475,6 +510,77 @@ impl SliceBearApp {
                             RichText::new("Optional: Max Volumetric Flow -- Only needed to test a second filament max speed without reprinting Fingerprint.")
                                 .size(13.5),
                         );
+                    });
+
+                    ui.add_space(6.0);
+                    let active_mat = MaterialKind::from_id(&self.material_id);
+                    let cal_pal = UiPalette::from_visuals(ui.visuals());
+                    egui::CollapsingHeader::new(format!(
+                        "Best-Practice Starting Table ({} / {})",
+                        self.calibration.archetype.short_label(),
+                        self.calibration.drive.label()
+                    ))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("First layer baseline: 20-25 mm/s, 500 mm/s² accel, 0.50 mm bead width (0.4 nozzle), 1.05x L0 flow, 0.00 mm Z offset, 1 skirt loop, 25% infill overlap.")
+                                .small()
+                                .color(cal_pal.muted_text),
+                        );
+                        ui.add_space(4.0);
+                        egui::Grid::new("cal_best_practices_table")
+                            .striped(true)
+                            .spacing([10.0, 4.0])
+                            .show(ui, |ui| {
+                                for h in [
+                                    "Material",
+                                    "Temp / Bed",
+                                    "Fan",
+                                    "Perim / Ext / Infill",
+                                    "Flow Cap",
+                                    "Retract / Wipe",
+                                    "PA Range",
+                                    "Notes",
+                                ] {
+                                    ui.label(RichText::new(h).small().strong());
+                                }
+                                ui.end_row();
+                                for mat in MaterialKind::ALL {
+                                    let p = material_practice(
+                                        self.calibration.archetype,
+                                        self.calibration.drive,
+                                        mat,
+                                    );
+                                    let is_cur = active_mat == Some(mat);
+                                    let name_txt = if is_cur {
+                                        RichText::new(format!("{} *", mat.name()))
+                                            .small()
+                                            .strong()
+                                            .color(cal_pal.ok_text)
+                                    } else {
+                                        RichText::new(mat.name()).small().strong()
+                                    };
+                                    let base_ret = self
+                                        .catalog
+                                        .as_ref()
+                                        .and_then(|c| c.machine(&self.machine_id))
+                                        .map(|m| m.profile.extruder.base_retract_mm)
+                                        .unwrap_or(if self.calibration.drive == DriveKind::Bowden {
+                                            4.5
+                                        } else {
+                                            0.8
+                                        });
+                                    ui.label(name_txt);
+                                    ui.label(RichText::new(format!("{} / {} C", p.nozzle_temp_c, p.bed_temp_c)).small());
+                                    ui.label(RichText::new(format!("{}-{}%", p.fan_min_pct, p.fan_max_pct)).small());
+                                    ui.label(RichText::new(format!("{:.0}/{:.0}/{:.0}", p.perimeter_mm_s, p.external_perimeter_mm_s, p.infill_mm_s)).small());
+                                    ui.label(RichText::new(format!("{:.1} mm3/s", p.max_volumetric_flow_mm3_s)).small());
+                                    ui.label(RichText::new(format!("{:.2} / {:.1} mm", p.effective_retract_mm(base_ret), p.wipe_mm)).small());
+                                    ui.label(RichText::new(format!("{:.2}..{:.2}", p.tuning.pa_start, p.tuning.pa_end)).small());
+                                    ui.label(RichText::new(p.note).small().color(cal_pal.muted_text));
+                                    ui.end_row();
+                                }
+                            });
                     });
 
                     ui.add_space(8.0);
@@ -756,7 +862,7 @@ impl SliceBearApp {
                                 CalibrationUiKind::Temp => (" C", 160.0..=300.0, 1.0..=20.0, 0),
                                 CalibrationUiKind::Pa => ("", 0.0..=0.25, 0.002..=0.05, 3),
                                 CalibrationUiKind::QuickTemp => (" C", 150.0..=280.0, 1.0..=15.0, 0),
-                                CalibrationUiKind::QuickRetract => (" mm", 0.0..=4.0, 0.1..=1.0, 2),
+                                CalibrationUiKind::QuickRetract => (" mm", 0.0..=5.0, 0.1..=1.5, 2),
                                 CalibrationUiKind::Flow | CalibrationUiKind::Fingerprint => {
                                     (" mm3/s", 0.1..=60.0, 0.5..=10.0, 1)
                                 }

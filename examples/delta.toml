@@ -21,10 +21,10 @@ firmware = "klipper"               # or "marlin"
 nozzle_diameter_mm = 0.4
 filament_diameter_mm = 1.75
 extrusion_width_mm = 0.45              # 112% of the nozzle
-first_layer_extrusion_width_mm = 0.63  # 140% of extrusion_width_mm
+first_layer_extrusion_width_mm = 0.50  # 125% of the nozzle
 first_layer_height_mm = 0.25
 min_layer_height_mm = 0.08
-max_layer_height_mm = 0.28
+max_layer_height_mm = 0.30
 
 [bounds]
 shape = "delta_cone"
@@ -47,42 +47,111 @@ c_position_endstop_mm = 300.0
 [motion]
 max_speed_xy_mm_s = 300.0
 max_speed_z_mm_s = 200.0               # a delta moves Z with all three carriages
-max_print_speed_mm_s = 150.0
+max_print_speed_mm_s = 180.0
 travel_speed_mm_s = 250.0
-max_accel_mm_s2 = 3000.0
+max_accel_mm_s2 = 3500.0
 gantry_clearance_mm = 0.0               # set to the measured value for sequential printing
 allow_z_hop = false
 z_hop_mm = 0.0
 
+[motion.arc_fitting]
+enabled = true
+chordal_tolerance_mm = 0.025
+
+[motion.zhop]
+type = "spiral"
+height_mm = 0.3
+spiral_radius_mm = 0.4
+quantize_to_leadscrew = false
+leadscrew_step_mm = 0.04
+
+[motion.accel]
+first_layer_mm_s2 = 500.0
+
 [speeds]
-perimeter_mm_s = 100.0
-external_perimeter_mm_s = 60.0
-infill_mm_s = 120.0
-solid_infill_mm_s = 50.0
-first_layer_mm_s = 30.0
+perimeter_mm_s = 120.0
+external_perimeter_mm_s = 65.0
+infill_mm_s = 150.0
+solid_infill_mm_s = 70.0
+first_layer_mm_s = 25.0
 
 [extruder]
 drive_type = "direct"
 model = "Generic direct drive"
-max_volumetric_flow_mm3_s = 12.0
-base_retract_mm = 1.0
+max_volumetric_flow_mm3_s = 14.0
+base_retract_mm = 0.8
 retract_speed_mm_s = 35.0
-retract_min_travel_mm = 2.0
+retract_min_travel_mm = 1.5
 retract_on_crossing_only = false
 
 [cooling]
 # Set type = "cpap" for a CPAP blower: fan percentages are then mapped into the
 # [min_spin_floor_pct, max_power_cap_pct] ESC band instead of a plain M106.
-type = "axial"
-min_spin_floor_pct = 0.0
+type = "radial5015"
+min_spin_floor_pct = 10.0
 max_power_cap_pct = 100.0
-overhang_boost_pct = 100.0       # CPAP overhang fan target when enabled
+overhang_boost_pct = 100.0       # overhang fan target when enabled
 overhang_boost_enabled = false   # opt in per profile or with --overhang-cooling
+fan_lead_time_ms = 350.0
 
 [print]
 top_solid_layers = 4
 bottom_solid_layers = 3
-infill_overlap_pct = 20.0
+infill_overlap_pct = 25.0
+skirt_loops = 1
+skirt_distance_mm = 3.0
+tree_branch_spacing_mm = 6.0
+tree_trunk_diameter_mm = 6.0
+tree_max_tip_drift_mm = 20.0
+tree_clearance_mm = 0.6
+
+[print.materials.petg]
+top_solid_layers = 5
+bottom_solid_layers = 4
+perimeters = 3
+infill_density_pct = 15.0
+infill_pattern = "grid"
+infill_overlap_pct = 25.0
+perimeter_mm_s = 80.0
+external_perimeter_mm_s = 45.0
+infill_mm_s = 100.0
+solid_infill_mm_s = 60.0
+first_layer_mm_s = 25.0
+max_print_speed_mm_s = 120.0
+travel_speed_mm_s = 200.0
+retract_on_crossing_only = true
+
+[print.materials.asa]
+top_solid_layers = 4
+bottom_solid_layers = 4
+perimeters = 3
+infill_density_pct = 20.0
+infill_pattern = "rectilinear"
+infill_overlap_pct = 25.0
+perimeter_mm_s = 80.0
+external_perimeter_mm_s = 50.0
+infill_mm_s = 100.0
+solid_infill_mm_s = 60.0
+first_layer_mm_s = 25.0
+max_print_speed_mm_s = 120.0
+travel_speed_mm_s = 220.0
+retract_on_crossing_only = false
+
+[print.materials.tpu]
+top_solid_layers = 3
+bottom_solid_layers = 3
+perimeters = 3
+infill_density_pct = 15.0
+infill_pattern = "gyroid"
+infill_overlap_pct = 25.0
+perimeter_mm_s = 35.0
+external_perimeter_mm_s = 25.0
+infill_mm_s = 40.0
+solid_infill_mm_s = 25.0
+first_layer_mm_s = 20.0
+max_print_speed_mm_s = 45.0
+travel_speed_mm_s = 180.0
+retract_on_crossing_only = true
 
 # Optional: proven values for one of the four presets (draft, functional, strong,
 # fine). A preset without a block keeps the generic defaults from preset.rs.

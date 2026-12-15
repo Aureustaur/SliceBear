@@ -3,8 +3,10 @@
 SliceBear slices for any machine described by a TOML profile. The two profiles in
 `configs/` are examples taken from the machines this project was built against;
 they are not a requirement, and they do not describe your printer. `examples/`
-ships a generic Marlin Cartesian and a generic Klipper delta that already load and
-slice, so the fastest path is to copy one of those and replace its values.
+ships generic Bed-Slinger, CoreXY, and Delta templates that already load and
+slice, so the fastest path is to run the **New printer...** wizard in the UI or
+copy one of those and replace its values. For proven Printer × Material starting
+baselines, see [BEST_PRACTICES.md](BEST_PRACTICES.md).
 
 ## How a machine is chosen
 

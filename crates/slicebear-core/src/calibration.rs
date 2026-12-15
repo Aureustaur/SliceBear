@@ -118,6 +118,16 @@ pub struct CalibrationParams {
     pub preset_id: String,
     pub max_z_mm: f64,
     pub brim_width_mm: f64,
+    pub first_layer_accel_mm_s2: f64,
+    pub max_accel_mm_s2: f64,
+    pub flow_ratio: f64,
+    pub first_layer_flow_ratio: f64,
+    pub retract_mm: f64,
+    pub retract_speed_mm_s: f64,
+    pub wipe_mm: f64,
+    pub bridge_fan_pct: f64,
+    pub is_bowden: bool,
+    pub material_id: String,
 }
 
 impl Default for CalibrationParams {
@@ -156,6 +166,16 @@ impl Default for CalibrationParams {
             preset_id: "functional".to_string(),
             max_z_mm: 250.0,
             brim_width_mm: 6.0,
+            first_layer_accel_mm_s2: 500.0,
+            max_accel_mm_s2: 2000.0,
+            flow_ratio: 1.0,
+            first_layer_flow_ratio: 1.05,
+            retract_mm: 0.8,
+            retract_speed_mm_s: 35.0,
+            wipe_mm: 0.0,
+            bridge_fan_pct: 100.0,
+            is_bowden: false,
+            material_id: "pla".to_string(),
         }
     }
 }
@@ -209,6 +229,23 @@ impl CalibrationParams {
             preset_id: preset_id.to_string(),
             max_z_mm: profile.bounds.max_z_mm,
             brim_width_mm: 6.0,
+            first_layer_accel_mm_s2: profile
+                .motion
+                .accel
+                .first_layer_mm_s2
+                .unwrap_or(500.0)
+                .min(profile.motion.max_accel_mm_s2),
+            max_accel_mm_s2: profile.motion.max_accel_mm_s2,
+            flow_ratio: material.flow_ratio,
+            first_layer_flow_ratio: material.first_layer_flow_ratio,
+            retract_mm: material
+                .retract_mm(profile.extruder.base_retract_mm)
+                .clamp(0.0, 10.0),
+            retract_speed_mm_s: profile.extruder.retract_speed_mm_s,
+            wipe_mm: material.wipe_mm,
+            bridge_fan_pct: material.bridge_fan_pct,
+            is_bowden: profile.extruder.drive_type.eq_ignore_ascii_case("bowden"),
+            material_id: normalize_material_id(&material.name),
         }
     }
 
@@ -220,11 +257,15 @@ impl CalibrationParams {
 
     /// Suggested PA sweep around the profile's pressure advance.
     pub fn suggested_pa_range(&self) -> (f64, f64, f64) {
-        let (start, end) = match self.pressure_advance {
-            Some(base) => ((base - 0.02).max(0.0), (base + 0.04).min(2.0)),
-            None => (0.0, 0.08),
-        };
-        (start, end, 0.01)
+        match self.pressure_advance {
+            Some(base) => (
+                (base - 0.02).max(0.0),
+                (base + 0.04).min(2.0),
+                if self.is_bowden { 0.05 } else { 0.01 },
+            ),
+            None if self.is_bowden => (0.20, 0.80, 0.10),
+            None => (0.0, 0.08, 0.01),
+        }
     }
 
     /// Suggested max-flow sweep around the machine/material flow ceiling.
@@ -630,6 +671,31 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
             last_fan = Some(fan);
         }
 
+        if layer == 0 {
+            let l0_accel = params.first_layer_accel_mm_s2.clamp(50.0, 5000.0);
+            match params.firmware {
+                Firmware::Klipper => {
+                    let _ = writeln!(
+                        out,
+                        "SET_VELOCITY_LIMIT ACCEL={l0_accel:.0} ; first-layer accel cap"
+                    );
+                }
+                Firmware::Marlin => {
+                    let _ = writeln!(out, "M204 P{l0_accel:.0} ; first-layer accel cap");
+                }
+            }
+        } else if layer == 1 && !matches!(kind, CalibrationKind::HardwareFingerprint { .. }) {
+            let normal_accel = params.max_accel_mm_s2.clamp(50.0, 50000.0);
+            match params.firmware {
+                Firmware::Klipper => {
+                    let _ = writeln!(out, "SET_VELOCITY_LIMIT ACCEL={normal_accel:.0}");
+                }
+                Firmware::Marlin => {
+                    let _ = writeln!(out, "M204 P{normal_accel:.0}");
+                }
+            }
+        }
+
         if is_band_start {
             match kind {
                 CalibrationKind::TempTower { .. } => {
@@ -678,18 +744,37 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
                         out,
                         "; CALIBRATION_FINGERPRINT FLOW={band_val:.1}mm3/s ACCEL={accel:.0}mm/s2 FAN_LEAD={fan_lead}ms"
                     );
-                    match params.firmware {
-                        Firmware::Klipper => {
-                            let _ = writeln!(out, "SET_VELOCITY_LIMIT ACCEL={accel:.0}");
-                        }
-                        Firmware::Marlin => {
-                            let _ = writeln!(out, "M204 P{accel:.0}");
+                    if layer > 0 {
+                        match params.firmware {
+                            Firmware::Klipper => {
+                                let _ = writeln!(out, "SET_VELOCITY_LIMIT ACCEL={accel:.0}");
+                            }
+                            Firmware::Marlin => {
+                                let _ = writeln!(out, "M204 P{accel:.0}");
+                            }
                         }
                     }
                 }
                 CalibrationKind::QuickTuneTemp { .. }
                 | CalibrationKind::QuickTuneRetract { .. } => {
                     unreachable!("handled by quick_tune early return")
+                }
+            }
+        }
+
+        if layer == 1
+            && matches!(kind, CalibrationKind::HardwareFingerprint { .. })
+            && !is_band_start
+        {
+            if let CalibrationKind::HardwareFingerprint { plan } = &kind {
+                let accel = plan.accel_start_mm_s2;
+                match params.firmware {
+                    Firmware::Klipper => {
+                        let _ = writeln!(out, "SET_VELOCITY_LIMIT ACCEL={accel:.0}");
+                    }
+                    Firmware::Marlin => {
+                        let _ = writeln!(out, "M204 P{accel:.0}");
+                    }
                 }
             }
         }
@@ -742,11 +827,17 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
 
         let _ = writeln!(out, "G0 Z{z:.3} F{z_feed:.0}");
 
+        let layer_flow = if layer == 0 {
+            params.flow_ratio * params.first_layer_flow_ratio
+        } else {
+            params.flow_ratio
+        };
+
         if layer == 0 && brim_w >= width * 0.5 {
             let brim_loops = (brim_w / width).round().max(1.0) as usize;
             let brim_step = width * 0.95;
             let brim_f = outer * 60.0;
-            let e_per_mm = (height * width) / fil_area;
+            let e_per_mm = ((height * width) / fil_area) * layer_flow;
             let _ = writeln!(out, "; brim: {brim_loops} loops ({brim_w:.1} mm)");
             for b in (1..=brim_loops).rev() {
                 let outset = b as f64 * brim_step;
@@ -805,7 +896,7 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
             let y1 = params.center_y + half_y - inset;
             let speed = if ring == 0 { outer } else { inner };
             let print_f = speed * 60.0;
-            let e_per_mm = (height * width) / fil_area;
+            let e_per_mm = ((height * width) / fil_area) * layer_flow;
             let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]];
 
             let _ = writeln!(
@@ -1506,5 +1597,31 @@ mod tests {
         let b1 = out.gcode.find("BAND=1").expect("band 1 marker");
         assert!(!out.gcode[..b1].contains("; band groove:"));
         assert!(out.gcode[b1..].contains("; band groove: band 1"));
+    }
+
+    #[test]
+    fn calibration_caps_first_layer_accel_and_detects_bowden_pa_range() {
+        let mut params = bear_params();
+        params.first_layer_accel_mm_s2 = 500.0;
+        params.max_accel_mm_s2 = 4000.0;
+        let out = generate(
+            &CalibrationKind::TempTower {
+                start_c: 220.0,
+                end_c: 215.0,
+                step_c: 5.0,
+                step_height_mm: 5.0,
+            },
+            &params,
+        );
+        let l1 = out.gcode.find("; LAYER:1 ").unwrap();
+        assert!(out.gcode[..l1].contains("SET_VELOCITY_LIMIT ACCEL=500"));
+        assert!(out.gcode[l1..].contains("SET_VELOCITY_LIMIT ACCEL=4000"));
+
+        let bowden = CalibrationParams {
+            pressure_advance: None,
+            is_bowden: true,
+            ..CalibrationParams::default()
+        };
+        assert_eq!(bowden.suggested_pa_range(), (0.20, 0.80, 0.10));
     }
 }

@@ -36,14 +36,13 @@ pub struct Orientation {
     pub height_mm: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PackedPart {
     pub name: String,
     /// Mesh in final bed coordinates, with its lowest point at z = 0.
     pub mesh: Mesh,
     pub footprint_mm: [f64; 2],
-    /// For a box this is the lower-left footprint corner; for a delta bed it is the
-    /// centre of the part's bounding circle.
+    /// XY footprint centre in final bed coordinates, for both Cartesian and delta beds.
     pub position_mm: [f64; 2],
     pub orientation: Orientation,
 }
@@ -71,7 +70,9 @@ pub fn orient(
         )));
     }
     let mut best: Option<(Orientation, Mesh)> = None;
-    for matrix in rotations() {
+    let mut candidates = rotations();
+    candidates.extend(flat_face_rotations(mesh));
+    for matrix in candidates {
         let mut oriented = mesh.transformed(&matrix, [0.0, 0.0, 0.0])?;
         oriented.drop_to_bed();
         let orientation = measure(&oriented, matrix, overhang_threshold_deg);
@@ -173,9 +174,9 @@ pub fn pack_plates(
 
 /// Place new models around the parts already on one plate. The existing parts keep
 /// their exact position. Each new part is oriented with the same rules as a normal
-/// pack, then moved to the free spot nearest the bed centre that keeps the gap.
-/// An error means the part does not fit beside the existing parts; the caller can put
-/// it on a new plate.
+/// pack, then moved to the free spot nearest the bed centre that keeps the gap (trying
+/// 0° and 90° Z-rotations). An error means the part does not fit beside the existing
+/// parts; the caller can put it on a new plate.
 pub fn add_parts(
     existing: &[PackedPart],
     models: Vec<(String, Mesh)>,
@@ -198,31 +199,46 @@ pub fn add_parts(
         } else {
             identity_part(&mesh, name, threshold)?
         };
-        let (min, max) = part.mesh.bounds();
-        let size = [max[0] - min[0], max[1] - min[1]];
-        let spot = free_spot(machine, size, &occupied, gap).ok_or_else(|| {
+        let mut found = None;
+        for rotated in [false, true] {
+            let candidate = if rotated {
+                let mut clone = part.clone();
+                rotate_part_z90(&mut clone)?;
+                clone
+            } else {
+                part.clone()
+            };
+            if let Some(spot) = free_spot(machine, &candidate, &occupied, gap) {
+                found = Some((candidate, spot));
+                break;
+            }
+        }
+        let (mut chosen, spot) = found.ok_or_else(|| {
             Error::bounds(format!(
                 "{} does not fit beside the parts on the {} bed",
                 part.name, machine.profile.machine.name
             ))
         })?;
-        place_at_corner(&mut part, spot[0], spot[1])?;
-        let (min, max) = part.mesh.bounds();
+        place_at_corner(&mut chosen, spot[0], spot[1])?;
+        let (min, max) = chosen.mesh.bounds();
         occupied.push((min, max));
+        part = chosen;
         placed.push(part);
     }
     check_parts(&placed, machine)?;
     Ok(placed)
 }
 
-/// Top-left footprint corner nearest the bed centre that keeps the gap and stays
+/// Lower-left footprint corner nearest the bed centre that keeps the gap and stays
 /// inside the printable area.
 fn free_spot(
     machine: &Machine,
-    size: [f64; 2],
+    part: &PackedPart,
     occupied: &[([f64; 3], [f64; 3])],
     gap: f64,
 ) -> Option<[f64; 2]> {
+    let (pmin, pmax) = part.mesh.bounds();
+    let size = [pmax[0] - pmin[0], pmax[1] - pmin[1]];
     match &machine.envelope {
         Envelope::Box(boxed) => {
             if size[0] > boxed.bed_x_mm + BED_EPS || size[1] > boxed.bed_y_mm + BED_EPS {
@@ -243,6 +259,13 @@ fn free_spot(
             if size[0] > 2.0 * limit + BED_EPS || size[1] > 2.0 * limit + BED_EPS {
                 return None;
             }
+            let offsets: Vec<[f64; 2]> = part
+                .mesh
+                .triangles
+                .iter()
+                .flat_map(|tri| tri.iter())
+                .map(|v| [v[0] - pmin[0], v[1] - pmin[1]])
+                .collect();
             nearest_free_spot(
                 [-limit; 2],
                 [limit - size[0], limit - size[1]],
@@ -251,14 +274,11 @@ fn free_spot(
                 gap,
                 [0.0; 2],
                 |spot| {
-                    let corners = [
-                        [spot[0], spot[1]],
-                        [spot[0] + size[0], spot[1]],
-                        [spot[0], spot[1] + size[1]],
-                        [spot[0] + size[0], spot[1] + size[1]],
-                    ];
-                    corners.iter().all(|corner| {
-                        corner[0] * corner[0] + corner[1] * corner[1] <= limit * limit + BED_EPS
+                    let limit_sq = limit * limit + BED_EPS;
+                    offsets.iter().all(|off| {
+                        let vx = spot[0] + off[0];
+                        let vy = spot[1] + off[1];
+                        vx * vx + vy * vy <= limit_sq
                     })
                 },
             )
@@ -275,8 +295,66 @@ fn nearest_free_spot(
     centre: [f64; 2],
     inside: impl Fn([f64; 2]) -> bool,
 ) -> Option<[f64; 2]> {
-    const STEP: f64 = 1.0;
+    if min[0] > max[0] + BED_EPS || min[1] > max[1] + BED_EPS {
+        return None;
+    }
+    let mut xs = vec![
+        (centre[0] - size[0] * 0.5).clamp(min[0], max[0]),
+        min[0],
+        max[0],
+    ];
+    let mut ys = vec![
+        (centre[1] - size[1] * 0.5).clamp(min[1], max[1]),
+        min[1],
+        max[1],
+    ];
+    for (omin, omax) in occupied {
+        for cand_x in [
+            omin[0] - gap - size[0],
+            omin[0],
+            omax[0] - size[0],
+            omax[0] + gap,
+        ] {
+            if cand_x >= min[0] - BED_EPS && cand_x <= max[0] + BED_EPS {
+                xs.push(cand_x.clamp(min[0], max[0]));
+            }
+        }
+        for cand_y in [
+            omin[1] - gap - size[1],
+            omin[1],
+            omax[1] - size[1],
+            omax[1] + gap,
+        ] {
+            if cand_y >= min[1] - BED_EPS && cand_y <= max[1] + BED_EPS {
+                ys.push(cand_y.clamp(min[1], max[1]));
+            }
+        }
+    }
+    xs.sort_by(|a, b| a.total_cmp(b));
+    xs.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+    ys.sort_by(|a, b| a.total_cmp(b));
+    ys.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+
     let mut best: Option<([f64; 2], f64)> = None;
+    for &y in &ys {
+        for &x in &xs {
+            let spot = [x, y];
+            if inside(spot) && free_at(spot, size, occupied, gap) {
+                let dx = x + size[0] * 0.5 - centre[0];
+                let dy = y + size[1] * 0.5 - centre[1];
+                let distance = dx * dx + dy * dy;
+                if best.is_none_or(|(_, nearest)| distance < nearest) {
+                    best = Some((spot, distance));
+                }
+            }
+        }
+    }
+    if best.is_some() {
+        return best.map(|(spot, _)| spot);
+    }
+
+    // Coarse 4 mm fallback grid for irregular round-bed corners.
+    const STEP: f64 = 4.0;
     let mut y = min[1];
     while y <= max[1] + BED_EPS {
         let mut x = min[0];
@@ -702,90 +780,383 @@ fn permutation_parity(permutation: [usize; 3]) -> f64 {
     }
 }
 
+/// Return `(i, j)` pairs (`i < j`) of parts whose 3D bounding boxes overlap beyond `tolerance_mm`.
+pub fn overlapping_pairs(parts: &[PackedPart], tolerance_mm: f64) -> Vec<(usize, usize)> {
+    let tol = tolerance_mm.max(0.0);
+    let mut pairs = Vec::new();
+    for (i, part_a) in parts.iter().enumerate() {
+        let (amin, amax) = part_a.mesh.bounds();
+        for (j, part_b) in parts.iter().enumerate().skip(i + 1) {
+            let (bmin, bmax) = part_b.mesh.bounds();
+            let overlap_x = amax[0] - bmin[0] > tol && bmax[0] - amin[0] > tol;
+            let overlap_y = amax[1] - bmin[1] > tol && bmax[1] - amin[1] > tol;
+            let overlap_z = amax[2] - bmin[2] > tol && bmax[2] - amin[2] > tol;
+            if overlap_x && overlap_y && overlap_z {
+                pairs.push((i, j));
+            }
+        }
+    }
+    pairs
+}
+
+/// Non-axis-aligned dominant flat-face rotations (`normal -> -Z`), built deterministically
+/// so tilted brackets or angled faces still orient flat onto the bed.
+fn flat_face_rotations(mesh: &Mesh) -> Vec<[[f64; 3]; 3]> {
+    struct Plane {
+        normal: [f64; 3],
+        offset: f64,
+        area: f64,
+    }
+    let mut planes: Vec<Plane> = Vec::new();
+    let mut total_area = 0.0;
+    for triangle in &mesh.triangles {
+        let area = triangle_area(triangle);
+        if area <= 1e-12 {
+            continue;
+        }
+        let n = normal(triangle);
+        if dot(n, n) < 0.5 {
+            continue;
+        }
+        total_area += area;
+        let offset = dot(n, triangle[0]);
+        if let Some(plane) = planes
+            .iter_mut()
+            .find(|p| dot(p.normal, n) > 0.999 && (p.offset - offset).abs() < 0.05)
+        {
+            plane.area += area;
+        } else {
+            planes.push(Plane {
+                normal: n,
+                offset,
+                area,
+            });
+        }
+    }
+    if total_area <= 1e-9 {
+        return Vec::new();
+    }
+    planes.sort_by(|a, b| b.area.total_cmp(&a.area));
+    let mut out = Vec::new();
+    for plane in planes.into_iter().take(12) {
+        if plane.area < total_area * 0.05 {
+            continue;
+        }
+        let n = plane.normal;
+        // Skip planes already within ~5 deg of a cardinal axis (covered by the 24 rotations).
+        if n[0].abs() > 0.996 || n[1].abs() > 0.996 || n[2].abs() > 0.996 {
+            continue;
+        }
+        out.push(rotation_from_to_bed(n));
+        if out.len() >= 6 {
+            break;
+        }
+    }
+    out
+}
+
+fn rotation_from_to_bed(from: [f64; 3]) -> [[f64; 3]; 3] {
+    let to = [0.0, 0.0, -1.0];
+    let c = dot(from, to).clamp(-1.0, 1.0);
+    let axis = cross(from, to);
+    let len = length(axis);
+    if len <= 1e-9 {
+        return IDENTITY;
+    }
+    let u = [axis[0] / len, axis[1] / len, axis[2] / len];
+    let angle = c.acos();
+    let (s, co) = angle.sin_cos();
+    let t = 1.0 - co;
+    [
+        [
+            t * u[0] * u[0] + co,
+            t * u[0] * u[1] - s * u[2],
+            t * u[0] * u[2] + s * u[1],
+        ],
+        [
+            t * u[0] * u[1] + s * u[2],
+            t * u[1] * u[1] + co,
+            t * u[1] * u[2] - s * u[0],
+        ],
+        [
+            t * u[0] * u[2] - s * u[1],
+            t * u[1] * u[2] + s * u[0],
+            t * u[2] * u[2] + co,
+        ],
+    ]
+}
+
+fn rotate_part_z90(part: &mut PackedPart) -> Result<()> {
+    let rot_z90 = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut mesh = part.mesh.transformed(&rot_z90, [0.0, 0.0, 0.0])?;
+    mesh.drop_to_bed();
+    let (min, max) = mesh.bounds();
+    part.footprint_mm = [max[0] - min[0], max[1] - min[1]];
+    part.position_mm = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5];
+    part.orientation.matrix = mat_mul(&rot_z90, &part.orientation.matrix);
+    part.mesh = mesh;
+    Ok(())
+}
+
+fn mat_mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mut out = [[0.0; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r][c] = (0..3).map(|k| a[r][k] * b[k][c]).sum();
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+struct FreeRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+struct MaxRectsLayout {
+    placements: Vec<([f64; 2], bool)>,
+    width: f64,
+    depth: f64,
+}
+
+fn maxrects_pack(
+    order: &[usize],
+    sizes: &[[f64; 2]],
+    bed_w: f64,
+    bed_h: f64,
+    gap: f64,
+) -> Option<MaxRectsLayout> {
+    let mut free = vec![FreeRect {
+        x: 0.0,
+        y: 0.0,
+        w: bed_w + gap,
+        h: bed_h + gap,
+    }];
+    let mut placements = vec![([0.0, 0.0], false); sizes.len()];
+    let mut max_x = 0.0_f64;
+    let mut max_y = 0.0_f64;
+
+    for &idx in order {
+        let [w0, h0] = sizes[idx];
+        let mut best: Option<(FreeRect, bool, f64, f64)> = None;
+        for fr in &free {
+            for (rotated, pw, ph) in [(false, w0, h0), (true, h0, w0)] {
+                let need_w = pw + gap;
+                let need_h = ph + gap;
+                if need_w <= fr.w + BED_EPS
+                    && need_h <= fr.h + BED_EPS
+                    && fr.x + pw <= bed_w + BED_EPS
+                    && fr.y + ph <= bed_h + BED_EPS
+                {
+                    let leftover_x = (fr.w - need_w).max(0.0);
+                    let leftover_y = (fr.h - need_h).max(0.0);
+                    let short_fit = leftover_x.min(leftover_y);
+                    let long_fit = leftover_x.max(leftover_y);
+                    let replace = best.as_ref().is_none_or(|(br, _, bs, bl)| {
+                        short_fit < *bs - 1e-6
+                            || ((short_fit - *bs).abs() <= 1e-6 && long_fit < *bl - 1e-6)
+                            || ((short_fit - *bs).abs() <= 1e-6
+                                && (long_fit - *bl).abs() <= 1e-6
+                                && (fr.y < br.y - 1e-6
+                                    || ((fr.y - br.y).abs() <= 1e-6 && fr.x < br.x - 1e-6)))
+                    });
+                    if replace {
+                        best = Some((
+                            FreeRect {
+                                x: fr.x,
+                                y: fr.y,
+                                w: need_w,
+                                h: need_h,
+                            },
+                            rotated,
+                            short_fit,
+                            long_fit,
+                        ));
+                    }
+                }
+            }
+        }
+        let (placed_rect, rotated, _, _) = best?;
+        let pw = placed_rect.w - gap;
+        let ph = placed_rect.h - gap;
+        placements[idx] = ([placed_rect.x, placed_rect.y], rotated);
+        max_x = max_x.max(placed_rect.x + pw);
+        max_y = max_y.max(placed_rect.y + ph);
+
+        let mut next_free = Vec::with_capacity(free.len() * 2);
+        for fr in free {
+            let overlaps = placed_rect.x < fr.x + fr.w - BED_EPS
+                && placed_rect.x + placed_rect.w > fr.x + BED_EPS
+                && placed_rect.y < fr.y + fr.h - BED_EPS
+                && placed_rect.y + placed_rect.h > fr.y + BED_EPS;
+            if !overlaps {
+                next_free.push(fr);
+                continue;
+            }
+            if placed_rect.x > fr.x + BED_EPS {
+                next_free.push(FreeRect {
+                    x: fr.x,
+                    y: fr.y,
+                    w: placed_rect.x - fr.x,
+                    h: fr.h,
+                });
+            }
+            if placed_rect.x + placed_rect.w < fr.x + fr.w - BED_EPS {
+                next_free.push(FreeRect {
+                    x: placed_rect.x + placed_rect.w,
+                    y: fr.y,
+                    w: (fr.x + fr.w) - (placed_rect.x + placed_rect.w),
+                    h: fr.h,
+                });
+            }
+            if placed_rect.y > fr.y + BED_EPS {
+                next_free.push(FreeRect {
+                    x: fr.x,
+                    y: fr.y,
+                    w: fr.w,
+                    h: placed_rect.y - fr.y,
+                });
+            }
+            if placed_rect.y + placed_rect.h < fr.y + fr.h - BED_EPS {
+                next_free.push(FreeRect {
+                    x: fr.x,
+                    y: placed_rect.y + placed_rect.h,
+                    w: fr.w,
+                    h: (fr.y + fr.h) - (placed_rect.y + placed_rect.h),
+                });
+            }
+        }
+        let mut i = 0;
+        while i < next_free.len() {
+            let a = next_free[i];
+            let contained = next_free.iter().enumerate().any(|(j, b)| {
+                j != i
+                    && a.x >= b.x - BED_EPS
+                    && a.y >= b.y - BED_EPS
+                    && a.x + a.w <= b.x + b.w + BED_EPS
+                    && a.y + a.h <= b.y + b.h + BED_EPS
+            });
+            if contained {
+                next_free.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        free = next_free;
+    }
+    Some(MaxRectsLayout {
+        placements,
+        width: max_x,
+        depth: max_y,
+    })
+}
+
 fn pack_box(parts: &mut [PackedPart], machine: &Machine, gap: f64) -> Result<Vec<PackedPart>> {
     let Envelope::Box(boxed) = &machine.envelope else {
         return Err(Error::config("box packing requires a box envelope"));
     };
-    let mut order: Vec<usize> = (0..parts.len()).collect();
-    order.sort_by(|left, right| {
-        let a = &parts[*left];
-        let b = &parts[*right];
-        b.footprint_mm[1]
-            .total_cmp(&a.footprint_mm[1])
-            .then_with(|| {
-                (b.footprint_mm[0] * b.footprint_mm[1])
-                    .total_cmp(&(a.footprint_mm[0] * a.footprint_mm[1]))
-            })
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    let mut positions = vec![[0.0; 2]; parts.len()];
-    let mut x = 0.0;
-    let mut y = 0.0;
-    let mut row_depth = 0.0;
-    for index in order {
-        let [width, depth] = parts[index].footprint_mm;
-        if width > boxed.bed_x_mm + BED_EPS || depth > boxed.bed_y_mm + BED_EPS {
+    for part in parts.iter() {
+        let [width, depth] = part.footprint_mm;
+        let fits_direct = width <= boxed.bed_x_mm + BED_EPS && depth <= boxed.bed_y_mm + BED_EPS;
+        let fits_rot = depth <= boxed.bed_x_mm + BED_EPS && width <= boxed.bed_y_mm + BED_EPS;
+        if !fits_direct && !fits_rot {
             return Err(Error::bounds(format!(
                 "{} ({:.1} x {:.1} mm) does not fit the {:.1} x {:.1} mm bed",
-                parts[index].name, width, depth, boxed.bed_x_mm, boxed.bed_y_mm
+                part.name, width, depth, boxed.bed_x_mm, boxed.bed_y_mm
             )));
         }
-        if x > 0.0 && x + width > boxed.bed_x_mm + BED_EPS {
-            y += row_depth + gap;
-            x = 0.0;
-            row_depth = 0.0;
-        }
-        if y + depth > boxed.bed_y_mm + BED_EPS {
-            return Err(Error::bounds(format!(
-                "the packed plate needs {:.1} x {:.1} mm; the {} bed is {:.1} x {:.1} mm",
-                width,
-                y + depth,
-                machine.profile.machine.name,
-                boxed.bed_x_mm,
-                boxed.bed_y_mm
-            )));
-        }
-        positions[index] = [x, y];
-        x += width + gap;
-        row_depth = row_depth.max(depth);
     }
-    let group_width = positions
-        .iter()
-        .zip(parts.iter())
-        .map(|(position, part)| position[0] + part.footprint_mm[0])
-        .fold(0.0, f64::max);
-    let group_depth = positions
-        .iter()
-        .zip(parts.iter())
-        .map(|(position, part)| position[1] + part.footprint_mm[1])
-        .fold(0.0, f64::max);
+
+    let sizes: Vec<[f64; 2]> = parts.iter().map(|p| p.footprint_mm).collect();
+    let mut orders = Vec::with_capacity(3);
+    for key in 0..3 {
+        let mut order: Vec<usize> = (0..parts.len()).collect();
+        order.sort_by(|left, right| {
+            let a = &parts[*left];
+            let b = &parts[*right];
+            let primary = match key {
+                0 => (b.footprint_mm[0] * b.footprint_mm[1])
+                    .total_cmp(&(a.footprint_mm[0] * a.footprint_mm[1])),
+                1 => b.footprint_mm[0]
+                    .max(b.footprint_mm[1])
+                    .total_cmp(&a.footprint_mm[0].max(a.footprint_mm[1])),
+                _ => b.footprint_mm[1].total_cmp(&a.footprint_mm[1]),
+            };
+            primary
+                .then_with(|| b.footprint_mm[1].total_cmp(&a.footprint_mm[1]))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        orders.push(order);
+    }
+
+    let mut best_layout: Option<MaxRectsLayout> = None;
+    for order in &orders {
+        if let Some(layout) = maxrects_pack(order, &sizes, boxed.bed_x_mm, boxed.bed_y_mm, gap) {
+            let area = layout.width * layout.depth;
+            let replace = best_layout
+                .as_ref()
+                .is_none_or(|best| area < best.width * best.depth - 1e-6);
+            if replace {
+                best_layout = Some(layout);
+            }
+        }
+    }
+
+    let Some(layout) = best_layout else {
+        return Err(Error::bounds(format!(
+            "the packed plate does not fit the {:.1} x {:.1} mm {} bed",
+            boxed.bed_x_mm, boxed.bed_y_mm, machine.profile.machine.name
+        )));
+    };
+
     let shift = [
-        (boxed.bed_x_mm - group_width).max(0.0) * 0.5,
-        (boxed.bed_y_mm - group_depth).max(0.0) * 0.5,
+        (boxed.bed_x_mm - layout.width).max(0.0) * 0.5,
+        (boxed.bed_y_mm - layout.depth).max(0.0) * 0.5,
     ];
-    for (index, position) in positions.iter().enumerate() {
-        place_at_corner(
-            &mut parts[index],
-            position[0] + shift[0],
-            position[1] + shift[1],
-        )?;
+    for (index, (pos, rotated)) in layout.placements.iter().enumerate() {
+        if *rotated {
+            rotate_part_z90(&mut parts[index])?;
+        }
+        place_at_corner(&mut parts[index], pos[0] + shift[0], pos[1] + shift[1])?;
     }
     check_parts(parts, machine)?;
     Ok(parts.to_vec())
+}
+
+fn part_vertex_radius(part: &PackedPart) -> f64 {
+    let (min, max) = part.mesh.bounds();
+    let cx = (min[0] + max[0]) * 0.5;
+    let cy = (min[1] + max[1]) * 0.5;
+    part.mesh
+        .triangles
+        .iter()
+        .flat_map(|t| t.iter())
+        .map(|v| (v[0] - cx).hypot(v[1] - cy))
+        .fold(0.0_f64, f64::max)
+}
+
+fn shifted_max_radius(part: &PackedPart, corner_x: f64, corner_y: f64) -> f64 {
+    let (min, _) = part.mesh.bounds();
+    let dx = corner_x - min[0];
+    let dy = corner_y - min[1];
+    part.mesh
+        .triangles
+        .iter()
+        .flat_map(|t| t.iter())
+        .map(|v| (v[0] + dx).hypot(v[1] + dy))
+        .fold(0.0_f64, f64::max)
 }
 
 fn pack_delta(parts: &mut [PackedPart], machine: &Machine, gap: f64) -> Result<Vec<PackedPart>> {
     let Envelope::Delta(delta) = &machine.envelope else {
         return Err(Error::config("delta packing requires a delta envelope"));
     };
-    // A centre-out ring search put the biggest part at the centre and then could not fit
-    // another big part around it, even when the group fits near one side. Shelf layouts
-    // keep the parts close, then centre the whole group on the bed.
-    // Parts stop at the rim margin, so the G-code that strays past the outline stays on
-    // the bed.
     let limit = (delta.bed_radius_mm - DELTA_EDGE_MARGIN_MM).max(0.0);
     for part in parts.iter() {
-        let radius = bounding_radius(part);
+        let radius = part_vertex_radius(part);
         if radius > limit + BED_EPS {
             return Err(Error::bounds(format!(
                 "{} needs a {:.1} mm footprint radius; the {} bed has {:.1} mm inside its rim",
@@ -793,6 +1164,7 @@ fn pack_delta(parts: &mut [PackedPart], machine: &Machine, gap: f64) -> Result<V
             )));
         }
     }
+
     let mut orders: Vec<Vec<usize>> = Vec::with_capacity(3);
     for key in 0..3 {
         let mut order: Vec<usize> = (0..parts.len()).collect();
@@ -811,9 +1183,10 @@ fn pack_delta(parts: &mut [PackedPart], machine: &Machine, gap: f64) -> Result<V
         });
         orders.push(order);
     }
+
     let widest = parts
         .iter()
-        .map(|part| part.footprint_mm[0])
+        .map(|part| part.footprint_mm[0].min(part.footprint_mm[1]))
         .fold(0.0, f64::max);
     let radius = delta.bed_radius_mm;
     let mut caps = vec![
@@ -829,67 +1202,131 @@ fn pack_delta(parts: &mut [PackedPart], machine: &Machine, gap: f64) -> Result<V
     caps.sort_by(|a, b| b.total_cmp(a));
     caps.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
 
+    let mut best_candidate: Option<(Vec<PackedPart>, f64)> = None;
     let mut last_radius = 0.0;
+
     for order in &orders {
         for cap in &caps {
-            let mut positions = vec![[0.0; 2]; parts.len()];
-            let (mut x, mut y, mut row_depth) = (0.0, 0.0, 0.0);
-            for &index in order {
-                let [width, depth] = parts[index].footprint_mm;
-                if x > 0.0 && x + width > cap + BED_EPS {
-                    y += row_depth + gap;
-                    x = 0.0;
-                    row_depth = 0.0;
+            for allow_rot in [false, true] {
+                let mut candidate = parts.to_vec();
+                let mut positions = vec![[0.0; 2]; candidate.len()];
+                let (mut x, mut y, mut row_depth) = (0.0, 0.0, 0.0);
+                for &index in order {
+                    if allow_rot
+                        && candidate[index].footprint_mm[0] > candidate[index].footprint_mm[1]
+                        && x > 0.0
+                        && x + candidate[index].footprint_mm[0] > cap + BED_EPS
+                        && x + candidate[index].footprint_mm[1] <= cap + BED_EPS
+                    {
+                        rotate_part_z90(&mut candidate[index])?;
+                    }
+                    let [width, depth] = candidate[index].footprint_mm;
+                    if x > 0.0 && x + width > cap + BED_EPS {
+                        y += row_depth + gap;
+                        x = 0.0;
+                        row_depth = 0.0;
+                    }
+                    positions[index] = [x, y];
+                    x += width + gap;
+                    row_depth = row_depth.max(depth);
                 }
-                positions[index] = [x, y];
-                x += width + gap;
-                row_depth = row_depth.max(depth);
-            }
-            let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
-            let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
-            for (index, position) in positions.iter().enumerate() {
-                min_x = min_x.min(position[0]);
-                max_x = max_x.max(position[0] + parts[index].footprint_mm[0]);
-                min_y = min_y.min(position[1]);
-                max_y = max_y.max(position[1] + parts[index].footprint_mm[1]);
-            }
-            let group_radius = ((max_x - min_x) * 0.5).hypot((max_y - min_y) * 0.5);
-            last_radius = group_radius;
-            if group_radius > limit + BED_EPS {
-                continue;
-            }
-            let shift = [-(min_x + max_x) * 0.5, -(min_y + max_y) * 0.5];
-            for (index, position) in positions.iter().enumerate() {
-                let [width, depth] = parts[index].footprint_mm;
-                place_at_corner(
-                    &mut parts[index],
-                    position[0] + shift[0],
-                    position[1] + shift[1],
-                )?;
-                parts[index].position_mm = [
-                    position[0] + shift[0] + width * 0.5,
-                    position[1] + shift[1] + depth * 0.5,
-                ];
-            }
-            if check_parts(parts, machine).is_ok() {
-                return Ok(parts.to_vec());
+                let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+                let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+                for (index, position) in positions.iter().enumerate() {
+                    min_x = min_x.min(position[0]);
+                    max_x = max_x.max(position[0] + candidate[index].footprint_mm[0]);
+                    min_y = min_y.min(position[1]);
+                    max_y = max_y.max(position[1] + candidate[index].footprint_mm[1]);
+                }
+                let shift = [-(min_x + max_x) * 0.5, -(min_y + max_y) * 0.5];
+                let mut max_reach = 0.0_f64;
+                for (index, position) in positions.iter().enumerate() {
+                    let cx = position[0] + shift[0];
+                    let cy = position[1] + shift[1];
+                    max_reach = max_reach.max(shifted_max_radius(&candidate[index], cx, cy));
+                }
+                last_radius = if last_radius == 0.0 {
+                    max_reach
+                } else {
+                    last_radius.min(max_reach)
+                };
+                if max_reach > limit + BED_EPS {
+                    continue;
+                }
+                for (index, position) in positions.iter().enumerate() {
+                    place_at_corner(
+                        &mut candidate[index],
+                        position[0] + shift[0],
+                        position[1] + shift[1],
+                    )?;
+                }
+                if check_parts(&candidate, machine).is_ok()
+                    && best_candidate
+                        .as_ref()
+                        .is_none_or(|(_, r)| max_reach < *r - 1e-6)
+                {
+                    best_candidate = Some((candidate, max_reach));
+                }
             }
         }
     }
+
+    if best_candidate.is_none() {
+        for order in &orders {
+            let mut candidate = parts.to_vec();
+            let mut occupied: Vec<([f64; 3], [f64; 3])> = Vec::with_capacity(candidate.len());
+            let mut max_reach = 0.0_f64;
+            let mut ok = true;
+            for &idx in order {
+                let mut placed_this = None;
+                for rotated in [false, true] {
+                    let test_part = if rotated {
+                        let mut p = candidate[idx].clone();
+                        rotate_part_z90(&mut p)?;
+                        p
+                    } else {
+                        candidate[idx].clone()
+                    };
+                    if let Some(spot) = free_spot(machine, &test_part, &occupied, gap) {
+                        let reach = shifted_max_radius(&test_part, spot[0], spot[1]);
+                        placed_this = Some((test_part, spot, reach));
+                        break;
+                    }
+                }
+                if let Some((mut p, spot, reach)) = placed_this {
+                    place_at_corner(&mut p, spot[0], spot[1])?;
+                    occupied.push(p.mesh.bounds());
+                    max_reach = max_reach.max(reach);
+                    candidate[idx] = p;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && check_parts(&candidate, machine).is_ok() {
+                best_candidate = Some((candidate, max_reach));
+                break;
+            }
+        }
+    }
+
+    if let Some((best, _)) = best_candidate {
+        parts.clone_from_slice(&best);
+        return Ok(best);
+    }
+
     Err(Error::bounds(format!(
         "the models need more room than the {:.1} mm usable radius of the {} bed (the closest group needs a {:.1} mm radius)",
         limit, machine.profile.machine.name, last_radius
     )))
 }
 
-fn bounding_radius(part: &PackedPart) -> f64 {
-    part.footprint_mm[0].hypot(part.footprint_mm[1]) * 0.5
-}
-
 fn place_at_corner(part: &mut PackedPart, x: f64, y: f64) -> Result<()> {
     let (min, _) = part.mesh.bounds();
     part.mesh.translate([x - min[0], y - min[1], -min[2]]);
-    part.position_mm = [x, y];
+    let (min, max) = part.mesh.bounds();
+    part.footprint_mm = [max[0] - min[0], max[1] - min[1]];
+    part.position_mm = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5];
     Ok(())
 }
 
@@ -1147,7 +1584,7 @@ mod tests {
         ];
         let parts = pack_parts(models, &machine, 2.0, true).unwrap();
         for part in &parts {
-            let radius = bounding_radius(part);
+            let radius = part_vertex_radius(part);
             assert!(part.position_mm[0].hypot(part.position_mm[1]) + radius <= 130.0 + 1e-6);
         }
     }
@@ -1350,5 +1787,119 @@ mod tests {
         let error =
             pack_parts(vec![("huge".to_string(), cube(300.0))], &machine, 2.0, true).unwrap_err();
         assert!(error.to_string().contains("does not fit") || error.to_string().contains("bed"));
+    }
+
+    fn cylinder(radius: f64, height: f64, segments: usize) -> Mesh {
+        let mut tris = Vec::new();
+        for i in 0..segments {
+            let a0 = std::f64::consts::TAU * i as f64 / segments as f64;
+            let a1 = std::f64::consts::TAU * (i + 1) as f64 / segments as f64;
+            let (c0, s0) = (radius * a0.cos(), radius * a0.sin());
+            let (c1, s1) = (radius * a1.cos(), radius * a1.sin());
+            tris.push([[0.0, 0.0, 0.0], [c1, s1, 0.0], [c0, s0, 0.0]]);
+            tris.push([[0.0, 0.0, height], [c0, s0, height], [c1, s1, height]]);
+            tris.push([[c0, s0, 0.0], [c1, s1, 0.0], [c1, s1, height]]);
+            tris.push([[c0, s0, 0.0], [c1, s1, height], [c0, s0, height]]);
+        }
+        Mesh::new(tris).unwrap()
+    }
+
+    #[test]
+    fn box_and_added_parts_report_center_as_position_mm() {
+        let machine = machine("3dls.toml");
+        let parts = pack_parts(vec![("a".to_string(), cube(20.0))], &machine, 2.0, false).unwrap();
+        let (min, max) = parts[0].mesh.bounds();
+        assert!((parts[0].position_mm[0] - (min[0] + max[0]) * 0.5).abs() < 1e-6);
+        assert!((parts[0].position_mm[1] - (min[1] + max[1]) * 0.5).abs() < 1e-6);
+
+        let added = add_parts(
+            &parts,
+            vec![("b".to_string(), cube(30.0))],
+            &machine,
+            2.0,
+            false,
+        )
+        .unwrap();
+        let (amin, amax) = added[0].mesh.bounds();
+        assert!((added[0].position_mm[0] - (amin[0] + amax[0]) * 0.5).abs() < 1e-6);
+        assert!((added[0].position_mm[1] - (amin[1] + amax[1]) * 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn auto_orientation_lays_an_angled_prism_on_its_flat_face() {
+        let plate = cuboid([-20.0, -15.0, 0.0], [20.0, 15.0, 4.0]);
+        let angle = 37.0_f64.to_radians();
+        let (s, c) = angle.sin_cos();
+        let tilt = [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]];
+        let tilted = plate.transformed(&tilt, [0.0, 0.0, 0.0]).unwrap();
+        let oriented = orient(&tilted, "tilted_plate", 45.0).unwrap();
+        assert!(
+            (oriented.orientation.height_mm - 4.0).abs() < 0.05,
+            "expected flat height 4.0 mm, got {:.2}",
+            oriented.orientation.height_mm
+        );
+        assert!(oriented.orientation.contact_mm2 > 1100.0);
+    }
+
+    #[test]
+    fn box_packing_rotates_long_part_to_fit_rectangular_bed() {
+        let machine = machine("3dls.toml");
+        // 3DLS bed is 235 x 235; four 170 x 60 bars need 4*60 + 3*2 = 246 mm stacked
+        // unrotated (> 235 mm), so at least one bar must rotate 90 deg to fit cleanly.
+        let models = vec![
+            (
+                "bar1".to_string(),
+                cuboid([0.0, 0.0, 0.0], [170.0, 60.0, 5.0]),
+            ),
+            (
+                "bar2".to_string(),
+                cuboid([0.0, 0.0, 0.0], [170.0, 60.0, 5.0]),
+            ),
+            (
+                "bar3".to_string(),
+                cuboid([0.0, 0.0, 0.0], [170.0, 60.0, 5.0]),
+            ),
+            (
+                "bar4".to_string(),
+                cuboid([0.0, 0.0, 0.0], [170.0, 60.0, 5.0]),
+            ),
+        ];
+        let parts = pack_parts(models, &machine, 2.0, false).unwrap();
+        assert_eq!(parts.len(), 4);
+        assert!(overlapping_pairs(&parts, 0.05).is_empty());
+        for part in &parts {
+            machine.check_model(&part.mesh).unwrap();
+        }
+    }
+
+    #[test]
+    fn delta_packing_fits_round_cylinder_within_usable_radius() {
+        let machine = machine("bearpole.toml");
+        // Radius 120 mm fits inside 130 - 2.5 = 127.5 mm, whereas its AABB diagonal half
+        // is 169.7 mm (> 130 mm) which the old packer falsely rejected.
+        let disc = cylinder(120.0, 6.0, 48);
+        let parts = pack_parts(vec![("disc".to_string(), disc)], &machine, 2.0, false).unwrap();
+        assert_eq!(parts.len(), 1);
+        machine.check_model(&parts[0].mesh).unwrap();
+    }
+
+    #[test]
+    fn overlapping_pairs_detects_intersections_and_ignores_gapped_parts() {
+        let machine = machine("3dls.toml");
+        let a = orient(&cube(20.0), "a", 45.0).unwrap();
+        let mut b = orient(&cube(20.0), "b", 45.0).unwrap();
+        place_at_corner(&mut b, 5.0, 5.0).unwrap();
+        let mut a = a;
+        place_at_corner(&mut a, 0.0, 0.0).unwrap();
+        assert_eq!(overlapping_pairs(&[a.clone(), b], 0.05), vec![(0, 1)]);
+
+        let packed = pack_parts(
+            vec![("a".to_string(), cube(20.0)), ("b".to_string(), cube(20.0))],
+            &machine,
+            2.0,
+            false,
+        )
+        .unwrap();
+        assert!(overlapping_pairs(&packed, 0.05).is_empty());
     }
 }

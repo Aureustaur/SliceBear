@@ -3,21 +3,10 @@
 # Base values only: no per-machine overrides, so these profiles work for any
 # printer that references them. Add an `overrides.<machine-id>` table for values
 # you have actually proven on one machine (see configs/materials.toml for the
-# reference fleet's tuned examples).
-#
-# These are generic starting points, not proven settings. docs/SPEC.md holds the
-# strategy each polymer follows; PETG runs with no part fan.
-#
-# Fields the slicer uses today: temperatures, flow cap, fan band, first-layer fan
-# delay, retraction multiplier/override, `wipe_mm`, `preferred_infill`, and the
-# support interface gap/layer/spacing values. `avoid_crossing_perimeters`, `auto_brim_mm`
-# and `first_layer_z_offset_mm` are parsed and validated but not applied yet.
+# reference fleet's tuned examples and docs/BEST_PRACTICES.md for the full table).
 #
 # The effective flow ceiling is min(machine.extruder.max_volumetric_flow_mm3_s,
 # material.max_volumetric_flow_mm3_s), clamped at slice time.
-# density_g_cm3 feeds the grams estimate; optional cost_per_kg and currency feed the
-# rough material cost. `polymer` (pla, petg, abs_asa, tpu) selects the melt model's
-# thermal constants; leave it out and the material is PLA.
 
 [materials.pla]
 name = "PLA"
@@ -26,12 +15,12 @@ nozzle_temp_c = 210
 first_layer_nozzle_temp_c = 215
 bed_temp_c = 60
 first_layer_bed_temp_c = 60
-max_volumetric_flow_mm3_s = 15.0
-fan_min_pct = 30
+max_volumetric_flow_mm3_s = 20.0
+fan_min_pct = 35
 fan_max_pct = 100
 bridge_fan_pct = 100
-disable_fan_first_layers = 2
-full_fan_speed_layer = 4
+disable_fan_first_layers = 3
+full_fan_speed_layer = 5
 retract_multiplier = 1.0
 avoid_crossing_perimeters = false
 preferred_infill = "rectilinear"
@@ -40,6 +29,33 @@ support_interface_layers = 3
 support_interface_spacing_mm = 0.45
 auto_brim_mm = 0.0
 first_layer_z_offset_mm = 0.0
+flow_ratio = 1.0
+first_layer_flow_ratio = 1.05
+density_g_cm3 = 1.24
+
+[materials.pla_plus]
+name = "PLA+"
+polymer = "pla"
+nozzle_temp_c = 220
+first_layer_nozzle_temp_c = 225
+bed_temp_c = 60
+first_layer_bed_temp_c = 60
+max_volumetric_flow_mm3_s = 18.0
+fan_min_pct = 30
+fan_max_pct = 100
+bridge_fan_pct = 100
+disable_fan_first_layers = 3
+full_fan_speed_layer = 5
+retract_multiplier = 1.0
+avoid_crossing_perimeters = false
+preferred_infill = "gyroid"
+support_z_gap_mm = 0.20
+support_interface_layers = 3
+support_interface_spacing_mm = 0.45
+auto_brim_mm = 0.0
+first_layer_z_offset_mm = 0.0
+flow_ratio = 1.0
+first_layer_flow_ratio = 1.05
 density_g_cm3 = 1.24
 
 [materials.petg]
@@ -47,26 +63,76 @@ name = "PETG"
 polymer = "petg"
 nozzle_temp_c = 240
 first_layer_nozzle_temp_c = 245
-bed_temp_c = 80
-first_layer_bed_temp_c = 80
-max_volumetric_flow_mm3_s = 12.0
-# docs/SPEC.md: PETG runs with no part fan. The proven Lion PETG profile emitted no fan
-# command at all, and a test part delaminated while a 10-30% band ran on the CPAP
-# blower. Start with the fan off; raise it only for a filament you have proven needs it.
+bed_temp_c = 75
+first_layer_bed_temp_c = 75
+max_volumetric_flow_mm3_s = 14.0
+# Start with part cooling off (0%) to avoid inter-layer delamination; raise only if needed.
 fan_min_pct = 0
 fan_max_pct = 0
 bridge_fan_pct = 0
-disable_fan_first_layers = 3
-full_fan_speed_layer = 6
+disable_fan_first_layers = 2
+full_fan_speed_layer = 0
 retract_multiplier = 1.15
-# Drag the tip 2 mm back along the last printed line after a retraction, so it is clean
-# before a travel between parts.
 wipe_mm = 2.0
 avoid_crossing_perimeters = true
-preferred_infill = "grid"
+preferred_infill = "gyroid"
 support_z_gap_mm = 0.25
 support_interface_layers = 3
 support_interface_spacing_mm = 0.50
-auto_brim_mm = 4.0
-first_layer_z_offset_mm = 0.04
+auto_brim_mm = 0.0
+first_layer_z_offset_mm = 0.0
+flow_ratio = 1.0
+first_layer_flow_ratio = 1.05
 density_g_cm3 = 1.27
+
+[materials.asa]
+name = "ASA"
+polymer = "abs_asa"
+nozzle_temp_c = 260
+first_layer_nozzle_temp_c = 265
+bed_temp_c = 95
+first_layer_bed_temp_c = 95
+max_volumetric_flow_mm3_s = 15.0
+fan_min_pct = 0
+fan_max_pct = 20
+bridge_fan_pct = 15
+disable_fan_first_layers = 4
+full_fan_speed_layer = 6
+retract_multiplier = 1.0
+wipe_mm = 1.0
+avoid_crossing_perimeters = false
+preferred_infill = "rectilinear"
+support_z_gap_mm = 0.22
+support_interface_layers = 3
+support_interface_spacing_mm = 0.50
+auto_brim_mm = 5.0
+first_layer_z_offset_mm = 0.0
+flow_ratio = 1.0
+first_layer_flow_ratio = 1.05
+density_g_cm3 = 1.07
+
+[materials.tpu]
+name = "TPU"
+polymer = "tpu"
+nozzle_temp_c = 230
+first_layer_nozzle_temp_c = 235
+bed_temp_c = 45
+first_layer_bed_temp_c = 45
+max_volumetric_flow_mm3_s = 3.5
+fan_min_pct = 40
+fan_max_pct = 60
+bridge_fan_pct = 80
+disable_fan_first_layers = 0
+full_fan_speed_layer = 0
+retract_multiplier = 0.3
+retract_override_mm = 0.2
+avoid_crossing_perimeters = true
+preferred_infill = "gyroid"
+support_z_gap_mm = 0.25
+support_interface_layers = 3
+support_interface_spacing_mm = 0.50
+auto_brim_mm = 0.0
+first_layer_z_offset_mm = 0.0
+flow_ratio = 1.0
+first_layer_flow_ratio = 1.05
+density_g_cm3 = 1.21

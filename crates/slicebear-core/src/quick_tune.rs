@@ -64,13 +64,20 @@ pub fn generate_temp_test(
         } else {
             lw
         };
-        let e_per_mm = (height * width) / fil_area;
+        let layer_flow = if layer == 0 {
+            params.flow_ratio * params.first_layer_flow_ratio
+        } else {
+            params.flow_ratio
+        };
+        let e_per_mm = ((height * width) / fil_area) * layer_flow;
         let speed = if layer == 0 {
             params.first_layer_speed_mm_s.max(10.0)
         } else {
             params.external_perimeter_speed_mm_s.max(15.0)
         };
         let print_f = speed * 60.0;
+
+        emit_layer_accel(&mut out, params, layer);
 
         let fan = (params.fan_pct(layer).clamp(0.0, 100.0) * 2.55).round() as u8;
         if last_fan != Some(fan) {
@@ -142,8 +149,12 @@ pub fn generate_temp_test(
         );
 
         if z_layer + 2 >= layers_per_zone {
-            let bridge_fan =
-                ((params.fan_pct(layer).max(50.0)).clamp(0.0, 100.0) * 2.55).round() as u8;
+            let bridge_target = if params.bridge_fan_pct > 0.0 {
+                params.fan_pct(layer).max(params.bridge_fan_pct.min(50.0))
+            } else {
+                0.0
+            };
+            let bridge_fan = (bridge_target.clamp(0.0, 100.0) * 2.55).round() as u8;
             if last_fan != Some(bridge_fan) {
                 let _ = writeln!(out, "M106 S{bridge_fan}");
                 last_fan = Some(bridge_fan);
@@ -204,7 +215,7 @@ pub fn generate_retract_test(
     step_wipe_mm: f64,
 ) -> CalibrationOutput {
     let retracts: Vec<f64> = (0..ZONES)
-        .map(|i| (start_retract_mm + step_retract_mm * i as f64).clamp(0.0, 5.0))
+        .map(|i| (start_retract_mm + step_retract_mm * i as f64).clamp(0.0, 8.0))
         .collect();
     let wipes: Vec<f64> = (0..ZONES)
         .map(|i| (start_wipe_mm + step_wipe_mm * i as f64).clamp(0.0, 6.0))
@@ -248,13 +259,20 @@ pub fn generate_retract_test(
         } else {
             lw
         };
-        let e_per_mm = (height * width) / fil_area;
+        let layer_flow = if layer == 0 {
+            params.flow_ratio * params.first_layer_flow_ratio
+        } else {
+            params.flow_ratio
+        };
+        let e_per_mm = ((height * width) / fil_area) * layer_flow;
         let speed = if layer == 0 {
             params.first_layer_speed_mm_s.max(10.0)
         } else {
             params.external_perimeter_speed_mm_s.max(15.0)
         };
         let print_f = speed * 60.0;
+
+        emit_layer_accel(&mut out, params, layer);
 
         let fan = (params.fan_pct(layer).clamp(0.0, 100.0) * 2.55).round() as u8;
         if last_fan != Some(fan) {
@@ -360,6 +378,30 @@ pub fn generate_retract_test(
         layers: total_layers,
         total_height_mm,
         steps: ZONES,
+    }
+}
+
+fn emit_layer_accel(out: &mut String, params: &CalibrationParams, layer: usize) {
+    if layer == 0 {
+        let l0_accel = params.first_layer_accel_mm_s2.clamp(50.0, 5000.0);
+        match params.firmware {
+            crate::config::Firmware::Klipper => {
+                let _ = writeln!(out, "SET_VELOCITY_LIMIT ACCEL={l0_accel:.0}");
+            }
+            crate::config::Firmware::Marlin => {
+                let _ = writeln!(out, "M204 P{l0_accel:.0}");
+            }
+        }
+    } else if layer == 1 {
+        let normal_accel = params.max_accel_mm_s2.clamp(50.0, 50000.0);
+        match params.firmware {
+            crate::config::Firmware::Klipper => {
+                let _ = writeln!(out, "SET_VELOCITY_LIMIT ACCEL={normal_accel:.0}");
+            }
+            crate::config::Firmware::Marlin => {
+                let _ = writeln!(out, "M204 P{normal_accel:.0}");
+            }
+        }
     }
 }
 
@@ -546,5 +588,26 @@ mod tests {
             .contains("QUICK_TUNE_ZONE=5 RETRACT=1.60mm WIPE=4.00mm"));
         assert!(out.gcode.contains("; wipe"));
         assert!(out.total_height_mm > 14.0 && out.total_height_mm < 17.0);
+    }
+
+    #[test]
+    fn quick_tune_caps_first_layer_accel_and_supports_bowden_and_petg_fan() {
+        let params = CalibrationParams {
+            first_layer_accel_mm_s2: 500.0,
+            max_accel_mm_s2: 3000.0,
+            bridge_fan_pct: 0.0,
+            fan_min_pct: 0.0,
+            fan_max_pct: 0.0,
+            ..CalibrationParams::default()
+        };
+        let temp_out = generate_temp_test(&params, 230.0, 5.0, 0.8, 35.0);
+        assert!(temp_out.gcode.contains("SET_VELOCITY_LIMIT ACCEL=500"));
+        assert!(temp_out.gcode.contains("SET_VELOCITY_LIMIT ACCEL=3000"));
+        assert!(!temp_out.gcode.contains("M106 S127"));
+
+        let retract_out = generate_retract_test(&params, 210.0, 2.5, 1.0, 45.0, 0.0, 0.5);
+        assert!(retract_out
+            .gcode
+            .contains("QUICK_TUNE_ZONE=5 RETRACT=6.50mm WIPE=2.00mm"));
     }
 }

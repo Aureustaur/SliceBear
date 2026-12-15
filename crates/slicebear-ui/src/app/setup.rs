@@ -5,6 +5,9 @@
 //! generators, and the result writers; it does not add a second copy of their rules.
 
 use eframe::egui::{self, Color32, RichText};
+use slicebear_core::best_practices::{
+    material_practice, DriveKind, MaterialKind, PrinterArchetype,
+};
 
 use super::calibration::CalibrationUiKind;
 use super::{Notice, SliceBearApp};
@@ -66,6 +69,7 @@ pub(super) struct SetupState {
     fp_flow_z: f64,
     fp_accel_z: f64,
     fp_fan_band: usize,
+    quick_zone: usize,
     status: Option<String>,
 }
 
@@ -80,6 +84,7 @@ impl Default for SetupState {
             fp_flow_z: 10.0,
             fp_accel_z: 10.0,
             fp_fan_band: 1,
+            quick_zone: 2,
             status: None,
         }
     }
@@ -115,7 +120,7 @@ impl SliceBearApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .fixed_size(egui::vec2(620.0, 600.0))
+            .fixed_size(egui::vec2(680.0, 620.0))
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 let palette = UiPalette::from_visuals(ui.visuals());
@@ -128,7 +133,7 @@ impl SliceBearApp {
                 ui.label(RichText::new(caption).small().color(palette.muted_text));
                 ui.separator();
                 egui::ScrollArea::vertical()
-                    .max_height(500.0)
+                    .max_height(520.0)
                     .show(ui, |ui| match self.setup.page {
                         SetupPage::Overview => self.setup_overview(ui, palette),
                         SetupPage::Machine => self.setup_machine(ui, palette),
@@ -347,28 +352,70 @@ impl SliceBearApp {
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
                 ui.label("Nozzle temperature (C)");
-                ui.add(
-                    egui::DragValue::new(&mut self.filament_edits.nozzle_temp_c).range(150..=300),
-                );
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.filament_edits.nozzle_temp_c)
+                            .range(150..=300),
+                    )
+                    .changed()
+                {
+                    self.filament_edits.dirty = true;
+                }
                 ui.end_row();
                 ui.label("Bed temperature (C)");
-                ui.add(egui::DragValue::new(&mut self.filament_edits.bed_temp_c).range(0..=120));
+                if ui
+                    .add(egui::DragValue::new(&mut self.filament_edits.bed_temp_c).range(0..=120))
+                    .changed()
+                {
+                    self.filament_edits.dirty = true;
+                }
                 ui.end_row();
                 ui.label("Max flow (mm3/s)");
-                ui.add(
-                    egui::DragValue::new(&mut self.filament_edits.max_volumetric_flow_mm3_s)
-                        .speed(0.1)
-                        .range(0.1..=60.0)
-                        .fixed_decimals(1),
-                );
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.filament_edits.max_volumetric_flow_mm3_s)
+                            .speed(0.1)
+                            .range(0.1..=60.0)
+                            .fixed_decimals(1),
+                    )
+                    .changed()
+                {
+                    self.filament_edits.dirty = true;
+                }
+                ui.end_row();
+                ui.label("First-layer flow multiplier");
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.filament_edits.first_layer_flow_ratio)
+                            .speed(0.01)
+                            .range(0.5..=1.5)
+                            .fixed_decimals(2),
+                    )
+                    .changed()
+                {
+                    self.filament_edits.dirty = true;
+                }
+                ui.end_row();
+                ui.label("First-layer Z offset (mm)");
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.filament_edits.first_layer_z_offset_mm)
+                            .speed(0.01)
+                            .range(-0.2..=0.2)
+                            .fixed_decimals(2),
+                    )
+                    .changed()
+                {
+                    self.filament_edits.dirty = true;
+                }
                 ui.end_row();
             });
-        if let Some(cap) = self
+        if let Some(machine) = self
             .catalog
             .as_ref()
             .and_then(|catalog| catalog.machine(&self.machine_id))
-            .map(|machine| machine.profile.extruder.max_volumetric_flow_mm3_s)
         {
+            let cap = machine.profile.extruder.max_volumetric_flow_mm3_s;
             let effective = cap.min(self.filament_edits.max_volumetric_flow_mm3_s);
             ui.label(
                 RichText::new(format!(
@@ -377,6 +424,73 @@ impl SliceBearApp {
                 .small()
                 .color(palette.muted_text),
             );
+            if let Some(mat_kind) = MaterialKind::from_id(&self.material_id) {
+                let arch = PrinterArchetype::infer_from_profile(&machine.profile);
+                let drive = DriveKind::infer_from_profile(&machine.profile);
+                let p = material_practice(arch, drive, mat_kind);
+                ui.add_space(6.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Best-practice starting point ({} / {} + {})",
+                            arch.short_label(),
+                            drive.label(),
+                            mat_kind.name()
+                        ))
+                        .strong(),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Nozzle {} C (L0 {} C) | Bed {} C | Fan {}-{}% (bridge {}%) | Flow {:.1} mm3/s | L0 flow {:.2}x, Z off {:.2} mm | Wipe {:.1} mm",
+                            p.nozzle_temp_c,
+                            p.first_layer_nozzle_temp_c,
+                            p.bed_temp_c,
+                            p.fan_min_pct,
+                            p.fan_max_pct,
+                            p.bridge_fan_pct,
+                            p.max_volumetric_flow_mm3_s,
+                            p.first_layer_flow_ratio,
+                            p.first_layer_z_offset_mm,
+                            p.wipe_mm,
+                        ))
+                        .small(),
+                    );
+                    ui.label(RichText::new(p.note).small().color(palette.muted_text));
+                    if ui.button("Apply recommended starting values").clicked() {
+                        self.filament_edits.polymer = mat_kind.polymer().to_string();
+                        self.filament_edits.nozzle_temp_c = p.nozzle_temp_c;
+                        self.filament_edits.first_layer_nozzle_temp_c = p.first_layer_nozzle_temp_c;
+                        self.filament_edits.bed_temp_c = p.bed_temp_c;
+                        self.filament_edits.first_layer_bed_temp_c = p.first_layer_bed_temp_c;
+                        self.filament_edits.max_volumetric_flow_mm3_s = p.max_volumetric_flow_mm3_s;
+                        self.filament_edits.fan_min_pct = p.fan_min_pct;
+                        self.filament_edits.fan_max_pct = p.fan_max_pct;
+                        self.filament_edits.bridge_fan_pct = p.bridge_fan_pct;
+                        self.filament_edits.disable_fan_first_layers = p.disable_fan_first_layers;
+                        self.filament_edits.full_fan_speed_layer = p.full_fan_speed_layer;
+                        self.filament_edits.retract_multiplier = p.retract_multiplier;
+                        self.filament_edits.avoid_crossing_perimeters = p.avoid_crossing_perimeters;
+                        self.filament_edits.auto_brim_mm = p.auto_brim_mm;
+                        self.filament_edits.first_layer_z_offset_mm = p.first_layer_z_offset_mm;
+                        self.filament_edits.flow_ratio = p.flow_ratio;
+                        self.filament_edits.first_layer_flow_ratio = p.first_layer_flow_ratio;
+                        self.filament_edits.support_z_gap_mm = p.support_z_gap_mm;
+                        self.filament_edits.support_interface_layers = p.support_interface_layers;
+                        self.filament_edits.support_interface_spacing_mm = p.support_interface_spacing_mm;
+                        if let Some(ov) = p.retract_override_mm {
+                            self.filament_edits.use_retract_override = true;
+                            self.filament_edits.retract_override_mm = ov;
+                        } else {
+                            self.filament_edits.use_retract_override = false;
+                        }
+                        self.filament_edits.dirty = true;
+                        self.setup.status = Some(
+                            "Applied recommended starting values. Click Save filament to write them."
+                                .to_string(),
+                        );
+                    }
+                });
+            }
         }
         if self.filament_edits.dirty {
             ui.label(
@@ -461,18 +575,28 @@ impl SliceBearApp {
                 "One tower for flow, acceleration, and fan spin-up. Run it once per printer.",
             ),
             (
+                CalibrationUiKind::QuickTemp,
+                "2a. Quick Tune 1: Temp & Bridge (~10 min, ~4 g)",
+                "Fast 5-zone test with 1-5 tactile spine ribs. Recommended starting temp sweep.",
+            ),
+            (
+                CalibrationUiKind::QuickRetract,
+                "2b. Quick Tune 2: Retract & Wipe (~6 min, ~2 g)",
+                "Fast 5-zone stringing comb locked to your tuned temp (drive-aware retract & wipe).",
+            ),
+            (
                 CalibrationUiKind::Temp,
-                "2. Temperature",
-                "Run it once for each filament.",
+                "3. Full Temperature Tower",
+                "Larger step tower if you want a wider temperature sweep.",
             ),
             (
                 CalibrationUiKind::Pa,
-                "3. Pressure advance",
-                "Run it once for each filament family.",
+                "4. Pressure advance",
+                "Run it once for each filament family (PLA, PETG, TPU).",
             ),
             (
                 CalibrationUiKind::Flow,
-                "4. Max flow",
+                "5. Max flow",
                 "Optional. Use it for another filament without a new fingerprint.",
             ),
         ];
@@ -520,9 +644,11 @@ impl SliceBearApp {
             RichText::new("Enter only the values you measured. A wrong value changes the profile.")
                 .strong(),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for kind in [
                 CalibrationUiKind::Fingerprint,
+                CalibrationUiKind::QuickTemp,
+                CalibrationUiKind::QuickRetract,
                 CalibrationUiKind::Temp,
                 CalibrationUiKind::Pa,
                 CalibrationUiKind::Flow,
@@ -557,6 +683,19 @@ impl SliceBearApp {
                     ui.add(egui::DragValue::new(&mut self.setup.fp_fan_band).range(0..=3));
                     ui.end_row();
                 }
+                CalibrationUiKind::QuickTemp | CalibrationUiKind::QuickRetract => {
+                    ui.label("Winning zone (1-5 tactile spine ribs)");
+                    ui.horizontal(|ui| {
+                        for z in 0..5 {
+                            ui.radio_value(
+                                &mut self.setup.quick_zone,
+                                z,
+                                format!("Zone {}", z + 1),
+                            );
+                        }
+                    });
+                    ui.end_row();
+                }
                 CalibrationUiKind::Temp => {
                     ui.label("Measured nozzle temperature (C)");
                     ui.add(
@@ -587,7 +726,6 @@ impl SliceBearApp {
                     );
                     ui.end_row();
                 }
-                CalibrationUiKind::QuickTemp | CalibrationUiKind::QuickRetract => {}
             });
         ui.add_space(6.0);
         if setup_primary(ui, &palette, "Write result").clicked() {
@@ -601,15 +739,15 @@ impl SliceBearApp {
                         self.setup.fp_fan_band,
                     )),
                 ),
+                CalibrationUiKind::QuickTemp | CalibrationUiKind::QuickRetract => {
+                    self.write_setup_result(kind, self.setup.quick_zone as f64, None)
+                }
                 CalibrationUiKind::Temp => {
                     self.write_setup_result(kind, self.setup.temp_result, None)
                 }
                 CalibrationUiKind::Pa => self.write_setup_result(kind, self.setup.pa_result, None),
                 CalibrationUiKind::Flow => {
                     self.write_setup_result(kind, self.setup.flow_result, None)
-                }
-                CalibrationUiKind::QuickTemp | CalibrationUiKind::QuickRetract => {
-                    "Use the Calibrate tab for Quick Filament Tune.".to_string()
                 }
             };
             self.setup.status = Some(message);

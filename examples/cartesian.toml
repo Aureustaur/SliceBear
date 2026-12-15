@@ -15,10 +15,10 @@ firmware = "marlin"               # or "klipper" (Voron, Klipper Ender, ...)
 nozzle_diameter_mm = 0.4
 filament_diameter_mm = 1.75
 extrusion_width_mm = 0.45              # 112% of the nozzle
-first_layer_extrusion_width_mm = 0.54  # 120% of extrusion_width_mm
+first_layer_extrusion_width_mm = 0.50  # 125% of the nozzle: crisp squish without bead over-overlap
 first_layer_height_mm = 0.2
 min_layer_height_mm = 0.08
-max_layer_height_mm = 0.28
+max_layer_height_mm = 0.30
 
 [bounds]
 shape = "box"
@@ -36,20 +36,29 @@ gantry_clearance_mm = 0.0               # set to the measured value for sequenti
 allow_z_hop = false
 z_hop_mm = 0.0
 
+[motion.zhop]
+type = "sloped"
+height_mm = 0.3
+quantize_to_leadscrew = true
+leadscrew_step_mm = 0.04
+
+[motion.accel]
+first_layer_mm_s2 = 500.0
+
 [speeds]
-perimeter_mm_s = 50.0
-external_perimeter_mm_s = 35.0
-infill_mm_s = 70.0
-solid_infill_mm_s = 40.0
+perimeter_mm_s = 60.0
+external_perimeter_mm_s = 40.0
+infill_mm_s = 80.0
+solid_infill_mm_s = 45.0
 first_layer_mm_s = 20.0
 
 [extruder]
 drive_type = "direct"
 model = "Generic direct drive"
-max_volumetric_flow_mm3_s = 10.0
-base_retract_mm = 0.6
-retract_speed_mm_s = 30.0
-retract_min_travel_mm = 1.0
+max_volumetric_flow_mm3_s = 12.0
+base_retract_mm = 0.8
+retract_speed_mm_s = 35.0
+retract_min_travel_mm = 1.5
 retract_on_crossing_only = false
 
 [cooling]
@@ -59,11 +68,66 @@ min_spin_floor_pct = 0.0
 max_power_cap_pct = 100.0
 overhang_boost_pct = 100.0       # overhang fan target when enabled
 overhang_boost_enabled = false   # opt in per profile or with --overhang-cooling
+fan_lead_time_ms = 250.0
 
 [print]
+top_solid_layers = 4
+bottom_solid_layers = 3
+infill_overlap_pct = 25.0
+skirt_loops = 1
+skirt_distance_mm = 3.0
+tree_branch_spacing_mm = 6.0
+tree_trunk_diameter_mm = 6.0
+tree_max_tip_drift_mm = 20.0
+tree_clearance_mm = 0.6
+
+[print.materials.petg]
+top_solid_layers = 5
+bottom_solid_layers = 4
+perimeters = 3
+infill_density_pct = 15.0
+infill_pattern = "grid"
+infill_overlap_pct = 25.0
+perimeter_mm_s = 50.0
+external_perimeter_mm_s = 35.0
+infill_mm_s = 65.0
+solid_infill_mm_s = 40.0
+first_layer_mm_s = 20.0
+max_print_speed_mm_s = 80.0
+travel_speed_mm_s = 180.0
+retract_on_crossing_only = true
+
+[print.materials.asa]
+top_solid_layers = 4
+bottom_solid_layers = 4
+perimeters = 3
+infill_density_pct = 20.0
+infill_pattern = "rectilinear"
+infill_overlap_pct = 25.0
+perimeter_mm_s = 50.0
+external_perimeter_mm_s = 35.0
+infill_mm_s = 65.0
+solid_infill_mm_s = 40.0
+first_layer_mm_s = 20.0
+max_print_speed_mm_s = 80.0
+travel_speed_mm_s = 180.0
+retract_on_crossing_only = false
+
+[print.materials.tpu]
 top_solid_layers = 3
 bottom_solid_layers = 3
-infill_overlap_pct = 12.0
+perimeters = 3
+infill_density_pct = 15.0
+infill_pattern = "gyroid"
+infill_overlap_pct = 25.0
+perimeter_mm_s = 30.0
+external_perimeter_mm_s = 25.0
+infill_mm_s = 35.0
+solid_infill_mm_s = 25.0
+first_layer_mm_s = 15.0
+max_print_speed_mm_s = 40.0
+travel_speed_mm_s = 150.0
+retract_on_crossing_only = true
 
 # Optional: proven values for one of the four presets. A preset without a block
 # keeps the generic defaults from preset.rs.

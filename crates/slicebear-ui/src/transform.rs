@@ -452,6 +452,39 @@ pub fn bed_drag_delta(delta: egui::Vec2, yaw: f32, pitch: f32, scale: f32) -> Op
     Some([dx, dy])
 }
 
+/// True 3D bounding-box centre of a packed part in world millimetres.
+pub fn part_center_3d(part: &PackedPart) -> [f32; 3] {
+    let (min, max) = part.mesh.bounds();
+    [
+        ((min[0] + max[0]) * 0.5) as f32,
+        ((min[1] + max[1]) * 0.5) as f32,
+        ((min[2] + max[2]) * 0.5) as f32,
+    ]
+}
+
+/// Convert a screen drag `delta` into millimetres along an axis whose 1 mm world step
+/// projects to `axis_screen_per_mm` in screen pixels.
+pub fn axis_drag_mm(delta: egui::Vec2, axis_screen_per_mm: egui::Vec2) -> Option<f64> {
+    let len_sq = axis_screen_per_mm.length_sq();
+    if !len_sq.is_finite() || len_sq < 1e-4 {
+        return None;
+    }
+    Some((delta.dot(axis_screen_per_mm) / len_sq) as f64)
+}
+
+/// Uniform scale multiplier from a screen drag: dragging up or right grows the part.
+pub fn scale_drag_factor(delta: egui::Vec2) -> f64 {
+    (1.0 + (delta.x - delta.y) as f64 * 0.006).clamp(0.85, 1.15)
+}
+
+/// Snap a coordinate or offset to the nearest multiple of `step`.
+pub fn snap_mm(value: f64, step: f64) -> f64 {
+    if step <= 0.0 || !step.is_finite() {
+        return value;
+    }
+    (value / step).round() * step
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,5 +704,21 @@ mod tests {
         assert!((normal[2] - 1.0).abs() < 1e-9);
         let hit = ray_hits_triangle([2.0, 2.0, 5.0], [0.0, 0.0, -1.0], &triangle);
         assert!((hit.expect("a hit") - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn gizmo_helpers_compute_center_axis_drag_scale_and_snap() {
+        let part = cube_part();
+        assert_eq!(part_center_3d(&part), [10.0, 5.0, 2.5]);
+
+        let moved = axis_drag_mm(egui::vec2(20.0, 0.0), egui::vec2(4.0, 0.0)).unwrap();
+        assert!((moved - 5.0).abs() < 1e-6);
+        assert!(axis_drag_mm(egui::vec2(10.0, 0.0), egui::vec2(0.0, 0.0)).is_none());
+
+        assert!(scale_drag_factor(egui::vec2(0.0, -10.0)) > 1.0);
+        assert!(scale_drag_factor(egui::vec2(10.0, 0.0)) > 1.0);
+        assert!(scale_drag_factor(egui::vec2(0.0, 10.0)) < 1.0);
+        assert!((snap_mm(12.3, 5.0) - 10.0).abs() < 1e-9);
+        assert!((snap_mm(12.6, 5.0) - 15.0).abs() < 1e-9);
     }
 }
