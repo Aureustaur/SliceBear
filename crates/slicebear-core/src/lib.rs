@@ -17,6 +17,7 @@ pub mod infill;
 pub mod introspect;
 pub mod machine;
 pub mod mesh;
+pub mod mesh_repair;
 pub mod objects;
 pub mod paint;
 pub mod physics;
@@ -38,6 +39,7 @@ pub use error::{Error, Result};
 pub use gcode::{Audit, Stats};
 pub use machine::{Machine, Point3};
 pub use mesh::{Mesh, ModelInfo};
+pub use mesh_repair::{MeshDiagnostics, RepairReport};
 pub use paint::{PaintKind, PaintedFace};
 pub use placement::{orient, overlapping_pairs, pack_parts, pack_plates, PackedPart, PackedPlate};
 pub use planner::{InfillPattern, PlanSettings, PlannedLayer};
@@ -104,6 +106,8 @@ pub struct Overrides {
     pub scarf_length_mm: Option<f64>,
     pub scarf_steps: Option<u32>,
     pub seam_position: Option<String>,
+    /// Automatic 3D mesh repair before slicing. `None` defaults to `true`.
+    pub auto_repair: Option<bool>,
     /// Optional per-spool / per-job runtime calibration overrides.
     pub nozzle_temp_c: Option<f64>,
     pub bed_temp_c: Option<f64>,
@@ -137,6 +141,7 @@ pub struct SliceReport {
     pub preset: Preset,
     pub flow: FlowLimit,
     pub model: ModelInfo,
+    pub mesh_repair: Option<RepairReport>,
     pub layers: usize,
     pub open_chains: usize,
     pub adaptive: bool,
@@ -244,6 +249,13 @@ fn slice_impl(
     objects: Option<Vec<objects::PlateObject>>,
     painted: Option<&[PaintedFace]>,
 ) -> Result<SliceReport> {
+    let mesh_repair = if request.overrides.auto_repair.unwrap_or(true) {
+        let (repaired, report) = model.repair();
+        model = repaired;
+        report.changed().then_some(report)
+    } else {
+        None
+    };
     let profile = config::load_machine(&config::machine_path(
         &request.config_dir,
         &request.machine_id,
@@ -582,6 +594,7 @@ fn slice_impl(
         preset: request.preset,
         flow,
         model: info,
+        mesh_repair,
         layers: stats.layers,
         open_chains,
         adaptive,

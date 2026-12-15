@@ -208,6 +208,10 @@ struct SliceArgs {
     #[arg(long, value_name = "POSITION")]
     seam_position: Option<String>,
 
+    /// Skip automatic 3D mesh repair before slicing.
+    #[arg(long)]
+    no_repair: bool,
+
     /// Copy or upload the finished G-code using the machine's [network] transport.
     #[arg(long, alias = "upload")]
     dispatch: bool,
@@ -346,6 +350,7 @@ fn run(args: SliceArgs) -> Result<()> {
             scarf_length_mm: args.scarf_length,
             scarf_steps: args.scarf_steps,
             seam_position,
+            auto_repair: args.no_repair.then_some(false),
             ..Overrides::default()
         },
         dispatch: args.dispatch,
@@ -403,6 +408,9 @@ fn print_report(report: &SliceReport) {
         report.model.size_mm[1],
         report.model.size_mm[2]
     );
+    if let Some(repair) = &report.mesh_repair {
+        println!("repaired   {}", repair.summary());
+    }
     if report.adaptive {
         println!(
             "layers     {} (adaptive {:.3}..{:.3} mm)",

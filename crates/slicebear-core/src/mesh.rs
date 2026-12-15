@@ -340,6 +340,17 @@ impl Mesh {
             -min[2],
         ]);
     }
+
+    /// Inspect mesh topology, duplicates, degenerate triangles, boundary loops, and orientation.
+    pub fn diagnose(&self) -> crate::mesh_repair::MeshDiagnostics {
+        crate::mesh_repair::diagnose(self)
+    }
+
+    /// Deterministically weld micro-cracks, strip degenerate/duplicate triangles, unify
+    /// face winding, fill boundary holes, and orient closed shells outward.
+    pub fn repair(&self) -> (Self, crate::mesh_repair::RepairReport) {
+        crate::mesh_repair::repair(self)
+    }
 }
 
 type Transform3mf = [f64; 12];

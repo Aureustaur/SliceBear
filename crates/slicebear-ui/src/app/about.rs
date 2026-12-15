@@ -139,6 +139,16 @@ impl SliceBearApp {
                     {
                         self.prefs_changed_at = Some(std::time::Instant::now());
                     }
+                    ui.add_space(4.0);
+                    if ui
+                        .checkbox(
+                            &mut self.auto_repair,
+                            "Auto-repair non-manifold meshes on import",
+                        )
+                        .changed()
+                    {
+                        self.prefs_changed_at = Some(std::time::Instant::now());
+                    }
                 });
 
                 ui.add_space(10.0);

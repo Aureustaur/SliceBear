@@ -21,8 +21,8 @@ use slicebear_core::placement::{
     PackedPlate, DEFAULT_PART_GAP_MM,
 };
 use slicebear_core::{
-    config, dispatch, slice_plate, slice_plate_painted, DispatchReport, Machine, Overrides,
-    PaintKind, Preset, SliceReport, SliceRequest,
+    config, dispatch, slice_plate, slice_plate_painted, DispatchReport, Machine, MeshDiagnostics,
+    Overrides, PaintKind, Preset, RepairReport, SliceReport, SliceRequest,
 };
 
 use crate::inventory::{Inventory, Spool, SpoolCalibration};
@@ -265,6 +265,8 @@ struct LoadedModel {
     mesh: Mesh,
     /// One support paint label per mesh triangle.
     paint: Vec<Option<PaintKind>>,
+    diagnostics: MeshDiagnostics,
+    repair_report: Option<RepairReport>,
 }
 
 impl LoadedModel {
@@ -340,8 +342,13 @@ type PackMessage = (u64, Result<Vec<PackedPlate>, String>);
 type DispatchMessage = Result<DispatchReport, String>;
 
 enum UndoAction {
-    Remove { index: usize, model: LoadedModel },
-    Clear { models: Vec<LoadedModel> },
+    Remove {
+        index: usize,
+        model: Box<LoadedModel>,
+    },
+    Clear {
+        models: Vec<LoadedModel>,
+    },
 }
 
 struct SavePrompt {
@@ -630,6 +637,7 @@ pub struct SliceBearApp {
     dispatch_rx: Option<Receiver<DispatchMessage>>,
     dispatch_saved: Option<PathBuf>,
     auto_start_on_send: bool,
+    auto_repair: bool,
     spools_tab_enabled: bool,
     benchbear_auto_sync: bool,
     benchbear_url: String,
@@ -949,6 +957,7 @@ impl SliceBearApp {
             dispatch_rx: None,
             dispatch_saved: None,
             auto_start_on_send: true,
+            auto_repair: prefs.auto_repair,
             spools_tab_enabled: prefs.spools_tab_enabled,
             benchbear_auto_sync: prefs.benchbear_auto_sync,
             benchbear_url: if prefs.benchbear_url.trim().is_empty() {
@@ -1407,7 +1416,7 @@ impl SliceBearApp {
             .and_then(|local| self.active_model_index(local))
         {
             if index < self.models.len() {
-                let model = self.models.remove(index);
+                let model = Box::new(self.models.remove(index));
                 self.undo = Some(UndoAction::Remove { index, model });
                 self.drop_plate_view();
                 self.refresh_auto_output();
@@ -1602,8 +1611,40 @@ impl SliceBearApp {
             path: src.path.clone(),
             mesh: src.mesh.clone(),
             paint: src.paint.clone(),
+            diagnostics: src.diagnostics.clone(),
+            repair_report: src.repair_report.clone(),
         };
         self.add_loaded_model(copy);
+    }
+
+    fn repair_model(&mut self, index: usize) {
+        if self.slicing {
+            self.set_notice(Notice::Error(
+                "Cancel the slice before repairing a mesh".to_string(),
+            ));
+            return;
+        }
+        let Some(model) = self.models.get_mut(index) else {
+            return;
+        };
+        let name = model.name();
+        let (repaired, report) = model.mesh.repair();
+        if report.changed() {
+            model.mesh = repaired;
+            model.paint = vec![None; model.mesh.triangles.len()];
+            model.diagnostics = report.after.clone();
+            let summary = report.summary();
+            model.repair_report = Some(report);
+            self.drop_plate_view();
+            self.refresh_auto_output();
+            self.queue_repack(true);
+            self.mark_settings_stale();
+            self.set_notice(Notice::Info(format!("Repaired {name}: {summary}")));
+        } else {
+            model.diagnostics = report.after;
+            let summary = model.diagnostics.summary();
+            self.set_notice(Notice::Info(format!("{name}: {summary}")));
+        }
     }
 
     /// Numeric X/Y/Z, rotation and scale fields for the selected part. Returns true
@@ -2786,7 +2827,7 @@ impl SliceBearApp {
         match action {
             UndoAction::Remove { index, model } => {
                 let index = index.min(self.models.len());
-                self.models.insert(index, model);
+                self.models.insert(index, *model);
                 self.drop_plate_view();
                 self.set_notice(Notice::Info("Restored the removed part".to_string()));
             }
@@ -2860,11 +2901,27 @@ impl SliceBearApp {
             self.pending_loads += 1;
             let tx = self.load_tx.clone();
             let ctx = ctx.clone();
+            let auto_repair = self.auto_repair;
             std::thread::spawn(move || {
                 let result = Mesh::load(&path)
-                    .map(|mesh| {
+                    .map(|raw_mesh| {
+                        let (mesh, diagnostics, repair_report) = if auto_repair {
+                            let (repaired, report) = raw_mesh.repair();
+                            let after = report.after.clone();
+                            let kept = report.changed().then_some(report);
+                            (repaired, after, kept)
+                        } else {
+                            let diag = raw_mesh.diagnose();
+                            (raw_mesh, diag, None)
+                        };
                         let paint = vec![None; mesh.triangles.len()];
-                        LoadedModel { path, mesh, paint }
+                        LoadedModel {
+                            path,
+                            mesh,
+                            paint,
+                            diagnostics,
+                            repair_report,
+                        }
                     })
                     .map_err(|error| error.to_string());
                 let _ = tx.send(result);
@@ -2892,7 +2949,22 @@ impl SliceBearApp {
             match self.load_rx.try_recv() {
                 Ok(Ok(model)) => {
                     self.pending_loads = self.pending_loads.saturating_sub(1);
-                    self.set_notice(Notice::Info(format!("Loaded {}", model.name())));
+                    let notice = if model.diagnostics.needs_repair() {
+                        Notice::Error(format!(
+                            "Loaded {} — mesh issues: {}",
+                            model.name(),
+                            model.diagnostics.summary()
+                        ))
+                    } else if let Some(report) = &model.repair_report {
+                        Notice::Info(format!(
+                            "Loaded {} (repaired: {})",
+                            model.name(),
+                            report.summary()
+                        ))
+                    } else {
+                        Notice::Info(format!("Loaded {}", model.name()))
+                    };
+                    self.set_notice(notice);
                     loaded.push(model);
                 }
                 Ok(Err(error)) => {
@@ -3217,6 +3289,7 @@ impl SliceBearApp {
                 scarf_length_mm: Some(self.scarf_length_mm),
                 scarf_steps: Some(self.scarf_steps),
                 seam_position: Some(self.seam_position.clone()),
+                auto_repair: Some(self.auto_repair),
                 nozzle_temp_c: spool_cal.nozzle_temp_c,
                 bed_temp_c: spool_cal.bed_temp_c,
                 flow_ratio: spool_cal.flow_ratio,
@@ -4236,6 +4309,7 @@ impl SliceBearApp {
         let mut reload = false;
         let mut reset_view = false;
         let mut remove_part = None;
+        let mut repair_part = None;
         let mut transform_inputs = false;
         let mut send_slice = false;
         let mut refresh_status = false;
@@ -4692,6 +4766,9 @@ impl SliceBearApp {
                     repack = true;
                     self.pack_fit = true;
                 }
+                if quick_check(ui, &mut self.auto_repair, "Auto-repair meshes") {
+                    self.prefs_changed_at = Some(std::time::Instant::now());
+                }
                 if quick_check(ui, &mut self.adaptive, "Adaptive layer height") {
                     // A session override: it lives in `ui.toml`. Only the Print Settings
                     // page marks the profile editor as modified.
@@ -4791,6 +4868,7 @@ impl SliceBearApp {
                         let Some(model) = self.models.get(global) else {
                             continue;
                         };
+                        let palette = UiPalette::from_visuals(ui.visuals());
                         let (min, max) = model.mesh.bounds();
                         let label = format!(
                             "{}   {:.1} x {:.1} x {:.1} mm",
@@ -4799,13 +4877,56 @@ impl SliceBearApp {
                             max[1] - min[1],
                             max[2] - min[2]
                         );
-                        let response = ui.selectable_label(self.selected == Some(local), label);
+                        let response = ui
+                            .horizontal(|ui| {
+                                let resp =
+                                    ui.selectable_label(self.selected == Some(local), label);
+                                if model.diagnostics.needs_repair() {
+                                    ui.label(
+                                        RichText::new("! Mesh")
+                                            .small()
+                                            .strong()
+                                            .color(palette.warn_text),
+                                    )
+                                    .on_hover_text(model.diagnostics.summary());
+                                    if ui
+                                        .add_enabled(!self.slicing, egui::Button::new("Repair").small())
+                                        .on_hover_text("Run automatic 3D mesh repair")
+                                        .clicked()
+                                    {
+                                        repair_part = Some(global);
+                                    }
+                                } else if let Some(report) = &model.repair_report {
+                                    ui.label(
+                                        RichText::new("Repaired")
+                                            .small()
+                                            .color(palette.ok_text),
+                                    )
+                                    .on_hover_text(report.summary());
+                                } else {
+                                    ui.label(
+                                        RichText::new("OK")
+                                            .small()
+                                            .color(palette.subtle_text),
+                                    )
+                                    .on_hover_text("Watertight manifold mesh");
+                                }
+                                resp
+                            })
+                            .inner;
                         if response.clicked() {
                             self.selected = Some(local);
                         }
                         response.context_menu(|ui| {
                             if ui.button("Select part").clicked() {
                                 self.selected = Some(local);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(!self.slicing, egui::Button::new("Repair mesh"))
+                                .clicked()
+                            {
+                                repair_part = Some(global);
                                 ui.close_menu();
                             }
                             if ui.button("Remove part").clicked() {
@@ -5002,13 +5123,16 @@ impl SliceBearApp {
         if transform_inputs {
             self.invalidate_preview();
         }
+        if let Some(index) = repair_part {
+            self.repair_model(index);
+        }
         if let Some(index) = remove_part {
             if self.slicing {
                 self.set_notice(Notice::Error(
                     "Cancel the slice before changing the plate".to_string(),
                 ));
             } else if index < self.models.len() {
-                let model = self.models.remove(index);
+                let model = Box::new(self.models.remove(index));
                 self.undo = Some(UndoAction::Remove { index, model });
                 self.drop_plate_view();
                 repack = true;
@@ -6468,6 +6592,12 @@ impl SliceBearApp {
                         self.reset_selected_transform();
                         close = true;
                     }
+                    if btn(ui, "Repair mesh") {
+                        if let Some(global) = self.active_model_index(part_index) {
+                            self.repair_model(global);
+                        }
+                        close = true;
+                    }
                     ui.separator();
                     if ui
                         .add(
@@ -6914,6 +7044,7 @@ impl SliceBearApp {
             material: self.material_id.clone(),
             preset: self.preset.label().to_string(),
             auto_prepare: self.auto_prepare,
+            auto_repair: self.auto_repair,
             adaptive: self.adaptive,
             supports: self.supports,
             show_travel: self.show_travel,

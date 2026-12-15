@@ -89,6 +89,11 @@ pub(super) fn setting_help(key: &str) -> Option<SettingHelp> {
             "Much faster warm-up and higher probe density over small/medium prints.",
             "Requires accurate EXCLUDE_OBJECT bounds and Klipper adaptive mesh support."
         ),
+        "Auto-repair meshes" => help!(
+            "Automatically welds micro-cracks, removes degenerate/duplicate triangles, unifies outward normals, and fills small boundary holes on import and before slicing.",
+            "Fixes broken STL files (open edges, flipped normals, missing caps) so overhangs and contours slice cleanly.",
+            "Disable when testing raw un-repaired CAD geometry."
+        ),
         "Adaptive layer height" => help!(
             "Dynamically uses thinner layers on shallow curves/slopes and thicker layers on vertical walls.",
             "Smooths stair-stepping on domes, fillets, and angled holes automatically.",

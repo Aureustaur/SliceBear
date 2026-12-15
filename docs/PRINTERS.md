@@ -693,7 +693,8 @@ In the desktop app's **Calibrate** tab (including Quick Tune passes), when an ac
 
 Filament inventory and spool-specific tuning live in `$XDG_CONFIG_HOME/slicebear/filament.toml` (default `~/.config/slicebear/filament.toml`), alongside `ui.toml`. Each spool can store optional spool-wide default overrides directly under `[[spools]]` as well as printer-specific overrides under `[spools.machines.<machine_id>]`.
 
-```toml
+```ini
+# $XDG_CONFIG_HOME/slicebear/filament.toml (TOML)
 selected = 1
 next_id = 2
 

@@ -1,105 +1,148 @@
-# SliceBear roadmap
+# SliceBear Roadmap
 
-Updated: 2026-12-12, after the v1.16.0 release and the first follow-ups.
-`state.md` keeps the working record; this file keeps the plan.
+Updated: **2026-12-15** (post `v1.22.0`, with native 3D mesh diagnostics & auto-repair implemented for `v1.23.0`).
+`state.md` tracks shipped release history and local build state; this file tracks upcoming goals, implementation plans, and acceptance criteria.
 
-## Shipped in v1.16.0
+---
 
-- The importer keeps the fan band of a profile whose `cooling` is off, and a
-  vendor `bridge_fan_speed = 0` means "no separate bridge speed".
-- Bridge marking finds solid paths that cross open air, needs 0.4 mm of air, and
-  the bridge fan reaches the G-code.
-- The Filaments page has a Polymer row that saves into `[materials.<id>]`.
+## Current Baseline (`v1.22.0` + in-tree `v1.23.0` work)
 
-## Done after v1.16.0
+- **Shipped through `v1.22.0`:** Deterministic delta/Cartesian & Klipper/Marlin slicing, adaptive layers, organic tree supports & support painting, `auto` per-island infill, slicer profile importer, Printer Setup Wizard + Printer × Material starting baselines (`docs/BEST_PRACTICES.md`), GPU 3D viewport with overhang heatmap (`H`), circular 6-axis orientation gizmo, right-click part menu, streamlined **Slice → Save to Drive / Send to Printer** footer, and per-machine filament spool calibration (`[spools.machines.<machine_id>]`) synced two-way with BenchBear (`v1.9.0+`).
+- **Completed in tree (next release `v1.23.0`):** Native Rust 3D mesh diagnostics and automatic repair ([`crates/slicebear-core/src/mesh_repair.rs`](crates/slicebear-core/src/mesh_repair.rs)), CLI `--no-repair`, UI health badges (`OK` / `Repaired` / `! Mesh` + `Repair`), and **Auto-repair meshes** toggles.
 
-- **G-code test for the bridge fan.** `a_bridge_prints_the_bridge_fan_value`
-  lowers the PLA bridge fan to 60 % on a copy of the config and checks that every
-  bridge section prints `M106 S153`. It fails when `path_fan` ignores the bridge
-  flag (the run then shows the layer fan, S127 on that layer).
-- **The bridge fan holds across neighbouring spans.** The fan stays at the
-  bridge value for up to 1 s after a span, so the blower does not drop and spin
-  up again. A cap on a narrow stem went from 64 fan commands to 6.
-- **The importer warns when cooling is off but a band is kept.** The caution
-  names the band, so the user can compare it with the shipped material. The
-  reference bundle notes Lion PETG at 30-100 % and Lion ABS at 0 %.
-- **The bridge rule is in `docs/PRINTERS.md`.** It states solid infill only, the
-  0.4 mm minimum and the 1 mm roof result, and that a vendor
-  `bridge_fan_speed = 0` means the maximum.
+---
 
-## Next, ranked by value
+## Milestone 1 (`v1.23.0`) — Mesh Health, Part Prep & Dimensional Accuracy
 
-Updated 2026-12-13. Ranked by risk to a real print, then release safety, then
-clarity. Items 1 to 10 are done and committed.
+**Goal:** Eliminate everyday broken-STL failures and give Plater users complete geometric prep and hole/fit calibration without leaving SliceBear.
 
-1. **Make adaptive layers and overhang cooling two-way too.** Done. `Overrides`
-   takes `Option<bool>` for both, so an unticked box wins, with a test.
+### 1.1 Native 3D Mesh Diagnostics & Auto-Repair *(Done in tree)*
+- **Plan:** 5-pass deterministic pipeline (`weld_mesh` at `5e-5` mm → degenerate/duplicate removal → consistent winding BFS → boundary loop extraction & tri/quad/ear-clipping hole fill → signed-volume outward shell orientation), strict no-op fast path on clean manifolds, `--no-repair` CLI opt-out, UI **Auto-repair meshes** toggle, and per-model health badges + **Repair** actions.
+- **Done when:** Clean manifolds stay bit-for-bit identical, broken cubes/L-prisms heal to `open_chains == 0`, and all workspace tests + clippy pass.
 
-2. **Warn when the active profile is older than the shipped one.** Done. The
-   Plater names the Z limits, flow and endstops that differ, and never writes
-   the file. The check covers Bearpole and 3DLS.
+### 1.2 Split to Objects / Split to Parts
+- **Goal:** Separate multi-shell STLs/3MFs downloaded from print repositories into independent plate parts for individual orientation, packing, or removal.
+- **Plan:**
+  - Expose `split_components(mesh: &Mesh) -> Vec<Mesh>` in `slicebear-core` reusing connected-component topology from `mesh_repair`.
+  - Add **Split to objects** to the **Models** list and 3D viewport right-click context menu (`slicebear-ui`) + undo/redo support.
+- **Done when:** A multi-body STL splits deterministically into `N` individual `LoadedModel` items that pack cleanly and keep combined part count & geometry exact.
 
-3. **Mark bridges that are not top skin.** Done. The anchor test now probes
-   around every point, so a solid strip that only fills the gap counts. The 1 mm
-   roof prints its span, and the 0.6 mm roof still prints 18.
+### 1.3 Mirror (`X` / `Y` / `Z`) & Non-Uniform Scale
+- **Goal:** Support left/right mirrored parts and independent `X / Y / Z` shrinkage or clearance scaling.
+- **Plan:**
+  - Extend `PartTransform` (`crates/slicebear-ui/src/transform.rs`) with `mirror: [bool; 3]` and per-axis `scale_xyz: [f64; 3]` (with lock-uniform toggle in transform inputs).
+  - Flip triangle winding `(b <-> c)` automatically whenever an odd number of axes are mirrored so normals, overhang heatmaps, and signed volume stay outward.
+  - Add **Mirror X / Y / Z** actions to the Plater transform panel and right-click context menu.
+- **Done when:** Mirrored parts keep outward normals (`inverted_components == 0`) and scaled XY dimensions match printed contours.
 
-4. **Fix the Plater toggle bookkeeping.** Done. The adaptive and supports
-   checkboxes no longer mark Print Settings as modified, so a quick toggle no
-   longer pins the whole print block in `ui.toml`. The profile editor still
-   marks itself when its own controls change.
+### 1.4 XY Hole, XY Contour & Elephant-Foot Compensation
+- **Goal:** Make bolt holes, bearing press-fits, and first-layer bases dimensionally accurate right off the bed.
+- **Plan:**
+  - Add `xy_hole_compensation_mm`, `xy_contour_compensation_mm`, and `elephant_foot_compensation_mm` (`[print]` schema in `config.rs`, CLI flags, and **Print Settings** UI).
+  - Apply 2D polygon offsets cleanly per outer ring vs. inner hole in `planner.rs` (Layer 0 only for elephant-foot inset, clamped safely so thin features never collapse).
+- **Done when:** Unit tests verify hole rings expand/shrink independently of outer contours and Layer 0 elephant-foot inset skips Layer 1+.
 
-5. **Split the fan statistics.** Done. `Stats` has `overhang_boosts` and
-   `bridge_boosts`; a lead-time command counts for the path it prepares for. The
-   CLI prints the overhang boost with the path count and the bridge raises on
-   their own line.
+### 1.5 Export Repaired STL / 3MF
+- **Goal:** Let users save auto-repaired or split meshes permanently back to disk.
+- **Plan:** Add deterministic binary STL writer (and optional 3MF export) in `mesh.rs` + **Export STL...** in the **Models** context menu and CLI `slicebear repair <in> -o <out>`.
+- **Done when:** Exporting and re-loading a repaired mesh passes `Mesh::diagnose().is_manifold() == true`.
 
-6. **Cover README and `Cargo.lock` in the release check.** Done. The badge,
-   the intro line and the four lock entries must carry the workspace version.
-   A stale spot stops the check and the message names it.
+---
 
-7. **Add `--no-supports` to the CLI.** Done. It sets the supports override to
-   `Some(false)`, so a script can turn off a stale profile value. The two
-   support flags conflict, and neither keeps the profile value.
+## Milestone 2 (`v1.24.0`) — Layer Control, Modifiers & Print Inspection
 
-8. **Document the tree-support keys.** Done. `docs/PRINTERS.md` has a table
-   for the six `tree_*` tuning keys, with the range and default of each.
+**Goal:** Unlock mid-print hardware insertions/color swaps, surgical per-move inspection, and multi-regime slicing on one build plate.
 
-9. **Deal with the stale `status.md`.** Done. The file was never tracked, so it
-   is removed, together with its `.gitignore` line. `state.md` is the only
-   record.
+### 2.1 Pause & Manual Filament Color Change at Layer (`PAUSE` / `M600`)
+- **Goal:** Insert captive nuts, bearings, magnets, or two-tone color swaps cleanly on single-extruder Klipper and Marlin printers.
+- **Plan:**
+  - Store layer-indexed markers (`Pause`, `FilamentChange`) in Plater state and CLI `--pause-at <layer>` / `--color-change-at <layer>`.
+  - Render markers on the **Layers** scrub bar and emit firmware-appropriate `PAUSE` (Klipper) or `M600` (Marlin) blocks in `gcode.rs`.
+- **Done when:** Audited G-code places pause/swap commands at the exact requested `; LAYER:<n>` boundary with safe park/resume tracking.
 
-10. **Add a test helper that copies and patches a config dir.** Done.
-    `tests/common/mod.rs` holds `copy_configs` and `patch_config`; the four
-    pipeline tests use them.
+### 2.2 Interactive Move Scrubber & Role Time/Mass Breakdown
+- **Goal:** Let users inspect exact extrusion order, seams, and bridging inside any layer and spot what consumes print time.
+- **Plan:**
+  - Add an intra-layer move slider in **Layers** preview (`preview.rs`, `gl_view.rs`) stepping move-by-move with nozzle marker.
+  - Track time & filament grams by toolpath role (`outer_wall`, `inner_wall`, `infill`, `solid`, `support`, `travel`) in `gcode::Stats` and display a breakdown card in Plater.
+  - Add explicit bridge segments to the color legend and measure overhang/bridge sampling cost (`ROADMAP` carry-over).
+- **Done when:** Scrubbing inside a layer highlights the active path in real time and role times sum to total estimated print duration.
 
-11. **Warn when polymer and temperatures disagree.** "ABS / ASA" at 210 °C
-    passes without a word, and the polymer drives the melt model. Size: medium.
+### 2.3 Height-Range & Per-Object Modifiers
+- **Goal:** Vary infill density, perimeter count, or layer height within a Z band (e.g., dense threads/bosses) or per model on a multi-part plate.
+- **Plan:** Model `ZRangeModifier` and `ObjectOverride` cleanly in `Overrides`/`PlanSettings` (`slicebear-core`) and add a collapsible Modifiers drawer per selected part in `slicebear-ui`.
+- **Done when:** A plate with two objects or a height-range band emits distinct wall/infill counts in the matching layers/objects deterministically.
 
-12. **Measure the bridge sampling cost, and name bridges in the preview
-    legend.** The marking tests up to nine points per solid segment, and a
-    legend that names the colour lets a user verify the bridge fan. Size: small.
+### 2.4 Overlapping-Shell Union & Polymer/Temperature Guards
+- **Goal:** Handle unmerged kitbash STLs cleanly and catch unsafe polymer-vs-temperature mismatches before printing.
+- **Plan:**
+  - Slice or boolean-union overlapping closed shells (`FillRule::NonZero` / per-component union in `geom.rs`) instead of XOR-hollowing intersections under `EvenOdd`.
+  - Add profile/pre-slice warning when a material's `polymer` conflicts with `nozzle_temp_c` or `bed_temp_c` (e.g., ABS/ASA at 210 °C).
+- **Done when:** Overlapping test cubes produce a single solid silhouette on intersection and mismatched polymer temperatures surface an explicit warning.
 
-Outside the code: open the v1.19.0 release page or the Actions run and confirm
-that the archives and checksums exist.
+---
 
-## Later
+## Milestone 3 (`v1.25.0`) — Advanced Plater & Surface Features
 
-- Print a part with a painted support enforcer and a blocker, and check
-  breakaway and the surface finish at the pad.
-- Print two small parts in sequential mode on the 3DLS and confirm the gantry
-  clearance and the lift between parts.
-- Validate calibration write-back on both firmware targets: Klipper pressure
-  advance on Bearpole and Marlin linear advance on the 3DLS.
-- Slice a second support model and record the rim and bare numbers next to the
-  Lion part.
-- Decide the `[traits]` question: the reference profiles stay without it until
-  the Mod & Hardware Physics Wizard measures both machines.
-- Find the dark jagged lines on a plain 100 mm cube in the 3D preview.
-- Decide which file owns roof behaviour; the roof tests now live in two places.
-- Print the 0.6 mm roof tunnel and look at the bridge surface.
+**Goal:** Deliver pro-grade model splitting, seam art direction, portable project files, and textured surface finishes.
+
+### 3.1 Planar Cut / Slice-in-Half Tool
+- **Goal:** Split oversized models along a Z or arbitrary plane inside the Plater to fit build envelopes or print flat without supports.
+- **Plan:** Clip triangle soups against plane `n · p = d`, generate closed cross-section boundary loops, cap both halves via `mesh_repair` ear-clipping, and optionally subtract/add cylindrical alignment dowel sockets.
+- **Done when:** Cutting any manifold mesh produces two watertight manifold `LoadedModel` halves cleanly seated at `z = 0`.
+
+### 3.2 Paintable Seam Enforcer / Blocker Brush
+- **Goal:** Let users paint where Z-seams should align or avoid visible curved surfaces.
+- **Plan:** Add `PaintKind::SeamPrefer` and `PaintKind::SeamBlock` in `paint.rs`, reuse the GPU/CPU triangle brush in `app.rs`, and weight candidate seam vertices in `planner.rs`.
+- **Done when:** Painted seam zones visibly steer seam markers in Layers view away from blocked faces.
+
+### 3.3 3MF Project Workspace Save / Load
+- **Goal:** Save and reopen complete SliceBear plates with transforms, paint masks, active machine/material/spool IDs, and Print Settings overrides.
+- **Plan:** Extend `mesh.rs` 3MF ZIP writer/reader with a namespaced `Metadata/slicebear_project.toml` payload while remaining valid standard 3MF geometry for external viewers.
+- **Done when:** Saving a multi-part painted plate as `.3mf` and reopening restores exact positions, paint labels, and spool/machine selections.
+
+### 3.4 Viewport Measurement Caliper
+- **Goal:** Measure bore diameters, slot widths, and part clearances directly in the 3D viewport before slicing.
+- **Plan:** Add a `Measure` tool (`T` or toolbar toggle) using `ray_hits_triangle` snapping to nearest vertex/edge/face pair with a live HUD readout in mm (`dx`, `dy`, `dz`, distance).
+- **Done when:** Clicking two cube corners 20 mm apart displays `20.00 mm` accurately under orbit/zoom.
+
+### 3.5 Fuzzy Skin, Gradual Infill & Overhang Speed Curves
+- **Goal:** Hide layer lines on functional housings and improve steep overhang quality.
+- **Plan:** Add sinusoidal/deterministic outer-wall point modulation (`fuzzy_skin_thickness_mm`, `fuzzy_skin_point_dist_mm`), angle-bucketed overhang feedrate scaling, support XY gap tuning, and bridge flow ratio.
+- **Done when:** Fuzzy skin paths remain deterministic per seed/coordinates and pass G-code envelope checks.
+
+---
+
+## Milestone 4 — Ecosystem & BenchBear Deep Integration
+
+**Goal:** Close the loop between slicing, printing, filament inventory, and BOM part tracking.
+
+### 4.1 Automatic Print Job Logging on Send
+- **Goal:** Record prints and deduct used filament automatically when sending to Klipper/OctoPrint.
+- **Plan:** Add an opt-in **"Log print job to BenchBear"** toggle beside **Send to Printer** that calls `POST /api/printing/jobs` with filename, estimated grams/minutes, machine ID, and active spool ID.
+- **Done when:** Sending a slice creates a linked job row in BenchBear without blocking offline printing when BenchBear is down.
+
+### 4.2 Spool Stock Preflight & Completion Sync
+- **Goal:** Catch under-spooled prints before starting and keep BenchBear spool balances accurate.
+- **Plan:** Surface remaining-gram preflight warnings before dispatch and optionally mark logged BenchBear jobs `done` (triggering one-time filament deduction) when Moonraker/OctoPrint reports completion.
+
+---
+
+## Hardware Validation Backlog
+
+Physical test prints and hardware measurements to run and record in machine/material docs:
+- Print a part with painted support enforcers and blockers; record breakaway cleanliness and pad surface finish.
+- Print two small parts in `--sequential` mode on 3DLS; verify gantry clearance and inter-part Z lift on hardware.
+- Validate calibration write-back on both firmware targets: Klipper PA on Bearpole and Marlin LA on 3DLS.
+- Slice and print a second reference support part alongside the Lion benchmark numbers.
+- Print the `0.6 mm` roof tunnel test and inspect bridge surface quality.
+- Capture real `[traits.*]` measurements on Bearpole and 3DLS via the Mod & Hardware Physics Wizard.
+
+---
 
 ## Pointers
 
-- Working record, open issues and commands: `state.md`.
-- Machine and material keys: `docs/PRINTERS.md`.
-- Architecture and phases: `docs/SPEC.md`.
+- Shipped release history & local build state: [`state.md`](state.md)
+- Printer, material & `filament.toml` reference: [`docs/PRINTERS.md`](docs/PRINTERS.md)
+- Printer × Material starting baselines: [`docs/BEST_PRACTICES.md`](docs/BEST_PRACTICES.md)
+- Architecture and design specification: [`docs/SPEC.md`](docs/SPEC.md)
