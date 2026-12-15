@@ -1,21 +1,24 @@
 # SliceBear project state
 
-Date: 2026-12-13 (UTC)
-Branch: `main` at `a66d91d` for the tag; v1.19.0 is released
-Version: 1.19.0 (tag `v1.19.0` pushed; the release workflow published from the tag)
-Last batch commit: `a66d91d chore(release): prepare v1.19.0`
-Local install: `~/.local/bin/{slicebear,slicebear-ui,slicebear-import}` are 1.19.0,
-their hashes match `target/release`, and the UI build carries this batch
-Since v1.18.2 (now in v1.19.0): roadmap items 5 to 10 are done. `7c886cc` adds
-the Bearpole calibration sync, the example-profile labels and the config-folder
-docs.
-Since v1.16.0: four follow-ups from `ROADMAP.md` (bridge fan test, bridge
-fan hold, importer cooling warning, bridge docs) plus tree-support and Mod Wizard
-fixes (`ee0b68f`, `cd53c9e`, `33999b1`) are committed and installed in
-`~/.local/bin/{slicebear,slicebear-ui,slicebear-import}`: `critical_overhang_deg`
-filtering, anchored-bridge vs. cantilever/long-span/steep-flare detection,
-slender tips with top-body wall escape, floating-island retention, and click/drag
-aiming on the Mod Wizard fan-duct preview.
+Date: 2026-12-15 (UTC)
+Branch: `main` at `c57bd2c` for the tag; v1.22.0 is released
+Version: 1.22.0 (tag `v1.22.0` pushed; the release workflow published from the tag)
+Last batch commit: `c57bd2c chore(release): prepare v1.22.0`
+Local install: `~/.local/bin/{slicebear,slicebear-ui,slicebear-import}` (released v1.22.0; UI updated with 1.22.0 changes)
+Since v1.21.0 (now in v1.22.0): added runtime per-spool calibration overrides in `slicebear-core`, pre-slice overhang heatmap (`H`), right-click part context menu, ~140 ms cubic-ease camera transitions, streamlined Slice → Save to Drive / Send to Printer footer (removing automatic save-to-path output), and per-machine filament spool calibration (`[spools.machines.<machine_id>]`) synced with BenchBear `v1.9.0`.
+Since v1.19.0 (in v1.21.0): overhauls first-layer reliability, organic tree supports, and solid skin backing; adds the Printer × Material best-practices matrix (`docs/BEST_PRACTICES.md`); upgrades the 3D viewport with GPU rendering, interactive transform gizmos, smart plate packing, and a circular 6-axis 3D orientation gizmo.
+
+## Release v1.22.0
+
+Tag `v1.22.0` is on `c57bd2c` and pushed ([v1.22.0](https://github.com/Aureustaur/SliceBear/releases/tag/v1.22.0)). Adds:
+
+- **Per-machine filament spool calibration & BenchBear sync.** Stores spool defaults plus `[spools.machines.<machine_id>]` overrides in `filament.toml`, applies them at runtime in `slicebear-core` `Overrides`, adds a **Printer scope** selector in the **Spools** editor and `Spool tuning (<machine_id>)` indicator in the Plater sidebar, and writes Calibrate / Quick Tune results to the active spool + printer scope.
+- **Streamlined Slice → Save to Drive / Send to Printer.** Stages slices in a managed temp directory and replaces auto-save-to-path with **Slice** → **Slice again**, **Send and print immediately**, **Save to Drive**, and **Send to Printer**.
+- **Model viewport & overhang heatmap.** Adds the pre-slice **Overhangs** heatmap (`H`), right-click part menu, and smooth ~140 ms cubic-ease camera transitions.
+
+## Release v1.21.0
+
+Tag `v1.21.0` is on `95c810d` and pushed ([v1.21.0](https://github.com/Aureustaur/SliceBear/releases/tag/v1.21.0)). Delivers the first-layer reliability overhaul, organic tree supports & solid skin updates, Printer × Material starting best practices (`docs/BEST_PRACTICES.md`), GPU 3D viewport with interactive gizmos, and the circular 6-axis orientation gizmo.
 
 ## Release v1.19.0
 

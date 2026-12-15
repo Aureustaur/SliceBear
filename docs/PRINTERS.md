@@ -687,6 +687,64 @@ temperature. A max-flow result does not raise the machine's
 `[extruder].max_volumetric_flow_mm3_s`; the effective ceiling stays
 `min(machine, material)`.
 
+In the desktop app's **Calibrate** tab (including Quick Tune passes), when an active filament spool matching the selected material is chosen, the *"Also save calibrated value to active spool (<name>) for <machine>"* checkbox is enabled by default. Leaving it checked also writes the measured result (such as `nozzle_temp_c`, `retract_mm`, or `wipe_mm`) into that spool's `[spools.machines.<machine_id>]` table in `filament.toml`, so per-spool tuning stays separate per printer without altering other spools or printers.
+
+## Filament spools and per-printer calibration (`filament.toml`)
+
+Filament inventory and spool-specific tuning live in `$XDG_CONFIG_HOME/slicebear/filament.toml` (default `~/.config/slicebear/filament.toml`), alongside `ui.toml`. Each spool can store optional spool-wide default overrides directly under `[[spools]]` as well as printer-specific overrides under `[spools.machines.<machine_id>]`.
+
+```toml
+selected = 1
+next_id = 2
+
+[[spools]]
+id = 1
+name = "Overture PETG Black"
+material = "petg"
+color_name = "Black"
+color = "#1A1A1A"
+full_g = 1000.0
+remaining_g = 780.0
+link = ""
+notes = ""
+
+# Optional spool-wide defaults (fallback for any printer without a machine entry)
+nozzle_temp_c = 242.0
+flow_ratio = 0.98
+
+[spools.machines.bearpole]
+nozzle_temp_c = 245.0
+max_volumetric_flow_mm3_s = 14.0
+pressure_advance = 0.04
+retract_mm = 1.2
+wipe_mm = 2.0
+
+[spools.machines.3dls]
+nozzle_temp_c = 238.0
+retract_mm = 4.2
+wipe_mm = 1.5
+```
+
+Supported calibration fields (normalized to safe bounds on load and save):
+
+| Key | Clamped range | Notes |
+| :--- | :--- | :--- |
+| `nozzle_temp_c` | `150.0 – 300.0` °C | Steady nozzle temperature |
+| `bed_temp_c` | `0.0 – 130.0` °C | Steady bed temperature |
+| `flow_ratio` | `0.5 – 1.5` | Extrusion multiplier |
+| `max_volumetric_flow_mm3_s` | `0.1 – 60.0` mm³/s | Effective cap still respects `min(machine, material/spool)` |
+| `pressure_advance` | `0.0 – 2.0` | Klipper PA / Marlin LA K factor |
+| `retract_mm` | `0.0 – 5.0` mm | Retraction length override |
+| `wipe_mm` | `0.0 – 20.0` mm | Wipe travel distance on retract |
+
+On slice, spool calibration resolves in precedence order:
+1. `materials.toml` base material (`[materials.<id>]`)
+2. Machine material override (`[materials.<id>.overrides.<machine_id>]`)
+3. Spool-wide default on the active `[[spools]]` entry
+4. Per-printer spool table (`[spools.machines.<machine_id>]`)
+
+In `slicebear-ui`, open the **Spools** tab and use the **Printer scope** selector (`Default (all printers)` or a specific printer) to inspect or edit overrides; the Plater sidebar displays the resolved summary as `Spool tuning (<machine_id>)`. Use **Send to BenchBear** and **Get from BenchBear** in the **Spools** tab for manual two-way sync with BenchBear (`v1.9.0+`), which stores the same per-printer map in SQLite and preserves `[spools.machines.<machine_id>]` entries on round-trip push.
+
 ## Common errors
 
 | Message | Cause |

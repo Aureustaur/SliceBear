@@ -84,3 +84,5 @@ Note: `PLA` and `PLA+` stay on the machine's base `[speeds]` so `Draft / Functio
    - **Bowden**: `2.00 – 5.00 mm` (step `0.75`) for PLA/ASA; `2.60 – 5.00 mm` (step `0.60`, wipe `0.5 – 2.5 mm`) for PETG; `0.50 – 2.50 mm` (step `0.50`) for TPU.
 4. **Pressure Advance** *(once per polymer family)* — `0.00 – 0.08` (step `0.01`) on Direct Drive; `0.20 – 0.80` (step `0.10`) on Bowden.
 5. **Optional Max Flow Tower** — refine a specific filament's `max_volumetric_flow_mm3_s` without re-running the full Fingerprint.
+
+> **Per-spool & per-printer write-back:** In the **Calibrate** tab (including Quick Tune passes), *"Also save calibrated value to active spool (<name>) for <machine>"* is checked by default whenever an active spool matches the selected material. Measured results are written to `[spools.machines.<machine_id>]` in `filament.toml`, letting a single spool keep distinct tuned values per printer and sync cleanly with BenchBear (`v1.9.0+`).
