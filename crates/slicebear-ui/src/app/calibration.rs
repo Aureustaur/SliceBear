@@ -84,6 +84,7 @@ pub(super) struct CalibrationState {
     drive: DriveKind,
     output_path: String,
     status: Option<String>,
+    save_to_spool: bool,
     base: CalibrationParams,
     loaded_key: (String, String, String),
 }
@@ -117,6 +118,7 @@ impl Default for CalibrationState {
             drive: DriveKind::Direct,
             output_path: format!("{home}/slicebear-calibration.gcode"),
             status: None,
+            save_to_spool: true,
             base: CalibrationParams::default(),
             loaded_key: (String::new(), String::new(), String::new()),
         }
@@ -1116,6 +1118,25 @@ impl SliceBearApp {
                         }
 
                         ui.add_space(6.0);
+                        if self.calibration.kind != CalibrationUiKind::Fingerprint {
+                            let active_spool_name = self
+                                .inventory
+                                .selected()
+                                .filter(|spool| spool.material.eq_ignore_ascii_case(&self.material_id))
+                                .map(|spool| spool.name.clone());
+                            if let Some(spool_name) = active_spool_name {
+                                ui.checkbox(
+                                    &mut self.calibration.save_to_spool,
+                                    format!(
+                                        "Also save calibrated value to active spool ({})",
+                                        short_message(&spool_name, 28)
+                                    ),
+                                )
+                                .on_hover_text(
+                                    "Stores this spool's tuned setting in filament.toml so switching spools applies its calibration automatically.",
+                                );
+                            }
+                        }
                         let write_palette = UiPalette::from_visuals(ui.visuals());
                         if ui
                             .add(
@@ -1141,6 +1162,29 @@ impl SliceBearApp {
                     }
                 });
         });
+    }
+
+    fn apply_calibration_to_active_spool(
+        &mut self,
+        update: impl FnOnce(&mut Spool),
+    ) -> Option<String> {
+        if !self.calibration.save_to_spool {
+            return None;
+        }
+        let id = self.inventory.selected?;
+        let name = {
+            let mut spool = self.inventory.get(id)?.clone();
+            if !spool.material.eq_ignore_ascii_case(&self.material_id) {
+                return None;
+            }
+            update(&mut spool);
+            spool.normalize();
+            let name = spool.name.clone();
+            self.inventory.update(spool);
+            name
+        };
+        self.persist_inventory();
+        Some(name)
     }
 
     fn write_calibration_result(&mut self) {
@@ -1177,8 +1221,14 @@ impl SliceBearApp {
                     self.sync_edits_from_catalog();
                     self.mark_settings_stale();
                     self.load_calibration_profile();
+                    let spool_note = self
+                        .apply_calibration_to_active_spool(|spool| {
+                            spool.nozzle_temp_c = Some(write.value);
+                        })
+                        .map(|name| format!(" + spool '{name}'"))
+                        .unwrap_or_default();
                     let msg = format!(
-                        "Saved Zone {} ({:.0} C) to {} [{}]. Switch to Quick Tune 2 to tune retraction.",
+                        "Saved Zone {} ({:.0} C) to {} [{}]{spool_note}. Switch to Quick Tune 2 to tune retraction.",
                         self.calibration.quick_zone + 1,
                         write.value,
                         write.path.display(),
@@ -1222,8 +1272,15 @@ impl SliceBearApp {
                     self.sync_edits_from_catalog();
                     self.mark_settings_stale();
                     self.load_calibration_profile();
+                    let spool_note = self
+                        .apply_calibration_to_active_spool(|spool| {
+                            spool.retract_mm = Some(w1.value);
+                            spool.wipe_mm = Some(w2.value);
+                        })
+                        .map(|name| format!(" + spool '{name}'"))
+                        .unwrap_or_default();
                     let msg = format!(
-                        "Saved Zone {} (retract {:.2} mm, wipe {:.1} mm) to {} [{}]",
+                        "Saved Zone {} (retract {:.2} mm, wipe {:.1} mm) to {} [{}]{spool_note}",
                         self.calibration.quick_zone + 1,
                         w1.value,
                         w2.value,
@@ -1284,8 +1341,30 @@ impl SliceBearApp {
                 self.sync_edits_from_catalog();
                 self.mark_settings_stale();
                 self.load_calibration_profile();
+                let result_kind = kind.result_kind();
+                let spool_note = self
+                    .apply_calibration_to_active_spool(|spool| match result_kind {
+                        calibration::CalibrationResultKind::NozzleTemp => {
+                            spool.nozzle_temp_c = Some(write.value);
+                        }
+                        calibration::CalibrationResultKind::MaxFlow => {
+                            spool.max_volumetric_flow_mm3_s = Some(write.value);
+                        }
+                        calibration::CalibrationResultKind::PressureAdvance => {
+                            spool.pressure_advance = Some(write.value);
+                        }
+                        calibration::CalibrationResultKind::RetractOverride => {
+                            spool.retract_mm = Some(write.value);
+                        }
+                        calibration::CalibrationResultKind::WipeMm => {
+                            spool.wipe_mm = Some(write.value);
+                        }
+                        calibration::CalibrationResultKind::HardwareFingerprint => {}
+                    })
+                    .map(|name| format!(" + spool '{name}'"))
+                    .unwrap_or_default();
                 self.calibration.status = Some(format!(
-                    "Wrote {} = {:.4} to {} [{}]",
+                    "Wrote {} = {:.4} to {} [{}]{spool_note}",
                     write.key,
                     write.value,
                     write.path.display(),

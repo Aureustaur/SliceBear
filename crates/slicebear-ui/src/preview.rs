@@ -1475,6 +1475,37 @@ pub fn draw_view_compass(
     None
 }
 
+pub(crate) fn overhang_heatmap_color(
+    unit_n: [f32; 3],
+    tri: &[[f64; 3]; 3],
+    threshold_deg: f32,
+) -> Option<[u8; 4]> {
+    if tri[0][2].max(tri[1][2]).max(tri[2][2]) <= 0.25 || unit_n[2] >= 0.0 {
+        return None;
+    }
+    let angle_deg = (-unit_n[2]).clamp(0.0, 1.0).asin().to_degrees();
+    let warn_start = (threshold_deg - 10.0).max(5.0);
+    if angle_deg < warn_start {
+        return None;
+    }
+    let lerp = |a: [f32; 3], b: [f32; 3], t: f32| -> [u8; 4] {
+        let t = t.clamp(0.0, 1.0);
+        [
+            (a[0] + (b[0] - a[0]) * t).round() as u8,
+            (a[1] + (b[1] - a[1]) * t).round() as u8,
+            (a[2] + (b[2] - a[2]) * t).round() as u8,
+            255,
+        ]
+    };
+    if angle_deg < threshold_deg {
+        let t = (angle_deg - warn_start) / (threshold_deg - warn_start).max(1.0);
+        Some(lerp([238.0, 198.0, 72.0], [242.0, 146.0, 52.0], t))
+    } else {
+        let t = (angle_deg - threshold_deg) / (90.0 - threshold_deg).max(1.0);
+        Some(lerp([238.0, 108.0, 52.0], [232.0, 48.0, 56.0], t))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_meshes_3d(
     ctx: &egui::Context,
@@ -1486,6 +1517,7 @@ pub fn draw_meshes_3d(
     paint: &[&[Option<PaintKind>]],
     selected: Option<usize>,
     face_overlay: Option<FaceOverlay>,
+    overhang_threshold_deg: Option<f32>,
     yaw: f32,
     pitch: f32,
     zoom: f32,
@@ -1666,6 +1698,10 @@ pub fn draw_meshes_3d(
                 }
             } else if past_limit(tri) {
                 shade(Color32::from_rgb(232, 68, 68), 0.25 + 0.75 * lit)
+            } else if let Some([r, g, b, _]) =
+                overhang_threshold_deg.and_then(|t| overhang_heatmap_color(unit_normal, tri, t))
+            {
+                shade(Color32::from_rgb(r, g, b), 0.25 + 0.75 * lit)
             } else {
                 shade(base, 0.12 + 0.88 * lit)
             };
@@ -2616,5 +2652,29 @@ G1 X50 Y40 E4
         let right = compass_snap_view(0.65, 0.75, 0);
         assert!((right.0 + std::f32::consts::FRAC_PI_2).abs() < 1e-5);
         assert!((right.1 - 1.54).abs() < 1e-5);
+    }
+
+    #[test]
+    fn overhang_heatmap_colors_steep_faces_and_ignores_bed_and_vertical() {
+        let raised = [[0.0, 0.0, 5.0], [10.0, 0.0, 5.0], [0.0, 10.0, 5.0]];
+        let on_bed = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
+
+        // Bed-contact faces are ignored even when facing straight down.
+        assert!(overhang_heatmap_color([0.0, 0.0, -1.0], &on_bed, 45.0).is_none());
+        // Vertical walls and upward slopes return None.
+        assert!(overhang_heatmap_color([1.0, 0.0, 0.0], &raised, 45.0).is_none());
+        assert!(overhang_heatmap_color([0.0, 0.0, 1.0], &raised, 45.0).is_none());
+
+        // Approaching threshold (~38 deg) produces warm amber (high green channel).
+        let nz_38 = -(38.0_f32.to_radians().sin());
+        let amber =
+            overhang_heatmap_color([0.0, (1.0 - nz_38 * nz_38).sqrt(), nz_38], &raised, 45.0)
+                .expect("38 deg approaches 45 deg threshold");
+        assert!(amber[0] > 200 && amber[1] > 140 && amber[2] < 90);
+
+        // Critical horizontal ceiling (90 deg) produces crimson (high red, low green/blue).
+        let crimson =
+            overhang_heatmap_color([0.0, 0.0, -1.0], &raised, 45.0).expect("90 deg overhang");
+        assert!(crimson[0] > 200 && crimson[1] < 80 && crimson[2] < 80);
     }
 }

@@ -104,6 +104,14 @@ pub struct Overrides {
     pub scarf_length_mm: Option<f64>,
     pub scarf_steps: Option<u32>,
     pub seam_position: Option<String>,
+    /// Optional per-spool / per-job runtime calibration overrides.
+    pub nozzle_temp_c: Option<f64>,
+    pub bed_temp_c: Option<f64>,
+    pub flow_ratio: Option<f64>,
+    pub max_volumetric_flow_mm3_s: Option<f64>,
+    pub pressure_advance: Option<f64>,
+    pub retract_override_mm: Option<f64>,
+    pub wipe_mm: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -241,9 +249,48 @@ fn slice_impl(
         &request.machine_id,
     )?)?;
     let library = config::load_materials(&request.config_dir.join("materials.toml"))?;
-    let material = library
+    let mut material = library
         .get(&request.material_id)?
         .resolved(&profile.machine.id);
+    if let Some(temp) = request.overrides.nozzle_temp_c.filter(|v| v.is_finite()) {
+        let clamped = temp.clamp(150.0, 300.0);
+        let delta = clamped - material.nozzle_temp_c;
+        material.first_layer_nozzle_temp_c =
+            (material.first_layer_nozzle_temp_c + delta).clamp(150.0, 300.0);
+        material.nozzle_temp_c = clamped;
+    }
+    if let Some(temp) = request.overrides.bed_temp_c.filter(|v| v.is_finite()) {
+        let clamped = temp.clamp(0.0, 130.0);
+        let delta = clamped - material.bed_temp_c;
+        material.first_layer_bed_temp_c =
+            (material.first_layer_bed_temp_c + delta).clamp(0.0, 130.0);
+        material.bed_temp_c = clamped;
+    }
+    if let Some(flow_ratio) = request.overrides.flow_ratio.filter(|v| v.is_finite()) {
+        material.flow_ratio = flow_ratio.clamp(0.5, 1.5);
+    }
+    if let Some(max_flow) = request
+        .overrides
+        .max_volumetric_flow_mm3_s
+        .filter(|v| v.is_finite())
+    {
+        material.max_volumetric_flow_mm3_s = max_flow.clamp(0.1, 60.0);
+    }
+    if let Some(retract_mm) = request
+        .overrides
+        .retract_override_mm
+        .filter(|v| v.is_finite())
+    {
+        material.retract_override_mm = Some(retract_mm.clamp(0.0, 5.0));
+    }
+    if let Some(wipe_mm) = request.overrides.wipe_mm.filter(|v| v.is_finite()) {
+        material.wipe_mm = wipe_mm.clamp(0.0, 20.0);
+    }
+    if let Some(pa) = request.overrides.pressure_advance.filter(|v| v.is_finite()) {
+        if profile.machine.firmware == config::Firmware::Marlin {
+            material.linear_advance_k = Some(pa.clamp(0.0, 2.0));
+        }
+    }
     material.validate()?;
     // A [print.materials.*] block that names no material would be dead weight and, worse,
     // silent: that filament would print with the machine's PLA defaults.
@@ -251,8 +298,28 @@ fn slice_impl(
 
     // Speeds and retraction policy are per machine *and* filament in the reference bundle,
     // so resolve the profile this machine uses for this material before anything reads it.
-    let profile =
+    let mut profile =
         config::resolve_for_print(&profile, request.preset.label(), &request.material_id)?;
+    if let Some(pa) = request.overrides.pressure_advance.filter(|v| v.is_finite()) {
+        if profile.machine.firmware == config::Firmware::Klipper {
+            let clamped = pa.clamp(0.0, 2.0);
+            let pa_cfg = &mut profile.extruder.pressure_advance;
+            let delta = clamped - pa_cfg.outer_wall.unwrap_or(clamped);
+            pa_cfg.outer_wall = Some(clamped);
+            if let Some(v) = &mut pa_cfg.inner_wall {
+                *v = (*v + delta).clamp(0.0, 2.0);
+            }
+            if let Some(v) = &mut pa_cfg.infill {
+                *v = (*v + delta).clamp(0.0, 2.0);
+            }
+            if let Some(v) = &mut pa_cfg.overhang {
+                *v = (*v + delta).clamp(0.0, 2.0);
+            }
+            if let Some(v) = &mut pa_cfg.first_layer {
+                *v = (*v + delta).clamp(0.0, 2.0);
+            }
+        }
+    }
     let machine = Machine::new(profile)?;
     let overhang_cooling = request
         .overrides
@@ -1067,5 +1134,47 @@ mod tests {
             auto_infill_pattern(petg, Preset::Functional, [20.0, 20.0, 20.0]).unwrap(),
             InfillPattern::Gyroid
         );
+    }
+
+    #[test]
+    fn runtime_material_overrides_apply_to_resolved_slice_report_and_gcode() {
+        let dir = std::env::temp_dir().join(format!(
+            "slicebear-runtime-overrides-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("out.gcode");
+        let req = SliceRequest {
+            model: crate::paths::test_model(),
+            config_dir: crate::paths::config_dir(),
+            machine_id: "bearpole".to_string(),
+            material_id: "pla".to_string(),
+            preset: Preset::Draft,
+            output: out.clone(),
+            overrides: Overrides {
+                nozzle_temp_c: Some(218.0),
+                max_volumetric_flow_mm3_s: Some(11.5),
+                pressure_advance: Some(0.055),
+                retract_override_mm: Some(2.4),
+                ..Overrides::default()
+            },
+            dispatch: false,
+        };
+        let report = slice(&req).expect("slice with runtime overrides");
+        assert!((report.flow.material - 11.5).abs() < 1e-6);
+        let gcode = std::fs::read_to_string(&out).expect("gcode");
+        assert!(
+            gcode.contains("S218"),
+            "expected overridden nozzle temp 218 in G-code"
+        );
+        assert!(
+            gcode.contains("ADVANCE=0.055"),
+            "expected overridden PA 0.055 in Klipper G-code"
+        );
+        assert!(
+            gcode.contains("G1 E-2.400"),
+            "expected overridden 2.4 mm retraction in G-code"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

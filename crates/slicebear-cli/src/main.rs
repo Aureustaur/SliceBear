@@ -346,6 +346,7 @@ fn run(args: SliceArgs) -> Result<()> {
             scarf_length_mm: args.scarf_length,
             scarf_steps: args.scarf_steps,
             seam_position,
+            ..Overrides::default()
         },
         dispatch: args.dispatch,
     };

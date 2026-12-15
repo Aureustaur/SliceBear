@@ -14,8 +14,8 @@ use slicebear_core::{Machine, PaintKind};
 
 use crate::preview::{
     candidate_face_planes, draw_bed_plate_3d, draw_envelope_3d, draw_part_footprints_3d,
-    outside_point, plane_bucket, project_mesh_point, vertex_out_of_bed, BedShape, FaceOverlay,
-    PreviewColor, ToolpathPreview,
+    outside_point, overhang_heatmap_color, plane_bucket, project_mesh_point, vertex_out_of_bed,
+    BedShape, FaceOverlay, PreviewColor, ToolpathPreview,
 };
 
 /// Packed GPU instance for one extruded toolpath segment (36 bytes).
@@ -636,6 +636,7 @@ struct ModelSceneKey {
     face_part: Option<usize>,
     hovered_tri: Option<usize>,
     hovered_plane: Option<[i32; 4]>,
+    overhang_deg_tenths: Option<i32>,
     overlaps: Vec<(usize, usize)>,
     outside: Vec<usize>,
 }
@@ -699,6 +700,7 @@ impl ModelGlRenderer {
         paint: &[&[Option<PaintKind>]],
         selected: Option<usize>,
         face_overlay: Option<FaceOverlay>,
+        overhang_threshold_deg: Option<f32>,
         outside: &[usize],
         overlaps: &[(usize, usize)],
     ) {
@@ -717,6 +719,7 @@ impl ModelGlRenderer {
                     ]
                 })
             }),
+            overhang_deg_tenths: overhang_threshold_deg.map(|deg| (deg * 10.0).round() as i32),
             overlaps: overlaps.to_vec(),
             outside: outside.to_vec(),
         };
@@ -821,6 +824,10 @@ impl ModelGlRenderer {
                     }
                 } else if past_limit(tri) {
                     [236, 72, 72, 255]
+                } else if let Some(heatmap_col) =
+                    overhang_threshold_deg.and_then(|t| overhang_heatmap_color(unit_n, tri, t))
+                {
+                    heatmap_col
                 } else {
                     base_col
                 };
@@ -986,6 +993,7 @@ pub fn draw_models_3d_gpu(
     paint: &[&[Option<PaintKind>]],
     selected: Option<usize>,
     face_overlay: Option<FaceOverlay>,
+    overhang_threshold_deg: Option<f32>,
     outside: &[usize],
     overlaps: &[(usize, usize)],
     show_delta_margin: bool,
@@ -1052,6 +1060,7 @@ pub fn draw_models_3d_gpu(
         paint,
         selected,
         face_overlay,
+        overhang_threshold_deg,
         outside,
         overlaps,
     );

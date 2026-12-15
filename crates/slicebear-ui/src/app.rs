@@ -73,6 +73,40 @@ enum PaintMode {
     Erase,
 }
 
+/// Smooth ~140 ms camera interpolation state for preset snaps and view fits.
+#[derive(Clone, Copy, Debug)]
+struct CameraTween {
+    start_time: f64,
+    duration_s: f64,
+    from_yaw: f32,
+    from_pitch: f32,
+    from_zoom: f32,
+    from_pan: egui::Vec2,
+    to_yaw: f32,
+    to_pitch: f32,
+    to_zoom: f32,
+    to_pan: egui::Vec2,
+}
+
+impl CameraTween {
+    fn sample(&self, now_s: f64) -> ((f32, f32, f32, egui::Vec2), bool) {
+        let raw = if self.duration_s <= 1e-6 {
+            1.0
+        } else {
+            ((now_s - self.start_time) / self.duration_s).clamp(0.0, 1.0)
+        };
+        let t = (1.0 - (1.0 - raw).powi(3)) as f32;
+        let yaw_delta = ((self.to_yaw - self.from_yaw + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU))
+            - std::f32::consts::PI;
+        let yaw = self.from_yaw + yaw_delta * t;
+        let pitch = self.from_pitch + (self.to_pitch - self.from_pitch) * t;
+        let zoom = self.from_zoom + (self.to_zoom - self.from_zoom) * t;
+        let pan = self.from_pan + (self.to_pan - self.from_pan) * t;
+        ((yaw, pitch, zoom, pan), raw >= 1.0 - 1e-6)
+    }
+}
+
 const TOP_PITCH: f32 = 0.02;
 const FRONT_PITCH: f32 = 1.54;
 /// Looking from the right side of the printer.
@@ -426,6 +460,13 @@ struct SpoolEdit {
     full_g: f64,
     remaining_g: f64,
     link: String,
+    nozzle_temp_c: Option<f64>,
+    bed_temp_c: Option<f64>,
+    flow_ratio: Option<f64>,
+    max_volumetric_flow_mm3_s: Option<f64>,
+    pressure_advance: Option<f64>,
+    retract_mm: Option<f64>,
+    wipe_mm: Option<f64>,
 }
 
 impl SpoolEdit {
@@ -440,6 +481,13 @@ impl SpoolEdit {
             full_g: base.full_g,
             remaining_g: base.remaining_g,
             link: String::new(),
+            nozzle_temp_c: None,
+            bed_temp_c: None,
+            flow_ratio: None,
+            max_volumetric_flow_mm3_s: None,
+            pressure_advance: None,
+            retract_mm: None,
+            wipe_mm: None,
         }
     }
 
@@ -453,6 +501,13 @@ impl SpoolEdit {
             full_g: spool.full_g,
             remaining_g: spool.remaining_g,
             link: spool.link.clone(),
+            nozzle_temp_c: spool.nozzle_temp_c,
+            bed_temp_c: spool.bed_temp_c,
+            flow_ratio: spool.flow_ratio,
+            max_volumetric_flow_mm3_s: spool.max_volumetric_flow_mm3_s,
+            pressure_advance: spool.pressure_advance,
+            retract_mm: spool.retract_mm,
+            wipe_mm: spool.wipe_mm,
         }
     }
 
@@ -466,6 +521,13 @@ impl SpoolEdit {
             full_g: self.full_g,
             remaining_g: self.remaining_g,
             link: self.link.trim().to_string(),
+            nozzle_temp_c: self.nozzle_temp_c,
+            bed_temp_c: self.bed_temp_c,
+            flow_ratio: self.flow_ratio,
+            max_volumetric_flow_mm3_s: self.max_volumetric_flow_mm3_s,
+            pressure_advance: self.pressure_advance,
+            retract_mm: self.retract_mm,
+            wipe_mm: self.wipe_mm,
             ..Spool::default()
         };
         if spool.name.is_empty() {
@@ -503,6 +565,7 @@ pub struct SliceBearApp {
     view_pitch: f32,
     view_zoom: f32,
     view_pan: egui::Vec2,
+    camera_tween: Option<CameraTween>,
     /// World point kept under the canvas centre while an orbit drag is active.
     orbit_focus: Option<[f32; 3]>,
     view_rect: egui::Rect,
@@ -539,6 +602,8 @@ pub struct SliceBearApp {
     drag_start_scale: f64,
     /// The next click in the viewport places the picked face on the bed.
     pending_face: bool,
+    show_overhangs: bool,
+    part_context_menu: Option<(egui::Pos2, usize)>,
     paint_mode: PaintMode,
     paint_brush_mm: f64,
     painting: bool,
@@ -659,7 +724,9 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Z", "Fit the selected model"),
     ("M / R / S", "Move, rotate or scale the selected model"),
     ("Shift+F", "Place a face on the bed"),
+    ("H", "Highlight overhang faces in Model view"),
     ("A", "Arrange the plate"),
+    ("Right-click part", "Open part transform menu"),
     (
         "0 / 1 / 3 / 4 / 5",
         "Isometric, top, front, right, bottom view",
@@ -828,6 +895,7 @@ impl SliceBearApp {
             view_pitch: 0.75,
             view_zoom: 1.0,
             view_pan: egui::Vec2::ZERO,
+            camera_tween: None,
             orbit_focus: None,
             view_rect: egui::Rect::NOTHING,
             logo,
@@ -857,6 +925,8 @@ impl SliceBearApp {
             drag_start_lift: 0.0,
             drag_start_scale: 1.0,
             pending_face: false,
+            show_overhangs: false,
+            part_context_menu: None,
             paint_mode: PaintMode::Off,
             paint_brush_mm: 4.0,
             painting: false,
@@ -1224,11 +1294,9 @@ impl SliceBearApp {
         self.view_pan = orbit_pan_for_focus(focus, center, self.view_yaw, self.view_pitch, scale);
     }
 
-    /// Zoom so the loaded part, or the sliced toolpath, fills most of the canvas.
-    fn fit_view(&mut self, bed: BedShape) {
-        self.orbit_focus = None;
+    fn scene_fit_bounds(&self) -> Option<([f64; 3], [f64; 3])> {
         let layers_visible = self.show_layers && self.preview.is_some();
-        let bounds = if let Some(preview) = self.preview.as_ref().filter(|_| layers_visible) {
+        if let Some(preview) = self.preview.as_ref().filter(|_| layers_visible) {
             let max_z = preview.layers.last().map(|layer| layer.z).unwrap_or(0.0);
             preview.bounds.map(|b| {
                 if self.layers_3d {
@@ -1254,27 +1322,73 @@ impl SliceBearApp {
                 });
             }
             bounds
-        };
-        let Some(bounds) = bounds else {
-            return;
-        };
-        let flat = layers_visible && !self.layers_3d;
-        let (zoom, pan) = fit_transform(
-            bounds,
-            bed,
-            flat,
-            self.view_rect,
-            self.view_yaw,
-            self.view_pitch,
-        );
-        self.view_zoom = zoom;
-        self.view_pan = pan;
-        self.orbit_focus = None;
+        }
     }
 
-    /// Zoom and centre the model selected in the Models list.
-    fn fit_selected(&mut self, bed: BedShape) {
+    fn fit_view_target_at(&self, bed: BedShape, yaw: f32, pitch: f32) -> Option<(f32, egui::Vec2)> {
+        let bounds = self.scene_fit_bounds()?;
+        let flat = self.show_layers && self.preview.is_some() && !self.layers_3d;
+        Some(fit_transform(bounds, bed, flat, self.view_rect, yaw, pitch))
+    }
+
+    fn animate_view_to(
+        &mut self,
+        ctx: &egui::Context,
+        yaw: f32,
+        pitch: f32,
+        zoom: f32,
+        pan: egui::Vec2,
+    ) {
         self.orbit_focus = None;
+        self.camera_tween = Some(CameraTween {
+            start_time: ctx.input(|input| input.time),
+            duration_s: 0.14,
+            from_yaw: self.view_yaw,
+            from_pitch: self.view_pitch,
+            from_zoom: self.view_zoom,
+            from_pan: self.view_pan,
+            to_yaw: yaw,
+            to_pitch: pitch.clamp(PITCH_MIN, PITCH_MAX),
+            to_zoom: zoom,
+            to_pan: pan,
+        });
+        ctx.request_repaint();
+    }
+
+    fn step_camera_tween(&mut self, ctx: &egui::Context) {
+        let Some(tween) = self.camera_tween else {
+            return;
+        };
+        let now = ctx.input(|input| input.time);
+        let ((yaw, pitch, zoom, pan), finished) = tween.sample(now);
+        self.view_yaw = yaw;
+        self.view_pitch = pitch;
+        self.view_zoom = zoom;
+        self.view_pan = pan;
+        if finished {
+            self.camera_tween = None;
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Zoom so the loaded part, or the sliced toolpath, fills most of the canvas.
+    fn fit_view(&mut self, bed: BedShape) {
+        self.camera_tween = None;
+        self.orbit_focus = None;
+        if let Some((zoom, pan)) = self.fit_view_target_at(bed, self.view_yaw, self.view_pitch) {
+            self.view_zoom = zoom;
+            self.view_pan = pan;
+        }
+    }
+
+    fn fit_view_smooth(&mut self, ctx: &egui::Context, bed: BedShape) {
+        if let Some((zoom, pan)) = self.fit_view_target_at(bed, self.view_yaw, self.view_pitch) {
+            self.animate_view_to(ctx, self.view_yaw, self.view_pitch, zoom, pan);
+        }
+    }
+
+    fn fit_selected_smooth(&mut self, ctx: &egui::Context, bed: BedShape) {
         let Some((min, max)) = self.selected_packed_part().map(|part| part.mesh.bounds()) else {
             return;
         };
@@ -1286,11 +1400,11 @@ impl SliceBearApp {
             self.view_yaw,
             self.view_pitch,
         );
-        self.view_zoom = zoom;
-        self.view_pan = pan;
+        self.animate_view_to(ctx, self.view_yaw, self.view_pitch, zoom, pan);
     }
 
     fn reset_view(&mut self, bed: BedShape) {
+        self.camera_tween = None;
         self.view_yaw = 0.65;
         self.view_pitch = 0.75;
         self.view_zoom = 1.0;
@@ -1299,12 +1413,39 @@ impl SliceBearApp {
         self.fit_view(bed);
     }
 
-    /// Jump to a named camera direction and fit the scene.
-    fn set_view(&mut self, bed: BedShape, yaw: f32, pitch: f32) {
-        self.view_yaw = yaw;
-        self.view_pitch = pitch.clamp(PITCH_MIN, PITCH_MAX);
-        self.orbit_focus = None;
-        self.fit_view(bed);
+    fn reset_view_smooth(&mut self, ctx: &egui::Context, bed: BedShape) {
+        let (zoom, pan) = self
+            .fit_view_target_at(bed, 0.65, 0.75)
+            .unwrap_or((1.0, egui::Vec2::ZERO));
+        self.animate_view_to(ctx, 0.65, 0.75, zoom, pan);
+    }
+
+    fn set_view_smooth(&mut self, ctx: &egui::Context, bed: BedShape, yaw: f32, pitch: f32) {
+        let pitch = pitch.clamp(PITCH_MIN, PITCH_MAX);
+        let (zoom, pan) = self
+            .fit_view_target_at(bed, yaw, pitch)
+            .unwrap_or((self.view_zoom, self.view_pan));
+        self.animate_view_to(ctx, yaw, pitch, zoom, pan);
+    }
+
+    /// Remove the currently selected part (keeping single-step Undo).
+    fn remove_selected_part(&mut self) {
+        if self.slicing {
+            return;
+        }
+        if let Some(index) = self
+            .selected
+            .take()
+            .and_then(|local| self.active_model_index(local))
+        {
+            if index < self.models.len() {
+                let model = self.models.remove(index);
+                self.undo = Some(UndoAction::Remove { index, model });
+                self.drop_plate_view();
+                self.refresh_auto_output();
+                self.queue_repack(true);
+            }
+        }
     }
 
     /// Camera shortcuts, as in PrusaSlicer: 0 Iso, 1 Top, 3 Front, 4 Right,
@@ -1325,15 +1466,16 @@ impl SliceBearApp {
             .filter_map(view_preset_for_key)
             .collect()
         });
+        let ctx = ui.ctx();
         for preset in pressed {
             match preset {
-                ViewPreset::Iso => self.reset_view(bed),
-                ViewPreset::Top => self.set_view(bed, 0.0, TOP_PITCH),
-                ViewPreset::Front => self.set_view(bed, 0.0, FRONT_PITCH),
-                ViewPreset::Right => self.set_view(bed, SIDE_YAW, FRONT_PITCH),
-                ViewPreset::Bottom => self.set_view(bed, 0.0, BOTTOM_PITCH),
-                ViewPreset::Fit => self.fit_view(bed),
-                ViewPreset::FitSelected => self.fit_selected(bed),
+                ViewPreset::Iso => self.reset_view_smooth(ctx, bed),
+                ViewPreset::Top => self.set_view_smooth(ctx, bed, 0.0, TOP_PITCH),
+                ViewPreset::Front => self.set_view_smooth(ctx, bed, 0.0, FRONT_PITCH),
+                ViewPreset::Right => self.set_view_smooth(ctx, bed, SIDE_YAW, FRONT_PITCH),
+                ViewPreset::Bottom => self.set_view_smooth(ctx, bed, 0.0, BOTTOM_PITCH),
+                ViewPreset::Fit => self.fit_view_smooth(ctx, bed),
+                ViewPreset::FitSelected => self.fit_selected_smooth(ctx, bed),
             }
         }
     }
@@ -2454,10 +2596,10 @@ impl SliceBearApp {
         }
     }
 
-    /// Keyboard editing: M move, R rotate, S scale, A auto-arrange, Shift+F place
-    /// on face, Ctrl+D duplicate, and Ctrl+Z / Ctrl+Y for the transform history.
+    /// Keyboard editing: M move, R rotate, S scale, H overhangs, A auto-arrange, Shift+F
+    /// place on face, Ctrl+D duplicate, and Ctrl+Z / Ctrl+Y for the transform history.
     fn apply_part_keys(&mut self, ui: &egui::Ui) {
-        let (mode, arrange, face, duplicate, undo, redo) = ui.input(|input| {
+        let (mode, arrange, face, overhangs, duplicate, undo, redo) = ui.input(|input| {
             let command = input.modifiers.command;
             (
                 if input.key_pressed(egui::Key::M) {
@@ -2471,6 +2613,7 @@ impl SliceBearApp {
                 },
                 input.key_pressed(egui::Key::A),
                 input.modifiers.shift && input.key_pressed(egui::Key::F),
+                !input.modifiers.command && !input.modifiers.alt && input.key_pressed(egui::Key::H),
                 command && input.key_pressed(egui::Key::D),
                 command && input.key_pressed(egui::Key::Z),
                 command && input.key_pressed(egui::Key::Y),
@@ -2487,6 +2630,9 @@ impl SliceBearApp {
             self.set_notice(Notice::Info(
                 "Click a face to place it on the bed".to_string(),
             ));
+        }
+        if overhangs && !self.show_layers && !self.packed.is_empty() {
+            self.show_overhangs = !self.show_overhangs;
         }
         if duplicate {
             self.duplicate_selected();
@@ -2510,6 +2656,7 @@ impl SliceBearApp {
         if next == previous {
             return;
         }
+        self.camera_tween = None;
         if let Some((pointer, rect)) = anchor {
             let from_center = pointer - rect.center();
             self.view_pan = from_center + (self.view_pan - from_center) * (next / previous);
@@ -3068,6 +3215,7 @@ impl SliceBearApp {
             std::process::id(),
             self.slice_seq
         ));
+        let spool_cal = self.inventory.selected().cloned();
         let request = SliceRequest {
             model: self.models[model_index].path.clone(),
             config_dir: self.config_dir.clone(),
@@ -3109,6 +3257,15 @@ impl SliceBearApp {
                 scarf_length_mm: Some(self.scarf_length_mm),
                 scarf_steps: Some(self.scarf_steps),
                 seam_position: Some(self.seam_position.clone()),
+                nozzle_temp_c: spool_cal.as_ref().and_then(|s| s.nozzle_temp_c),
+                bed_temp_c: spool_cal.as_ref().and_then(|s| s.bed_temp_c),
+                flow_ratio: spool_cal.as_ref().and_then(|s| s.flow_ratio),
+                max_volumetric_flow_mm3_s: spool_cal
+                    .as_ref()
+                    .and_then(|s| s.max_volumetric_flow_mm3_s),
+                pressure_advance: spool_cal.as_ref().and_then(|s| s.pressure_advance),
+                retract_override_mm: spool_cal.as_ref().and_then(|s| s.retract_mm),
+                wipe_mm: spool_cal.as_ref().and_then(|s| s.wipe_mm),
             },
             dispatch: false,
         };
@@ -3540,6 +3697,13 @@ impl SliceBearApp {
                         .small()
                         .color(palette.muted_text),
                     );
+                    if let Some(summary) = spool.calibration_summary() {
+                        ui.label(
+                            RichText::new(format!("Tuned: {summary}"))
+                                .small()
+                                .color(palette.ok_text),
+                        );
+                    }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Delete").clicked() {
@@ -3729,6 +3893,54 @@ impl SliceBearApp {
         if let Some(error) = &self.link_error {
             ui.colored_label(palette.error_text, error);
         }
+        egui::CollapsingHeader::new("Calibrated overrides (optional)")
+            .id_salt(("spool-cal", draft.id.unwrap_or(0)))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("When set, these tuned values override the base material profile whenever this spool is active.")
+                        .small()
+                        .color(palette.muted_text),
+                );
+                let mut edit_opt = |label: &str,
+                                    slot: &mut Option<f64>,
+                                    default_val: f64,
+                                    range: std::ops::RangeInclusive<f64>,
+                                    speed: f64,
+                                    suffix: &str,
+                                    decimals: usize| {
+                    ui.horizontal(|ui| {
+                        let mut enabled = slot.is_some();
+                        if ui.checkbox(&mut enabled, label).changed() {
+                            *slot = enabled.then_some(default_val);
+                        }
+                        if let Some(val) = slot {
+                            ui.add(
+                                egui::DragValue::new(val)
+                                    .range(range)
+                                    .speed(speed)
+                                    .fixed_decimals(decimals)
+                                    .suffix(suffix),
+                            );
+                        }
+                    });
+                };
+                edit_opt("Nozzle temp", &mut draft.nozzle_temp_c, 210.0, 150.0..=300.0, 1.0, " °C", 0);
+                edit_opt("Bed temp", &mut draft.bed_temp_c, 60.0, 0.0..=130.0, 1.0, " °C", 0);
+                edit_opt("Flow ratio", &mut draft.flow_ratio, 1.0, 0.5..=1.5, 0.01, "", 2);
+                edit_opt("Max volumetric flow", &mut draft.max_volumetric_flow_mm3_s, 14.0, 0.1..=60.0, 0.2, " mm³/s", 1);
+                edit_opt("Pressure advance", &mut draft.pressure_advance, 0.04, 0.0..=2.0, 0.002, "", 3);
+                edit_opt("Retract", &mut draft.retract_mm, 1.0, 0.0..=5.0, 0.1, " mm", 2);
+                edit_opt("Wipe", &mut draft.wipe_mm, 1.0, 0.0..=20.0, 0.1, " mm", 1);
+                if ui.small_button("Clear overrides").clicked() {
+                    draft.nozzle_temp_c = None;
+                    draft.bed_temp_c = None;
+                    draft.flow_ratio = None;
+                    draft.max_volumetric_flow_mm3_s = None;
+                    draft.pressure_advance = None;
+                    draft.retract_mm = None;
+                    draft.wipe_mm = None;
+                }
+            });
         let mut save = false;
         let mut cancel = false;
         ui.horizontal(|ui| {
@@ -4380,8 +4592,21 @@ impl SliceBearApp {
                             self.inventory_open = true;
                         }
                     });
+                    if let Some(summary) = self
+                        .inventory
+                        .selected()
+                        .and_then(Spool::calibration_summary)
+                    {
+                        let palette = UiPalette::from_visuals(ui.visuals());
+                        ui.label(
+                            RichText::new(format!("Spool tuning: {summary}"))
+                                .small()
+                                .color(palette.ok_text),
+                        );
+                    }
                     if choice != self.inventory.selected {
                         self.inventory.selected = choice;
+                        self.mark_settings_stale();
                         if let Some(material) = choice
                             .and_then(|id| self.inventory.get(id))
                             .map(|spool| spool.material.clone())
@@ -5029,15 +5254,31 @@ impl SliceBearApp {
                     .on_hover_text("Fit the current view in the canvas (F)")
                     .clicked()
                 {
-                    self.fit_view(bed);
+                    self.fit_view_smooth(ui.ctx(), bed);
                 }
                 let can_fit_selected = !layers_visible && self.selected_packed_part().is_some();
                 if ui
                     .add_enabled(can_fit_selected, egui::Button::new("Fit selected"))
-                    .on_hover_text("Zoom and centre the model selected in the Models list")
+                    .on_hover_text("Zoom and centre the model selected in the Models list (Z)")
                     .clicked()
                 {
-                    self.fit_selected(bed);
+                    self.fit_selected_smooth(ui.ctx(), bed);
+                }
+                if !layers_visible
+                    && !self.packed.is_empty()
+                    && ui
+                        .add(crate::theme::toggle_button(
+                            self.show_overhangs,
+                            "Overhangs",
+                            UiPalette::from_visuals(ui.visuals()),
+                        ))
+                        .on_hover_text(format!(
+                            "Highlight faces steeper than {:.0}° from vertical before slicing (H)",
+                            self.print_edits.critical_overhang_deg
+                        ))
+                        .clicked()
+                {
+                    self.show_overhangs = !self.show_overhangs;
                 }
                 let can_snap = !layers_visible || self.layers_3d;
                 if can_snap {
@@ -5046,28 +5287,28 @@ impl SliceBearApp {
                         .on_hover_text("Isometric camera and fit (0)")
                         .clicked()
                     {
-                        self.reset_view(bed);
+                        self.reset_view_smooth(ui.ctx(), bed);
                     }
                     if ui
                         .button("Top")
                         .on_hover_text("Look straight down and fit (1)")
                         .clicked()
                     {
-                        self.set_view(bed, 0.0, TOP_PITCH);
+                        self.set_view_smooth(ui.ctx(), bed, 0.0, TOP_PITCH);
                     }
                     if ui
                         .button("Front")
                         .on_hover_text("Look from the front and fit (3)")
                         .clicked()
                     {
-                        self.set_view(bed, 0.0, FRONT_PITCH);
+                        self.set_view_smooth(ui.ctx(), bed, 0.0, FRONT_PITCH);
                     }
                     if ui
                         .button("Side")
                         .on_hover_text("Look from the right side and fit (4)")
                         .clicked()
                     {
-                        self.set_view(bed, SIDE_YAW, FRONT_PITCH);
+                        self.set_view_smooth(ui.ctx(), bed, SIDE_YAW, FRONT_PITCH);
                     }
                 }
                 if ui
@@ -5359,6 +5600,7 @@ impl SliceBearApp {
                 let pan_drag = modifiers.shift;
                 let camera_drag = orbit_drag || pan_drag;
                 if response.clicked() && !over_compass {
+                    self.part_context_menu = None;
                     if let Some(pointer) = response.interact_pointer_pos() {
                         if paint_active {
                             self.paint_at(pointer, rect, bed);
@@ -5378,7 +5620,29 @@ impl SliceBearApp {
                         }
                     }
                 }
+                if response.secondary_clicked() && editable && is_3d && !paint_active && !over_compass {
+                    let pointer_opt = response.interact_pointer_pos();
+                    let moved = ui.input(|input| {
+                        input
+                            .pointer
+                            .press_origin()
+                            .zip(pointer_opt)
+                            .map_or(0.0, |(a, b)| a.distance(b))
+                    });
+                    if moved < 6.0 {
+                        if let Some(pointer) = pointer_opt {
+                            if let Some(idx) = self.pick_part_at(pointer, rect, bed) {
+                                self.selected = Some(idx);
+                                self.part_context_menu = Some((pointer, idx));
+                            } else {
+                                self.part_context_menu = None;
+                            }
+                        }
+                    }
+                }
                 if response.drag_started_by(egui::PointerButton::Primary) && !over_compass {
+                    self.camera_tween = None;
+                    self.part_context_menu = None;
                     if paint_active && !camera_drag {
                         self.painting = true;
                         if let Some(pointer) = response.interact_pointer_pos() {
@@ -5448,6 +5712,7 @@ impl SliceBearApp {
                 if response.dragged_by(egui::PointerButton::Middle)
                     || response.dragged_by(egui::PointerButton::Secondary)
                 {
+                    self.camera_tween = None;
                     if paint_active && is_3d {
                         let delta = ui.input(|input| input.pointer.delta());
                         if self.orbit_focus.is_none() {
@@ -5473,7 +5738,7 @@ impl SliceBearApp {
                     self.orbit_focus = None;
                 }
                 if response.double_clicked() && !paint_active && !over_compass {
-                    self.reset_view(bed);
+                    self.reset_view_smooth(ui.ctx(), bed);
                 }
             }
             if show_layers {
@@ -5562,6 +5827,9 @@ impl SliceBearApp {
                     .map(|model| model.paint.as_slice())
                     .collect();
                 let limits = self.limits_view();
+                let overhang_threshold = self
+                    .show_overhangs
+                    .then_some(self.print_edits.critical_overhang_deg as f32);
                 let show_delta_margin = self.drag_part.is_some();
                 if let Some(renderer) = &self.model_renderer {
                     crate::gl_view::draw_models_3d_gpu(
@@ -5575,6 +5843,7 @@ impl SliceBearApp {
                         &painted,
                         self.selected,
                         face_overlay,
+                        overhang_threshold,
                         &self.cached_outside,
                         &self.cached_overlaps,
                         show_delta_margin,
@@ -5594,6 +5863,7 @@ impl SliceBearApp {
                         &painted,
                         self.selected,
                         face_overlay,
+                        overhang_threshold,
                         self.view_yaw,
                         self.view_pitch,
                         self.view_zoom,
@@ -5642,6 +5912,14 @@ impl SliceBearApp {
                         Color32::from_gray(205),
                     ));
                 }
+                if self.show_overhangs {
+                    let thresh = self.print_edits.critical_overhang_deg;
+                    let warn = (thresh - 10.0).max(5.0);
+                    lines.push((
+                        format!("Overhangs: amber >= {warn:.0}° · red >= {thresh:.0}°"),
+                        Color32::from_rgb(245, 178, 86),
+                    ));
+                }
                 if let Some(limits) = limits {
                     lines.push((
                         format!("Limits: {}", limits.envelope_summary()),
@@ -5675,9 +5953,10 @@ impl SliceBearApp {
                 if let Some((yaw, pitch)) =
                     draw_view_compass(ui, &painter, rect, self.view_yaw, self.view_pitch)
                 {
-                    self.set_view(bed, yaw, pitch);
+                    self.set_view_smooth(ui.ctx(), bed, yaw, pitch);
                 }
             }
+            self.draw_part_context_menu(ui.ctx(), bed, rect);
             if self.slicing {
                 painter.rect_filled(rect, 6.0, Color32::from_black_alpha(130));
                 let elapsed = self
@@ -6155,13 +6434,14 @@ impl SliceBearApp {
             )
         });
         if escape {
+            self.part_context_menu = None;
             self.pending_face = false;
             self.paint_mode = PaintMode::Off;
             self.painting = false;
             self.notice = None;
         }
         if fit {
-            self.fit_view(self.bed());
+            self.fit_view_smooth(ctx, self.bed());
         }
         if add {
             self.focus_add_path = true;
@@ -6176,20 +6456,114 @@ impl SliceBearApp {
                 self.request_slice(ctx, true);
             }
         }
-        if remove && !self.slicing {
-            if let Some(index) = self
-                .selected
-                .take()
-                .and_then(|local| self.active_model_index(local))
-            {
-                if index < self.models.len() {
-                    let model = self.models.remove(index);
-                    self.undo = Some(UndoAction::Remove { index, model });
-                    self.drop_plate_view();
-                    self.refresh_auto_output();
-                    self.queue_repack(true);
-                }
-            }
+        if remove {
+            self.remove_selected_part();
+        }
+    }
+
+    fn draw_part_context_menu(&mut self, ctx: &egui::Context, bed: BedShape, viewport: egui::Rect) {
+        let Some((anchor, part_index)) = self.part_context_menu else {
+            return;
+        };
+        if self.show_layers || part_index >= self.packed.len() {
+            self.part_context_menu = None;
+            return;
+        }
+        let part_name = self.packed[part_index].name.clone();
+        let palette = UiPalette::from_visuals(&ctx.style().visuals);
+        let menu_w = 178.0_f32;
+        let menu_h = 250.0_f32;
+        let pos = egui::pos2(
+            anchor.x.clamp(
+                viewport.left() + 6.0,
+                (viewport.right() - menu_w - 6.0).max(viewport.left() + 6.0),
+            ),
+            anchor.y.clamp(
+                viewport.top() + 6.0,
+                (viewport.bottom() - menu_h - 6.0).max(viewport.top() + 6.0),
+            ),
+        );
+        let mut close = false;
+        let area_resp = egui::Area::new(Id::new("part-context-menu"))
+            .order(Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(164.0);
+                    ui.label(RichText::new(short_message(&part_name, 22)).strong());
+                    ui.separator();
+                    let btn = |ui: &mut egui::Ui, label: &str| {
+                        ui.add(
+                            egui::Button::new(label)
+                                .frame(false)
+                                .min_size(egui::vec2(160.0, 20.0)),
+                        )
+                        .clicked()
+                    };
+                    self.selected = Some(part_index);
+                    if btn(ui, "Duplicate (Ctrl+D)") {
+                        self.duplicate_selected();
+                        close = true;
+                    }
+                    if btn(ui, "Place on face...") {
+                        self.pending_face = true;
+                        self.paint_mode = PaintMode::Off;
+                        self.painting = false;
+                        self.set_notice(Notice::Info(
+                            "Click a highlighted face to place it on the bed (Esc to cancel)"
+                                .to_string(),
+                        ));
+                        close = true;
+                    }
+                    if btn(ui, "Largest face down") {
+                        self.place_largest_face_down();
+                        close = true;
+                    }
+                    if btn(ui, "Center on bed") {
+                        self.center_selected(bed);
+                        close = true;
+                    }
+                    if btn(ui, "Drop to bed") {
+                        self.drop_selected();
+                        close = true;
+                    }
+                    if btn(ui, "Rotate Z +90°") {
+                        self.rotate_selected_90(2);
+                        close = true;
+                    }
+                    if btn(ui, "Fit selected (Z)") {
+                        self.fit_selected_smooth(ctx, bed);
+                        close = true;
+                    }
+                    if btn(ui, "Reset transform") {
+                        self.reset_selected_transform();
+                        close = true;
+                    }
+                    ui.separator();
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Remove part (Del)").color(palette.error_text),
+                            )
+                            .frame(false)
+                            .min_size(egui::vec2(160.0, 20.0)),
+                        )
+                        .clicked()
+                    {
+                        self.remove_selected_part();
+                        close = true;
+                    }
+                });
+            });
+        let clicked_outside = ctx.input(|input| {
+            input.pointer.primary_clicked()
+                && input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|p| !area_resp.response.rect.contains(p))
+        });
+        if close || clicked_outside {
+            self.part_context_menu = None;
         }
     }
 
@@ -6947,6 +7321,7 @@ impl eframe::App for SliceBearApp {
             self.active_tab = WorkspaceTab::Plater;
         }
         self.poll_benchbear();
+        self.step_camera_tween(ctx);
         self.top_tab_bar(ctx);
         self.shortcuts_window(ctx);
         match self.active_tab {
@@ -7642,5 +8017,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn camera_tween_uses_shortest_yaw_path_and_finishes() {
+        let tween = super::CameraTween {
+            start_time: 10.0,
+            duration_s: 0.14,
+            from_yaw: std::f32::consts::PI - 0.1,
+            from_pitch: 0.75,
+            from_zoom: 1.0,
+            from_pan: egui::Vec2::ZERO,
+            to_yaw: -std::f32::consts::PI + 0.1,
+            to_pitch: 0.02,
+            to_zoom: 1.5,
+            to_pan: egui::vec2(20.0, -10.0),
+        };
+        let ((mid_yaw, mid_pitch, mid_zoom, _), done_mid) = tween.sample(10.07);
+        assert!(!done_mid);
+        // Wraps across +-PI (+0.2 rad total delta) with cubic ease-out (0.875 at t=0.5).
+        let expected_mid_yaw = (std::f32::consts::PI - 0.1) + 0.2 * 0.875;
+        assert!((mid_yaw - expected_mid_yaw).abs() < 1e-4);
+        assert!(mid_pitch < 0.75 && mid_pitch > 0.02);
+        assert!(mid_zoom > 1.0 && mid_zoom < 1.5);
+
+        let ((end_yaw, end_pitch, end_zoom, end_pan), done_end) = tween.sample(10.20);
+        assert!(done_end);
+        assert!((end_yaw - (std::f32::consts::PI + 0.1)).abs() < 1e-4);
+        assert!((end_pitch - 0.02).abs() < 1e-5);
+        assert!((end_zoom - 1.5).abs() < 1e-5);
+        assert_eq!(end_pan, egui::vec2(20.0, -10.0));
     }
 }

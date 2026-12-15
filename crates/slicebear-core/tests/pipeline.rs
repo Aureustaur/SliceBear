@@ -1282,6 +1282,7 @@ fn command_line_overrides_reach_the_plan() {
             scarf_length_mm: None,
             scarf_steps: None,
             seam_position: None,
+            ..slicebear_core::Overrides::default()
         },
         dispatch: false,
     })

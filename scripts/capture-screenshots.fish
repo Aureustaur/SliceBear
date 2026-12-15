@@ -8,7 +8,15 @@ if not pgrep -x slicebear-ui >/dev/null
     sleep 2
 end
 
-set -l shots     "plater-sliced.png|Plater tab: load tests/Lion Effector OG rods - 75mm.STL, slice on Bearpole, show 3D toolpaths"     "print-settings.png|Print Settings tab: show layer, wall, infill, and support controls"     "printers-duct.png|Printers tab (or Mod Wizard): show Bearpole config and 36-sector fan-duct map"     "calibrate.png|Calibrate tab: show tower generator and profile write-back"     "about.png|About tab: show v1.18.0 and opt-in GitHub updater"
+set -l shots \
+    "plater-model.png|Plater tab (Model view): load a model on Bearpole, show the 6-axis gizmo, transform handles, and Overhangs heatmap" \
+    "plater-sliced.png|Plater tab (Layers view): slice on Bearpole and show 3D GPU toolpaths and tree supports" \
+    "print-settings.png|Print Settings tab: show layer, wall, infill, first-layer, and tree support controls" \
+    "printers-duct.png|Printers tab: show Bearpole config and 36-sector fan-duct map" \
+    "setup-tune.png|Printers -> Setup & Tune: show Printer x Material best-practices starter table" \
+    "calibrate.png|Calibrate tab: show Quick Tune / calibration tower generator and profile + spool write-back" \
+    "spools.png|Spools tab: show filament stock bars and per-spool calibrated overrides" \
+    "about.png|About tab: show current version and opt-in GitHub updater"
 
 for item in $shots
     set -l parts (string split "|" $item)

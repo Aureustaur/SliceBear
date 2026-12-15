@@ -26,6 +26,20 @@ pub struct Spool {
     pub link: String,
     #[serde(default)]
     pub notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nozzle_temp_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bed_temp_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_volumetric_flow_mm3_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_advance: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retract_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wipe_mm: Option<f64>,
 }
 
 impl Default for Spool {
@@ -40,6 +54,13 @@ impl Default for Spool {
             remaining_g: DEFAULT_FULL_G,
             link: String::new(),
             notes: String::new(),
+            nozzle_temp_c: None,
+            bed_temp_c: None,
+            flow_ratio: None,
+            max_volumetric_flow_mm3_s: None,
+            pressure_advance: None,
+            retract_mm: None,
+            wipe_mm: None,
         }
     }
 }
@@ -65,6 +86,60 @@ impl Spool {
         if normalize_hex(&self.color).is_none() {
             self.color = DEFAULT_COLOR.to_string();
         }
+        self.nozzle_temp_c = self
+            .nozzle_temp_c
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(150.0, 300.0));
+        self.bed_temp_c = self
+            .bed_temp_c
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 130.0));
+        self.flow_ratio = self
+            .flow_ratio
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.5, 1.5));
+        self.max_volumetric_flow_mm3_s = self
+            .max_volumetric_flow_mm3_s
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.1, 60.0));
+        self.pressure_advance = self
+            .pressure_advance
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 2.0));
+        self.retract_mm = self
+            .retract_mm
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 5.0));
+        self.wipe_mm = self
+            .wipe_mm
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 20.0));
+    }
+
+    pub fn calibration_summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(v) = self.nozzle_temp_c {
+            parts.push(format!("{v:.0}°C"));
+        }
+        if let Some(v) = self.bed_temp_c {
+            parts.push(format!("Bed {v:.0}°C"));
+        }
+        if let Some(v) = self.flow_ratio {
+            parts.push(format!("Flow {:.0}%", v * 100.0));
+        }
+        if let Some(v) = self.max_volumetric_flow_mm3_s {
+            parts.push(format!("Max {v:.1} mm³/s"));
+        }
+        if let Some(v) = self.pressure_advance {
+            parts.push(format!("PA {v:.3}"));
+        }
+        if let Some(v) = self.retract_mm {
+            parts.push(format!("Ret {v:.1} mm"));
+        }
+        if let Some(v) = self.wipe_mm {
+            parts.push(format!("Wipe {v:.1} mm"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 }
 
@@ -277,5 +352,45 @@ mod tests {
         inventory.remove(id);
         assert!(inventory.spools.is_empty());
         assert_eq!(inventory.selected, None);
+    }
+
+    #[test]
+    fn spool_calibration_fields_round_trip_and_clamp() {
+        let mut s = spool("Tuned PETG");
+        s.nozzle_temp_c = Some(242.0);
+        s.flow_ratio = Some(2.4);
+        s.max_volumetric_flow_mm3_s = Some(13.5);
+        s.pressure_advance = Some(0.045);
+        s.retract_mm = Some(3.2);
+        s.wipe_mm = Some(1.5);
+        s.normalize();
+        assert_eq!(s.flow_ratio, Some(1.5));
+        assert!(s.calibration_summary().is_some());
+        assert!(s.calibration_summary().expect("summary").contains("242°C"));
+
+        let mut inv = Inventory::default();
+        inv.add(s);
+        let text = toml::to_string_pretty(&inv).expect("serialize");
+        let mut back: Inventory = toml::from_str(&text).expect("parse");
+        back.normalize();
+        let parsed = &back.spools[0];
+        assert_eq!(parsed.nozzle_temp_c, Some(242.0));
+        assert_eq!(parsed.flow_ratio, Some(1.5));
+        assert_eq!(parsed.max_volumetric_flow_mm3_s, Some(13.5));
+        assert_eq!(parsed.pressure_advance, Some(0.045));
+        assert_eq!(parsed.retract_mm, Some(3.2));
+        assert_eq!(parsed.wipe_mm, Some(1.5));
+
+        // Legacy spool TOML without calibration fields loads cleanly.
+        let legacy = r#"
+next_id = 2
+[[spools]]
+id = 1
+name = "Old PLA"
+material = "pla"
+"#;
+        let legacy_inv: Inventory = toml::from_str(legacy).expect("legacy parse");
+        assert_eq!(legacy_inv.spools.len(), 1);
+        assert!(legacy_inv.spools[0].calibration_summary().is_none());
     }
 }
