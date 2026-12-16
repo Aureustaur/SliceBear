@@ -1,6 +1,6 @@
 # SliceBear Roadmap
 
-Updated: **2026-12-15** (shipped through `v1.23.0`, with native 3D mesh diagnostics & auto-repair; item 1.2 done on `main` after `v1.23.0`).
+Updated: **2026-12-16** (shipped through `v1.23.0`, with native 3D mesh diagnostics & auto-repair; items 1.2, 1.3 and 1.4 done on `main` after `v1.23.0`).
 `state.md` tracks shipped release history and local build state; this file tracks upcoming goals, implementation plans, and acceptance criteria.
 
 ---
@@ -9,7 +9,7 @@ Updated: **2026-12-15** (shipped through `v1.23.0`, with native 3D mesh diagnost
 
 - **Shipped through `v1.22.0`:** Deterministic delta/Cartesian & Klipper/Marlin slicing, adaptive layers, organic tree supports & support painting, `auto` per-island infill, slicer profile importer, Printer Setup Wizard + Printer × Material starting baselines (`docs/BEST_PRACTICES.md`), GPU 3D viewport with overhang heatmap (`H`), circular 6-axis orientation gizmo, right-click part menu, streamlined **Slice → Save to Drive / Send to Printer** footer, and per-machine filament spool calibration (`[spools.machines.<machine_id>]`) synced two-way with BenchBear (`v1.9.0+`).
 - **Shipped in `v1.23.0`:** Native Rust 3D mesh diagnostics and automatic repair ([`crates/slicebear-core/src/mesh_repair.rs`](crates/slicebear-core/src/mesh_repair.rs)), CLI `--no-repair`, UI health badges (`OK` / `Repaired` / `! Mesh` + `Repair mesh`), and **Auto-repair meshes** toggles.
-- **On `main` after `v1.23.0`:** Roadmap item 1.2 (**Split to objects**) splits multi-shell meshes into independent plate parts with one-step Undo and Redo (`7f6461c`).
+- **On `main` after `v1.23.0`:** Roadmap item 1.2 (**Split to objects**) splits multi-shell meshes into independent plate parts with paint kept and one-step Undo and Redo (`7f6461c`, `86b92db`). Item 1.3 adds **Mirror X / Y / Z** and per-axis scale. Item 1.4 adds XY hole, XY contour and elephant-foot compensation.
 
 ---
 
@@ -29,24 +29,27 @@ Updated: **2026-12-15** (shipped through `v1.23.0`, with native 3D mesh diagnost
 - **Implemented:** `split_components` in `mesh_repair.rs` (re-exported from `slicebear-core`, plus `Mesh::split_components`) returns one mesh per connected shell in input order with the original triangle coordinates. `split_components_indexed` also returns each piece's source triangle indices so per-triangle data can follow. **Split to objects** is in both the Models list and viewport right-click menus, names pieces `name (1/N)`, keeps support paint on each piece, and supports one-step **Undo** and **Redo** (Ctrl+Z / Ctrl+Y), as do remove and clear.
 - **Done when:** A multi-body STL splits deterministically into `N` individual `LoadedModel` items that pack cleanly and keep combined part count & geometry exact.
 
-### 1.3 Mirror (`X` / `Y` / `Z`) & Non-Uniform Scale
+### 1.3 Mirror (`X` / `Y` / `Z`) & Non-Uniform Scale *(Done after `v1.23.0`)*
 - **Goal:** Support left/right mirrored parts and independent `X / Y / Z` shrinkage or clearance scaling.
 - **Plan:**
   - Extend `PartTransform` (`crates/slicebear-ui/src/transform.rs`) with `mirror: [bool; 3]` and per-axis `scale_xyz: [f64; 3]` (with lock-uniform toggle in transform inputs).
   - Flip triangle winding `(b <-> c)` automatically whenever an odd number of axes are mirrored so normals, overhang heatmaps, and signed volume stay outward.
   - Add **Mirror X / Y / Z** actions to the Plater transform panel and right-click context menu.
+- **Implemented:** `PartTransform` stores `scale_xyz` and `mirror`. Mirror and scale act on local axes before rotation. `transformed_part` flips triangle winding for an odd number of mirrored axes. The Transform panel has X/Y/Z scale fields with **Lock uniform scale**, plus **Mirror X / Y / Z** toggles; the same mirror actions are in the viewport right-click menu. Tests verify axis dimensions with rotation and outward manifold winding for odd and even mirror counts.
 - **Done when:** Mirrored parts keep outward normals (`inverted_components == 0`) and scaled XY dimensions match printed contours.
 
-### 1.4 XY Hole, XY Contour & Elephant-Foot Compensation
+### 1.4 XY Hole, XY Contour & Elephant-Foot Compensation *(Done after `v1.23.0`)*
 - **Goal:** Make bolt holes, bearing press-fits, and first-layer bases dimensionally accurate right off the bed.
 - **Plan:**
   - Add `xy_hole_compensation_mm`, `xy_contour_compensation_mm`, and `elephant_foot_compensation_mm` (`[print]` schema in `config.rs`, CLI flags, and **Print Settings** UI).
   - Apply 2D polygon offsets cleanly per outer ring vs. inner hole in `planner.rs` (Layer 0 only for elephant-foot inset, clamped safely so thin features never collapse).
+- **Implemented:** `PrintConfig` defines `xy_hole_compensation_mm` and `xy_contour_compensation_mm` in `-1 .. 1` mm and validates `elephant_foot_compensation_mm` in `0 .. 1` mm. `geom::offset_outer_and_holes` offsets outer contours and holes independently and keeps the original shape when an offset would erase it. The planner applies XY compensation to all layers and elephant-foot compensation to the first printed layer only. Values are wired through `Overrides`, the CLI flags `--xy-hole-compensation`, `--xy-contour-compensation` and `--elephant-foot-compensation`, the **Print Settings** sliders, and profile saving.
 - **Done when:** Unit tests verify hole rings expand/shrink independently of outer contours and Layer 0 elephant-foot inset skips Layer 1+.
 
-### 1.5 Export Repaired STL / 3MF
+### 1.5 Export Repaired STL / 3MF *(Done after `v1.23.0`)*
 - **Goal:** Let users save auto-repaired or split meshes permanently back to disk.
 - **Plan:** Add deterministic binary STL writer (and optional 3MF export) in `mesh.rs` + **Export STL...** in the **Models** context menu and CLI `slicebear repair <in> -o <out>`.
+- **Implemented:** `Mesh::binary_stl` and `Mesh::write_binary_stl` write a deterministic binary STL with a fixed header, preserved triangle order, winding-based normals and little-endian f32 values. **Export STL...** is in the Models list context menu and the part right-click menu and writes the repaired or split part through the shared export prompt. The CLI adds `slicebear repair <in> -o <out>`; it loads STL, OBJ or 3MF, runs repair, prints the summary, and writes binary STL. Optional 3MF export is left for later.
 - **Done when:** Exporting and re-loading a repaired mesh passes `Mesh::diagnose().is_manifold() == true`.
 
 ---

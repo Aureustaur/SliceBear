@@ -93,6 +93,12 @@ pub struct Overrides {
     pub supports: Option<bool>,
     pub brim_width_mm: Option<f64>,
     pub skirt_loops: Option<u32>,
+    /// Optional runtime override for XY hole compensation in millimetres.
+    pub xy_hole_compensation_mm: Option<f64>,
+    /// Optional runtime override for XY contour compensation in millimetres.
+    pub xy_contour_compensation_mm: Option<f64>,
+    /// Optional runtime override for first-layer elephant-foot compensation.
+    pub elephant_foot_compensation_mm: Option<f64>,
     /// Run or skip the low-flow ironing pass. `None` keeps the profile value.
     pub ironing: Option<bool>,
     /// Print one object at a time. `None` keeps the profile value.
@@ -529,7 +535,18 @@ fn slice_impl(
             .overrides
             .reverse_on_odd_overhangs
             .unwrap_or(machine.profile.print.reverse_on_odd_overhangs),
-        elephant_foot_compensation_mm: machine.profile.print.elephant_foot_compensation_mm,
+        elephant_foot_compensation_mm: request
+            .overrides
+            .elephant_foot_compensation_mm
+            .unwrap_or(machine.profile.print.elephant_foot_compensation_mm),
+        xy_hole_compensation_mm: request
+            .overrides
+            .xy_hole_compensation_mm
+            .unwrap_or(machine.profile.print.xy_hole_compensation_mm),
+        xy_contour_compensation_mm: request
+            .overrides
+            .xy_contour_compensation_mm
+            .unwrap_or(machine.profile.print.xy_contour_compensation_mm),
         extra_perimeters_on_overhangs: machine.profile.print.extra_perimeters_on_overhangs,
         ironing: request
             .overrides

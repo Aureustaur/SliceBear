@@ -8,6 +8,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use slicebear_core::calibration::{self, CalibrationKind, CalibrationParams};
 use slicebear_core::config::{self, Firmware};
 use slicebear_core::gcode::{format_cost, format_duration};
+use slicebear_core::mesh::Mesh;
 use slicebear_core::planner::InfillPattern;
 use slicebear_core::preset::Preset;
 use slicebear_core::{slice, Overrides, SliceReport, SliceRequest};
@@ -29,6 +30,17 @@ enum Command {
     Slice(SliceArgs),
     /// Generate a standalone calibration tower (temp, pa, or flow).
     Calibrate(CalibrateArgs),
+    /// Repair an STL, OBJ or 3MF mesh and write a binary STL.
+    Repair(RepairArgs),
+}
+
+#[derive(Args)]
+struct RepairArgs {
+    /// Input mesh: STL (binary or ASCII), OBJ, or 3MF.
+    model: PathBuf,
+    /// Output path for the repaired binary STL.
+    #[arg(short, long)]
+    output: PathBuf,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -168,6 +180,18 @@ struct SliceArgs {
     #[arg(long, conflicts_with = "supports")]
     no_supports: bool,
 
+    /// XY hole compensation in millimetres. Positive enlarges holes; negative shrinks them.
+    #[arg(long, value_name = "MM", allow_negative_numbers = true)]
+    xy_hole_compensation: Option<f64>,
+
+    /// XY contour compensation in millimetres. Positive enlarges outer contours; negative shrinks them.
+    #[arg(long, value_name = "MM", allow_negative_numbers = true)]
+    xy_contour_compensation: Option<f64>,
+
+    /// First-layer elephant-foot compensation inset in millimetres (0-1).
+    #[arg(long, value_name = "MM")]
+    elephant_foot_compensation: Option<f64>,
+
     /// Number of priming skirt loops on Layer 0 (0 disables).
     #[arg(long, value_name = "COUNT")]
     skirt_loops: Option<u32>,
@@ -226,6 +250,7 @@ fn main() -> Result<()> {
     match cli.command {
         Command::Slice(args) => run(args),
         Command::Calibrate(args) => run_calibrate(args),
+        Command::Repair(args) => run_repair(args),
     }
 }
 
@@ -323,6 +348,21 @@ fn run(args: SliceArgs) -> Result<()> {
             anyhow::bail!("--scarf-steps must be between 4 and 64");
         }
     }
+    if let Some(value) = args.xy_hole_compensation {
+        if !(-1.0..=1.0).contains(&value) {
+            anyhow::bail!("--xy-hole-compensation must be between -1 and 1 mm");
+        }
+    }
+    if let Some(value) = args.xy_contour_compensation {
+        if !(-1.0..=1.0).contains(&value) {
+            anyhow::bail!("--xy-contour-compensation must be between -1 and 1 mm");
+        }
+    }
+    if let Some(value) = args.elephant_foot_compensation {
+        if !(0.0..=1.0).contains(&value) {
+            anyhow::bail!("--elephant-foot-compensation must be between 0 and 1 mm");
+        }
+    }
 
     let request = SliceRequest {
         model: args.model,
@@ -334,6 +374,9 @@ fn run(args: SliceArgs) -> Result<()> {
         overrides: Overrides {
             brim_width_mm: None,
             skirt_loops: args.skirt_loops,
+            xy_hole_compensation_mm: args.xy_hole_compensation,
+            xy_contour_compensation_mm: args.xy_contour_compensation,
+            elephant_foot_compensation_mm: args.elephant_foot_compensation,
             layer_height_mm: args.layer_height,
             perimeters: args.perimeters,
             infill_density,
@@ -360,6 +403,41 @@ fn run(args: SliceArgs) -> Result<()> {
     if !args.quiet {
         print_report(&report);
     }
+    Ok(())
+}
+
+fn run_repair(args: RepairArgs) -> Result<()> {
+    let raw = Mesh::load(&args.model)
+        .with_context(|| format!("could not load {}", args.model.display()))?;
+    let info = raw.info(args.model.display().to_string());
+    let (repaired, report) = raw.repair();
+    if repaired.triangles.is_empty() {
+        anyhow::bail!("repair produced an empty mesh");
+    }
+    repaired
+        .write_binary_stl(&args.output)
+        .with_context(|| format!("failed to write {}", args.output.display()))?;
+    println!(
+        "model      {} ({} triangles, {:.2} x {:.2} x {:.2} mm)",
+        info.name, info.triangles, info.size_mm[0], info.size_mm[1], info.size_mm[2]
+    );
+    if report.changed() {
+        println!("repaired   {}", report.summary());
+    } else if report.after.needs_repair() {
+        println!(
+            "mesh       {} (automatic repair made no changes)",
+            report.after.summary()
+        );
+    } else {
+        println!("mesh       {}", report.after.summary());
+    }
+    let bytes = std::fs::metadata(&args.output).map_or(0, |meta| meta.len());
+    println!(
+        "output     {} ({} triangles, {} KiB)",
+        args.output.display(),
+        repaired.triangles.len(),
+        bytes / 1024
+    );
     Ok(())
 }
 
@@ -805,6 +883,79 @@ first_layer_z_offset_mm = 0.0
         assert_eq!(supports_override(false, false), None);
         assert_eq!(supports_override(true, false), Some(true));
         assert_eq!(supports_override(false, true), Some(false));
+    }
+
+    #[test]
+    fn the_compensation_flags_parse_positive_and_negative_values() {
+        let cli = Cli::try_parse_from([
+            "slicebear",
+            "slice",
+            "model.stl",
+            "--output",
+            "out.gcode",
+            "--xy-hole-compensation",
+            "-0.2",
+            "--xy-contour-compensation",
+            "0.3",
+            "--elephant-foot-compensation",
+            "0.15",
+        ])
+        .unwrap();
+        let Command::Slice(args) = cli.command else {
+            panic!("expected the slice command")
+        };
+        assert_eq!(args.xy_hole_compensation, Some(-0.2));
+        assert_eq!(args.xy_contour_compensation, Some(0.3));
+        assert_eq!(args.elephant_foot_compensation, Some(0.15));
+    }
+
+    #[test]
+    fn the_repair_command_parses_input_and_output() {
+        let cli =
+            Cli::try_parse_from(["slicebear", "repair", "broken.stl", "-o", "fixed.stl"]).unwrap();
+        let Command::Repair(args) = cli.command else {
+            panic!("expected the repair command")
+        };
+        assert_eq!(args.model, PathBuf::from("broken.stl"));
+        assert_eq!(args.output, PathBuf::from("fixed.stl"));
+    }
+
+    #[test]
+    fn repair_command_writes_a_manifold_binary_stl() {
+        let dir = std::env::temp_dir().join(format!("slicebear-cli-repair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("open-tetra.stl");
+        let output = dir.join("repaired.stl");
+        let faces = [
+            [[0.0, 0.0, 0.0], [0.0, 10.0, 0.0], [10.0, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 10.0], [0.0, 10.0, 0.0]],
+            [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 10.0]],
+        ];
+        let mut stl = String::from("solid open\n");
+        for face in faces {
+            stl.push_str("facet normal 0 0 0\n  outer loop\n");
+            for vertex in face {
+                stl.push_str(&format!(
+                    "    vertex {} {} {}\n",
+                    vertex[0], vertex[1], vertex[2]
+                ));
+            }
+            stl.push_str("  endloop\nendfacet\n");
+        }
+        stl.push_str("endsolid open\n");
+        std::fs::write(&input, stl).unwrap();
+        let raw = Mesh::load(&input).unwrap();
+        assert!(!raw.diagnose().is_manifold());
+
+        run_repair(RepairArgs {
+            model: input,
+            output: output.clone(),
+        })
+        .unwrap();
+        let reloaded = Mesh::load(&output).unwrap();
+        assert!(reloaded.diagnose().is_manifold());
+        assert_eq!(reloaded.triangles.len(), 4);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

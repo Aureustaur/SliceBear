@@ -505,10 +505,29 @@ fn split_models_at(models: &mut Vec<LoadedModel>, index: usize) -> Option<(usize
     ))
 }
 
+enum SaveSource {
+    Gcode { saved: PathBuf },
+    Mesh { mesh: Mesh, folder: PathBuf },
+}
+
 struct SavePrompt {
-    saved: PathBuf,
+    source: SaveSource,
     target: String,
     error: Option<String>,
+}
+
+impl SavePrompt {
+    fn is_mesh(&self) -> bool {
+        matches!(self.source, SaveSource::Mesh { .. })
+    }
+
+    fn extension(&self) -> &'static str {
+        if self.is_mesh() {
+            "stl"
+        } else {
+            "gcode"
+        }
+    }
 }
 
 fn resolve_save_target(prompt: &SavePrompt) -> Result<PathBuf, String> {
@@ -518,10 +537,14 @@ fn resolve_save_target(prompt: &SavePrompt) -> Result<PathBuf, String> {
     }
     let mut target = PathBuf::from(text);
     if target.extension().is_none() {
-        target.set_extension("gcode");
+        target.set_extension(prompt.extension());
     }
     if target.is_relative() {
-        if let Some(folder) = prompt.saved.parent() {
+        let folder = match &prompt.source {
+            SaveSource::Gcode { saved } => saved.parent(),
+            SaveSource::Mesh { folder, .. } => Some(folder.as_path()),
+        };
+        if let Some(folder) = folder {
             target = folder.join(target);
         }
     }
@@ -529,6 +552,33 @@ fn resolve_save_target(prompt: &SavePrompt) -> Result<PathBuf, String> {
         return Err("Choose a file name".to_string());
     }
     Ok(target)
+}
+
+fn save_mesh_target(mesh: &Mesh, target: &Path) -> Result<(), String> {
+    mesh.write_binary_stl(target)
+        .map_err(|error| error.to_string())
+}
+
+/// File name for an exported STL, derived from the model name or split label.
+fn suggested_stl_name(model: &LoadedModel) -> String {
+    let raw = model.label.clone().unwrap_or_else(|| {
+        model
+            .path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "model".to_string())
+    });
+    let mut clean = String::new();
+    for character in raw.chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+            clean.push(character);
+        } else if !clean.is_empty() && !clean.ends_with('_') {
+            clean.push('_');
+        }
+    }
+    let clean = clean.trim_matches('_');
+    let base = if clean.is_empty() { "model" } else { clean };
+    format!("{base}.stl")
 }
 
 /// A short label for the profile's dispatch target. The label never contains an API key.
@@ -729,6 +779,8 @@ pub struct SliceBearApp {
     packed_base: Vec<PackedPart>,
     transforms: Vec<PartTransform>,
     transform_mode: TransformMode,
+    /// When set, editing one scale axis changes all three together.
+    scale_uniform: bool,
     transform_undo: Vec<Vec<PartTransform>>,
     transform_redo: Vec<Vec<PartTransform>>,
     drag_part: Option<usize>,
@@ -741,7 +793,6 @@ pub struct SliceBearApp {
     rotate_base_deg: f64,
     drag_start_offset: [f64; 2],
     drag_start_lift: f64,
-    drag_start_scale: f64,
     /// The next click in the viewport places the picked face on the bed.
     pending_face: bool,
     show_overhangs: bool,
@@ -1052,6 +1103,7 @@ impl SliceBearApp {
             packed_base: Vec::new(),
             transforms: Vec::new(),
             transform_mode: TransformMode::Move,
+            scale_uniform: true,
             transform_undo: Vec::new(),
             transform_redo: Vec::new(),
             drag_part: None,
@@ -1063,7 +1115,6 @@ impl SliceBearApp {
             rotate_base_deg: 0.0,
             drag_start_offset: [0.0, 0.0],
             drag_start_lift: 0.0,
-            drag_start_scale: 1.0,
             pending_face: false,
             show_overhangs: false,
             part_context_menu: None,
@@ -1738,6 +1789,25 @@ impl SliceBearApp {
         self.invalidate_preview();
     }
 
+    /// Mirror the selected part on its local X (0), Y (1), or Z (2) axis.
+    fn mirror_selected(&mut self, axis: usize) {
+        let Some(index) = self.selected else {
+            return;
+        };
+        if axis >= 3 {
+            return;
+        }
+        let Some(current) = self.transforms.get(index).copied() else {
+            return;
+        };
+        self.snapshot_transforms();
+        let mut next = current;
+        next.mirror[axis] = !next.mirror[axis];
+        self.transforms[index] = next;
+        self.apply_transform(index);
+        self.invalidate_preview();
+    }
+
     /// Reset all manual transforms on the selected part back to identity.
     fn reset_selected_transform(&mut self) {
         let Some(index) = self.selected else {
@@ -1923,21 +1993,34 @@ impl SliceBearApp {
             snapshot |= resp.drag_started() || (resp.changed() && !resp.dragged());
             changed |= resp.changed();
         }
-        let mut percent = next.scale * 100.0;
-        let scale_resp = ui
-            .horizontal(|ui| {
-                ui.label("Scale (%)");
-                ui.add(
-                    egui::DragValue::new(&mut percent)
-                        .speed(1.0)
-                        .range(10.0..=1000.0),
-                )
-            })
-            .inner;
-        snapshot |= scale_resp.drag_started() || (scale_resp.changed() && !scale_resp.dragged());
-        if scale_resp.changed() {
-            next.scale = percent / 100.0;
-            changed = true;
+        ui.checkbox(&mut self.scale_uniform, "Lock uniform scale")
+            .on_hover_text("Edit X, Y and Z scale together");
+        for (axis, label) in ["Scale X (%)", "Scale Y (%)", "Scale Z (%)"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut percent = next.scale_xyz[axis] * 100.0;
+            let scale_resp = ui
+                .horizontal(|ui| {
+                    ui.label(label);
+                    ui.add(
+                        egui::DragValue::new(&mut percent)
+                            .speed(1.0)
+                            .range(10.0..=1000.0),
+                    )
+                })
+                .inner;
+            snapshot |=
+                scale_resp.drag_started() || (scale_resp.changed() && !scale_resp.dragged());
+            if scale_resp.changed() {
+                let value = percent / 100.0;
+                if self.scale_uniform {
+                    next.scale_xyz = [value; 3];
+                } else {
+                    next.scale_xyz[axis] = value;
+                }
+                changed = true;
+            }
         }
         if snapshot {
             self.snapshot_transforms();
@@ -1965,6 +2048,15 @@ impl SliceBearApp {
             }
             if ui.small_button("+90° Z").clicked() {
                 self.rotate_selected_90(2);
+            }
+            for (axis, label) in ["Mirror X", "Mirror Y", "Mirror Z"].into_iter().enumerate() {
+                if ui
+                    .selectable_label(current.mirror[axis], label)
+                    .on_hover_text("Flip the part on this local axis")
+                    .clicked()
+                {
+                    self.mirror_selected(axis);
+                }
             }
             if ui
                 .add_enabled(!current.is_identity(), egui::Button::new("Reset").small())
@@ -2405,7 +2497,6 @@ impl SliceBearApp {
         if let Some(t) = self.transforms.get(index).copied() {
             self.drag_start_offset = t.offset_mm;
             self.drag_start_lift = t.lift_mm;
-            self.drag_start_scale = t.scale;
         }
         match self.transform_mode {
             TransformMode::Move => {
@@ -2616,11 +2707,14 @@ impl SliceBearApp {
             }
             TransformMode::Scale => {
                 let factor = scale_drag_factor(delta);
-                let mut s = (transform.scale * factor).clamp(0.1, 10.0);
-                if modifiers.shift {
-                    s = (s * 20.0).round() / 20.0;
-                }
-                next.scale = s;
+                next.scale_xyz = transform.scale_xyz.map(|scale| {
+                    let scaled = (scale * factor).clamp(0.1, 10.0);
+                    if modifiers.shift {
+                        (scaled * 20.0).round() / 20.0
+                    } else {
+                        scaled
+                    }
+                });
             }
         }
         if let Some(slot) = self.transforms.get_mut(index) {
@@ -2768,9 +2862,14 @@ impl SliceBearApp {
                     }
                     TransformMode::Scale => {
                         let (min, max) = part.mesh.bounds();
+                        let [sx, sy, sz] = t.scale_xyz.map(|scale| scale * 100.0);
+                        let scale_text = if (sx - sy).abs() < 0.05 && (sx - sz).abs() < 0.05 {
+                            format!("{sx:.0}%")
+                        } else {
+                            format!("{sx:.0}/{sy:.0}/{sz:.0}%")
+                        };
                         format!(
-                            "Scale: {:.0}%  ({:.1} × {:.1} × {:.1} mm)",
-                            t.scale * 100.0,
+                            "Scale: {scale_text}  ({:.1} × {:.1} × {:.1} mm)",
                             max[0] - min[0],
                             max[1] - min[1],
                             max[2] - min[2]
@@ -3364,7 +3463,38 @@ impl SliceBearApp {
             .to_string();
         self.browse_name = self.suggested_file_name();
         self.save_prompt = Some(SavePrompt {
-            saved,
+            source: SaveSource::Gcode { saved },
+            target,
+            error: None,
+        });
+    }
+
+    fn open_export_stl_prompt(&mut self, local: usize, global: usize) {
+        if self.slicing {
+            self.set_notice(Notice::Error(
+                "Cancel the slice before exporting a mesh".to_string(),
+            ));
+            return;
+        }
+        let Some(model) = self.models.get(global) else {
+            return;
+        };
+        let name = suggested_stl_name(model);
+        let packed_matches = self.active_model_index(local) == Some(global);
+        let mesh = if packed_matches {
+            self.packed
+                .get(local)
+                .map_or_else(|| model.mesh.clone(), |part| part.mesh.clone())
+        } else {
+            model.mesh.clone()
+        };
+        let target = self.browse_dir.join(&name).display().to_string();
+        self.browse_name = name;
+        self.save_prompt = Some(SavePrompt {
+            source: SaveSource::Mesh {
+                mesh,
+                folder: self.browse_dir.clone(),
+            },
             target,
             error: None,
         });
@@ -3485,6 +3615,18 @@ impl SliceBearApp {
                     .print_edits
                     .differs
                     .then_some(self.print_edits.skirt_loops),
+                xy_hole_compensation_mm: self
+                    .print_edits
+                    .differs
+                    .then_some(self.print_edits.xy_hole_compensation_mm),
+                xy_contour_compensation_mm: self
+                    .print_edits
+                    .differs
+                    .then_some(self.print_edits.xy_contour_compensation_mm),
+                elephant_foot_compensation_mm: self
+                    .print_edits
+                    .differs
+                    .then_some(self.print_edits.elephant_foot_compensation_mm),
                 ironing: Some(self.print_edits.ironing),
                 sequential: Some(self.print_edits.sequential),
                 wall_ordering: Some(self.wall_ordering.clone()),
@@ -3594,9 +3736,9 @@ impl SliceBearApp {
         }
         let saved = self.dispatch_saved.take();
         let prompt_open = saved.as_ref().is_some_and(|saved| {
-            self.save_prompt
-                .as_ref()
-                .is_some_and(|prompt| prompt.saved == *saved)
+            self.save_prompt.as_ref().is_some_and(|prompt| {
+                matches!(&prompt.source, SaveSource::Gcode { saved: target } if target == saved)
+            })
         });
         match result {
             Ok(Ok(report)) => {
@@ -4516,6 +4658,7 @@ impl SliceBearApp {
         let mut remove_part = None;
         let mut repair_part = None;
         let mut split_part = None;
+        let mut export_part = None;
         let mut transform_inputs = false;
         let mut send_slice = false;
         let mut refresh_status = false;
@@ -5142,6 +5285,13 @@ impl SliceBearApp {
                                 split_part = Some(global);
                                 ui.close_menu();
                             }
+                            if ui
+                                .add_enabled(!self.slicing, egui::Button::new("Export STL..."))
+                                .clicked()
+                            {
+                                export_part = Some((local, global));
+                                ui.close_menu();
+                            }
                             if ui.button("Remove part").clicked() {
                                 remove_part = Some(global);
                                 ui.close_menu();
@@ -5342,6 +5492,9 @@ impl SliceBearApp {
         }
         if let Some(index) = split_part {
             self.split_model(index);
+        }
+        if let Some((local, global)) = export_part {
+            self.open_export_stl_prompt(local, global);
         }
         if let Some(index) = remove_part {
             if self.slicing {
@@ -6743,7 +6896,7 @@ impl SliceBearApp {
         let part_name = self.packed[part_index].name.clone();
         let palette = UiPalette::from_visuals(&ctx.style().visuals);
         let menu_w = 178.0_f32;
-        let menu_h = 276.0_f32;
+        let menu_h = 372.0_f32;
         let pos = egui::pos2(
             anchor.x.clamp(
                 viewport.left() + 6.0,
@@ -6802,6 +6955,14 @@ impl SliceBearApp {
                         self.rotate_selected_90(2);
                         close = true;
                     }
+                    for (axis, label) in
+                        ["Mirror X", "Mirror Y", "Mirror Z"].into_iter().enumerate()
+                    {
+                        if btn(ui, label) {
+                            self.mirror_selected(axis);
+                            close = true;
+                        }
+                    }
                     if btn(ui, "Fit selected (Z)") {
                         self.fit_selected_smooth(ctx, bed);
                         close = true;
@@ -6819,6 +6980,12 @@ impl SliceBearApp {
                     if btn(ui, "Split to objects") {
                         if let Some(global) = self.active_model_index(part_index) {
                             self.split_model(global);
+                        }
+                        close = true;
+                    }
+                    if btn(ui, "Export STL...") {
+                        if let Some(global) = self.active_model_index(part_index) {
+                            self.open_export_stl_prompt(part_index, global);
                         }
                         close = true;
                     }
@@ -6855,6 +7022,11 @@ impl SliceBearApp {
             return;
         }
         let directory = self.browse_dir.clone();
+        let wanted_extension = self
+            .save_prompt
+            .as_ref()
+            .map_or("gcode", SavePrompt::extension);
+        let wanted_mesh = self.save_prompt.as_ref().is_some_and(SavePrompt::is_mesh);
         let mut entries = Vec::new();
         let mut read_error = None;
         match std::fs::read_dir(&directory) {
@@ -6867,7 +7039,9 @@ impl SliceBearApp {
                         || path
                             .extension()
                             .and_then(|extension| extension.to_str())
-                            .is_some_and(|extension| extension.eq_ignore_ascii_case("gcode"))
+                            .is_some_and(|extension| {
+                                extension.eq_ignore_ascii_case(wanted_extension)
+                            })
                     {
                         entries.push((path, is_dir, name));
                     }
@@ -6927,7 +7101,11 @@ impl SliceBearApp {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.browse_name)
-                            .hint_text("File name.gcode")
+                            .hint_text(if wanted_mesh {
+                                "File name.stl"
+                            } else {
+                                "File name.gcode"
+                            })
                             .desired_width(300.0),
                     );
                     if ui.button("Use this name").clicked() {
@@ -7164,7 +7342,11 @@ impl SliceBearApp {
             Ok(target) => target,
             Err(error) => return self.fail_save(prompt, error),
         };
-        if let Err(error) = copy_slice_to_target(&prompt.saved, &target) {
+        let result = match &prompt.source {
+            SaveSource::Gcode { saved } => copy_slice_to_target(saved, &target),
+            SaveSource::Mesh { mesh, .. } => save_mesh_target(mesh, &target),
+        };
+        if let Err(error) = result {
             return self.fail_save(prompt, error);
         }
         if let Some(parent) = target
@@ -7176,8 +7358,13 @@ impl SliceBearApp {
         if let Some(name) = target.file_name() {
             self.browse_name = name.to_string_lossy().to_string();
         }
+        let exported_mesh = prompt.is_mesh();
         self.save_prompt = None;
-        self.set_notice(Notice::Info(format!("Saved {}", target.display())));
+        self.set_notice(Notice::Info(format!(
+            "{} {}",
+            if exported_mesh { "Exported" } else { "Saved" },
+            target.display()
+        )));
         ctx.request_repaint();
     }
 
@@ -7185,47 +7372,60 @@ impl SliceBearApp {
         let Some(mut prompt) = self.save_prompt.take() else {
             return;
         };
+        let is_mesh = prompt.is_mesh();
         let mut save = false;
         let mut browse = false;
         let mut close = false;
         let mut open_folder = false;
-        egui::Window::new("Save G-code to Drive")
-            .id(Id::new("save-slice"))
-            .collapsible(false)
-            .resizable(false)
-            .default_width(500.0)
-            .order(Order::Foreground)
-            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.label("Choose where to save the sliced G-code file on your computer.");
-                ui.add_space(5.0);
-                ui.label(RichText::new("Save path").strong());
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut prompt.target)
-                            .hint_text("part name.gcode")
-                            .desired_width(400.0),
-                    );
-                    if ui.button("Browse...").clicked() {
-                        browse = true;
-                    }
-                });
-                if let Some(error) = &prompt.error {
-                    ui.colored_label(Color32::from_rgb(255, 125, 125), error);
-                }
-                ui.add_space(5.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
-                        save = true;
-                    }
-                    if ui.button("Open folder").clicked() {
-                        open_folder = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
-                });
+        egui::Window::new(if is_mesh {
+            "Export STL"
+        } else {
+            "Save G-code to Drive"
+        })
+        .id(Id::new("save-slice"))
+        .collapsible(false)
+        .resizable(false)
+        .default_width(500.0)
+        .order(Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.label(if is_mesh {
+                "Choose where to save the binary STL of this part."
+            } else {
+                "Choose where to save the sliced G-code file on your computer."
             });
+            ui.add_space(5.0);
+            ui.label(RichText::new("Save path").strong());
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut prompt.target)
+                        .hint_text(if is_mesh {
+                            "part name.stl"
+                        } else {
+                            "part name.gcode"
+                        })
+                        .desired_width(400.0),
+                );
+                if ui.button("Browse...").clicked() {
+                    browse = true;
+                }
+            });
+            if let Some(error) = &prompt.error {
+                ui.colored_label(Color32::from_rgb(255, 125, 125), error);
+            }
+            ui.add_space(5.0);
+            ui.horizontal(|ui| {
+                if ui.button(if is_mesh { "Export" } else { "Save" }).clicked() {
+                    save = true;
+                }
+                if ui.button("Open folder").clicked() {
+                    open_folder = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            });
+        });
         if save {
             self.save_as(prompt, ctx);
             return;
@@ -7845,10 +8045,11 @@ mod tests {
         camera_screen_offset, copy_slice_to_target, fit_transform, format_bytes, format_filament,
         format_slice_time, format_travel, format_volume, network_destination, orbit_focus_from_pan,
         orbit_pan_for_focus, orientation_lines, resolve_machine, resolve_material,
-        resolve_save_target, saved_print_settings, split_loaded_model, split_models_at,
-        status_text, trim_stored_previews, view_preset_for_key, Catalog, LoadedModel, Plate,
-        PlateSlice, Preset, PrintEdits, SavePrompt, UiPrefs, UndoAction, ViewPreset, BOTTOM_PITCH,
-        FRONT_PITCH, MAX_STORED_PREVIEWS, PITCH_MAX, PITCH_MIN, SIDE_YAW, TOP_PITCH,
+        resolve_save_target, save_mesh_target, saved_print_settings, split_loaded_model,
+        split_models_at, status_text, suggested_stl_name, trim_stored_previews,
+        view_preset_for_key, Catalog, LoadedModel, Plate, PlateSlice, Preset, PrintEdits,
+        SavePrompt, SaveSource, UiPrefs, UndoAction, ViewPreset, BOTTOM_PITCH, FRONT_PITCH,
+        MAX_STORED_PREVIEWS, PITCH_MAX, PITCH_MIN, SIDE_YAW, TOP_PITCH,
     };
     use eframe::egui;
     use slicebear_core::dispatch::PrinterStatus;
@@ -8133,7 +8334,9 @@ mod tests {
     #[test]
     fn save_target_adds_an_extension_and_uses_the_saved_folder() {
         let prompt = SavePrompt {
-            saved: std::path::PathBuf::from("/tmp/slicebear/old.gcode"),
+            source: SaveSource::Gcode {
+                saved: std::path::PathBuf::from("/tmp/slicebear/old.gcode"),
+            },
             target: "new part".to_string(),
             error: None,
         };
@@ -8146,6 +8349,40 @@ mod tests {
             ..prompt
         };
         assert!(resolve_save_target(&empty).is_err());
+    }
+
+    #[test]
+    fn stl_export_target_adds_stl_and_writes_a_manifold_mesh() {
+        let mesh = slicebear_core::mesh::Mesh::load(&slicebear_core::paths::test_model()).unwrap();
+        let prompt = SavePrompt {
+            source: SaveSource::Mesh {
+                mesh: mesh.clone(),
+                folder: std::path::PathBuf::from("/tmp/slicebear"),
+            },
+            target: "split part".to_string(),
+            error: None,
+        };
+        let target = resolve_save_target(&prompt).unwrap();
+        assert_eq!(
+            target,
+            std::path::PathBuf::from("/tmp/slicebear/split part.stl")
+        );
+        let path =
+            std::env::temp_dir().join(format!("slicebear-ui-export-{}.stl", std::process::id()));
+        save_mesh_target(&mesh, &path).unwrap();
+        let reloaded = slicebear_core::mesh::Mesh::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(reloaded.diagnose().is_manifold());
+    }
+
+    #[test]
+    fn stl_export_name_uses_a_clean_split_label() {
+        let mesh = slicebear_core::mesh::Mesh::new(cube_tris(10.0, 0.0)).unwrap();
+        let mut model = test_loaded_model(mesh);
+        model.label = Some("multi.stl (1/2)".to_string());
+        assert_eq!(suggested_stl_name(&model), "multi_stl_1_2.stl");
+        model.label = None;
+        assert_eq!(suggested_stl_name(&model), "multi.stl");
     }
 
     #[test]

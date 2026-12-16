@@ -358,6 +358,17 @@ run a low-flow pass over each exposed top skin. The pass uses 0.1 mm lines at 10
 flow; `ironing_spacing_mm` and `ironing_flow_pct` change those values. It prints only
 the topmost layer of each local top, not every solid top shell layer.
 
+XY dimensional compensation is off by default. `xy_contour_compensation_mm`
+(`-1 .. 1`, default `0`) moves outer contours before slicing: positive values enlarge
+the outside and negative values shrink it. `xy_hole_compensation_mm` (`-1 .. 1`,
+default `0`) moves holes independently: positive values enlarge holes and negative
+values tighten them. `elephant_foot_compensation_mm` (`0 .. 1`, default `0`) applies
+to the first printed layer only, insetting outer contours and expanding holes. The
+same overrides are available as `--xy-contour-compensation`,
+`--xy-hole-compensation` and `--elephant-foot-compensation`, and in the **Print
+Settings** page. If an offset would erase a thin shape, that shape keeps its
+original outline.
+
 Sequential printing is off by default. Set `sequential = true` in `[print]`, pass
 `--sequential`, or tick **Print one object at a time** in the app to print each packed
 part to full height before the next one starts.
@@ -768,6 +779,13 @@ raw geometry. Use `--no-repair` to skip the pass entirely. In `slicebear-ui`, ea
 shows an **OK**, **Repaired**, or **! Mesh** badge in the Models list, **Repair mesh** in
 the part context menu runs the pass on demand, and **Auto-repair meshes** toggles the
 automatic pass on import and before slicing.
+
+To save the result, run `slicebear repair <in> -o <out>` or use **Export STL...** in the
+Models list or part context menu. Both write a deterministic binary STL with a fixed
+header and the repaired (or split) mesh. A repaired mesh loaded back from the exported
+file stays watertight. The desktop export uses the part's current plate position and
+transform when the plate is packed; the CLI exports the repaired mesh coordinates as
+loaded.
 
 ## Common errors
 

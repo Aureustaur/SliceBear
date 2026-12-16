@@ -696,6 +696,8 @@ fn build_machine_profile(
         max_line_width_ratio: 1.35,
         reverse_on_odd_overhangs: false,
         elephant_foot_compensation_mm: 0.0,
+        xy_hole_compensation_mm: 0.0,
+        xy_contour_compensation_mm: 0.0,
         extra_perimeters_on_overhangs: false,
         sequential: false,
         tree_supports: false,

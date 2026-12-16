@@ -217,6 +217,68 @@ pub fn inset(shapes: &[Shape], distance_mm: f64) -> Shapes {
         .collect()
 }
 
+/// Offset outer contours and holes independently in millimetres.
+///
+/// Positive `outer_mm` grows outer contours; negative shrinks them. Positive
+/// `hole_mm` grows holes; negative shrinks them. If an offset would erase a
+/// shape, that shape keeps its original geometry so thin parts never vanish.
+pub fn offset_outer_and_holes(shapes: &[Shape], outer_mm: f64, hole_mm: f64) -> Shapes {
+    if (outer_mm.abs() < 1e-12 && hole_mm.abs() < 1e-12) || shapes.is_empty() {
+        return shapes.to_vec();
+    }
+    let mut out = Vec::new();
+    for shape in shapes {
+        let Some(outer) = shape.first() else {
+            continue;
+        };
+        let outer_base = normalize(std::slice::from_ref(outer));
+        if outer_base.is_empty() {
+            continue;
+        }
+        let outer_offset = if outer_mm > 0.0 {
+            outset(&outer_base, outer_mm)
+        } else if outer_mm < 0.0 {
+            inset(&outer_base, -outer_mm)
+        } else {
+            outer_base
+        };
+        if outer_offset.is_empty() {
+            out.push(shape.clone());
+            continue;
+        }
+        if shape.len() == 1 {
+            out.extend(outer_offset);
+            continue;
+        }
+        let mut holes = Vec::new();
+        for hole in &shape[1..] {
+            let base = normalize(std::slice::from_ref(hole));
+            if base.is_empty() {
+                continue;
+            }
+            let offset = if hole_mm > 0.0 {
+                outset(&base, hole_mm)
+            } else if hole_mm < 0.0 {
+                inset(&base, -hole_mm)
+            } else {
+                base
+            };
+            holes.extend(offset);
+        }
+        let result = if holes.is_empty() {
+            outer_offset
+        } else {
+            difference(&outer_offset, &holes)
+        };
+        if result.is_empty() {
+            out.push(shape.clone());
+        } else {
+            out.extend(result);
+        }
+    }
+    out
+}
+
 fn circle(center: Point, radius: f64) -> Contour {
     let mut ring = Vec::with_capacity(ARC_SEGMENTS);
     for i in 0..ARC_SEGMENTS {
@@ -776,6 +838,57 @@ mod tests {
     fn inset_past_collapse_is_empty() {
         let inset = inset(&[square(4.0)], 3.0);
         assert!(area(&inset) < AREA_EPS);
+    }
+
+    fn square_with_hole(outer: f64, hole_min: f64, hole_max: f64) -> Shapes {
+        normalize(&[
+            vec![[0.0, 0.0], [outer, 0.0], [outer, outer], [0.0, outer]],
+            vec![
+                [hole_min, hole_min],
+                [hole_min, hole_max],
+                [hole_max, hole_max],
+                [hole_max, hole_min],
+            ],
+        ])
+    }
+
+    #[test]
+    fn outer_and_hole_offsets_are_independent() {
+        let shapes = square_with_hole(20.0, 7.0, 13.0);
+        let outer_only = offset_outer_and_holes(&shapes, 0.5, 0.0);
+        assert!(point_in_shapes([-0.25, 10.0], &outer_only));
+        assert!(!point_in_shapes([-0.75, 10.0], &outer_only));
+        assert!(
+            point_in_shapes([6.75, 10.0], &outer_only),
+            "a contour offset must not move the hole"
+        );
+        assert!(!point_in_shapes([7.25, 10.0], &outer_only));
+
+        let hole_only = offset_outer_and_holes(&shapes, 0.0, -0.5);
+        assert!(!point_in_shapes([-0.25, 10.0], &hole_only));
+        assert!(
+            point_in_shapes([7.25, 10.0], &hole_only),
+            "negative hole compensation must shrink the hole"
+        );
+        assert!(!point_in_shapes([7.75, 10.0], &hole_only));
+    }
+
+    #[test]
+    fn hole_offset_grows_the_hole_without_moving_the_outer_contour() {
+        let shapes = square_with_hole(20.0, 7.0, 13.0);
+        let compensated = offset_outer_and_holes(&shapes, 0.0, 0.5);
+        assert_eq!(compensated.len(), 1);
+        assert!(!point_in_shapes([6.75, 10.0], &compensated));
+        assert!(point_in_shapes([6.25, 10.0], &compensated));
+        assert!(!point_in_shapes([-0.25, 10.0], &compensated));
+    }
+
+    #[test]
+    fn an_offset_that_would_erase_a_thin_part_keeps_it() {
+        let thin = vec![square(0.3)];
+        let safe = offset_outer_and_holes(&thin, -0.5, 0.0);
+        assert_eq!(safe.len(), 1);
+        assert!((area(&safe) - 0.09).abs() < 1e-6);
     }
 
     #[test]

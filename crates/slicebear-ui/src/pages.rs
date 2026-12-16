@@ -108,6 +108,8 @@ pub struct PrintEdits {
     pub overhang_50_pct_mm_s: f64,
     pub overhang_75_pct_mm_s: f64,
     pub elephant_foot_compensation_mm: f64,
+    pub xy_hole_compensation_mm: f64,
+    pub xy_contour_compensation_mm: f64,
     pub extra_perimeters_on_overhangs: bool,
     pub ironing: bool,
     pub sequential: bool,
@@ -156,6 +158,8 @@ impl Default for PrintEdits {
             overhang_50_pct_mm_s: 30.0,
             overhang_75_pct_mm_s: 20.0,
             elephant_foot_compensation_mm: 0.0,
+            xy_hole_compensation_mm: 0.0,
+            xy_contour_compensation_mm: 0.0,
             extra_perimeters_on_overhangs: false,
             ironing: false,
             sequential: false,
@@ -220,6 +224,8 @@ impl PrintEdits {
             overhang_50_pct_mm_s: resolved.speeds.overhang_50_pct_mm_s,
             overhang_75_pct_mm_s: resolved.speeds.overhang_75_pct_mm_s,
             elephant_foot_compensation_mm: resolved.print.elephant_foot_compensation_mm,
+            xy_hole_compensation_mm: resolved.print.xy_hole_compensation_mm,
+            xy_contour_compensation_mm: resolved.print.xy_contour_compensation_mm,
             extra_perimeters_on_overhangs: resolved.print.extra_perimeters_on_overhangs,
             ironing: resolved.print.ironing,
             sequential: resolved.print.sequential,
@@ -847,6 +853,18 @@ pub fn save_print_edits_to_machine(
             &format!("{:.1}", val.clamp(1.0, 200.0)),
         );
     }
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "xy_hole_compensation_mm",
+        &format!("{:.2}", edits.xy_hole_compensation_mm.clamp(-1.0, 1.0)),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "xy_contour_compensation_mm",
+        &format!("{:.2}", edits.xy_contour_compensation_mm.clamp(-1.0, 1.0)),
+    );
     text = upsert_toml_key(
         &text,
         "print",
@@ -1743,13 +1761,17 @@ nozzle_temp_c = 245
             scarf_length_mm: 16.0,
             scarf_steps: 20,
         };
-        let saved =
-            save_print_edits_to_machine(&dir, "test", &PrintEdits::default(), true, true, &stage5)
-                .and_then(|()| {
-                    std::fs::read_to_string(dir.join("test.toml"))
-                        .map_err(|error| error.to_string())
-                })
-                .unwrap();
+        let edits = PrintEdits {
+            xy_hole_compensation_mm: 0.25,
+            xy_contour_compensation_mm: -0.15,
+            elephant_foot_compensation_mm: 0.1,
+            ..PrintEdits::default()
+        };
+        let saved = save_print_edits_to_machine(&dir, "test", &edits, true, true, &stage5)
+            .and_then(|()| {
+                std::fs::read_to_string(dir.join("test.toml")).map_err(|error| error.to_string())
+            })
+            .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let profile: toml::Value = toml::from_str(&saved).unwrap();
         assert_eq!(
@@ -1768,6 +1790,18 @@ nozzle_temp_c = 245
         assert_eq!(profile["seam"]["position"].as_str(), Some("rear"));
         assert_eq!(profile["seam"]["scarf_length_mm"].as_float(), Some(16.0));
         assert_eq!(profile["seam"]["scarf_steps"].as_integer(), Some(20));
+        assert_eq!(
+            profile["print"]["xy_hole_compensation_mm"].as_float(),
+            Some(0.25)
+        );
+        assert_eq!(
+            profile["print"]["xy_contour_compensation_mm"].as_float(),
+            Some(-0.15)
+        );
+        assert_eq!(
+            profile["print"]["elephant_foot_compensation_mm"].as_float(),
+            Some(0.1)
+        );
         assert!(
             saved.contains("# keep this note"),
             "the comment on an unrelated key must survive: {saved}"

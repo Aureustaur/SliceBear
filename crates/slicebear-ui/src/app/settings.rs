@@ -180,9 +180,19 @@ pub(super) fn setting_help(key: &str) -> Option<SettingHelp> {
             "Too many fan-off layers soften tight bridges/overhangs right above the bed."
         ),
         "Elephant-foot compensation" => help!(
-            "Insets the layer-0 outer wall slightly in mm to offset first-layer squish.",
+            "Insets the layer-0 outer wall and expands holes slightly in mm to offset first-layer squish.",
             "Keeps bottom edges flush so mating parts slide together without trimming.",
             "Excessive compensation shrinks thin first-layer ribs or detaches tiny pins."
+        ),
+        "XY hole compensation" => help!(
+            "Moves every hole boundary in or out by this many millimetres on all layers.",
+            "Positive values enlarge holes for bolts and press fits; negative values tighten them.",
+            "Large offsets can merge close holes or thin the walls around them."
+        ),
+        "XY contour compensation" => help!(
+            "Moves every outer contour in or out by this many millimetres on all layers.",
+            "Positive values enlarge the outside for clearance fits; negative values shrink it.",
+            "Large offsets can erase thin walls or change how parts pack on the plate."
         ),
         "Emit Marlin Linear Advance (M900)" => help!(
             "Writes Marlin M900 K pressure-compensation commands into the G-code.",
@@ -1415,6 +1425,30 @@ impl SliceBearApp {
                                 }
                                 changed |= row!(
                                     search,
+                                    "XY hole compensation",
+                                    num(
+                                        ui,
+                                        "XY hole compensation",
+                                        &mut self.print_edits.xy_hole_compensation_mm,
+                                        -1.0..=1.0,
+                                        2,
+                                        " mm"
+                                    )
+                                );
+                                changed |= row!(
+                                    search,
+                                    "XY contour compensation",
+                                    num(
+                                        ui,
+                                        "XY contour compensation",
+                                        &mut self.print_edits.xy_contour_compensation_mm,
+                                        -1.0..=1.0,
+                                        2,
+                                        " mm"
+                                    )
+                                );
+                                changed |= row!(
+                                    search,
                                     "Elephant-foot compensation",
                                     num(
                                         ui,
@@ -1456,6 +1490,10 @@ impl SliceBearApp {
                             self.print_edits.overhang_75_pct_mm_s = base.overhang_75_pct_mm_s;
                             self.print_edits.elephant_foot_compensation_mm =
                                 base.elephant_foot_compensation_mm;
+                            self.print_edits.xy_hole_compensation_mm =
+                                base.xy_hole_compensation_mm;
+                            self.print_edits.xy_contour_compensation_mm =
+                                base.xy_contour_compensation_mm;
                             self.print_edits.extra_perimeters_on_overhangs =
                                 base.extra_perimeters_on_overhangs;
                         }
@@ -3048,6 +3086,8 @@ mod tests {
             "Base retraction",
             "Branch spacing",
             "Elephant-foot compensation",
+            "XY hole compensation",
+            "XY contour compensation",
             "External perimeters",
             "Extrusion width",
             "Fan lead time",

@@ -215,5 +215,6 @@ blocker removes support from the column below. Remaining work is physical print 
   before slicing (vertex weld, degenerate/duplicate removal, consistent winding, boundary
   hole fill, outward shell orientation). Clean manifolds stay untouched. `--no-repair`
   skips the pass; the desktop app shows **OK** / **Repaired** / **! Mesh** badges and a
-  **Repair mesh** action.
+  **Repair mesh** action. `Mesh::write_binary_stl` writes a deterministic binary STL;
+  `slicebear repair <in> -o <out>` and **Export STL...** expose it in the CLI and UI.
 

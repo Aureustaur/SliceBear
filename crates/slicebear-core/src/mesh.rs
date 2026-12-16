@@ -91,6 +91,39 @@ impl Mesh {
         Mesh::new(triangles)
     }
 
+    /// Encode the mesh as a deterministic binary STL. The 80-byte header is fixed, the
+    /// triangle order is preserved, normals come from the vertex winding, and every
+    /// float is little-endian f32. The same mesh always produces the same bytes.
+    pub fn binary_stl(&self) -> Result<Vec<u8>> {
+        let count = u32::try_from(self.triangles.len())
+            .map_err(|_| Error::mesh("too many triangles for a binary STL"))?;
+        let mut bytes = Vec::with_capacity(84 + self.triangles.len() * 50);
+        let mut header = [0u8; 80];
+        let marker = b"SliceBear binary STL";
+        header[..marker.len()].copy_from_slice(marker);
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(&count.to_le_bytes());
+        for triangle in &self.triangles {
+            let normal = triangle_normal(triangle);
+            for value in normal {
+                bytes.extend_from_slice(&(value as f32).to_le_bytes());
+            }
+            for vertex in triangle {
+                for value in vertex {
+                    bytes.extend_from_slice(&(*value as f32).to_le_bytes());
+                }
+            }
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+        }
+        Ok(bytes)
+    }
+
+    /// Write a binary STL file that `Mesh::load_stl` can read back.
+    pub fn write_binary_stl(&self, path: &Path) -> Result<()> {
+        let bytes = self.binary_stl()?;
+        std::fs::write(path, bytes).map_err(|error| Error::io(path.display(), error))
+    }
+
     /// Read a Wavefront OBJ. Geometry is all this slicer needs: vertex positions and
     /// polygonal faces, triangulated as a fan. Texture coordinates, normals, groups and
     /// materials are deliberately ignored.
@@ -355,6 +388,24 @@ impl Mesh {
     /// Split the mesh into one mesh per connected shell.
     pub fn split_components(&self) -> Vec<Self> {
         crate::mesh_repair::split_components(self)
+    }
+}
+
+/// Unit normal for a triangle, or zero when the triangle is degenerate.
+fn triangle_normal(triangle: &Tri) -> Vec3 {
+    let [a, b, c] = *triangle;
+    let first = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let second = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let cross = [
+        first[1] * second[2] - first[2] * second[1],
+        first[2] * second[0] - first[0] * second[2],
+        first[0] * second[1] - first[1] * second[0],
+    ];
+    let length = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+    if length > 0.0 {
+        [cross[0] / length, cross[1] / length, cross[2] / length]
+    } else {
+        [0.0, 0.0, 0.0]
     }
 }
 
@@ -776,5 +827,41 @@ mod tests {
         assert!((min[0]).abs() < 1e-9);
         assert!((max[0] - 10.0).abs() < 1e-9);
         assert!((max[2] - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn binary_stl_export_is_deterministic_and_round_trips() {
+        let cube = Mesh::load(&crate::paths::test_model()).unwrap();
+        let mut damaged = cube.triangles.clone();
+        damaged.push(cube.triangles[0]);
+        let damaged = Mesh::new(damaged).unwrap();
+        assert!(!damaged.diagnose().is_manifold());
+
+        let (repaired, report) = damaged.repair();
+        assert!(report.changed());
+        assert!(repaired.diagnose().is_manifold());
+        let first = repaired.binary_stl().unwrap();
+        let second = repaired.binary_stl().unwrap();
+        assert_eq!(first, second, "the same mesh must produce the same bytes");
+        assert_eq!(first.len(), 84 + repaired.triangles.len() * 50);
+        assert_eq!(&first[..9], b"SliceBear");
+        let count = u32::from_le_bytes(first[80..84].try_into().unwrap()) as usize;
+        assert_eq!(count, repaired.triangles.len());
+
+        let path = std::env::temp_dir().join(format!(
+            "slicebear-repaired-{}-repair.stl",
+            std::process::id()
+        ));
+        repaired.write_binary_stl(&path).unwrap();
+        let reloaded = Mesh::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(reloaded.triangles.len(), cube.triangles.len());
+        assert!(reloaded.diagnose().is_manifold());
+        let (min, max) = reloaded.bounds();
+        let (cube_min, cube_max) = cube.bounds();
+        for axis in 0..3 {
+            assert!((min[axis] - cube_min[axis]).abs() < 1e-4);
+            assert!((max[axis] - cube_max[axis]).abs() < 1e-4);
+        }
     }
 }

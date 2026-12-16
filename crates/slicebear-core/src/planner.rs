@@ -68,6 +68,10 @@ pub struct PlanSettings {
     pub reverse_on_odd_overhangs: bool,
     /// First-layer XY inward inset in millimetres. Zero disables compensation.
     pub elephant_foot_compensation_mm: f64,
+    /// XY hole compensation in millimetres. Positive enlarges holes.
+    pub xy_hole_compensation_mm: f64,
+    /// XY contour compensation in millimetres. Positive enlarges outer contours.
+    pub xy_contour_compensation_mm: f64,
     /// Add an extra backing inner perimeter on layers with overhangs.
     pub extra_perimeters_on_overhangs: bool,
     /// Run a low-flow ironing pass over exposed top skins.
@@ -261,6 +265,29 @@ pub fn plan(
         indexed_shapes: geom::IndexedShapes,
     }
 
+    let contour_comp = settings.xy_contour_compensation_mm.clamp(-1.0, 1.0);
+    let hole_comp = settings.xy_hole_compensation_mm.clamp(-1.0, 1.0);
+    let xy_compensated: Vec<Shapes> = layers
+        .iter()
+        .map(|layer| geom::offset_outer_and_holes(&layer.shapes, contour_comp, hole_comp))
+        .collect();
+    let compensated_layers: Vec<Shapes> = xy_compensated
+        .iter()
+        .enumerate()
+        .map(|(index, shapes)| {
+            let elephant = if first_emitted_index == Some(index) {
+                settings.elephant_foot_compensation_mm.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if elephant > 0.0 {
+                geom::offset_outer_and_holes(shapes, -elephant, elephant)
+            } else {
+                shapes.clone()
+            }
+        })
+        .collect();
+
     // Phase A (parallel across CPU cores, deterministic): perform all per-layer
     // polygon offsets, boolean differences, infill generation, and overhang/bridge
     // classification independently.
@@ -291,11 +318,12 @@ pub fn plan(
         };
         let bead_spacing = (width - layer_h * (1.0 - std::f64::consts::PI / 4.0)).max(width * 0.5);
 
+        let compensated = compensated_layers[index].as_slice();
         let mut skirt_paths: Vec<PlannedPath> = Vec::new();
         if is_first
             && settings.skirt_loops > 0
             && settings.auto_brim_mm <= 0.0
-            && !layer.shapes.is_empty()
+            && !compensated.is_empty()
         {
             let plate_safe = settings
                 .plate
@@ -303,7 +331,7 @@ pub fn plan(
             for loop_idx in 0..settings.skirt_loops {
                 let dist =
                     settings.skirt_distance_mm + width * 0.5 + loop_idx as f64 * bead_spacing;
-                let mut expanded = outset(&layer.shapes, dist);
+                let mut expanded = outset(compensated, dist);
                 if let Some(safe) = plate_safe.as_ref().filter(|s| !s.is_empty()) {
                     expanded = intersection(&expanded, safe);
                 }
@@ -339,7 +367,7 @@ pub fn plan(
             let mut distance = width * 0.5;
             let mut loops = 0;
             while distance <= settings.auto_brim_mm + 1e-9 && loops < 24 {
-                let mut expanded = outset(&layer.shapes, distance);
+                let mut expanded = outset(compensated, distance);
                 if let Some(plate) = settings.plate {
                     expanded = intersection(&expanded, &[plate.shape()]);
                 }
@@ -371,19 +399,7 @@ pub fn plan(
             }
         }
 
-        let base_shapes = if is_first && settings.elephant_foot_compensation_mm > 0.0 {
-            let shrunk = inset(
-                &layer.shapes,
-                settings.elephant_foot_compensation_mm.min(1.0),
-            );
-            if shrunk.is_empty() {
-                layer.shapes.clone()
-            } else {
-                shrunk
-            }
-        } else {
-            layer.shapes.clone()
-        };
+        let base_shapes = compensated.to_vec();
         let mut thin_wall_paths = Vec::new();
         let perimeter_shapes = if settings.arachne {
             let mut eligible = Vec::new();
@@ -458,10 +474,12 @@ pub fn plan(
         }
 
         // Compute layer-minus-previous ONCE for overhang and bridge classification.
+        // Use the XY-compensated contours without the first-layer elephant-foot inset,
+        // so normal edges do not become false overhangs.
         let overhang = if is_first || index == 0 {
             Vec::new()
         } else {
-            difference(&layer.shapes, &layers[index - 1].shapes)
+            difference(compensated, &xy_compensated[index - 1])
         };
         if settings.extra_perimeters_on_overhangs && !overhang.is_empty() && settings.perimeters > 0
         {
@@ -789,10 +807,10 @@ pub fn plan(
         // first layer, trimmed clear of the part footprint so it never fuses to the model.
         if is_first && !support_body.is_empty() {
             let keepout_gap = (width * 1.2).max(0.6) + settings.auto_brim_mm.max(0.0);
-            let model_keepout = if layer.shapes.is_empty() {
+            let model_keepout = if compensated.is_empty() {
                 Vec::new()
             } else {
-                outset(&layer.shapes, keepout_gap)
+                outset(compensated, keepout_gap)
             };
             let mut brim_region = outset(&support_body, SUPPORT_BRIM_MM);
             if let Some(plate) = settings.plate {
@@ -829,9 +847,8 @@ pub fn plan(
         // with a solid first-layer pad for bed adhesion.
         if !support_body.is_empty() {
             let keep_hole = |contour: &[Point]| -> bool {
-                !layer.shapes.is_empty()
-                    && !intersection(&geom::normalize(&[contour.to_vec()]), &layer.shapes)
-                        .is_empty()
+                !compensated.is_empty()
+                    && !intersection(&geom::normalize(&[contour.to_vec()]), compensated).is_empty()
             };
             let mut body_paths = Vec::new();
             let outer_region = inset(&support_body, width * 0.5);
@@ -884,7 +901,7 @@ pub fn plan(
         // Contact interface.
         let interface_paths = roof_paths(
             &support_interface,
-            &layer.shapes,
+            compensated,
             width,
             settings.support_interface_spacing_mm,
         );
@@ -907,8 +924,7 @@ pub fn plan(
             }
         }
 
-        let mut walls: Vec<Vec<Point>> = layer
-            .shapes
+        let mut walls: Vec<Vec<Point>> = compensated
             .iter()
             .flat_map(|shape| shape.iter())
             .filter(|contour| geom::signed_area(contour).abs() > 1e-4)
@@ -919,7 +935,7 @@ pub fn plan(
                 .abs()
                 .total_cmp(&geom::signed_area(a).abs())
         });
-        let indexed_shapes = geom::IndexedShapes::build(&layer.shapes);
+        let indexed_shapes = geom::IndexedShapes::build(compensated);
 
         Some(LayerDraft {
             index,
@@ -2059,6 +2075,40 @@ mod tests {
         }
     }
 
+    fn square_with_hole_layer(z: f64) -> RawLayer {
+        RawLayer {
+            z,
+            shapes: normalize(&[
+                vec![[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]],
+                vec![[-2.0, -2.0], [-2.0, 2.0], [2.0, 2.0], [2.0, -2.0]],
+            ]),
+            open_chains: 0,
+        }
+    }
+
+    /// Maximum absolute X/Y of the outer and hole perimeter rings.
+    fn outer_and_hole_extents(layer: &PlannedLayer) -> (f64, f64) {
+        let mut outer = f64::NEG_INFINITY;
+        let mut hole = f64::NEG_INFINITY;
+        for path in layer
+            .paths
+            .iter()
+            .filter(|path| path.role == Role::OuterPerimeter)
+        {
+            let extent = path
+                .points
+                .iter()
+                .map(|point| point[0].abs().max(point[1].abs()))
+                .fold(0.0_f64, f64::max);
+            if extent > 5.0 {
+                outer = outer.max(extent);
+            } else {
+                hole = hole.max(extent);
+            }
+        }
+        (outer, hole)
+    }
+
     fn settings() -> PlanSettings {
         PlanSettings {
             layer_height_mm: 0.2,
@@ -2079,6 +2129,8 @@ mod tests {
             max_line_width_ratio: 1.35,
             reverse_on_odd_overhangs: false,
             elephant_foot_compensation_mm: 0.0,
+            xy_hole_compensation_mm: 0.0,
+            xy_contour_compensation_mm: 0.0,
             extra_perimeters_on_overhangs: false,
             ironing: false,
             ironing_spacing_mm: 0.1,
@@ -3189,6 +3241,57 @@ mod tests {
         };
         assert!((max_x(&baseline[0]) - max_x(&compensated[0]) - 0.2).abs() < 1e-3);
         assert!((max_x(&baseline[1]) - max_x(&compensated[1])).abs() < 1e-6);
+    }
+
+    #[test]
+    fn xy_compensation_moves_outer_contours_and_holes_independently() {
+        let layers = vec![square_with_hole_layer(0.2), square_with_hole_layer(0.4)];
+        let mut s = settings();
+        s.perimeters = 1;
+        s.infill_density = 0.0;
+        s.top_solid_layers = 0;
+        s.bottom_solid_layers = 0;
+        let baseline = plan(&layers, &s, None);
+        let baseline_outer = outer_and_hole_extents(&baseline[0]).0;
+        let baseline_hole = outer_and_hole_extents(&baseline[0]).1;
+
+        s.xy_contour_compensation_mm = 0.5;
+        let contour = plan(&layers, &s, None);
+        let (contour_outer, contour_hole) = outer_and_hole_extents(&contour[0]);
+        assert!((contour_outer - baseline_outer - 0.5).abs() < 1e-3);
+        assert!((contour_hole - baseline_hole).abs() < 1e-3);
+
+        s.xy_contour_compensation_mm = 0.0;
+        s.xy_hole_compensation_mm = 0.4;
+        let larger_hole = plan(&layers, &s, None);
+        let (larger_outer, larger_hole) = outer_and_hole_extents(&larger_hole[0]);
+        assert!((larger_outer - baseline_outer).abs() < 1e-3);
+        assert!((larger_hole - baseline_hole - 0.4).abs() < 1e-3);
+
+        s.xy_hole_compensation_mm = -0.4;
+        let smaller_hole = plan(&layers, &s, None);
+        let (smaller_outer, smaller_hole) = outer_and_hole_extents(&smaller_hole[0]);
+        assert!((smaller_outer - baseline_outer).abs() < 1e-3);
+        assert!((smaller_hole - baseline_hole + 0.4).abs() < 1e-3);
+    }
+
+    #[test]
+    fn elephant_foot_compensation_expands_first_layer_holes_only() {
+        let layers = vec![square_with_hole_layer(0.2), square_with_hole_layer(0.4)];
+        let mut s = settings();
+        s.perimeters = 1;
+        s.infill_density = 0.0;
+        s.top_solid_layers = 0;
+        s.bottom_solid_layers = 0;
+        let baseline = plan(&layers, &s, None);
+
+        s.elephant_foot_compensation_mm = 0.2;
+        let compensated = plan(&layers, &s, None);
+        let baseline_hole = outer_and_hole_extents(&baseline[0]).1;
+        let first_hole = outer_and_hole_extents(&compensated[0]).1;
+        let second_hole = outer_and_hole_extents(&compensated[1]).1;
+        assert!((first_hole - baseline_hole - 0.2).abs() < 1e-3);
+        assert!((second_hole - baseline_hole).abs() < 1e-6);
     }
 
     #[test]

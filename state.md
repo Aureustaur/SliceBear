@@ -1,9 +1,9 @@
 # SliceBear project state
 
-Date: 2026-12-15 (UTC)
-Branch: `main` at `7f6461c`; v1.23.0 is released
+Date: 2026-12-16 (UTC)
+Branch: `main` at `53316e0`; v1.23.0 is released; worktree adds roadmap items 1.3, 1.4 and 1.5
 Version: 1.23.0 (tag `v1.23.0` pushed; the release workflow publishes from the tag)
-Last batch commit: `feat(ui): add Split to objects with undo and refresh repair notice` (`7f6461c`)
+Last batch commit: `ci: drop macOS build jobs` (`53316e0`)
 Local install: `~/.local/bin/{slicebear,slicebear-ui,slicebear-import}` (rebuilt and installed from v1.23.0)
 Since v1.22.0 (now in v1.23.0): adds native 3D mesh diagnostics and automatic repair in `slicebear-core`, `--no-repair` on the CLI, mesh health badges and **Repair mesh** in the desktop app, and **Auto-repair meshes** toggles; a code review fixed false repair reports, moved per-part repair before object/paint metadata, surfaced unfixable mesh issues, and hardened concave hole filling.
 
@@ -16,6 +16,33 @@ Since v1.22.0 (now in v1.23.0): adds native 3D mesh diagnostics and automatic re
 - **Repair notice fix.** Manual mesh repair now replaces a stale load error notice with the repair summary.
 - **Tests added.** Core: `split_components_separates_disjoint_shells_in_input_order`, `split_components_keeps_a_single_shell_whole`. Pipeline: `split_components_separates_multi_body_mesh_and_packs_cleanly`. UI: `split_loaded_model_keeps_geometry_and_paint`, `split_models_replaces_one_part_and_undo_restores_it`, `model_undo_and_redo_round_trip_remove_and_clear`, `split_models_ignores_a_single_shell`.
 - **Checks.** A headless run on a virtual display checked the `OK` / `! Mesh` / `Repaired` badges, both repair paths, and the **Auto-repair meshes** toggle. CI run [49591685214](https://github.com/Aureustaur/SliceBear/actions/runs/49591685214) passed all jobs.
+
+## Roadmap item 1.5: Export repaired or split STL
+
+`Mesh::binary_stl` and `Mesh::write_binary_stl` in `mesh.rs` write deterministic binary STL. The export uses a fixed 80-byte header, preserved triangle order, winding-based normals, little-endian f32 values and zero attribute bytes. The same mesh always produces the same bytes.
+
+- **Desktop app.** **Export STL...** is in the Models list context menu and the part right-click menu. It opens the shared export prompt, filters the file browser to `.stl`, adds the `.stl` extension when missing, and reports export errors in the prompt. When the part is packed, it exports the current placed and transformed mesh; otherwise it exports the repaired or split source mesh.
+- **CLI.** `slicebear repair <in> -o <out>` loads STL, OBJ or 3MF, runs the same repair pass as slicing, prints the model, repair and output summary, and writes a binary STL. Optional 3MF export is not included.
+- **Docs.** README, `docs/PRINTERS.md` and `docs/SPEC.md` describe the repair command, the export action and the deterministic binary format.
+- **Tests added.** Core: `binary_stl_export_is_deterministic_and_round_trips`. CLI: `the_repair_command_parses_input_and_output`, `repair_command_writes_a_manifold_binary_stl`. UI: `stl_export_target_adds_stl_and_writes_a_manifold_mesh`, `stl_export_name_uses_a_clean_split_label`.
+- **Checks.** fmt, clippy with `-D warnings`, and the workspace tests passed locally.
+
+## Roadmap item 1.4: XY hole, XY contour and elephant-foot compensation
+
+`[print]` in `config.rs` adds `xy_hole_compensation_mm` and `xy_contour_compensation_mm` in `-1 .. 1` mm and validates `elephant_foot_compensation_mm` in `0 .. 1` mm. Positive hole compensation enlarges holes; positive contour compensation enlarges outer contours. `geom::offset_outer_and_holes` offsets outer contours and holes independently and keeps a shape's original outline if an offset would erase it.
+
+- **Planner.** XY compensation applies on every layer. Elephant-foot compensation applies to the first printed layer only, insetting outer walls and expanding holes. Overhang classification uses the XY-compensated contours without the first-layer inset so normal edges do not become false overhangs.
+- **CLI and desktop app.** `Overrides` carries all three values. CLI flags are `--xy-hole-compensation`, `--xy-contour-compensation` and `--elephant-foot-compensation`. The Print Settings page has matching sliders with validation, reset and profile save support.
+- **Tests added.** Core: `outer_and_hole_offsets_are_independent`, `hole_offset_grows_the_hole_without_moving_the_outer_contour`, `an_offset_that_would_erase_a_thin_part_keeps_it`, `xy_compensation_moves_outer_contours_and_holes_independently`, `elephant_foot_compensation_expands_first_layer_holes_only`, `compensation_settings_are_validated`. CLI: `the_compensation_flags_parse_positive_and_negative_values`. UI: the print-save test checks all three keys.
+- **Checks.** fmt, clippy with `-D warnings`, and the workspace tests passed locally.
+
+## Roadmap item 1.3: Mirror and non-uniform scale
+
+`PartTransform` in `crates/slicebear-ui/src/transform.rs` now has `scale_xyz: [f64; 3]` and `mirror: [bool; 3]`. Mirror and scale act on the local axes before rotation, then rotation applies X, Y, Z. `transformed_part` flips triangle winding when an odd number of axes are mirrored, so normals, overhang sampling and signed volume stay outward.
+
+- **Desktop app.** The Transform panel has Scale X/Y/Z fields with a **Lock uniform scale** toggle (on by default) and **Mirror X / Y / Z** toggles. The viewport right-click menu has **Mirror X / Y / Z** actions. The scale gizmo scales all three axes, and its drag readout shows separate percentages when the scales differ.
+- **Tests added.** `non_uniform_scale_changes_each_axis_before_rotation`, `mirror_flips_winding_only_for_an_odd_number_of_axes`.
+- **Checks.** fmt, clippy with `-D warnings`, and the workspace tests passed locally.
 
 ## Release v1.23.0
 
@@ -231,7 +258,7 @@ bash scripts/check-release-metadata.sh
 
 v1.23.0 tree: **539** tests in 12 suites (11, 324, 12, 4, 61, 2, 5, 0, 12, 6, 102, 0; no doc tests). fmt, clippy with `-D warnings`, the workspace tests, the release metadata check, and the local install all passed before the tag.
 
-Current `main` tree after `7f6461c`: **546** tests in 12 suites (11, 326, 12, 4, 62, 2, 5, 0, 12, 6, 106, 0; no doc tests). fmt, clippy with `-D warnings`, and the workspace tests passed, and CI run 49591685214 passed.
+Current worktree after `53316e0` plus items 1.3, 1.4 and 1.5: **560** tests in 12 suites (14, 333, 12, 4, 62, 2, 5, 0, 12, 6, 110, 0; no doc tests). fmt, clippy with `-D warnings`, and the workspace tests passed locally. CI run 49604081138 passed for `53316e0`.
 
 The metadata check also compares the README badge, the README intro line and the
 four workspace entries in `Cargo.lock` with the version in `Cargo.toml`.

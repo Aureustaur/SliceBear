@@ -331,7 +331,7 @@ The settings tabs (**Print Settings**, **Filaments**, **Spools**, **Printers**) 
 
 A **Paint** row adds **Support**, **Blocker** and **Erase** brushes. Painted faces are tinted green or red; a support mark forces a tree under the face and a blocker removes support below it. Painting support turns the support pass on. **Calibrate** (and Quick Tune) opens the tower generator for the selected profile, and **Write Result to Profile** saves the measured value—with *"Also save calibrated value to active spool (<name>) for <machine>"* enabled by default when the active spool matches the selected material so calibrated values also save into `[spools.machines.<machine_id>]` in `filament.toml`. The footer reports the estimated print time, filament mass and cost; a price appears when the material sets `cost_per_kg`. The print settings also include **Print one object at a time** for sequential printing.
 
-Use **Model** and **Layers** to switch between the packed plate and the last toolpath. In **Model** view, the **Overhangs** toggle (`H` key) renders a pre-slice overhang heatmap above the critical angle, a circular 6-axis 3D orientation gizmo lets you snap views, and right-clicking a part opens the part context menu (**Duplicate**, **Place on face...**, **Largest face down**, **Center on bed**, **Drop to bed**, **Rotate Z +90°**, **Fit selected**, **Reset transform**, **Remove part**). **Fit** shows the whole plate or toolpath, while **Fit selected** zooms and centres the model selected in the Models list. **Iso**, **Top**, **Front** and **Side** set the camera with smooth easing. Drag to orbit, use the wheel to zoom around the pointer, shift-drag, right-drag or middle-drag to pan, or double-click to reset the camera and fit the view. **Iso**, **Top**, **Front** and **Side** also work in the 3D layer view. **Layers** opens a 3D stack of the sliced model by default; the current layer is orange while the other layers are dim. Drag to orbit the stack, or click **3D** to switch to one flat layer that pans with a drag. The layer view has a colour legend, a travel switch, a layer counter, and Left/Right arrow keys. A warning shows when slice settings have changed. Errors stay in the status bar until dismissed, and removing a model or clearing the plate can be undone. Each model in the Models list shows a mesh health badge (**OK**, **Repaired** with its summary, or **! Mesh** with the remaining issues). **Repair mesh** in the right-click part menu runs the repair pass on one part, and **Auto-repair meshes** in Quick settings and Settings controls the automatic pass on import and before slicing.
+Use **Model** and **Layers** to switch between the packed plate and the last toolpath. In **Model** view, the **Overhangs** toggle (`H` key) renders a pre-slice overhang heatmap above the critical angle, a circular 6-axis 3D orientation gizmo lets you snap views, and right-clicking a part opens the part context menu (**Duplicate**, **Place on face...**, **Largest face down**, **Center on bed**, **Drop to bed**, **Rotate Z +90°**, **Mirror X**, **Mirror Y**, **Mirror Z**, **Fit selected**, **Reset transform**, **Repair mesh**, **Split to objects**, **Export STL...**, **Remove part**). The Transform panel has separate X, Y and Z scale fields, a **Lock uniform scale** toggle, and **Mirror X / Y / Z** buttons. **Fit** shows the whole plate or toolpath, while **Fit selected** zooms and centres the model selected in the Models list. **Iso**, **Top**, **Front** and **Side** set the camera with smooth easing. Drag to orbit, use the wheel to zoom around the pointer, shift-drag, right-drag or middle-drag to pan, or double-click to reset the camera and fit the view. **Iso**, **Top**, **Front** and **Side** also work in the 3D layer view. **Layers** opens a 3D stack of the sliced model by default; the current layer is orange while the other layers are dim. Drag to orbit the stack, or click **3D** to switch to one flat layer that pans with a drag. The layer view has a colour legend, a travel switch, a layer counter, and Left/Right arrow keys. A warning shows when slice settings have changed. Errors stay in the status bar until dismissed, and removing a model or clearing the plate can be undone. Each model in the Models list shows a mesh health badge (**OK**, **Repaired** with its summary, or **! Mesh** with the remaining issues). **Repair mesh** in the right-click part menu runs the repair pass on one part, and **Auto-repair meshes** in Quick settings and Settings controls the automatic pass on import and before slicing. **Export STL...** in the Models list or part context menu saves the repaired or split part as a binary STL.
 
 Keyboard shortcuts: **F1** opens the shortcut sheet. **F** fits the view, **H** toggles the overhang heatmap, **Ctrl+O** focuses the mesh path field, **Ctrl+Enter** slices the plate, **Ctrl+Shift+Enter** slices and sends it, **Delete** or **Backspace** removes the selected model, and **Esc** dismisses the status message or closes the file browser. Camera keys **0**, **1**, **3**, **4** and **5** set Iso, Top, Front, Right and Bottom; **Z** fits the selected part. Editing keys **M**, **R** and **S** set Move, Rotate and Scale, **A** auto-arranges, **Shift+F** places a face on the bed, and **Ctrl+Z** / **Ctrl+Y** undo and redo a transform.
 
@@ -387,6 +387,9 @@ cargo run --release -- slice tests/100mm_test_cube.stl \
 | `--infill-pattern <PATTERN>` | *(from preset)* | Override infill pattern: `rectilinear`, `grid`, `cross-hatch`, `gyroid`, `adaptive-cubic`, `lightning`, or `auto` |
 | `--supports` | `false` | Generate organic tree supports for overhangs |
 | `--no-supports` | `false` | Turn tree supports off even when the profile enables them |
+| `--xy-hole-compensation <MM>` | *(from profile)* | Shift hole boundaries (`-1..=1` mm); positive enlarges holes |
+| `--xy-contour-compensation <MM>` | *(from profile)* | Shift outer contours (`-1..=1` mm); positive enlarges the outside |
+| `--elephant-foot-compensation <MM>` | *(from profile)* | Inset first-layer outer walls and expand holes (`0..=1` mm) |
 | `--ironing` | `false` | Run a low-flow ironing pass over exposed top surfaces |
 | `--sequential` | `false` | Print each packed part to full height before the next one |
 | `--no-repair` | `false` | Skip automatic 3D mesh repair before slicing (repair is on by default) |
@@ -439,6 +442,22 @@ cargo run --release -- calibrate temp \
   --machine bearpole --material pla --preset functional --result 215 \
   -o tower.gcode
 ```
+
+### Repair or export a mesh
+
+`slicebear repair <in> -o <out>` loads an STL, OBJ or 3MF, runs the same deterministic
+repair pass as slicing, and writes a binary STL. The output has a fixed 80-byte header,
+little-endian f32 values, winding-based normals and the preserved triangle order, so the
+same mesh always produces the same bytes.
+
+```bash
+cargo run --release -- repair broken.stl -o repaired.stl
+```
+
+In the desktop app, **Export STL...** in the Models list context menu or the part
+right-click menu writes the repaired or split part as a binary STL. When a packed plate
+is ready, the export uses the part's current orientation, scale, mirror and plate
+position.
 
 Every slice also writes 32x32, 48x48 and 300x300 PNG thumbnails in the G-code
 header, and the CLI summary and desktop app report the estimated print time,

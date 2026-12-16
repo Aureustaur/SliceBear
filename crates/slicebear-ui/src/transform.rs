@@ -9,14 +9,17 @@ use slicebear_core::mesh::Mesh;
 use slicebear_core::placement::{Orientation, PackedPart, DELTA_EDGE_MARGIN_MM};
 
 /// A user transform on top of the packed placement. All parts start at identity.
+/// Mirror and scale act on the local axes, then rotation is applied X then Y then Z.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PartTransform {
     /// Offset from the packed footprint centre, in millimetres.
     pub offset_mm: [f64; 2],
     /// Rotation about each axis, in degrees, applied X then Y then Z.
     pub rotation_deg: [f64; 3],
-    /// Uniform scale about the footprint centre.
-    pub scale: f64,
+    /// Scale about the footprint centre on each local axis.
+    pub scale_xyz: [f64; 3],
+    /// Mirror each local axis about the footprint centre.
+    pub mirror: [bool; 3],
     /// Height above the bed, in millimetres.
     pub lift_mm: f64,
 }
@@ -26,7 +29,8 @@ impl Default for PartTransform {
         Self {
             offset_mm: [0.0; 2],
             rotation_deg: [0.0; 3],
-            scale: 1.0,
+            scale_xyz: [1.0; 3],
+            mirror: [false; 3],
             lift_mm: 0.0,
         }
     }
@@ -36,7 +40,11 @@ impl PartTransform {
     pub fn is_identity(&self) -> bool {
         self.offset_mm == [0.0, 0.0]
             && self.rotation_deg == [0.0, 0.0, 0.0]
-            && (self.scale - 1.0).abs() < 1e-9
+            && self
+                .scale_xyz
+                .iter()
+                .all(|scale| (*scale - 1.0).abs() < 1e-9)
+            && self.mirror == [false; 3]
             && self.lift_mm.abs() < 1e-9
     }
 }
@@ -154,19 +162,31 @@ pub fn transformed_part(
     if transform.is_identity() {
         return Ok(base.clone());
     }
-    if !transform.scale.is_finite() || transform.scale <= 0.0 {
+    if transform
+        .scale_xyz
+        .iter()
+        .any(|scale| !scale.is_finite() || *scale <= 0.0)
+    {
         return Err("scale must be greater than zero".to_string());
     }
     let mut matrix = rotation_matrix(transform.rotation_deg);
     for row in &mut matrix {
-        for value in row {
-            *value *= transform.scale;
+        for (column, value) in row.iter_mut().enumerate() {
+            let sign = if transform.mirror[column] { -1.0 } else { 1.0 };
+            *value *= transform.scale_xyz[column] * sign;
         }
     }
     let mut mesh = base
         .mesh
         .transformed(&matrix, [0.0, 0.0, 0.0])
         .map_err(|error| error.to_string())?;
+    // A reflection reverses winding. Flip once for an odd number of mirrored axes so
+    // normals, overhang sampling and signed volume stay outward.
+    if transform.mirror.iter().filter(|&&mirror| mirror).count() % 2 == 1 {
+        for triangle in &mut mesh.triangles {
+            triangle.swap(1, 2);
+        }
+    }
     mesh.drop_to_bed();
     let (min, max) = mesh.bounds();
     let centre = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5];
@@ -515,6 +535,37 @@ mod tests {
         }
     }
 
+    fn closed_cube_part() -> PackedPart {
+        let triangles = vec![
+            [[0.0, 0.0, 0.0], [0.0, 10.0, 0.0], [20.0, 10.0, 0.0]],
+            [[0.0, 0.0, 0.0], [20.0, 10.0, 0.0], [20.0, 0.0, 0.0]],
+            [[0.0, 0.0, 5.0], [20.0, 0.0, 5.0], [20.0, 10.0, 5.0]],
+            [[0.0, 0.0, 5.0], [20.0, 10.0, 5.0], [0.0, 10.0, 5.0]],
+            [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 0.0, 5.0]],
+            [[0.0, 0.0, 0.0], [20.0, 0.0, 5.0], [0.0, 0.0, 5.0]],
+            [[0.0, 10.0, 0.0], [20.0, 10.0, 5.0], [20.0, 10.0, 0.0]],
+            [[0.0, 10.0, 0.0], [0.0, 10.0, 5.0], [20.0, 10.0, 5.0]],
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 5.0], [0.0, 10.0, 5.0]],
+            [[0.0, 0.0, 0.0], [0.0, 10.0, 5.0], [0.0, 10.0, 0.0]],
+            [[20.0, 0.0, 0.0], [20.0, 10.0, 0.0], [20.0, 10.0, 5.0]],
+            [[20.0, 0.0, 0.0], [20.0, 10.0, 5.0], [20.0, 0.0, 5.0]],
+        ];
+        PackedPart {
+            name: "closed cube".to_string(),
+            footprint_mm: [20.0, 10.0],
+            position_mm: [10.0, 5.0],
+            mesh: Mesh::new(triangles).expect("a closed test mesh"),
+            orientation: Orientation {
+                matrix: IDENTITY,
+                overhang_mm2: 0.0,
+                support_mm3: 0.0,
+                contact_mm2: 0.0,
+                center_of_mass_height_mm: 0.0,
+                height_mm: 5.0,
+            },
+        }
+    }
+
     #[test]
     fn rotation_matrix_turns_x_towards_y_for_ninety_degrees() {
         let matrix = rotation_matrix([0.0, 0.0, 90.0]);
@@ -547,7 +598,7 @@ mod tests {
         let part = cube_part();
         let transform = PartTransform {
             offset_mm: [30.0, -5.0],
-            scale: 2.0,
+            scale_xyz: [2.0; 3],
             ..PartTransform::default()
         };
         let moved = transformed_part(&part, &transform).expect("transform");
@@ -556,6 +607,69 @@ mod tests {
         assert!((moved.footprint_mm[0] - 40.0).abs() < 1e-6);
         let (min, _) = moved.mesh.bounds();
         assert!(min[2].abs() < 1e-6, "the part stays on the bed");
+    }
+
+    #[test]
+    fn non_uniform_scale_changes_each_axis_before_rotation() {
+        let part = cube_part();
+        let scaled = transformed_part(
+            &part,
+            &PartTransform {
+                scale_xyz: [2.0, 0.5, 3.0],
+                ..PartTransform::default()
+            },
+        )
+        .expect("transform");
+        assert!((scaled.footprint_mm[0] - 40.0).abs() < 1e-6);
+        assert!((scaled.footprint_mm[1] - 5.0).abs() < 1e-6);
+        let (min, max) = scaled.mesh.bounds();
+        assert!((max[2] - min[2] - 15.0).abs() < 1e-6);
+
+        let rotated = transformed_part(
+            &part,
+            &PartTransform {
+                rotation_deg: [0.0, 0.0, 90.0],
+                scale_xyz: [2.0, 0.5, 1.0],
+                ..PartTransform::default()
+            },
+        )
+        .expect("rotate");
+        assert!((rotated.footprint_mm[0] - 5.0).abs() < 1e-6);
+        assert!((rotated.footprint_mm[1] - 40.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mirror_flips_winding_only_for_an_odd_number_of_axes() {
+        let part = closed_cube_part();
+        for mirror in [
+            [true, false, false],
+            [true, true, false],
+            [true, true, true],
+        ] {
+            let mirrored = transformed_part(
+                &part,
+                &PartTransform {
+                    mirror,
+                    ..PartTransform::default()
+                },
+            )
+            .expect("mirror");
+            let diagnostics = mirrored.mesh.diagnose();
+            assert_eq!(
+                diagnostics.inverted_components, 0,
+                "mirror {mirror:?} must keep outward normals"
+            );
+            assert!(
+                diagnostics.is_manifold(),
+                "mirror {mirror:?} must keep closed geometry: {diagnostics:?}"
+            );
+            assert_ne!(
+                mirrored.mesh.triangles, part.mesh.triangles,
+                "mirror {mirror:?} must change the geometry"
+            );
+            assert!((mirrored.footprint_mm[0] - 20.0).abs() < 1e-6);
+            assert!((mirrored.footprint_mm[1] - 10.0).abs() < 1e-6);
+        }
     }
 
     #[test]

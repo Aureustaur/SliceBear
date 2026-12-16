@@ -376,6 +376,12 @@ pub struct PrintConfig {
     /// First-layer XY inward inset (mm) to counter elephant-foot squish. 0 disables it.
     #[serde(default)]
     pub elephant_foot_compensation_mm: f64,
+    /// XY hole compensation in millimetres. Positive enlarges holes; negative shrinks them.
+    #[serde(default)]
+    pub xy_hole_compensation_mm: f64,
+    /// XY contour compensation in millimetres. Positive enlarges outer contours; negative shrinks them.
+    #[serde(default)]
+    pub xy_contour_compensation_mm: f64,
     /// Add an extra backing inner perimeter on layers with overhangs.
     #[serde(default)]
     pub extra_perimeters_on_overhangs: bool,
@@ -1805,6 +1811,24 @@ impl PrintConfig {
             2.0,
             "print.max_line_width_ratio",
         )?;
+        in_range(
+            self.elephant_foot_compensation_mm,
+            0.0,
+            1.0,
+            "print.elephant_foot_compensation_mm",
+        )?;
+        in_range(
+            self.xy_hole_compensation_mm,
+            -1.0,
+            1.0,
+            "print.xy_hole_compensation_mm",
+        )?;
+        in_range(
+            self.xy_contour_compensation_mm,
+            -1.0,
+            1.0,
+            "print.xy_contour_compensation_mm",
+        )?;
         require(
             self.min_feature_size_ratio < self.max_line_width_ratio,
             "print.min_feature_size_ratio must be less than max_line_width_ratio",
@@ -2700,6 +2724,34 @@ first_layer_z_offset_mm = 0.0
         profile.print.infill_pattern = Some("honeycomb".to_string());
         let error = profile.validate().unwrap_err().to_string();
         assert!(error.contains("infill pattern"), "{error}");
+    }
+
+    #[test]
+    fn compensation_settings_are_validated() {
+        let mut profile = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        assert_eq!(profile.print.xy_hole_compensation_mm, 0.0);
+        assert_eq!(profile.print.xy_contour_compensation_mm, 0.0);
+        assert_eq!(profile.print.elephant_foot_compensation_mm, 0.0);
+
+        profile.print.xy_hole_compensation_mm = 1.5;
+        let error = profile.validate().unwrap_err().to_string();
+        assert!(error.contains("print.xy_hole_compensation_mm"), "{error}");
+
+        let mut profile = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        profile.print.xy_contour_compensation_mm = -1.5;
+        let error = profile.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("print.xy_contour_compensation_mm"),
+            "{error}"
+        );
+
+        let mut profile = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        profile.print.elephant_foot_compensation_mm = 1.5;
+        let error = profile.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("print.elephant_foot_compensation_mm"),
+            "{error}"
+        );
     }
 
     #[test]
