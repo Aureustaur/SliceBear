@@ -112,6 +112,12 @@ pub struct PrintEdits {
     pub xy_contour_compensation_mm: f64,
     pub extra_perimeters_on_overhangs: bool,
     pub ironing: bool,
+    pub fuzzy_skin_thickness_mm: f64,
+    pub fuzzy_skin_point_dist_mm: f64,
+    pub fuzzy_skin_seed: u32,
+    pub gradual_infill_steps: u32,
+    pub gradual_infill_step_height_mm: f64,
+    pub bridge_flow_ratio: f64,
     pub sequential: bool,
     pub retract_speed_mm_s: f64,
     pub retract_min_travel_mm: f64,
@@ -162,6 +168,12 @@ impl Default for PrintEdits {
             xy_contour_compensation_mm: 0.0,
             extra_perimeters_on_overhangs: false,
             ironing: false,
+            fuzzy_skin_thickness_mm: 0.0,
+            fuzzy_skin_point_dist_mm: 0.8,
+            fuzzy_skin_seed: 0,
+            gradual_infill_steps: 0,
+            gradual_infill_step_height_mm: 1.0,
+            bridge_flow_ratio: 1.0,
             sequential: false,
             retract_speed_mm_s: 40.0,
             retract_min_travel_mm: 2.0,
@@ -228,6 +240,12 @@ impl PrintEdits {
             xy_contour_compensation_mm: resolved.print.xy_contour_compensation_mm,
             extra_perimeters_on_overhangs: resolved.print.extra_perimeters_on_overhangs,
             ironing: resolved.print.ironing,
+            fuzzy_skin_thickness_mm: resolved.print.fuzzy_skin_thickness_mm,
+            fuzzy_skin_point_dist_mm: resolved.print.fuzzy_skin_point_dist_mm,
+            fuzzy_skin_seed: resolved.print.fuzzy_skin_seed,
+            gradual_infill_steps: resolved.print.gradual_infill_steps,
+            gradual_infill_step_height_mm: resolved.print.gradual_infill_step_height_mm,
+            bridge_flow_ratio: resolved.print.bridge_flow_ratio,
             sequential: resolved.print.sequential,
             retract_speed_mm_s: resolved.extruder.retract_speed_mm_s,
             retract_min_travel_mm: resolved.extruder.retract_min_travel_mm,
@@ -355,11 +373,17 @@ pub struct PrinterEdits {
     pub kinematics: String,
     pub firmware: String,
     pub nozzle_diameter_mm: f64,
+    pub filament_diameter_mm: f64,
     pub extrusion_width_mm: f64,
     pub first_layer_extrusion_width_mm: f64,
     pub first_layer_height_mm: f64,
     pub min_layer_height_mm: f64,
     pub max_layer_height_mm: f64,
+    pub bed_shape: String,
+    pub bed_x_mm: f64,
+    pub bed_y_mm: f64,
+    pub bed_radius_mm: f64,
+    pub max_z_mm: f64,
     pub max_speed_xy_mm_s: f64,
     pub max_speed_z_mm_s: f64,
     pub max_print_speed_mm_s: f64,
@@ -406,6 +430,10 @@ pub struct PrinterEdits {
     pub network_port: u16,
     pub wake_on_upload: bool,
     pub auto_start_print: bool,
+    pub start_gcode: String,
+    pub end_gcode: String,
+    pub pause_gcode: String,
+    pub filament_change_gcode: String,
     pub save_as_name: String,
     pub save_as_open: bool,
     pub dirty: bool,
@@ -418,11 +446,17 @@ impl Default for PrinterEdits {
             kinematics: "cartesian".to_string(),
             firmware: "klipper".to_string(),
             nozzle_diameter_mm: 0.4,
+            filament_diameter_mm: 1.75,
             extrusion_width_mm: 0.45,
             first_layer_extrusion_width_mm: 0.50,
             first_layer_height_mm: 0.25,
             min_layer_height_mm: 0.08,
             max_layer_height_mm: 0.32,
+            bed_shape: "box".to_string(),
+            bed_x_mm: 220.0,
+            bed_y_mm: 220.0,
+            bed_radius_mm: 110.0,
+            max_z_mm: 250.0,
             max_speed_xy_mm_s: 200.0,
             max_speed_z_mm_s: 20.0,
             max_print_speed_mm_s: 150.0,
@@ -469,6 +503,10 @@ impl Default for PrinterEdits {
             network_port: 7125,
             wake_on_upload: false,
             auto_start_print: false,
+            start_gcode: "G28".to_string(),
+            end_gcode: "M104 S0\nM140 S0".to_string(),
+            pause_gcode: String::new(),
+            filament_change_gcode: String::new(),
             save_as_name: String::new(),
             save_as_open: false,
             dirty: false,
@@ -527,16 +565,27 @@ impl PrinterEdits {
                 )
             })
             .unwrap_or_else(|| (false, String::new(), String::new(), 7125, false, false));
+        let bed_shape = match profile.bounds.shape {
+            config::BoundShape::Box => "box",
+            config::BoundShape::DeltaCone => "delta_cone",
+        }
+        .to_string();
         Self {
             name: profile.machine.name.clone(),
             kinematics: format!("{:?}", profile.machine.kinematics),
             firmware: format!("{:?}", profile.machine.firmware),
             nozzle_diameter_mm: profile.machine.nozzle_diameter_mm,
+            filament_diameter_mm: profile.machine.filament_diameter_mm,
             extrusion_width_mm: profile.machine.extrusion_width_mm,
             first_layer_extrusion_width_mm: profile.machine.first_layer_extrusion_width_mm,
             first_layer_height_mm: profile.machine.first_layer_height_mm,
             min_layer_height_mm: profile.machine.min_layer_height_mm,
             max_layer_height_mm: profile.machine.max_layer_height_mm,
+            bed_shape,
+            bed_x_mm: profile.bounds.bed_x_mm.unwrap_or(220.0),
+            bed_y_mm: profile.bounds.bed_y_mm.unwrap_or(220.0),
+            bed_radius_mm: profile.bounds.bed_radius_mm.unwrap_or(110.0),
+            max_z_mm: profile.bounds.max_z_mm,
             max_speed_xy_mm_s: profile.motion.max_speed_xy_mm_s,
             max_speed_z_mm_s: profile.motion.max_speed_z_mm_s,
             max_print_speed_mm_s: profile.motion.max_print_speed_mm_s,
@@ -619,6 +668,10 @@ impl PrinterEdits {
             network_port,
             wake_on_upload,
             auto_start_print,
+            start_gcode: profile.gcode.start.clone(),
+            end_gcode: profile.gcode.end.clone(),
+            pause_gcode: profile.gcode.pause.clone(),
+            filament_change_gcode: profile.gcode.filament_change.clone(),
             save_as_name: format!("{} Custom", profile.machine.name),
             save_as_open: false,
             dirty: false,
@@ -628,6 +681,27 @@ impl PrinterEdits {
 
 // One TOML writer for the whole app: the core owns the comment-preserving upsert.
 pub use slicebear_core::config::upsert_toml_key;
+
+/// Encode multiline G-code as a valid TOML string, using a literal block when safe.
+fn toml_gcode_value(value: &str) -> String {
+    let normalized = value.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim_matches('\n');
+    if !trimmed.contains('\n') {
+        let escaped = trimmed
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\t', "\\t");
+        return format!("\"{escaped}\"");
+    }
+    if !trimmed.contains("'''") {
+        format!("'''\n{trimmed}'''")
+    } else {
+        let escaped = trimmed
+            .replace('\\', "\\\\")
+            .replace("\"\"\"", "\\\"\\\"\\\"");
+        format!("\"\"\"\n{escaped}\"\"\"")
+    }
+}
 
 pub fn save_print_edits_to_machine(
     config_dir: &Path,
@@ -695,6 +769,45 @@ pub fn save_print_edits_to_machine(
         "print",
         "ironing",
         if edits.ironing { "true" } else { "false" },
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "fuzzy_skin_thickness_mm",
+        &format!("{:.2}", edits.fuzzy_skin_thickness_mm.clamp(0.0, 1.5)),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "fuzzy_skin_point_dist_mm",
+        &format!("{:.2}", edits.fuzzy_skin_point_dist_mm.clamp(0.1, 5.0)),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "fuzzy_skin_seed",
+        &edits.fuzzy_skin_seed.to_string(),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "gradual_infill_steps",
+        &edits.gradual_infill_steps.min(8).to_string(),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "gradual_infill_step_height_mm",
+        &format!(
+            "{:.2}",
+            edits.gradual_infill_step_height_mm.clamp(0.2, 20.0)
+        ),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "bridge_flow_ratio",
+        &format!("{:.3}", edits.bridge_flow_ratio.clamp(0.5, 1.5)),
     );
     text = upsert_toml_key(
         &text,
@@ -1129,6 +1242,12 @@ pub fn save_printer_edits(
     text = upsert_toml_key(
         &text,
         "machine",
+        "filament_diameter_mm",
+        &format!("{:.2}", edits.filament_diameter_mm.clamp(0.5, 5.0)),
+    );
+    text = upsert_toml_key(
+        &text,
+        "machine",
         "extrusion_width_mm",
         &format!("{:.2}", edits.extrusion_width_mm),
     );
@@ -1155,6 +1274,33 @@ pub fn save_printer_edits(
         "machine",
         "max_layer_height_mm",
         &format!("{:.2}", edits.max_layer_height_mm),
+    );
+    if edits.bed_shape == "delta_cone" {
+        text = upsert_toml_key(
+            &text,
+            "bounds",
+            "bed_radius_mm",
+            &format!("{:.1}", edits.bed_radius_mm.clamp(10.0, 1000.0)),
+        );
+    } else {
+        text = upsert_toml_key(
+            &text,
+            "bounds",
+            "bed_x_mm",
+            &format!("{:.1}", edits.bed_x_mm.clamp(20.0, 2000.0)),
+        );
+        text = upsert_toml_key(
+            &text,
+            "bounds",
+            "bed_y_mm",
+            &format!("{:.1}", edits.bed_y_mm.clamp(20.0, 2000.0)),
+        );
+    }
+    text = upsert_toml_key(
+        &text,
+        "bounds",
+        "max_z_mm",
+        &format!("{:.1}", edits.max_z_mm.clamp(10.0, 2000.0)),
     );
 
     text = upsert_toml_key(
@@ -1410,8 +1556,32 @@ pub fn save_printer_edits(
         );
     }
 
+    text = upsert_toml_key(
+        &text,
+        "gcode",
+        "start",
+        &toml_gcode_value(&edits.start_gcode),
+    );
+    text = upsert_toml_key(&text, "gcode", "end", &toml_gcode_value(&edits.end_gcode));
+    text = upsert_toml_key(
+        &text,
+        "gcode",
+        "pause",
+        &toml_gcode_value(&edits.pause_gcode),
+    );
+    text = upsert_toml_key(
+        &text,
+        "gcode",
+        "filament_change",
+        &toml_gcode_value(&edits.filament_change_gcode),
+    );
+
     // Validate before writing so a bad value never corrupts a machine profile.
-    toml::from_str::<MachineProfile>(&text).map_err(|e| format!("Invalid machine profile: {e}"))?;
+    let profile = toml::from_str::<MachineProfile>(&text)
+        .map_err(|e| format!("Invalid machine profile: {e}"))?;
+    profile
+        .validate()
+        .map_err(|e| format!("Invalid machine profile: {e}"))?;
     std::fs::write(&target_path, text)
         .map_err(|e| format!("Cannot write {}: {e}", target_path.display()))
 }
@@ -1683,6 +1853,17 @@ mod tests {
         assert_eq!(PrintEdits::default().critical_overhang_deg, 45.0);
     }
 
+    #[test]
+    fn the_ui_fuzzy_gradual_and_bridge_defaults_match_the_core() {
+        let edits = PrintEdits::default();
+        assert_eq!(edits.fuzzy_skin_thickness_mm, 0.0);
+        assert_eq!(edits.fuzzy_skin_point_dist_mm, 0.8);
+        assert_eq!(edits.fuzzy_skin_seed, 0);
+        assert_eq!(edits.gradual_infill_steps, 0);
+        assert_eq!(edits.gradual_infill_step_height_mm, 1.0);
+        assert_eq!(edits.bridge_flow_ratio, 1.0);
+    }
+
     fn profile_dir(name: &str, text: &str) -> std::path::PathBuf {
         let dir =
             std::env::temp_dir().join(format!("slicebear-pages-{}-{name}", std::process::id()));
@@ -1765,6 +1946,12 @@ nozzle_temp_c = 245
             xy_hole_compensation_mm: 0.25,
             xy_contour_compensation_mm: -0.15,
             elephant_foot_compensation_mm: 0.1,
+            fuzzy_skin_thickness_mm: 0.25,
+            fuzzy_skin_point_dist_mm: 0.6,
+            fuzzy_skin_seed: 11,
+            gradual_infill_steps: 3,
+            gradual_infill_step_height_mm: 0.8,
+            bridge_flow_ratio: 0.85,
             ..PrintEdits::default()
         };
         let saved = save_print_edits_to_machine(&dir, "test", &edits, true, true, &stage5)
@@ -1802,6 +1989,24 @@ nozzle_temp_c = 245
             profile["print"]["elephant_foot_compensation_mm"].as_float(),
             Some(0.1)
         );
+        assert_eq!(
+            profile["print"]["fuzzy_skin_thickness_mm"].as_float(),
+            Some(0.25)
+        );
+        assert_eq!(
+            profile["print"]["fuzzy_skin_point_dist_mm"].as_float(),
+            Some(0.6)
+        );
+        assert_eq!(profile["print"]["fuzzy_skin_seed"].as_integer(), Some(11));
+        assert_eq!(
+            profile["print"]["gradual_infill_steps"].as_integer(),
+            Some(3)
+        );
+        assert_eq!(
+            profile["print"]["gradual_infill_step_height_mm"].as_float(),
+            Some(0.8)
+        );
+        assert_eq!(profile["print"]["bridge_flow_ratio"].as_float(), Some(0.85));
         assert!(
             saved.contains("# keep this note"),
             "the comment on an unrelated key must survive: {saved}"
@@ -1841,5 +2046,52 @@ nozzle_temp_c = 245
         let _ = std::fs::remove_dir_all(&dir);
         assert!((loaded.print.layer_height_mm.unwrap() - 0.16).abs() < 1e-6);
         assert_eq!(loaded.print.perimeters, Some(4));
+    }
+
+    #[test]
+    fn saving_printer_edits_roundtrips_volume_gcode_and_filament() {
+        let dir = std::env::temp_dir().join(format!(
+            "slicebear-pages-{}-printer-roundtrip",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/3dls.toml");
+        let dst = dir.join("3dls.toml");
+        std::fs::copy(&src, &dst).unwrap();
+
+        let original = slicebear_core::config::load_machine(&dst).unwrap();
+        let mut edits = PrinterEdits::from_profile(&original);
+        assert_eq!(edits.bed_shape, "box");
+        edits.filament_diameter_mm = 2.85;
+        edits.bed_x_mm = 300.0;
+        edits.bed_y_mm = 250.0;
+        edits.max_z_mm = 280.0;
+        edits.start_gcode = "G28\nG1 Z{safe_z} F600".to_string();
+        edits.end_gcode = "M104 S0\nM140 S0\nG28".to_string();
+        edits.pause_gcode = "M117 Pause {material}".to_string();
+        edits.filament_change_gcode = "M600".to_string();
+        save_printer_edits(&dir, "3dls", "3dls", &edits).unwrap();
+
+        let loaded = slicebear_core::config::load_machine(&dst)
+            .expect("saved printer edits must parse and validate");
+        assert!((loaded.machine.filament_diameter_mm - 2.85).abs() < 1e-6);
+        assert_eq!(loaded.bounds.bed_x_mm, Some(300.0));
+        assert_eq!(loaded.bounds.bed_y_mm, Some(250.0));
+        assert_eq!(loaded.bounds.max_z_mm, 280.0);
+        assert_eq!(loaded.gcode.start, edits.start_gcode);
+        assert_eq!(loaded.gcode.end, edits.end_gcode);
+        assert_eq!(loaded.gcode.pause, edits.pause_gcode);
+        assert_eq!(loaded.gcode.filament_change, edits.filament_change_gcode);
+        let saved = std::fs::read_to_string(&dst).unwrap();
+        assert!(saved.contains("# Derived from [printer:3DLS Bondtech] start_gcode"));
+        assert!(!saved.contains("M117 Homing..."));
+
+        let before = saved.clone();
+        let mut bad = edits.clone();
+        bad.start_gcode = "G28\n{unknown}".to_string();
+        let error = save_printer_edits(&dir, "3dls", "3dls", &bad).unwrap_err();
+        assert!(error.contains("unknown placeholder"), "{error}");
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

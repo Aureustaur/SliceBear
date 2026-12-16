@@ -399,6 +399,25 @@ pub struct PrintConfig {
     /// Extrusion percentage for the ironing pass.
     #[serde(default = "default_ironing_flow_pct")]
     pub ironing_flow_pct: f64,
+    /// Outer-wall fuzzy skin amplitude in millimetres. 0 disables the modulation.
+    #[serde(default)]
+    pub fuzzy_skin_thickness_mm: f64,
+    /// Distance between generated fuzzy-skin points in millimetres.
+    #[serde(default = "default_fuzzy_skin_point_dist_mm")]
+    pub fuzzy_skin_point_dist_mm: f64,
+    /// Seed for the deterministic fuzzy-skin point modulation.
+    #[serde(default)]
+    pub fuzzy_skin_seed: u32,
+    /// Number of halving steps for sparse infill away from the top and bottom skins.
+    /// 0 keeps the base infill density on every layer.
+    #[serde(default)]
+    pub gradual_infill_steps: u32,
+    /// Height of each gradual-infill step in millimetres.
+    #[serde(default = "default_gradual_infill_step_height_mm")]
+    pub gradual_infill_step_height_mm: f64,
+    /// Extrusion multiplier for bridge paths (solid infill over open air).
+    #[serde(default = "default_bridge_flow_ratio")]
+    pub bridge_flow_ratio: f64,
     /// Generate organic (tree) supports under unsupported overhangs. Off by default so
     /// fixed slices keep their existing toolpaths; enable it here or with `--supports`.
     #[serde(default)]
@@ -464,6 +483,18 @@ fn default_ironing_spacing() -> f64 {
 
 fn default_ironing_flow_pct() -> f64 {
     10.0
+}
+
+fn default_fuzzy_skin_point_dist_mm() -> f64 {
+    0.8
+}
+
+fn default_gradual_infill_step_height_mm() -> f64 {
+    1.0
+}
+
+fn default_bridge_flow_ratio() -> f64 {
+    1.0
 }
 
 fn default_tree_branch_spacing() -> f64 {
@@ -541,13 +572,37 @@ pub fn upsert_toml_key(text: &str, section: &str, key: &str, value: &str) -> Str
         if !in_section || trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some((existing_key, _)) = trimmed.split_once('=') {
+        if let Some((existing_key, existing_value)) = trimmed.split_once('=') {
             if existing_key.trim() == key {
-                let comment = line
-                    .find('#')
-                    .map(|pos| format!("  {}", &line[pos..]))
-                    .unwrap_or_default();
-                lines[index] = format!("{key} = {value}{comment}");
+                let value_part = existing_value.trim_start();
+                let multiline = if value_part.starts_with("\"\"\"") {
+                    Some("\"\"\"")
+                } else if value_part.starts_with("'''") {
+                    Some("'''")
+                } else {
+                    None
+                };
+                let end_index = match multiline {
+                    Some(delim) if !value_part[delim.len()..].contains(delim) => {
+                        let mut end = index + 1;
+                        while end < lines.len() && !lines[end].contains(delim) {
+                            end += 1;
+                        }
+                        end.min(lines.len().saturating_sub(1))
+                    }
+                    _ => index,
+                };
+                let comment = if end_index == index {
+                    line.find('#')
+                        .map(|pos| format!("  {}", &line[pos..]))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                lines.splice(
+                    index..=end_index,
+                    std::iter::once(format!("{key} = {value}{comment}")),
+                );
                 let mut out = lines.join("\n");
                 if text.ends_with('\n') {
                     out.push('\n');
@@ -846,6 +901,12 @@ pub struct Network {
 pub struct GcodeConfig {
     pub start: String,
     pub end: String,
+    /// Optional custom pause macro. Empty uses the firmware's built-in pause.
+    #[serde(default)]
+    pub pause: String,
+    /// Optional custom filament-change macro. Empty uses the firmware's built-in command.
+    #[serde(default)]
+    pub filament_change: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1774,6 +1835,29 @@ impl PrintConfig {
         )?;
         in_range(self.ironing_flow_pct, 1.0, 100.0, "print.ironing_flow_pct")?;
         in_range(
+            self.fuzzy_skin_thickness_mm,
+            0.0,
+            1.5,
+            "print.fuzzy_skin_thickness_mm",
+        )?;
+        in_range(
+            self.fuzzy_skin_point_dist_mm,
+            0.1,
+            5.0,
+            "print.fuzzy_skin_point_dist_mm",
+        )?;
+        require(
+            self.gradual_infill_steps <= 8,
+            "print.gradual_infill_steps must be within 0..=8",
+        )?;
+        in_range(
+            self.gradual_infill_step_height_mm,
+            0.2,
+            20.0,
+            "print.gradual_infill_step_height_mm",
+        )?;
+        in_range(self.bridge_flow_ratio, 0.5, 1.5, "print.bridge_flow_ratio")?;
+        in_range(
             self.tree_min_overhang_area_mm2,
             0.0,
             500.0,
@@ -2003,7 +2087,7 @@ impl GcodeConfig {
             "gcode.start must not be empty",
         )?;
         require(!self.end.trim().is_empty(), "gcode.end must not be empty")?;
-        for template in [&self.start, &self.end] {
+        for template in [&self.start, &self.end, &self.pause, &self.filament_change] {
             // Every brace expression is checked, including non-identifier shapes such as
             // `{bed temp}`: the renderer would otherwise emit it verbatim.
             for expression in brace_expressions(template) {
@@ -2041,7 +2125,37 @@ impl MaterialLibrary {
     }
 }
 
+/// Warn when the polymer family does not match the nozzle or bed temperature.
+///
+/// The words are user-facing, so they name the profile keys to check.
+pub fn polymer_temperature_warnings(
+    polymer: Polymer,
+    nozzle_temp_c: f64,
+    bed_temp_c: f64,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let name = polymer.label();
+    let (low, high) = polymer.temperature_window_c();
+    if !nozzle_temp_c.is_finite() || nozzle_temp_c < low - 1e-9 || nozzle_temp_c > high + 1e-9 {
+        warnings.push(format!(
+            "polymer {name} conflicts with nozzle_temp_c {nozzle_temp_c:.0} °C; stay within {low:.0}-{high:.0} °C or check the polymer"
+        ));
+    }
+    let (low, high) = polymer.bed_temperature_window_c();
+    if !bed_temp_c.is_finite() || bed_temp_c < low - 1e-9 || bed_temp_c > high + 1e-9 {
+        warnings.push(format!(
+            "polymer {name} conflicts with bed_temp_c {bed_temp_c:.0} °C; stay within {low:.0}-{high:.0} °C or check the polymer"
+        ));
+    }
+    warnings
+}
+
 impl Material {
+    /// Warnings when the polymer and the configured temperatures do not match.
+    pub fn temperature_warnings(&self) -> Vec<String> {
+        polymer_temperature_warnings(self.polymer, self.nozzle_temp_c, self.bed_temp_c)
+    }
+
     /// Thermal properties the melt model uses for this filament at its print temperature.
     pub fn polymer_thermal_props(&self) -> crate::physics::hotend_model::PolymerThermalProps {
         crate::physics::hotend_model::PolymerThermalProps::for_polymer(
@@ -2337,6 +2451,45 @@ mod tests {
             skipped[0].reason
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn polymer_temperature_guards_warn_on_mismatch() {
+        let library = load_materials(&crate::paths::config_file("materials.toml")).unwrap();
+        for material in library.materials.values() {
+            assert!(
+                material.temperature_warnings().is_empty(),
+                "{}: {:?}",
+                material.name,
+                material.temperature_warnings()
+            );
+        }
+        let mut asa = library.get("asa").unwrap().clone();
+        asa.nozzle_temp_c = 210.0;
+        asa.bed_temp_c = 60.0;
+        let warnings = asa.temperature_warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.contains("ABS/ASA")
+                    && warning.contains("nozzle_temp_c")
+                    && warning.contains("210")
+            }),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.contains("ABS/ASA")
+                    && warning.contains("bed_temp_c")
+                    && warning.contains("60")
+            }),
+            "{warnings:?}"
+        );
+        assert!(library
+            .get("petg")
+            .unwrap()
+            .temperature_warnings()
+            .is_empty());
     }
 
     #[test]
@@ -2911,6 +3064,64 @@ first_layer_z_offset_mm = 0.0
         profile
             .validate()
             .expect("documented optional sections validate");
+    }
+
+    #[test]
+    fn fuzzy_gradual_and_bridge_print_settings_are_validated() {
+        let base = load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        assert_eq!(base.print.fuzzy_skin_thickness_mm, 0.0);
+        assert_eq!(base.print.fuzzy_skin_point_dist_mm, 0.8);
+        assert_eq!(base.print.fuzzy_skin_seed, 0);
+        assert_eq!(base.print.gradual_infill_steps, 0);
+        assert_eq!(base.print.gradual_infill_step_height_mm, 1.0);
+        assert_eq!(base.print.bridge_flow_ratio, 1.0);
+
+        for (label, mutate) in [
+            (
+                "print.fuzzy_skin_thickness_mm",
+                Box::new(|profile: &mut MachineProfile| {
+                    profile.print.fuzzy_skin_thickness_mm = 1.6;
+                }) as Box<dyn Fn(&mut MachineProfile)>,
+            ),
+            (
+                "print.fuzzy_skin_point_dist_mm",
+                Box::new(|profile: &mut MachineProfile| {
+                    profile.print.fuzzy_skin_point_dist_mm = 0.05;
+                }),
+            ),
+            (
+                "print.gradual_infill_steps",
+                Box::new(|profile: &mut MachineProfile| {
+                    profile.print.gradual_infill_steps = 9;
+                }),
+            ),
+            (
+                "print.gradual_infill_step_height_mm",
+                Box::new(|profile: &mut MachineProfile| {
+                    profile.print.gradual_infill_step_height_mm = 0.1;
+                }),
+            ),
+            (
+                "print.bridge_flow_ratio",
+                Box::new(|profile: &mut MachineProfile| {
+                    profile.print.bridge_flow_ratio = 1.6;
+                }),
+            ),
+        ] {
+            let mut profile = base.clone();
+            mutate(&mut profile);
+            let error = profile.validate().unwrap_err().to_string();
+            assert!(error.contains(label), "expected {label} in: {error}");
+        }
+
+        let mut profile = base;
+        profile.print.fuzzy_skin_thickness_mm = 0.3;
+        profile.print.fuzzy_skin_point_dist_mm = 0.5;
+        profile.print.fuzzy_skin_seed = 42;
+        profile.print.gradual_infill_steps = 4;
+        profile.print.gradual_infill_step_height_mm = 0.8;
+        profile.print.bridge_flow_ratio = 0.9;
+        profile.validate().unwrap();
     }
 
     #[test]

@@ -673,13 +673,57 @@ fn fill_boundary_holes(
         }
     }
 
-    let mut added_tris = Vec::new();
-    let mut holes_filled = 0usize;
-    for cycle in loops {
-        if cycle.len() < 3 || cycle.len() > MAX_HOLE_LOOP_VERTS {
+    // Group coplanar loops so an outer loop and its inner hole loops become one
+    // annular cap instead of overlapping disks. Any group that cannot be bridged
+    // safely falls back to capping each loop on its own.
+    let valid: Vec<&Vec<usize>> = loops
+        .iter()
+        .filter(|cycle| cycle.len() >= 3 && cycle.len() <= MAX_HOLE_LOOP_VERTS)
+        .collect();
+    let mut groups: Vec<Vec<Vec<usize>>> = Vec::new();
+    let mut used = vec![false; valid.len()];
+    for i in 0..valid.len() {
+        if used[i] {
             continue;
         }
-        let candidates = triangulate_hole_loop(vertices, &cycle);
+        used[i] = true;
+        let info_i = loop_plane(vertices, valid[i]);
+        let mut group = vec![valid[i].clone()];
+        if let Some(info_i) = info_i {
+            for j in (i + 1)..valid.len() {
+                if used[j] {
+                    continue;
+                }
+                let Some(info_j) = loop_plane(vertices, valid[j]) else {
+                    continue;
+                };
+                let parallel = dot(info_i.normal, info_j.normal).abs() >= 0.9999;
+                let coplanar = valid[j].iter().all(|&index| {
+                    dot(sub(vertices[index], info_i.origin), info_i.normal).abs() <= 1e-3
+                });
+                if parallel && coplanar {
+                    used[j] = true;
+                    group.push(valid[j].clone());
+                }
+            }
+        }
+        groups.push(group);
+    }
+
+    let mut added_tris = Vec::new();
+    let mut holes_filled = 0usize;
+    for group in groups {
+        let candidates = if group.len() > 1 {
+            match triangulate_planar_hole_group(vertices, &group) {
+                Some(tris) => tris,
+                None => group
+                    .iter()
+                    .flat_map(|cycle| triangulate_hole_loop(vertices, cycle))
+                    .collect(),
+            }
+        } else {
+            triangulate_hole_loop(vertices, &group[0])
+        };
         let mut loop_added = 0usize;
         for tri in candidates {
             if tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0] {
@@ -696,11 +740,313 @@ fn fill_boundary_holes(
             }
         }
         if loop_added > 0 {
-            holes_filled += 1;
+            holes_filled += group.len();
         }
     }
 
     (added_tris, holes_filled)
+}
+
+struct LoopPlane {
+    normal: Vec3,
+    origin: Vec3,
+}
+
+fn sub(a: Vec3, b: Vec3) -> Vec3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn loop_plane(vertices: &[Vec3], cycle: &[usize]) -> Option<LoopPlane> {
+    let mut newell = [0.0f64; 3];
+    for i in 0..cycle.len() {
+        let p = vertices[cycle[i]];
+        let q = vertices[cycle[(i + 1) % cycle.len()]];
+        newell[0] += (p[1] - q[1]) * (p[2] + q[2]);
+        newell[1] += (p[2] - q[2]) * (p[0] + q[0]);
+        newell[2] += (p[0] - q[0]) * (p[1] + q[1]);
+    }
+    let length = dot(newell, newell).sqrt();
+    if length <= 1e-12 {
+        return None;
+    }
+    Some(LoopPlane {
+        normal: [newell[0] / length, newell[1] / length, newell[2] / length],
+        origin: vertices[cycle[0]],
+    })
+}
+
+fn triangulate_planar_hole_group(
+    vertices: &[Vec3],
+    cycles: &[Vec<usize>],
+) -> Option<Vec<[usize; 3]>> {
+    // Use the largest loop normal as the plane frame. Its projected signed area is
+    // positive; outer loops are positive and hole loops are negative.
+    let mut best: Option<(f64, LoopPlane)> = None;
+    for cycle in cycles {
+        let plane = loop_plane(vertices, cycle)?;
+        let mut newell = [0.0f64; 3];
+        for i in 0..cycle.len() {
+            let p = vertices[cycle[i]];
+            let q = vertices[cycle[(i + 1) % cycle.len()]];
+            newell[0] += (p[1] - q[1]) * (p[2] + q[2]);
+            newell[1] += (p[2] - q[2]) * (p[0] + q[0]);
+            newell[2] += (p[0] - q[0]) * (p[1] + q[1]);
+        }
+        let area = dot(newell, newell).sqrt();
+        if best.as_ref().is_none_or(|(top, _)| area > *top) {
+            best = Some((area, plane));
+        }
+    }
+    let (_, plane) = best?;
+    let n = plane.normal;
+    let ref_axis = if n[0].abs() < 0.8 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let u_raw = cross(ref_axis, n);
+    let u_len = dot(u_raw, u_raw).sqrt();
+    if u_len <= 1e-12 {
+        return None;
+    }
+    let u_axis = [u_raw[0] / u_len, u_raw[1] / u_len, u_raw[2] / u_len];
+    let v_axis = cross(n, u_axis);
+
+    let mut projected: Vec<Vec<(usize, [f64; 2])>> = Vec::new();
+    let mut areas: Vec<f64> = Vec::new();
+    for cycle in cycles {
+        let entries: Vec<(usize, [f64; 2])> = cycle
+            .iter()
+            .map(|&index| {
+                let p = vertices[index];
+                (index, [dot(p, u_axis), dot(p, v_axis)])
+            })
+            .collect();
+        let area = signed_area_2d(&entries);
+        if area.abs() <= 1e-10 {
+            return None;
+        }
+        projected.push(entries);
+        areas.push(area);
+    }
+
+    let outers: Vec<usize> = (0..projected.len()).filter(|&i| areas[i] > 0.0).collect();
+    if outers.is_empty() {
+        return None;
+    }
+    let hole_indices: Vec<usize> = (0..projected.len()).filter(|&i| areas[i] < 0.0).collect();
+    let mut assigned: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &hole in &hole_indices {
+        let point = projected[hole][0].1;
+        let mut owner: Option<(f64, usize)> = None;
+        for &outer in &outers {
+            if point_in_polygon_2d(point, &projected[outer]) {
+                let area = areas[outer];
+                if owner.is_none_or(|(best_area, _)| area < best_area) {
+                    owner = Some((area, outer));
+                }
+            }
+        }
+        let (_, outer) = owner?;
+        assigned.entry(outer).or_default().push(hole);
+    }
+
+    let mut result = Vec::new();
+    for &outer in &outers {
+        let holes = assigned.remove(&outer).unwrap_or_default();
+        if holes.is_empty() {
+            let cycle: Vec<usize> = projected[outer].iter().map(|e| e.0).collect();
+            let pts: Vec<[f64; 2]> = projected[outer].iter().map(|e| e.1).collect();
+            let tris = ear_clip_polygon(&cycle, &pts, vertices)?;
+            result.extend(tris);
+            continue;
+        }
+        let outer_entries = projected[outer].clone();
+        let mut polygon = outer_entries.clone();
+        for &hole in &holes {
+            let hole_entries = &projected[hole];
+            let bridge = find_bridge(
+                &polygon,
+                hole_entries,
+                hole,
+                &outer_entries,
+                &projected,
+                &holes,
+            )?;
+            let (poly_pos, hole_pos) = bridge;
+            let anchor = polygon[poly_pos];
+            let start = hole_entries[hole_pos];
+            let mut merged = Vec::with_capacity(polygon.len() + hole_entries.len() + 2);
+            merged.extend_from_slice(&polygon[..=poly_pos]);
+            for offset in 0..hole_entries.len() {
+                merged.push(hole_entries[(hole_pos + offset) % hole_entries.len()]);
+            }
+            merged.push(start);
+            merged.push(anchor);
+            merged.extend_from_slice(&polygon[poly_pos + 1..]);
+            polygon = merged;
+        }
+        let cycle: Vec<usize> = polygon.iter().map(|e| e.0).collect();
+        let pts: Vec<[f64; 2]> = polygon.iter().map(|e| e.1).collect();
+        let tris = ear_clip_polygon(&cycle, &pts, vertices)?;
+        result.extend(tris);
+    }
+    Some(result)
+}
+
+fn signed_area_2d(entries: &[(usize, [f64; 2])]) -> f64 {
+    let mut area = 0.0;
+    for i in 0..entries.len() {
+        let a = entries[i].1;
+        let b = entries[(i + 1) % entries.len()].1;
+        area += a[0] * b[1] - b[0] * a[1];
+    }
+    area * 0.5
+}
+
+fn point_in_polygon_2d(point: [f64; 2], entries: &[(usize, [f64; 2])]) -> bool {
+    let mut inside = false;
+    let n = entries.len();
+    for i in 0..n {
+        let a = entries[i].1;
+        let b = entries[(i + 1) % n].1;
+        if (a[1] > point[1]) != (b[1] > point[1]) {
+            let x = a[0] + (point[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if point[0] < x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn find_bridge(
+    polygon: &[(usize, [f64; 2])],
+    hole: &[(usize, [f64; 2])],
+    hole_id: usize,
+    outer: &[(usize, [f64; 2])],
+    all_loops: &[Vec<(usize, [f64; 2])>],
+    hole_ids: &[usize],
+) -> Option<(usize, usize)> {
+    let mut candidates: Vec<(f64, usize, usize)> = Vec::with_capacity(polygon.len() * hole.len());
+    for (p, p_entry) in polygon.iter().enumerate() {
+        for (h, h_entry) in hole.iter().enumerate() {
+            let pv = p_entry.1;
+            let hv = h_entry.1;
+            let dx = pv[0] - hv[0];
+            let dy = pv[1] - hv[1];
+            candidates.push((dx * dx + dy * dy, p, h));
+        }
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, p, h) in candidates {
+        let p_entry = polygon[p];
+        let h_entry = hole[h];
+        if !bridge_is_clear(
+            p_entry, h_entry, hole_id, polygon, outer, all_loops, hole_ids,
+        ) {
+            continue;
+        }
+        return Some((p, h));
+    }
+    None
+}
+
+fn bridge_is_clear(
+    p_entry: (usize, [f64; 2]),
+    h_entry: (usize, [f64; 2]),
+    hole_id: usize,
+    polygon: &[(usize, [f64; 2])],
+    outer: &[(usize, [f64; 2])],
+    all_loops: &[Vec<(usize, [f64; 2])>],
+    hole_ids: &[usize],
+) -> bool {
+    let a = p_entry.1;
+    let b = h_entry.1;
+    let midpoint = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+    if !point_in_polygon_2d(midpoint, outer) {
+        return false;
+    }
+    for &other_hole in hole_ids {
+        if other_hole != hole_id && point_in_polygon_2d(midpoint, &all_loops[other_hole]) {
+            return false;
+        }
+    }
+    let mut clear = true;
+    for i in 0..polygon.len() {
+        let c_entry = polygon[i];
+        let d_entry = polygon[(i + 1) % polygon.len()];
+        if c_entry.0 == h_entry.0
+            || d_entry.0 == h_entry.0
+            || c_entry.0 == p_entry.0
+            || d_entry.0 == p_entry.0
+        {
+            continue;
+        }
+        if segments_intersect(a, b, c_entry.1, d_entry.1) {
+            clear = false;
+            break;
+        }
+    }
+    if !clear {
+        return false;
+    }
+    for &other_hole in hole_ids {
+        let entries = &all_loops[other_hole];
+        for i in 0..entries.len() {
+            let c_entry = entries[i];
+            let d_entry = entries[(i + 1) % entries.len()];
+            if c_entry.0 == h_entry.0
+                || d_entry.0 == h_entry.0
+                || c_entry.0 == p_entry.0
+                || d_entry.0 == p_entry.0
+            {
+                continue;
+            }
+            if segments_intersect(a, b, c_entry.1, d_entry.1) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn orient_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn point_on_segment_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> bool {
+    let eps = 1e-9;
+    p[0] >= a[0].min(b[0]) - eps
+        && p[0] <= a[0].max(b[0]) + eps
+        && p[1] >= a[1].min(b[1]) - eps
+        && p[1] <= a[1].max(b[1]) + eps
+}
+
+fn segments_intersect(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let eps = 1e-9;
+    let o1 = orient_2d(a, b, c);
+    let o2 = orient_2d(a, b, d);
+    let o3 = orient_2d(c, d, a);
+    let o4 = orient_2d(c, d, b);
+    if ((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps))
+        && ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))
+    {
+        return true;
+    }
+    if o1.abs() <= eps && point_on_segment_2d(c, a, b) {
+        return true;
+    }
+    if o2.abs() <= eps && point_on_segment_2d(d, a, b) {
+        return true;
+    }
+    if o3.abs() <= eps && point_on_segment_2d(a, c, d) {
+        return true;
+    }
+    if o4.abs() <= eps && point_on_segment_2d(b, c, d) {
+        return true;
+    }
+    false
 }
 
 fn triangulate_hole_loop(vertices: &[Vec3], cycle: &[usize]) -> Vec<[usize; 3]> {
@@ -826,12 +1172,19 @@ fn ear_clip_polygon(
                 continue;
             }
 
+            let same_point = |p: [f64; 2], q: [f64; 2]| {
+                (p[0] - q[0]).abs() <= 1e-9 && (p[1] - q[1]).abs() <= 1e-9
+            };
             let mut contains_other = false;
             for &other in &active {
                 if other == prev || other == curr || other == next {
                     continue;
                 }
-                if point_in_tri_2d(pts[other], a, b, c, orient_sign) {
+                let p = pts[other];
+                if same_point(p, a) || same_point(p, b) || same_point(p, c) {
+                    continue;
+                }
+                if point_in_tri_2d(p, a, b, c, orient_sign) {
                     contains_other = true;
                     break;
                 }

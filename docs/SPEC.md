@@ -132,7 +132,7 @@ SliceBear evaluates the local surface slope (delta Z / delta XY) across the enti
 * Collision-Free Tree Branching: Generates organic tree structures that route cleanly around model perimeters, anchoring exclusively to the build plate wherever mathematically feasible.  
 * Contact Interface Optimization: Uses material-dependent interface separation gaps (e.g., larger air gaps for PETG, dense flat interfaces for PLA) to provide effortless breakaway performance and immaculate surface finishes.
 * Contact Pad Rule: A tree with no room for a trunk is dropped unless it stands on the bed or a painted mark forces it, so a small ledge cannot print a dense pad on the part.
-* Painted Enforcers and Blockers: The viewport paints support faces green or red. A support mark forces a tree under the face and turns the support pass on; a blocker removes support from the column below the face.
+* Painted Enforcers and Blockers: The viewport paints support faces green or red. A support mark forces a tree under the face and turns the support pass on; a blocker removes support from the column below the face. Blue seam enforcer marks pull outer-wall seams toward the face, and purple seam blocker marks keep seams away. `plan_with_paint` ranks seam candidates by paint first, then by `nearest`, `aligned` or `rear` seam position.
 
 # **6\. Technical Architecture & Development Roadmap**
 
@@ -174,10 +174,10 @@ The application is strictly divided into two discrete components:
 
 * Construct the native `eframe`/`egui` desktop application under Wayland.  
 * Implement viewport drag-and-drop file ingestion and real-time toolpath rendering.  
-* The layer preview colours moves by role, by melt rate against the file's flow ceiling, or by the cooling fan in force, with a legend that follows the selected mode.  
+* The layer preview colours moves by role, by melt rate against the file's flow ceiling, or by the cooling fan in force, with a legend that follows the selected mode, includes an explicit Bridge infill row, and provides an intra-layer move scrubber with an active path and nozzle marker.
 * Deploy auto-orientation scoring and circular/rectangular multi-part plate packing.
 
-Status: `slicebear-ui` provides asynchronous STL/OBJ/3MF import, placement scoring over the 24 proper axis-aligned rotations, Cartesian/delta packing, and a layer-selectable preview of the audited G-code. The preview is generated after slicing (the emitter writes one audited program), not by a second geometry pipeline. Support-volume scoring and organic tree synthesis remain Phase 4.
+Status: `slicebear-ui` provides asynchronous STL/OBJ/3MF import, placement scoring over the 24 proper axis-aligned rotations, Cartesian/delta packing, and a layer-selectable preview of the audited G-code. The preview is generated after slicing (the emitter writes one audited program), not by a second geometry pipeline. The **Last slice** sidebar breaks estimated time and filament grams down by toolpath role (`outer_wall`, `inner_wall`, `infill`, `solid`, `support`, `travel`). The Plater **Modifiers** drawer supports per-object perimeter/infill overrides and plate-wide Z-range bands for layer height, perimeters and infill. **Planar cut...** in the part menus and selected-part panel splits a manifold part along any plane into two watertight halves seated at Z = 0; `planar_cut.rs` clips both half-spaces, caps the cross-section with hole-aware ear clipping, and can add matching blind dowel sockets to both cut faces. Overlapping closed shells slice as one solid union with the non-zero fill rule. Polymer and temperature mismatches show as warnings in the filament editor and slice report. Support-volume scoring and organic tree synthesis are covered under Phase 4 below.
 
 ### **Phase 4: Organic Supports (Implemented; Print Validation in Progress)**
 
@@ -193,12 +193,19 @@ the desktop controls. The material
 `support_z_gap_mm` sets the contact clearance. `support_interface_layers` and
 `support_interface_spacing_mm` produce dense, material-tuned contact layers with their own
 `support-interface` toolpath role. A tree with no room for a trunk is dropped unless it
-stands on the bed or a painted mark forces it. The desktop viewport adds Support, Blocker
-and Erase brushes: a support mark forces a tree under the face and turns supports on, and a
-blocker removes support from the column below. Remaining work is physical print validation on the example machines.
+stands on the bed or a painted mark forces it. The desktop viewport adds Support, Blocker,
+Seam enforcer, Seam blocker and Erase brushes: a support mark forces a tree under the face
+and turns supports on, and a blocker removes support from the column below. Seam enforcer
+and seam blocker marks steer outer-wall seam points without changing support settings.
+Layers view draws closed outer-perimeter seams as yellow dots and parses the `; SEAM: X Y`
+comments written by the emitter. Remaining work is physical print validation on the example
+machines.
 
 ### **Additional Implemented Features**
 
+* **Viewport measurement caliper:** the Plater adds a **Measure** toggle (`T`) for Model view. Clicks pick a model triangle with the ray caster and snap to the nearest projected vertex (10 px), edge point (8 px, interpolated on the 3D edge), or face hit. The overlay draws the endpoints, preview line and snap marker, and the HUD shows distance plus `dx`, `dy`, `dz` in mm and both snap kinds. Camera orbit/pan/zoom preserve the world-space points; `T` or `Esc` ends the tool, and geometry or tool changes clear it. Measurements are transient.
+
+* **Custom printer profile editing:** the **Printers** page edits filament diameter, build volume (bed width/depth or delta bed radius, and build height), and custom Start, End, Pause and Filament change G-code. Empty pause/filament-change templates keep the firmware defaults; saving validates the profile before writing and keeps TOML comments.
 * **G-code thumbnails:** every slice and calibration tower writes 32x32, 48x48 and 300x300
   PNG thumbnails in the PrusaSlicer header block that Mainsail, Fluidd and KlipperScreen read.
 * **Calibration towers:** `slicebear calibrate temp|pa|flow` writes a standalone tower from
@@ -211,10 +218,73 @@ blocker removes support from the column below. Remaining work is physical print 
   `motion.gantry_clearance_mm`; tree supports are rejected in this mode.
 * **Ironing:** `[print].ironing = true` or `--ironing` adds a low-flow pass over exposed top
   skins.
+* **Fuzzy skin, gradual infill and bridge flow:** `[print]` accepts `fuzzy_skin_thickness_mm`
+  (`0..=1.5`, default `0`), `fuzzy_skin_point_dist_mm` (`0.1..=5`, default `0.8`),
+  `fuzzy_skin_seed` (default `0`), `gradual_infill_steps` (`0..=8`, default `0`),
+  `gradual_infill_step_height_mm` (`0.2..=20`, default `1.0`) and `bridge_flow_ratio`
+  (`0.5..=1.5`, default `1.0`). Outer perimeters are resampled and offset along their local
+  normal by a deterministic seeded hash plus sine of the point coordinates and Z; offsets
+  outside the machine envelope fall back to the original point, and fuzzy paths bypass arc
+  fitting and decimation. Gradual infill halves sparse infill density per band from the top
+  and bottom skins toward the middle without changing solid skins. Bridge solid-infill paths
+  multiply extrusion by `bridge_flow_ratio`. The same six fields are runtime overrides, CLI
+  flags (`--fuzzy-skin-thickness`, `--fuzzy-skin-point-dist`, `--fuzzy-skin-seed`,
+  `--gradual-infill-steps`, `--gradual-infill-step-height`, `--bridge-flow-ratio`) and
+  advanced **Print Settings** controls.
+* **BenchBear print job logging:** the opt-in **Log print job to BenchBear** toggle beside
+  **Send to Printer** (also in **Settings → BenchBear Integration**, persisted as
+  `benchbear_log_jobs` in `ui.toml`) calls `benchbear::log_print_job` after a successful
+  printer upload. It resolves SliceBear machine and active spool ids through
+  `GET /api/printing` (`slicebear_id` to BenchBear numeric ids) and posts a `gcode` job to
+  `POST /api/printing/jobs` with file name/path, estimated grams, rounded minutes, status
+  (`printing` or `queued`), resolved ids, and notes with the SliceBear ids. Unsynced rows
+  still record with null links. BenchBear failures only add a notice; they never block or
+  fail the printer send. With the opt-in **Mark logged jobs done on completion** preference
+  (`benchbear_sync_job_completion`, off by default), `dispatch::wait_for_completion` polls
+  Moonraker or OctoPrint for up to 24 hours while SliceBear stays open. It waits until the
+  named file is seen printing or paused so a stale completion cannot finish a new job. When
+  the print completes, `benchbear::mark_print_job_done` posts `{"status":"done"}` to
+  `POST /api/printing/jobs/{id}/status`, and BenchBear deducts the linked spool once.
+  Cancelled, errored or interrupted prints stop the watch without marking done.
+* **Spool stock preflight:** before dispatch, `Inventory::stock_warning` compares the active
+  spool's `remaining_g` with the report's estimated `filament_g`. A shortfall shows a
+  **Low spool** warning under the slice summary and in the **Send to Printer** tooltip. The
+  warning is non-blocking because the estimate can differ from the printed part.
+* **Overhang speed curves and support gap:** `[speeds].overhang_slowdown_enabled` enables
+  angle-bucketed perimeter speed caps at 10/25/50/75% exposure (`overhang_10_pct_mm_s` through
+  `overhang_75_pct_mm_s`); bridges and infill are excluded. The Speeds card edits the toggle
+  and all four tier speeds. `[print].tree_clearance_mm` (UI **XY model clearance**) tunes the
+  support XY gap.
+* **Layer pause and color change markers:** `LayerMarker` / `LayerMarkerKind` in
+  `slicebear-core` store `Pause` and `FilamentChange` at zero-based `; LAYER:<n>`
+  boundaries. `--pause-at` / `--color-change-at` (repeatable) and the Plater **Layers**
+  scrub-bar markers feed `Overrides.layer_markers`; the emitter parks safely, emits
+  `PAUSE` (Klipper) or `M0`/`M600` (Marlin), and resumes above the layer's first path.
+* **3MF project workspace save/load:** `write_3mf_project` and `load_3mf_project`
+  in `slicebear-core/src/mesh.rs` add a valid 3MF package with
+  `Metadata/slicebear_project.toml` metadata. The payload stores the machine,
+  material, preset and spool IDs, active plate, all plates, packed positions and
+  orientations, user transforms, sparse paint masks, layer markers, object and
+  Z-range modifiers, Print Settings overrides and plater settings. External 3MF
+  viewers see the raw model objects with placed build transforms. The Plater
+  **Save project...** action writes all plates; opening the `.3mf` through the
+  path box, drag-and-drop or CLI restores the workspace without repacking, and
+  normal 3MF files without the metadata part still import as plain geometry.
 * **Mesh diagnostics and auto-repair:** `mesh_repair.rs` detects and repairs broken meshes
   before slicing (vertex weld, degenerate/duplicate removal, consistent winding, boundary
-  hole fill, outward shell orientation). Clean manifolds stay untouched. `--no-repair`
-  skips the pass; the desktop app shows **OK** / **Repaired** / **! Mesh** badges and a
-  **Repair mesh** action. `Mesh::write_binary_stl` writes a deterministic binary STL;
-  `slicebear repair <in> -o <out>` and **Export STL...** expose it in the CLI and UI.
+  hole fill with bridged coplanar hole loops, outward shell orientation). Clean manifolds
+  stay untouched. `--no-repair` skips the pass; the desktop app shows **OK** / **Repaired** /
+  **! Mesh** badges and a **Repair mesh** action. `Mesh::write_binary_stl` writes a
+  deterministic binary STL; `slicebear repair <in> -o <out>` and **Export STL...** expose it
+  in the CLI and UI.
+* **Planar cut and dowel sockets:** `CutPlane` and `cut_mesh` in `planar_cut.rs` split a
+  watertight manifold mesh along `n · p = d`, cap both cross-sections through hole-aware
+  `mesh_repair` ear clipping, validate each half as manifold, and seat each half at
+  `z = 0`. `cut_mesh_with_options` accepts `CutOptions` with optional `DowelSockets`
+  (`count`, `diameter_mm`, `depth_mm`). Socket centers are found inside the cross-section
+  with 1 mm wall, spacing and bottom clearance, checked against both half thicknesses,
+  and built as matching 32-sided blind holes. The Plater exposes **Planar cut...** in both
+  part context menus and the selected-part panel with XYZ mid buttons, editable
+  normal/distance, bounds hint, Undo/Redo, and **Dowel sockets** count/diameter/depth
+  controls. The holes take separate alignment pins; the cut does not generate pins.
 

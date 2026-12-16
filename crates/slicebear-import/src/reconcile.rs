@@ -714,6 +714,12 @@ fn build_machine_profile(
         ironing: false,
         ironing_spacing_mm: 0.1,
         ironing_flow_pct: 10.0,
+        fuzzy_skin_thickness_mm: 0.0,
+        fuzzy_skin_point_dist_mm: 0.8,
+        fuzzy_skin_seed: 0,
+        gradual_infill_steps: 0,
+        gradual_infill_step_height_mm: 1.0,
+        bridge_flow_ratio: 1.0,
         layer_height_mm: None,
         perimeters: None,
         presets: preset_prints,
@@ -727,6 +733,8 @@ fn build_machine_profile(
     let gcode = GcodeConfig {
         start: start_gcode,
         end: end_gcode,
+        pause: String::new(),
+        filament_change: String::new(),
     };
 
     if raw.saw_secret_key {

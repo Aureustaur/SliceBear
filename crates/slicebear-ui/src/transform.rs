@@ -153,6 +153,18 @@ pub fn compose(first: &[[f64; 3]; 3], second: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     multiply(second, first)
 }
 
+/// Linear rotation, scale and mirror matrix for a part transform.
+pub fn linear_matrix(transform: &PartTransform) -> [[f64; 3]; 3] {
+    let mut matrix = rotation_matrix(transform.rotation_deg);
+    for row in &mut matrix {
+        for (column, value) in row.iter_mut().enumerate() {
+            let sign = if transform.mirror[column] { -1.0 } else { 1.0 };
+            *value *= transform.scale_xyz[column] * sign;
+        }
+    }
+    matrix
+}
+
 /// Bake a transform into a copy of the packed part. The result keeps the packed
 /// footprint centre unless the offset moves it, and always rests at `lift_mm`.
 pub fn transformed_part(
@@ -169,13 +181,7 @@ pub fn transformed_part(
     {
         return Err("scale must be greater than zero".to_string());
     }
-    let mut matrix = rotation_matrix(transform.rotation_deg);
-    for row in &mut matrix {
-        for (column, value) in row.iter_mut().enumerate() {
-            let sign = if transform.mirror[column] { -1.0 } else { 1.0 };
-            *value *= transform.scale_xyz[column] * sign;
-        }
-    }
+    let matrix = linear_matrix(transform);
     let mut mesh = base
         .mesh
         .transformed(&matrix, [0.0, 0.0, 0.0])

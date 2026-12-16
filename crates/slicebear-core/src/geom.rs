@@ -139,6 +139,31 @@ pub fn normalize(loops: &[Contour]) -> Shapes {
         .collect()
 }
 
+/// Normalize mesh slice contours with the non-zero rule.
+///
+/// Mesh triangle winding gives outer rings and holes opposite directions. Overlapping
+/// closed shells with the same winding add up and fill as one solid union instead of
+/// cancelling into a hollow intersection.
+pub fn normalize_nonzero(loops: &[Contour]) -> Shapes {
+    if loops.is_empty() {
+        return Vec::new();
+    }
+    let subject: Vec<Contour> = loops
+        .iter()
+        .map(|c| clean_contour(c))
+        .filter(|c| c.len() >= 3)
+        .collect();
+    if subject.is_empty() {
+        return Vec::new();
+    }
+    let empty: Vec<Contour> = Vec::new();
+    let shapes: Shapes = subject.overlay(&empty, OverlayRule::Subject, FillRule::NonZero);
+    shapes
+        .into_iter()
+        .filter(|s| shape_area(s) > AREA_EPS)
+        .collect()
+}
+
 /// Intersection of two shape sets.
 pub fn intersection(subject: &[Shape], clip: &[Shape]) -> Shapes {
     overlay(subject, clip, OverlayRule::Intersect)
@@ -917,6 +942,25 @@ mod tests {
         assert!(!point_in_shapes([5.0, 5.0], &shapes));
         assert!(point_in_shapes([0.0, 5.0], &shapes));
         assert!(!point_in_shapes([11.0, 5.0], &shapes));
+    }
+
+    #[test]
+    fn nonzero_normalize_unions_overlapping_closed_rings() {
+        let a = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        let b = vec![[5.0, 0.0], [15.0, 0.0], [15.0, 10.0], [5.0, 10.0]];
+        let shapes = normalize_nonzero(&[a, b]);
+        assert_eq!(shapes.len(), 1);
+        assert!((area(&shapes) - 150.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn nonzero_normalize_keeps_opposite_winding_holes() {
+        let outer = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        let hole = vec![[3.0, 3.0], [3.0, 7.0], [7.0, 7.0], [7.0, 3.0]];
+        let shapes = normalize_nonzero(&[outer, hole]);
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].len(), 2);
+        assert!((area(&shapes) - 84.0).abs() < 1e-6);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use slicebear_core::gcode::{format_cost, format_duration};
 use slicebear_core::mesh::Mesh;
 use slicebear_core::planner::InfillPattern;
 use slicebear_core::preset::Preset;
-use slicebear_core::{slice, Overrides, SliceReport, SliceRequest};
+use slicebear_core::{slice, LayerMarker, LayerMarkerKind, Overrides, SliceReport, SliceRequest};
 
 #[derive(Parser)]
 #[command(
@@ -200,6 +200,30 @@ struct SliceArgs {
     #[arg(long)]
     ironing: bool,
 
+    /// Fuzzy skin amplitude on outer walls in millimetres (0 disables).
+    #[arg(long, value_name = "MM")]
+    fuzzy_skin_thickness: Option<f64>,
+
+    /// Distance between fuzzy skin points in millimetres (0.1-5).
+    #[arg(long, value_name = "MM")]
+    fuzzy_skin_point_dist: Option<f64>,
+
+    /// Seed for the deterministic fuzzy skin pattern.
+    #[arg(long, value_name = "SEED")]
+    fuzzy_skin_seed: Option<u32>,
+
+    /// Number of gradual infill halving steps away from the skins (0 disables).
+    #[arg(long, value_name = "COUNT")]
+    gradual_infill_steps: Option<u32>,
+
+    /// Height of each gradual infill step in millimetres (0.2-20).
+    #[arg(long, value_name = "MM")]
+    gradual_infill_step_height: Option<f64>,
+
+    /// Extrusion multiplier for bridge paths (0.5-1.5).
+    #[arg(long, value_name = "RATIO")]
+    bridge_flow_ratio: Option<f64>,
+
     /// Print one object at a time instead of one layer across the whole plate.
     #[arg(long)]
     sequential: bool,
@@ -235,6 +259,14 @@ struct SliceArgs {
     /// Skip automatic 3D mesh repair before slicing.
     #[arg(long)]
     no_repair: bool,
+
+    /// Pause at a zero-based layer boundary matching `; LAYER:<n>` (repeatable).
+    #[arg(long, value_name = "LAYER")]
+    pause_at: Vec<usize>,
+
+    /// Manual filament color change at a zero-based `; LAYER:<n>` boundary (repeatable).
+    #[arg(long, value_name = "LAYER")]
+    color_change_at: Vec<usize>,
 
     /// Copy or upload the finished G-code using the machine's [network] transport.
     #[arg(long, alias = "upload")]
@@ -296,6 +328,25 @@ fn default_material(config_dir: &Path) -> Result<String> {
         path.display(),
         ids.join(", ")
     )
+}
+
+fn layer_markers_from_args(pause_at: &[usize], color_change_at: &[usize]) -> Vec<LayerMarker> {
+    let mut markers = Vec::with_capacity(pause_at.len() + color_change_at.len());
+    for &layer in pause_at {
+        markers.push(LayerMarker {
+            layer,
+            kind: LayerMarkerKind::Pause,
+        });
+    }
+    for &layer in color_change_at {
+        markers.push(LayerMarker {
+            layer,
+            kind: LayerMarkerKind::FilamentChange,
+        });
+    }
+    markers.sort_unstable();
+    markers.dedup();
+    markers
 }
 
 fn run(args: SliceArgs) -> Result<()> {
@@ -363,6 +414,32 @@ fn run(args: SliceArgs) -> Result<()> {
             anyhow::bail!("--elephant-foot-compensation must be between 0 and 1 mm");
         }
     }
+    if let Some(value) = args.fuzzy_skin_thickness {
+        if !(0.0..=1.5).contains(&value) {
+            anyhow::bail!("--fuzzy-skin-thickness must be between 0 and 1.5 mm");
+        }
+    }
+    if let Some(value) = args.fuzzy_skin_point_dist {
+        if !(0.1..=5.0).contains(&value) {
+            anyhow::bail!("--fuzzy-skin-point-dist must be between 0.1 and 5 mm");
+        }
+    }
+    if let Some(value) = args.gradual_infill_steps {
+        if value > 8 {
+            anyhow::bail!("--gradual-infill-steps must be between 0 and 8");
+        }
+    }
+    if let Some(value) = args.gradual_infill_step_height {
+        if !(0.2..=20.0).contains(&value) {
+            anyhow::bail!("--gradual-infill-step-height must be between 0.2 and 20 mm");
+        }
+    }
+    if let Some(value) = args.bridge_flow_ratio {
+        if !(0.5..=1.5).contains(&value) {
+            anyhow::bail!("--bridge-flow-ratio must be between 0.5 and 1.5");
+        }
+    }
+    let layer_markers = layer_markers_from_args(&args.pause_at, &args.color_change_at);
 
     let request = SliceRequest {
         model: args.model,
@@ -385,6 +462,12 @@ fn run(args: SliceArgs) -> Result<()> {
             overhang_cooling: args.overhang_cooling.then_some(true),
             supports: supports_override(args.supports, args.no_supports),
             ironing: args.ironing.then_some(true),
+            fuzzy_skin_thickness_mm: args.fuzzy_skin_thickness,
+            fuzzy_skin_point_dist_mm: args.fuzzy_skin_point_dist,
+            fuzzy_skin_seed: args.fuzzy_skin_seed,
+            gradual_infill_steps: args.gradual_infill_steps,
+            gradual_infill_step_height_mm: args.gradual_infill_step_height,
+            bridge_flow_ratio: args.bridge_flow_ratio,
             sequential: args.sequential.then_some(true),
             wall_ordering,
             perimeter_engine,
@@ -394,6 +477,7 @@ fn run(args: SliceArgs) -> Result<()> {
             scarf_steps: args.scarf_steps,
             seam_position,
             auto_repair: args.no_repair.then_some(false),
+            layer_markers,
             ..Overrides::default()
         },
         dispatch: args.dispatch,
@@ -509,6 +593,9 @@ fn print_report(report: &SliceReport) {
             "warning    {} open contour(s); the mesh may not be watertight at some planes",
             report.open_chains
         );
+    }
+    for warning in &report.warnings {
+        println!("warning    {warning}");
     }
     println!(
         "moves      {} ({} extrude, {} travel, {} retract)",
@@ -876,6 +963,49 @@ first_layer_z_offset_mm = 0.0
         assert!(error.contains("--material"), "{error}");
         assert!(error.contains("asa, petg"), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_layer_marker_flags_parse_repeated_layers() {
+        let cli = Cli::try_parse_from([
+            "slicebear",
+            "slice",
+            "model.stl",
+            "--output",
+            "out.gcode",
+            "--pause-at",
+            "7",
+            "--pause-at",
+            "3",
+            "--color-change-at",
+            "5",
+            "--color-change-at",
+            "5",
+        ])
+        .unwrap();
+        let Command::Slice(args) = cli.command else {
+            panic!("expected the slice command")
+        };
+        assert_eq!(args.pause_at, vec![7, 3]);
+        assert_eq!(args.color_change_at, vec![5, 5]);
+        let markers = layer_markers_from_args(&args.pause_at, &args.color_change_at);
+        assert_eq!(
+            markers,
+            vec![
+                LayerMarker {
+                    layer: 3,
+                    kind: LayerMarkerKind::Pause,
+                },
+                LayerMarker {
+                    layer: 5,
+                    kind: LayerMarkerKind::FilamentChange,
+                },
+                LayerMarker {
+                    layer: 7,
+                    kind: LayerMarkerKind::Pause,
+                },
+            ]
+        );
     }
 
     #[test]

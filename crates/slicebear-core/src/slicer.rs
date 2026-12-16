@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::geom::{clean_contour, distance, normalize, Contour, Point, Shape, SNAP};
+use crate::geom::{clean_contour, distance, normalize_nonzero, Contour, Point, Shape, SNAP};
 use crate::mesh::{Mesh, Tri};
 
 /// One sliced layer, already normalized into outer rings plus holes.
@@ -22,7 +22,7 @@ pub fn slice_mesh(mesh: &Mesh, planes: &[f64]) -> Vec<RawLayer> {
         let (contours, open_chains) = layer_contours(&mesh.triangles, z);
         RawLayer {
             z,
-            shapes: normalize(&contours),
+            shapes: normalize_nonzero(&contours),
             open_chains,
         }
     })
@@ -235,10 +235,11 @@ fn heal_open_chains(mut chains: Vec<Contour>, contours: &mut Vec<Contour>) -> us
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geom::normalize;
 
-    fn cube(size: f64) -> Mesh {
+    fn cube_at(size: f64, offset: [f64; 3]) -> Mesh {
         let s = size;
-        let p = [
+        let base = [
             [0.0, 0.0, 0.0],
             [s, 0.0, 0.0],
             [s, s, 0.0],
@@ -248,6 +249,13 @@ mod tests {
             [s, s, s],
             [0.0, s, s],
         ];
+        let p = base.map(|point| {
+            [
+                point[0] + offset[0],
+                point[1] + offset[1],
+                point[2] + offset[2],
+            ]
+        });
         let quads = [
             [0, 3, 2, 1],
             [4, 5, 6, 7],
@@ -262,6 +270,10 @@ mod tests {
             triangles.push([p[q[0]], p[q[2]], p[q[3]]]);
         }
         Mesh::new(triangles).unwrap()
+    }
+
+    fn cube(size: f64) -> Mesh {
+        cube_at(size, [0.0, 0.0, 0.0])
     }
 
     #[test]
@@ -303,6 +315,21 @@ mod tests {
         assert_eq!(open, 0);
         assert_eq!(contours.len(), 1);
         assert!(contours[0].len() >= 4);
+    }
+
+    #[test]
+    fn overlapping_cubes_slice_as_one_solid_silhouette() {
+        let mut triangles = cube_at(10.0, [0.0, 0.0, 0.0]).triangles.clone();
+        triangles.extend(cube_at(10.0, [5.0, 0.0, 0.0]).triangles);
+        let mesh = Mesh::new(triangles).unwrap();
+        let layers = slice_mesh(&mesh, &[5.0]);
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].shapes.len(), 1);
+        let area = crate::geom::area(&layers[0].shapes);
+        assert!(
+            (area - 150.0).abs() < 1e-6,
+            "overlapping cubes must fill as a 15x10 union (got {area})"
+        );
     }
 
     #[test]

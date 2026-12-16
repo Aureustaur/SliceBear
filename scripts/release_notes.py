@@ -39,11 +39,6 @@ def platform_row(name: str, tag: str, repo: str) -> tuple[str, str]:
             "Linux x86_64",
             f"[`{name}`]({url})",
         )
-    if "macos-aarch64" in name:
-        return (
-            "macOS Apple Silicon",
-            f"[`{name}`]({url})",
-        )
     if "windows-x86_64" in name:
         return (
             "Windows x86_64",
@@ -55,8 +50,6 @@ def platform_row(name: str, tag: str, repo: str) -> tuple[str, str]:
 def install_text(name: str) -> str:
     if "windows-x86_64" in name:
         return "Extract, then run `slicebear.exe`"
-    if "macos-aarch64" in name:
-        return "Extract, then run `./slicebear-*/slicebear` (unsigned; right-click Open)"
     return "Extract, then run `./slicebear-*/slicebear`"
 
 
@@ -188,13 +181,11 @@ def main() -> None:
         " Klipper or Moonraker config into SliceBear TOML).",
         "",
         "The Linux archive is built on Ubuntu 22.04 and needs glibc 2.35 or newer."
-        " The macOS and Windows builds are unsigned: on macOS, right-click the binary"
-        " and choose Open, or clear quarantine with"
-        " `xattr -dr com.apple.quarantine .` inside the extracted folder.",
+        " The Windows build is unsigned.",
         "",
         "## Requirements",
         "",
-        "- Linux x86_64 with glibc 2.35+, macOS Apple Silicon, or Windows x86_64.",
+        "- Linux x86_64 with glibc 2.35+, or Windows x86_64.",
         "- Rust 1.88+ to build from source with `cargo build --release --locked`.",
         "- A machine profile: `<id>.toml` in a config directory, next to `materials.toml`.",
         "",
@@ -219,10 +210,10 @@ def main() -> None:
     lines += [
         "## Verification",
         "",
-        "- `cargo test --locked --all-targets` passed on the stable toolchain on Linux, macOS and Windows.",
+        "- `cargo test --locked --all-targets` passed on the stable toolchain on Linux and Windows.",
         "- `cargo test --locked --all-targets` passed on **Rust 1.88.0**, the advertised minimum.",
-        "- The archives were built from the tagged commit on GitHub-hosted Linux,"
-        " macOS and Windows runners.",
+        "- The archives were built from the tagged commit on GitHub-hosted Linux"
+        " and Windows runners.",
         "",
         "```sh",
         "sha256sum -c SHA256SUMS.txt --ignore-missing",
@@ -249,10 +240,11 @@ def main() -> None:
         "",
         "## Privacy",
         "",
-        "SliceBear is local-only: no account, no telemetry, no cloud slicer, and no"
-        " AI/ML inference. It reads local STL and TOML files and writes local G-code;"
-        " the optional `[network]` block is declarative and Phase 1 never opens a"
-        " socket. API keys are never stored in TOML. See the"
+        "SliceBear is local-only by default: no account, no telemetry, no cloud slicer, and no"
+        " AI/ML inference. Plain slicing reads local STL and TOML files and writes local"
+        " G-code without network access. Optional dispatch, BenchBear sync and print-job"
+        " logging open local or printer network connections only on user action. API keys"
+        " are never stored in TOML. See the"
         f" [security and privacy section](https://github.com/{repo}/blob/{tag}/README.md#security-and-privacy)"
         " in the README.",
         "",

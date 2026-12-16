@@ -531,6 +531,7 @@ pub fn draw_toolpath_3d_gpu(
     pan: egui::Vec2,
     show_travel: bool,
     color_mode: PreviewColor,
+    active_move: Option<usize>,
 ) {
     renderer.sync_preview(generation, preview, color_mode);
     crate::preview::draw_toolpath_bed_backdrop(painter, rect, bed, yaw, pitch, zoom, pan);
@@ -543,6 +544,18 @@ pub fn draw_toolpath_3d_gpu(
             painter, rect, bed, preview, layer, yaw, pitch, zoom, pan, color_mode,
         );
     }
+    crate::preview::draw_toolpath_active_move_3d(
+        painter,
+        rect,
+        bed,
+        preview,
+        layer,
+        yaw,
+        pitch,
+        zoom,
+        pan,
+        active_move,
+    );
     let _ = Color32::TRANSPARENT;
 }
 
@@ -812,6 +825,8 @@ impl ModelGlRenderer {
                     match kind {
                         PaintKind::Support => [72, 208, 132, 255],
                         PaintKind::Block => [236, 104, 76, 255],
+                        PaintKind::SeamPrefer => [64, 172, 255, 255],
+                        PaintKind::SeamBlock => [190, 96, 235, 255],
                     }
                 } else if is_face_target {
                     let is_cand = candidate_planes

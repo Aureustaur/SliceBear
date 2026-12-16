@@ -409,6 +409,51 @@ pub(super) fn setting_help(key: &str) -> Option<SettingHelp> {
             "Sets safe bounds for extrusion width and layer height validation.",
             "Mismatching hardware size causes bad line spacing and extrusion flow."
         ),
+        "Filament diameter" => help!(
+            "Diameter of the filament stock fed to the extruder (1.75 mm or 2.85 mm).",
+            "Sets the E-axis conversion so extrusion volume matches the real spool.",
+            "A wrong value over- or under-extrudes every move and skews flow limits."
+        ),
+        "Bed width" => help!(
+            "Printable X size of a rectangular bed in mm, measured from X=0.",
+            "Keeps parts, skirts, and supports inside the real bed and placement bounds.",
+            "Too large lets a part be placed where the nozzle cannot reach; too small wastes bed space."
+        ),
+        "Bed depth" => help!(
+            "Printable Y size of a rectangular bed in mm, measured from Y=0.",
+            "Keeps parts, skirts, and supports inside the real bed and placement bounds.",
+            "Too large lets a part be placed where the nozzle cannot reach; too small wastes bed space."
+        ),
+        "Bed radius" => help!(
+            "Printable radius of a delta bed in mm around its centre.",
+            "Keeps parts inside the circular printable area of a delta printer.",
+            "A radius larger than the delta tower radius is rejected when the profile loads."
+        ),
+        "Build height" => help!(
+            "Maximum printable Z height in mm.",
+            "Clamps parking moves and rejects models that are taller than the machine.",
+            "Too high can collide with the gantry or exceed the Z endstop; too low rejects valid tall prints."
+        ),
+        "Start G-code" => help!(
+            "G-code emitted once before the first layer: homing, heating, and priming.",
+            "Lets you match the printer's own start macro and placeholders for bed, nozzle, machine, material, and safe Z.",
+            "Invalid commands or unverified macros can crash the nozzle or skip heating; start and end must not be empty."
+        ),
+        "End G-code" => help!(
+            "G-code emitted once after the last layer: retract, lift, park, and cool down.",
+            "Lets you call your printer's shutdown or filament-unload macro.",
+            "Missing cool-down or an unsafe move can leave the hotend hot or crash the head."
+        ),
+        "Pause G-code" => help!(
+            "Optional custom macro used for a layer pause marker; empty uses PAUSE on Klipper or M0 on Marlin.",
+            "Lets you trigger your own filament-change or parking macro on pause layers.",
+            "A macro that does not return safely leaves the next layer at the wrong height or position."
+        ),
+        "Filament change G-code" => help!(
+            "Optional custom macro used for a layer filament-change marker; empty uses PAUSE on Klipper or M600 on Marlin.",
+            "Lets you call a color-change or multi-material macro on the exact marker layer.",
+            "A macro that does not purge, resume, and restore absolute XYZ can ruin the rest of the print."
+        ),
         "Nozzle temperature (°C)" => help!(
             "Steady hotend print temperature in C from layer 1 onward.",
             "Hotter melts stronger between layers; cooler strings less and overhangs sharper.",
@@ -714,6 +759,34 @@ fn num(
     .inner
 }
 
+/// A multiline monospace G-code editor row with search filtering and hover help.
+fn gcode_editor(
+    ui: &mut egui::Ui,
+    search: &SettingsSearch,
+    label: &str,
+    value: &mut String,
+) -> bool {
+    if !search.row_hit(label) {
+        return false;
+    }
+    let help = setting_help(label);
+    ui.horizontal(|ui| {
+        let mut resp = ui.label(RichText::new(label).strong());
+        if let Some(help) = help {
+            resp = resp.on_hover_ui(|ui| render_help_tooltip(ui, label, &help));
+            help_badge(ui, label, label);
+        }
+        let _ = resp;
+    });
+    ui.add(
+        egui::TextEdit::multiline(value)
+            .desired_rows(6)
+            .desired_width(f32::INFINITY)
+            .font(egui::TextStyle::Monospace),
+    )
+    .changed()
+}
+
 /// A whole-number slider row with Pros & Cons hover help and `(?)` badge.
 fn count(
     ui: &mut egui::Ui,
@@ -1016,6 +1089,12 @@ impl SliceBearApp {
                             "Skirt loops",
                             "Skirt distance",
                             "Iron top surfaces",
+                            "Fuzzy skin thickness",
+                            "Fuzzy skin point distance",
+                            "Fuzzy skin seed",
+                            "Gradual infill steps",
+                            "Gradual infill step height",
+                            "Bridge flow ratio",
                             "Print one object at a time",
                         ],
                         &search,
@@ -1113,6 +1192,74 @@ impl SliceBearApp {
                                 );
                                 changed |= row!(
                                     search,
+                                    "Fuzzy skin thickness",
+                                    num(
+                                        ui,
+                                        "Fuzzy skin thickness (0 = off)",
+                                        &mut self.print_edits.fuzzy_skin_thickness_mm,
+                                        0.0..=1.5,
+                                        2,
+                                        " mm"
+                                    )
+                                );
+                                changed |= row!(
+                                    search,
+                                    "Fuzzy skin point distance",
+                                    num(
+                                        ui,
+                                        "Fuzzy skin point distance",
+                                        &mut self.print_edits.fuzzy_skin_point_dist_mm,
+                                        0.1..=5.0,
+                                        2,
+                                        " mm"
+                                    )
+                                );
+                                changed |= row!(
+                                    search,
+                                    "Fuzzy skin seed",
+                                    count(
+                                        ui,
+                                        "Fuzzy skin seed",
+                                        &mut self.print_edits.fuzzy_skin_seed,
+                                        0..=65535
+                                    )
+                                );
+                                changed |= row!(
+                                    search,
+                                    "Gradual infill steps",
+                                    count(
+                                        ui,
+                                        "Gradual infill steps (0 = off)",
+                                        &mut self.print_edits.gradual_infill_steps,
+                                        0..=8
+                                    )
+                                );
+                                changed |= row!(
+                                    search,
+                                    "Gradual infill step height",
+                                    num(
+                                        ui,
+                                        "Gradual infill step height",
+                                        &mut self.print_edits.gradual_infill_step_height_mm,
+                                        0.2..=20.0,
+                                        2,
+                                        " mm"
+                                    )
+                                );
+                                changed |= row!(
+                                    search,
+                                    "Bridge flow ratio",
+                                    num(
+                                        ui,
+                                        "Bridge flow ratio",
+                                        &mut self.print_edits.bridge_flow_ratio,
+                                        0.5..=1.5,
+                                        3,
+                                        "x"
+                                    )
+                                );
+                                changed |= row!(
+                                    search,
                                     "Print one object at a time",
                                     check(
                                         ui,
@@ -1132,6 +1279,14 @@ impl SliceBearApp {
                             self.print_edits.skirt_loops = base.skirt_loops;
                             self.print_edits.skirt_distance_mm = base.skirt_distance_mm;
                             self.print_edits.ironing = base.ironing;
+                            self.print_edits.fuzzy_skin_thickness_mm = base.fuzzy_skin_thickness_mm;
+                            self.print_edits.fuzzy_skin_point_dist_mm =
+                                base.fuzzy_skin_point_dist_mm;
+                            self.print_edits.fuzzy_skin_seed = base.fuzzy_skin_seed;
+                            self.print_edits.gradual_infill_steps = base.gradual_infill_steps;
+                            self.print_edits.gradual_infill_step_height_mm =
+                                base.gradual_infill_step_height_mm;
+                            self.print_edits.bridge_flow_ratio = base.bridge_flow_ratio;
                             self.print_edits.sequential = base.sequential;
                         }
                         changed = true;
@@ -1783,6 +1938,13 @@ impl SliceBearApp {
                                     0..=130
                                 )
                             );
+                            for warning in config::polymer_temperature_warnings(
+                                config::Polymer::from_label(&self.filament_edits.polymer),
+                                self.filament_edits.nozzle_temp_c as f64,
+                                self.filament_edits.bed_temp_c as f64,
+                            ) {
+                                ui.label(RichText::new(warning).color(palette.warn_text));
+                            }
                             if advanced {
                                 changed |= row!(
                                     search,
@@ -2280,6 +2442,7 @@ impl SliceBearApp {
                         &[
                             "Display name",
                             "Nozzle diameter",
+                            "Filament diameter",
                             "Extrusion width",
                             "First layer extrusion width",
                             "First layer height",
@@ -2307,6 +2470,18 @@ impl SliceBearApp {
                                     "Nozzle diameter",
                                     &mut self.printer_edits.nozzle_diameter_mm,
                                     0.2..=1.2,
+                                    2,
+                                    " mm"
+                                )
+                            );
+                            changed |= row!(
+                                search,
+                                "Filament diameter",
+                                num(
+                                    ui,
+                                    "Filament diameter",
+                                    &mut self.printer_edits.filament_diameter_mm,
+                                    1.0..=4.0,
                                     2,
                                     " mm"
                                 )
@@ -2403,6 +2578,7 @@ impl SliceBearApp {
                         if let Some(base) = &base_printer {
                             self.printer_edits.name = base.name.clone();
                             self.printer_edits.nozzle_diameter_mm = base.nozzle_diameter_mm;
+                            self.printer_edits.filament_diameter_mm = base.filament_diameter_mm;
                             self.printer_edits.extrusion_width_mm = base.extrusion_width_mm;
                             self.printer_edits.first_layer_extrusion_width_mm =
                                 base.first_layer_extrusion_width_mm;
@@ -2412,6 +2588,137 @@ impl SliceBearApp {
                             self.printer_edits.max_volumetric_flow_mm3_s =
                                 base.max_volumetric_flow_mm3_s;
                             self.printer_edits.base_retract_mm = base.base_retract_mm;
+                        }
+                        changed = true;
+                    }
+
+                    let mut reset = false;
+                    settings_card(
+                        ui,
+                        palette,
+                        "Build Volume",
+                        &["Bed width", "Bed depth", "Bed radius", "Build height"],
+                        &search,
+                        &mut reset,
+                        |ui, _advanced| {
+                            if self.printer_edits.bed_shape == "delta_cone" {
+                                changed |= row!(
+                                    search,
+                                    "Bed radius",
+                                    num(
+                                        ui,
+                                        "Bed radius",
+                                        &mut self.printer_edits.bed_radius_mm,
+                                        50.0..=500.0,
+                                        1,
+                                        " mm"
+                                    )
+                                );
+                            } else {
+                                changed |= row!(
+                                    search,
+                                    "Bed width",
+                                    num(
+                                        ui,
+                                        "Bed width",
+                                        &mut self.printer_edits.bed_x_mm,
+                                        50.0..=1000.0,
+                                        1,
+                                        " mm"
+                                    )
+                                );
+                                changed |= row!(
+                                    search,
+                                    "Bed depth",
+                                    num(
+                                        ui,
+                                        "Bed depth",
+                                        &mut self.printer_edits.bed_y_mm,
+                                        50.0..=1000.0,
+                                        1,
+                                        " mm"
+                                    )
+                                );
+                            }
+                            changed |= row!(
+                                search,
+                                "Build height",
+                                num(
+                                    ui,
+                                    "Build height",
+                                    &mut self.printer_edits.max_z_mm,
+                                    20.0..=1000.0,
+                                    1,
+                                    " mm"
+                                )
+                            );
+                        },
+                    );
+                    if reset {
+                        if let Some(base) = &base_printer {
+                            self.printer_edits.bed_shape = base.bed_shape.clone();
+                            self.printer_edits.bed_x_mm = base.bed_x_mm;
+                            self.printer_edits.bed_y_mm = base.bed_y_mm;
+                            self.printer_edits.bed_radius_mm = base.bed_radius_mm;
+                            self.printer_edits.max_z_mm = base.max_z_mm;
+                        }
+                        changed = true;
+                    }
+
+                    let mut reset = false;
+                    settings_card(
+                        ui,
+                        palette,
+                        "Custom G-code",
+                        &[
+                            "Start G-code",
+                            "End G-code",
+                            "Pause G-code",
+                            "Filament change G-code",
+                        ],
+                        &search,
+                        &mut reset,
+                        |ui, _advanced| {
+                            ui.label(
+                                RichText::new(
+                                    "Placeholders: {bed_temp}, {nozzle_temp}, {machine}, {material}, {safe_z}. Leave Pause or Filament change empty to use the firmware default.",
+                                )
+                                .small()
+                                .color(palette.muted_text),
+                            );
+                            changed |= gcode_editor(
+                                ui,
+                                &search,
+                                "Start G-code",
+                                &mut self.printer_edits.start_gcode,
+                            );
+                            changed |= gcode_editor(
+                                ui,
+                                &search,
+                                "End G-code",
+                                &mut self.printer_edits.end_gcode,
+                            );
+                            changed |= gcode_editor(
+                                ui,
+                                &search,
+                                "Pause G-code",
+                                &mut self.printer_edits.pause_gcode,
+                            );
+                            changed |= gcode_editor(
+                                ui,
+                                &search,
+                                "Filament change G-code",
+                                &mut self.printer_edits.filament_change_gcode,
+                            );
+                        },
+                    );
+                    if reset {
+                        if let Some(base) = &base_printer {
+                            self.printer_edits.start_gcode = base.start_gcode.clone();
+                            self.printer_edits.end_gcode = base.end_gcode.clone();
+                            self.printer_edits.pause_gcode = base.pause_gcode.clone();
+                            self.printer_edits.filament_change_gcode =
+                                base.filament_change_gcode.clone();
                         }
                         changed = true;
                     }
@@ -3084,13 +3391,18 @@ mod tests {
             "Auto model brim",
             "Auto-arrange part gap",
             "Base retraction",
+            "Bed depth",
+            "Bed radius",
+            "Bed width",
             "Branch spacing",
+            "Build height",
             "Elephant-foot compensation",
             "XY hole compensation",
             "XY contour compensation",
             "External perimeters",
             "Extrusion width",
             "Fan lead time",
+            "Filament diameter",
             "Fill density",
             "First layer",
             "First layer Z offset",
@@ -3192,6 +3504,11 @@ mod tests {
             "Reverse odd-layer overhang walls",
             "Scarf seams (experimental)",
             "Wake printer on upload",
+            // custom G-code editors
+            "Start G-code",
+            "End G-code",
+            "Pause G-code",
+            "Filament change G-code",
             // choice & combos
             "fl-polymer",
             "pr-probe-type",

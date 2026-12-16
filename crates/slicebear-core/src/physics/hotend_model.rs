@@ -45,6 +45,16 @@ impl Polymer {
         }
     }
 
+    /// Short label for warnings and reports.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pla => "PLA",
+            Self::Petg => "PETG",
+            Self::AbsAsa => "ABS/ASA",
+            Self::Tpu => "TPU",
+        }
+    }
+
     /// Print temperature window the model must stay inside (C).
     pub fn temperature_window_c(self) -> (f64, f64) {
         match self {
@@ -52,6 +62,16 @@ impl Polymer {
             Self::Petg => (220.0, 265.0),
             Self::AbsAsa => (230.0, 285.0),
             Self::Tpu => (200.0, 250.0),
+        }
+    }
+
+    /// Safe bed temperature window for this polymer (C).
+    pub fn bed_temperature_window_c(self) -> (f64, f64) {
+        match self {
+            Self::Pla => (40.0, 75.0),
+            Self::Petg => (60.0, 95.0),
+            Self::AbsAsa => (75.0, 115.0),
+            Self::Tpu => (25.0, 65.0),
         }
     }
 

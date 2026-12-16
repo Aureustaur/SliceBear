@@ -1,9 +1,12 @@
 //! Toolpath planning: perimeters, solid skin and infill for every layer.
 
+use std::collections::BTreeMap;
+
 use crate::geom::{
     self, area, difference, inset, intersection, outset, union, PlateBoundary, Point, Shapes,
 };
 use crate::infill::{self, chain_scanline_rows, chain_segments};
+use crate::paint::{PaintKind, PaintedFace};
 use crate::roof::roof_paths;
 use crate::slicer::RawLayer;
 use crate::support::SupportRegions;
@@ -80,6 +83,18 @@ pub struct PlanSettings {
     pub ironing_spacing_mm: f64,
     /// Extrusion percentage for the ironing pass.
     pub ironing_flow_pct: f64,
+    /// Outer-wall fuzzy skin amplitude in millimetres. Zero disables it.
+    pub fuzzy_skin_thickness_mm: f64,
+    /// Distance between fuzzy-skin points in millimetres.
+    pub fuzzy_skin_point_dist_mm: f64,
+    /// Seed for deterministic fuzzy-skin modulation.
+    pub fuzzy_skin_seed: u32,
+    /// Halving steps for sparse infill density away from the top and bottom skins.
+    pub gradual_infill_steps: u32,
+    /// Height of each gradual-infill step in millimetres.
+    pub gradual_infill_step_height_mm: f64,
+    /// Extrusion multiplier for bridge paths.
+    pub bridge_flow_ratio: f64,
     pub scarf_seams: bool,
     pub seam_position: SeamPosition,
     pub scarf_length_mm: f64,
@@ -102,6 +117,10 @@ pub struct PlanSettings {
     /// Parts on the plate, used to tag each path with its object. Empty when the plate
     /// holds one part or the caller does not want object tagging.
     pub objects: Vec<crate::objects::PlateObject>,
+    /// Per-Z-band layer height, perimeter and infill overrides.
+    pub z_range_modifiers: Vec<crate::ZRangeModifier>,
+    /// Per-part perimeter and infill overrides.
+    pub object_overrides: Vec<crate::ObjectOverride>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,7 +257,43 @@ pub fn plan(
     settings: &PlanSettings,
     support: Option<&SupportRegions>,
 ) -> Vec<PlannedLayer> {
+    plan_with_paint(layers, settings, support, None)
+}
+
+/// Plan toolpaths with painted seam enforcer and blocker faces. Other paint kinds
+/// (support and support blockers) are handled before planning and are ignored here.
+pub fn plan_with_paint(
+    layers: &[RawLayer],
+    settings: &PlanSettings,
+    support: Option<&SupportRegions>,
+    painted: Option<&[PaintedFace]>,
+) -> Vec<PlannedLayer> {
+    let planned = plan_core(layers, settings, support, None, painted);
+    if settings.objects.is_empty() || settings.object_overrides.is_empty() {
+        return planned;
+    }
+    apply_object_overrides(layers, settings, planned, painted)
+}
+
+fn plan_core(
+    layers: &[RawLayer],
+    settings: &PlanSettings,
+    support: Option<&SupportRegions>,
+    object_override: Option<crate::ObjectOverride>,
+    painted: Option<&[PaintedFace]>,
+) -> Vec<PlannedLayer> {
     let count = layers.len();
+    let seam_painted: Vec<PaintedFace> = painted
+        .map(|faces| {
+            faces
+                .iter()
+                .filter(|face| matches!(face.kind, PaintKind::SeamPrefer | PaintKind::SeamBlock))
+                .copied()
+                .collect()
+        })
+        .unwrap_or_default();
+    let paint_seams = !seam_painted.is_empty();
+    let seam_paint_tolerance = settings.width_mm.max(settings.first_layer_width_mm) + 0.1;
     let first_emitted_index = layers.iter().enumerate().find_map(|(index, layer)| {
         let has_body = support
             .and_then(|all| all.body.get(index))
@@ -248,6 +303,8 @@ pub fn plan(
             .is_some_and(|s| !s.is_empty());
         (!layer.shapes.is_empty() || has_body || has_iface).then_some(index)
     });
+    let model_z_min = layers.first().map(|layer| layer.z).unwrap_or(0.0);
+    let model_z_max = layers.last().map(|layer| layer.z).unwrap_or(model_z_min);
 
     struct LayerDraft {
         index: usize,
@@ -304,6 +361,16 @@ pub fn plan(
             return None;
         }
         let is_first = first_emitted_index == Some(index);
+        let (layer_perimeters, base_infill_density) =
+            effective_layer_values(settings, layer.z, object_override);
+        let layer_infill_density = gradual_infill_density(
+            base_infill_density,
+            layer.z,
+            model_z_min,
+            model_z_max,
+            settings.gradual_infill_steps,
+            settings.gradual_infill_step_height_mm,
+        );
         let width = if is_first {
             settings.first_layer_width_mm
         } else {
@@ -436,7 +503,7 @@ pub fn plan(
 
         let mut perimeter_groups = Vec::new();
         let mut ring_shapes: Vec<Shapes> = Vec::new();
-        for ring in perimeter_order(settings.perimeters, settings.wall_ordering) {
+        for ring in perimeter_order(layer_perimeters, settings.wall_ordering) {
             let distance = width * 0.5 + ring as f64 * bead_spacing;
             let mut group = Vec::new();
             let inset_shapes = inset(&perimeter_shapes, distance);
@@ -481,9 +548,8 @@ pub fn plan(
         } else {
             difference(compensated, &xy_compensated[index - 1])
         };
-        if settings.extra_perimeters_on_overhangs && !overhang.is_empty() && settings.perimeters > 0
-        {
-            let extra_ring = settings.perimeters;
+        if settings.extra_perimeters_on_overhangs && !overhang.is_empty() && layer_perimeters > 0 {
+            let extra_ring = layer_perimeters;
             let distance = width * 0.5 + extra_ring as f64 * bead_spacing;
             let mut extra_group = Vec::new();
             let inset_shapes = inset(&perimeter_shapes, distance);
@@ -518,8 +584,8 @@ pub fn plan(
             }
         }
 
-        let distance = if settings.perimeters > 0 {
-            let innermost_wall = width * 0.5 + (settings.perimeters - 1) as f64 * bead_spacing;
+        let distance = if layer_perimeters > 0 {
+            let innermost_wall = width * 0.5 + (layer_perimeters - 1) as f64 * bead_spacing;
             let overlap = width * (settings.infill_overlap_pct / 100.0);
             (innermost_wall + (bead_spacing - overlap).max(width * 0.4)).max(0.0)
         } else {
@@ -583,7 +649,7 @@ pub fn plan(
                     );
                 }
             }
-            let density = settings.infill_density.clamp(0.0, 1.0);
+            let density = layer_infill_density.clamp(0.0, 1.0);
             sparse_infill_group = if area(&sparse_region) > 0.01 && density > 0.0 {
                 match settings.infill_pattern {
                     InfillPattern::Auto => {
@@ -734,7 +800,7 @@ pub fn plan(
             || index < settings.bottom_solid_layers as usize
             || index >= count.saturating_sub(settings.top_solid_layers as usize);
         if (is_solid_layer || area(&solid_region_for_gap) > 0.01)
-            && settings.perimeters > 0
+            && layer_perimeters > 0
             && !perimeter_shapes.is_empty()
         {
             let mut covered_perims: Shapes = Vec::new();
@@ -965,14 +1031,23 @@ pub fn plan(
         let mut paths: Vec<PlannedPath> = draft.skirt_paths;
         paths.extend(draft.brim_paths);
         for (ring, mut group) in draft.perimeter_groups {
-            if ring == 0 && settings.scarf_seams {
+            let place_seams = ring == 0 && (settings.scarf_seams || paint_seams);
+            if place_seams {
                 let aligned_target = seam_anchor.unwrap_or(cursor);
                 for path in &mut group {
-                    place_contour_seam(path, settings.seam_position, cursor, aligned_target);
+                    place_contour_seam(
+                        path,
+                        settings.seam_position,
+                        cursor,
+                        aligned_target,
+                        draft.z,
+                        &seam_painted,
+                        seam_paint_tolerance,
+                    );
                 }
             }
             let ordered = order_group(group, cursor);
-            if ring == 0 && settings.scarf_seams {
+            if place_seams {
                 if let Some(path) = ordered.first() {
                     seam_anchor = path.points.first().copied();
                 }
@@ -986,9 +1061,17 @@ pub fn plan(
         }
 
         for mut path in draft.thin_wall_paths {
-            if settings.scarf_seams && path.scarf_seam && path.closed {
+            if path.closed && ((settings.scarf_seams && path.scarf_seam) || paint_seams) {
                 let aligned_target = seam_anchor.unwrap_or(cursor);
-                place_contour_seam(&mut path, settings.seam_position, cursor, aligned_target);
+                place_contour_seam(
+                    &mut path,
+                    settings.seam_position,
+                    cursor,
+                    aligned_target,
+                    draft.z,
+                    &seam_painted,
+                    seam_paint_tolerance,
+                );
                 seam_anchor = path.points.first().copied();
             }
             if let Some(point) = path.points.last() {
@@ -1058,6 +1141,131 @@ pub fn plan(
     planned
 }
 
+/// Sparse infill density for one layer under gradual infill. The base density is
+/// used at the top and bottom skins; every `step_height_mm` toward the middle halves
+/// it, up to `steps` times. With `steps == 0` the base density stays unchanged.
+fn gradual_infill_density(
+    base_density: f64,
+    layer_z: f64,
+    bottom_z: f64,
+    top_z: f64,
+    steps: u32,
+    step_height_mm: f64,
+) -> f64 {
+    let base = base_density.clamp(0.0, 1.0);
+    if steps == 0 || step_height_mm <= 0.0 || !step_height_mm.is_finite() {
+        return base;
+    }
+    let low = bottom_z.min(top_z);
+    let high = bottom_z.max(top_z);
+    let distance = (layer_z - low).min(high - layer_z).max(0.0);
+    let band = ((distance / step_height_mm).floor() as u32).min(steps);
+    base / 2_f64.powi(band as i32)
+}
+
+fn effective_layer_values(
+    settings: &PlanSettings,
+    layer_z: f64,
+    object_override: Option<crate::ObjectOverride>,
+) -> (u32, f64) {
+    let mut perimeters = settings.perimeters;
+    let mut infill_density = settings.infill_density;
+    for modifier in &settings.z_range_modifiers {
+        if layer_z >= modifier.z_min_mm - 1e-9 && layer_z < modifier.z_max_mm - 1e-9 {
+            if let Some(value) = modifier.perimeters {
+                perimeters = value;
+            }
+            if let Some(value) = modifier.infill_density {
+                infill_density = value;
+            }
+        }
+    }
+    if let Some(object) = object_override {
+        if let Some(value) = object.perimeters {
+            perimeters = value;
+        }
+        if let Some(value) = object.infill_density {
+            infill_density = value;
+        }
+    }
+    (perimeters, infill_density)
+}
+
+fn apply_object_overrides(
+    layers: &[RawLayer],
+    settings: &PlanSettings,
+    mut planned: Vec<PlannedLayer>,
+    painted: Option<&[PaintedFace]>,
+) -> Vec<PlannedLayer> {
+    for object_index in 0..settings.objects.len() {
+        let Some(override_value) = settings
+            .object_overrides
+            .iter()
+            .rev()
+            .find(|object| {
+                object.object == object_index
+                    && (object.perimeters.is_some() || object.infill_density.is_some())
+            })
+            .copied()
+        else {
+            continue;
+        };
+        let hull = geom::normalize(&[settings.objects[object_index].hull.clone()]);
+        let object_layers: Vec<RawLayer> = layers
+            .iter()
+            .map(|layer| RawLayer {
+                z: layer.z,
+                shapes: intersection(&layer.shapes, &hull),
+                open_chains: 0,
+            })
+            .collect();
+        let mut object_settings = settings.clone();
+        object_settings.skirt_loops = 0;
+        object_settings.auto_brim_mm = 0.0;
+        let object_planned = plan_core(
+            &object_layers,
+            &object_settings,
+            None,
+            Some(override_value),
+            painted,
+        );
+        let replacements: BTreeMap<usize, PlannedLayer> = object_planned
+            .into_iter()
+            .map(|layer| (layer.index, layer))
+            .collect();
+        for layer in &mut planned {
+            let mut support_paths: Vec<PlannedPath> = Vec::new();
+            let mut paths: Vec<PlannedPath> = Vec::new();
+            for path in layer.paths.drain(..) {
+                if matches!(path.role, Role::Support | Role::SupportInterface) {
+                    support_paths.push(path);
+                    continue;
+                }
+                if path.object == Some(object_index) {
+                    continue;
+                }
+                paths.push(path);
+            }
+            if let Some(replacement) = replacements.get(&layer.index) {
+                for mut path in replacement.paths.clone() {
+                    if matches!(path.role, Role::Support | Role::SupportInterface) {
+                        support_paths.push(path);
+                    } else {
+                        path.object = Some(object_index);
+                        paths.push(path);
+                    }
+                }
+                if layer.auto_infill_summary.is_none() {
+                    layer.auto_infill_summary = replacement.auto_infill_summary.clone();
+                }
+            }
+            paths.extend(support_paths);
+            layer.paths = paths;
+        }
+    }
+    planned
+}
+
 fn reverse_closed_path_preserving_start(path: &mut PlannedPath) {
     if path.closed && path.points.len() > 2 {
         path.points[1..].reverse();
@@ -1090,40 +1298,143 @@ fn place_contour_seam(
     position: SeamPosition,
     cursor: Point,
     aligned_target: Point,
+    z: f64,
+    painted: &[PaintedFace],
+    paint_tolerance: f64,
 ) {
     if !path.closed || path.points.is_empty() {
         return;
     }
-    let index = match position {
-        SeamPosition::Nearest => path
-            .points
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                geom::distance(**a, cursor).total_cmp(&geom::distance(**b, cursor))
-            })
-            .map(|(index, _)| index),
-        SeamPosition::Aligned => path
-            .points
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                geom::distance(**a, aligned_target).total_cmp(&geom::distance(**b, aligned_target))
-            })
-            .map(|(index, _)| index),
-        SeamPosition::Rear => path
-            .points
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a[1].total_cmp(&b[1]))
-            .map(|(index, _)| index),
-    };
+    let index = path
+        .points
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let cost_a = seam_candidate_cost(
+                **a,
+                position,
+                cursor,
+                aligned_target,
+                z,
+                painted,
+                paint_tolerance,
+            );
+            let cost_b = seam_candidate_cost(
+                **b,
+                position,
+                cursor,
+                aligned_target,
+                z,
+                painted,
+                paint_tolerance,
+            );
+            cost_a.0.cmp(&cost_b.0).then(cost_a.1.total_cmp(&cost_b.1))
+        })
+        .map(|(index, _)| index);
     if let Some(index) = index {
         path.points.rotate_left(index);
         if path.point_widths_mm.len() == path.points.len() {
             path.point_widths_mm.rotate_left(index);
         }
     }
+}
+
+/// Rank a seam candidate by paint first, then by the selected seam position. A painted
+/// seam blocker wins over a seam enforcer at the same point, so a blocked face stays free.
+fn seam_candidate_cost(
+    point: Point,
+    position: SeamPosition,
+    cursor: Point,
+    aligned_target: Point,
+    z: f64,
+    painted: &[PaintedFace],
+    paint_tolerance: f64,
+) -> (u8, f64) {
+    let base = match position {
+        SeamPosition::Nearest => geom::distance(point, cursor),
+        SeamPosition::Aligned => geom::distance(point, aligned_target),
+        SeamPosition::Rear => -point[1],
+    };
+    let mut prefer = false;
+    let mut blocked = false;
+    let tolerance_sq = paint_tolerance * paint_tolerance;
+    let candidate = [point[0], point[1], z];
+    for face in painted {
+        if distance_sq_point_triangle(candidate, &face.triangle) > tolerance_sq {
+            continue;
+        }
+        match face.kind {
+            PaintKind::SeamPrefer => prefer = true,
+            PaintKind::SeamBlock => blocked = true,
+            PaintKind::Support | PaintKind::Block => {}
+        }
+    }
+    let paint_rank = if blocked {
+        2
+    } else if prefer {
+        0
+    } else {
+        1
+    };
+    (paint_rank, base)
+}
+
+fn distance_sq_point_triangle(point: [f64; 3], triangle: &[[f64; 3]; 3]) -> f64 {
+    let [a, b, c] = *triangle;
+    let sub = |u: [f64; 3], v: [f64; 3]| [u[0] - v[0], u[1] - v[1], u[2] - v[2]];
+    let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    let norm_sq = |u: [f64; 3]| dot(u, u);
+    let ab = sub(b, a);
+    let ac = sub(c, a);
+    let ap = sub(point, a);
+    let d1 = dot(ab, ap);
+    let d2 = dot(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return norm_sq(ap);
+    }
+    let bp = sub(point, b);
+    let d3 = dot(ab, bp);
+    let d4 = dot(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return norm_sq(bp);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        let closest = [a[0] + ab[0] * v, a[1] + ab[1] * v, a[2] + ab[2] * v];
+        return norm_sq(sub(point, closest));
+    }
+    let cp = sub(point, c);
+    let d5 = dot(ab, cp);
+    let d6 = dot(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return norm_sq(cp);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        let closest = [a[0] + ac[0] * w, a[1] + ac[1] * w, a[2] + ac[2] * w];
+        return norm_sq(sub(point, closest));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        let closest = [
+            b[0] + (c[0] - b[0]) * w,
+            b[1] + (c[1] - b[1]) * w,
+            b[2] + (c[2] - b[2]) * w,
+        ];
+        return norm_sq(sub(point, closest));
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    let closest = [
+        a[0] + ab[0] * v + ac[0] * w,
+        a[1] + ab[1] * v + ac[1] * w,
+        a[2] + ab[2] * v + ac[2] * w,
+    ];
+    norm_sq(sub(point, closest))
 }
 
 /// Recover elongated features as sampled variable-width centerlines. Each sampled
@@ -2135,6 +2446,12 @@ mod tests {
             ironing: false,
             ironing_spacing_mm: 0.1,
             ironing_flow_pct: 10.0,
+            fuzzy_skin_thickness_mm: 0.0,
+            fuzzy_skin_point_dist_mm: 0.8,
+            fuzzy_skin_seed: 0,
+            gradual_infill_steps: 0,
+            gradual_infill_step_height_mm: 1.0,
+            bridge_flow_ratio: 1.0,
             scarf_seams: false,
             seam_position: SeamPosition::Nearest,
             scarf_length_mm: 12.0,
@@ -2148,7 +2465,191 @@ mod tests {
             avoid_crossing_perimeters: false,
             plate: None,
             objects: Vec::new(),
+            z_range_modifiers: Vec::new(),
+            object_overrides: Vec::new(),
         }
+    }
+
+    fn path_length(path: &PlannedPath) -> f64 {
+        path.points
+            .windows(2)
+            .map(|pair| geom::distance(pair[0], pair[1]))
+            .sum()
+    }
+
+    #[test]
+    fn gradual_infill_density_halves_toward_the_middle() {
+        assert_eq!(gradual_infill_density(0.2, 1.0, 0.0, 2.0, 0, 1.0), 0.2);
+        assert_eq!(gradual_infill_density(0.2, 0.2, 0.0, 2.0, 3, 1.0), 0.2);
+        assert_eq!(gradual_infill_density(0.2, 1.0, 0.0, 2.0, 3, 1.0), 0.1);
+        assert_eq!(gradual_infill_density(0.2, 1.0, 0.0, 2.0, 3, 0.5), 0.05);
+        assert_eq!(gradual_infill_density(0.2, 1.0, 0.0, 2.0, 1, 0.5), 0.1);
+        assert_eq!(gradual_infill_density(0.2, 2.0, 0.0, 2.0, 3, 1.0), 0.2);
+    }
+
+    #[test]
+    fn gradual_infill_reduces_sparse_infill_away_from_the_skins() {
+        let layers: Vec<RawLayer> = (1..=12)
+            .map(|index| square_layer(index as f64 * 0.2))
+            .collect();
+        let sparse_length = |planned: &[PlannedLayer], z: f64| -> f64 {
+            let layer = planned
+                .iter()
+                .find(|layer| (layer.z - z).abs() < 1e-6)
+                .unwrap_or_else(|| panic!("no layer at z {z}"));
+            layer
+                .paths
+                .iter()
+                .filter(|path| path.role == Role::SparseInfill)
+                .map(path_length)
+                .sum()
+        };
+
+        let mut base = settings();
+        base.top_solid_layers = 1;
+        base.bottom_solid_layers = 1;
+        base.infill_density = 0.4;
+        let plain = plan(&layers, &base, None);
+
+        let mut gradual = base;
+        gradual.gradual_infill_steps = 3;
+        gradual.gradual_infill_step_height_mm = 0.4;
+        let reduced = plan(&layers, &gradual, None);
+
+        // The bottom skin layer stays solid and the first sparse band keeps base density.
+        assert!(sparse_length(&reduced, 0.4) >= sparse_length(&plain, 0.4) * 0.9);
+        // Away from both skins the density has halved at least twice.
+        assert!(
+            sparse_length(&reduced, 1.4) < sparse_length(&plain, 1.4) * 0.7,
+            "gradual infill should thin the middle: {} vs {}",
+            sparse_length(&reduced, 1.4),
+            sparse_length(&plain, 1.4)
+        );
+    }
+
+    #[test]
+    fn z_range_modifiers_change_walls_and_infill_in_the_matching_band() {
+        let layers: Vec<RawLayer> = (1..=12)
+            .map(|index| square_layer(index as f64 * 0.2))
+            .collect();
+        let mut settings = settings();
+        settings.perimeters = 3;
+        settings.infill_density = 0.1;
+        settings.top_solid_layers = 0;
+        settings.bottom_solid_layers = 0;
+        settings.z_range_modifiers = vec![crate::ZRangeModifier {
+            z_min_mm: 1.0,
+            z_max_mm: 1.6,
+            layer_height_mm: None,
+            perimeters: Some(1),
+            infill_density: Some(0.5),
+        }];
+        let planned = plan(&layers, &settings, None);
+        let at_z = |z: f64| {
+            planned
+                .iter()
+                .find(|layer| (layer.z - z).abs() < 1e-6)
+                .unwrap_or_else(|| panic!("no layer at z {z}"))
+        };
+        let loops = |layer: &PlannedLayer| {
+            layer
+                .paths
+                .iter()
+                .filter(|path| matches!(path.role, Role::OuterPerimeter | Role::InnerPerimeter))
+                .count()
+        };
+        let sparse_length = |layer: &PlannedLayer| -> f64 {
+            layer
+                .paths
+                .iter()
+                .filter(|path| path.role == Role::SparseInfill)
+                .map(path_length)
+                .sum()
+        };
+        assert_eq!(loops(at_z(0.8)), 3, "outside the band keeps 3 walls");
+        assert_eq!(loops(at_z(1.2)), 1, "inside the band uses 1 wall");
+        assert_eq!(loops(at_z(1.8)), 3, "above the band returns to 3 walls");
+        assert!(
+            sparse_length(at_z(1.2)) > sparse_length(at_z(0.8)) * 1.5,
+            "higher infill density must add infill length inside the band"
+        );
+    }
+
+    #[test]
+    fn object_override_changes_only_the_matching_part() {
+        let left = normalize(&[vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]]);
+        let right = normalize(&[vec![[20.0, 0.0], [30.0, 0.0], [30.0, 10.0], [20.0, 10.0]]]);
+        let mut shapes = left.clone();
+        shapes.extend(right.clone());
+        let layers: Vec<RawLayer> = (1..=4)
+            .map(|index| RawLayer {
+                z: index as f64 * 0.2,
+                shapes: shapes.clone(),
+                open_chains: 0,
+            })
+            .collect();
+        let mut settings = settings();
+        settings.perimeters = 3;
+        settings.infill_density = 0.1;
+        settings.top_solid_layers = 0;
+        settings.bottom_solid_layers = 0;
+        settings.objects = vec![
+            crate::objects::PlateObject {
+                name: "left".to_string(),
+                hull: vec![[-1.0, -1.0], [11.0, -1.0], [11.0, 11.0], [-1.0, 11.0]],
+                min: [-1.0, -1.0],
+                max: [11.0, 11.0],
+                height_mm: 0.8,
+            },
+            crate::objects::PlateObject {
+                name: "right".to_string(),
+                hull: vec![[19.0, -1.0], [31.0, -1.0], [31.0, 11.0], [19.0, 11.0]],
+                min: [19.0, -1.0],
+                max: [31.0, 11.0],
+                height_mm: 0.8,
+            },
+        ];
+        settings.z_range_modifiers = vec![crate::ZRangeModifier {
+            z_min_mm: 0.0,
+            z_max_mm: 2.0,
+            layer_height_mm: None,
+            perimeters: Some(2),
+            infill_density: Some(0.2),
+        }];
+        settings.object_overrides = vec![crate::ObjectOverride {
+            object: 1,
+            perimeters: Some(1),
+            infill_density: Some(0.7),
+        }];
+        let planned = plan(&layers, &settings, None);
+        let layer = planned
+            .iter()
+            .find(|layer| (layer.z - 0.4).abs() < 1e-6)
+            .expect("second layer");
+        let loops = |object: usize| {
+            layer
+                .paths
+                .iter()
+                .filter(|path| {
+                    path.object == Some(object)
+                        && matches!(path.role, Role::OuterPerimeter | Role::InnerPerimeter)
+                })
+                .count()
+        };
+        let sparse_length = |object: usize| -> f64 {
+            layer
+                .paths
+                .iter()
+                .filter(|path| path.object == Some(object) && path.role == Role::SparseInfill)
+                .map(path_length)
+                .sum()
+        };
+        assert_eq!(loops(0), 2, "the first part follows the Z-band override");
+        assert_eq!(loops(1), 1, "the second part uses its object override");
+        assert!(
+            sparse_length(1) > sparse_length(0) * 2.0,
+            "the overridden part must have denser infill"
+        );
     }
 
     #[test]
@@ -2353,6 +2854,32 @@ mod tests {
     }
 
     #[test]
+    fn bridge_sampling_cost_stays_small_on_dense_solid_paths() {
+        let open = geom::normalize(&[vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]]);
+        let mut paths: Vec<PlannedPath> = (0..400)
+            .map(|row| {
+                let y = -90.0 + row as f64 * 0.45;
+                infill_path(vec![[-5.0, y], [5.0, y]], Role::SolidInfill, 0.45)
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            mark_bridges(&mut paths, &open);
+        }
+        let elapsed = started.elapsed();
+        eprintln!(
+            "bridge sampling cost: {} checks in {:.3} ms",
+            paths.len() * 100,
+            elapsed.as_secs_f64() * 1000.0
+        );
+        assert!(paths.iter().any(|path| path.bridge));
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "bridge sampling took {elapsed:?} for 40000 paths"
+        );
+    }
+
+    #[test]
     fn wall_ordering_modes_preserve_wall_count_and_select_expected_order() {
         assert_eq!(
             perimeter_order(4, WallOrdering::InnerOuter),
@@ -2395,13 +2922,37 @@ mod tests {
             point_z_mm: Vec::new(),
         };
         let mut nearest = make_path();
-        place_contour_seam(&mut nearest, SeamPosition::Nearest, [0.9, -0.9], [0.0, 0.0]);
+        place_contour_seam(
+            &mut nearest,
+            SeamPosition::Nearest,
+            [0.9, -0.9],
+            [0.0, 0.0],
+            0.2,
+            &[],
+            0.5,
+        );
         assert_eq!(nearest.points[0], [1.0, -1.0]);
         let mut aligned = make_path();
-        place_contour_seam(&mut aligned, SeamPosition::Aligned, [0.0, 0.0], [-1.0, 1.0]);
+        place_contour_seam(
+            &mut aligned,
+            SeamPosition::Aligned,
+            [0.0, 0.0],
+            [-1.0, 1.0],
+            0.2,
+            &[],
+            0.5,
+        );
         assert_eq!(aligned.points[0], [-1.0, 1.0]);
         let mut rear = make_path();
-        place_contour_seam(&mut rear, SeamPosition::Rear, [0.0, 0.0], [0.0, 0.0]);
+        place_contour_seam(
+            &mut rear,
+            SeamPosition::Rear,
+            [0.0, 0.0],
+            [0.0, 0.0],
+            0.2,
+            &[],
+            0.5,
+        );
         assert_eq!(rear.points[0][1], 1.0);
 
         let mut variable = make_path();
@@ -2411,8 +2962,48 @@ mod tests {
             SeamPosition::Nearest,
             [0.9, -0.9],
             [0.0, 0.0],
+            0.2,
+            &[],
+            0.5,
         );
         assert_eq!(variable.point_widths_mm, vec![0.4, 0.5, 0.6, 0.3]);
+    }
+
+    #[test]
+    fn painted_seam_prefer_and_block_move_the_outer_seam() {
+        let layers = vec![square_layer_size(0.2, 10.0)];
+        let settings = settings();
+        let prefer_right = PaintedFace {
+            triangle: [[10.0, -10.0, 0.0], [10.0, 10.0, 0.0], [10.0, 10.0, 0.4]],
+            kind: PaintKind::SeamPrefer,
+        };
+        let planned = plan_with_paint(&layers, &settings, None, Some(&[prefer_right]));
+        let seam = planned[0]
+            .paths
+            .iter()
+            .find(|path| path.role == Role::OuterPerimeter)
+            .expect("an outer perimeter path");
+        assert!(
+            seam.points[0][0] > 9.0,
+            "seam should move to the painted right side: {:?}",
+            seam.points[0]
+        );
+
+        let block_left = PaintedFace {
+            triangle: [[-10.0, -10.0, 0.0], [-10.0, 10.0, 0.0], [-10.0, 10.0, 0.4]],
+            kind: PaintKind::SeamBlock,
+        };
+        let planned = plan_with_paint(&layers, &settings, None, Some(&[block_left]));
+        let seam = planned[0]
+            .paths
+            .iter()
+            .find(|path| path.role == Role::OuterPerimeter)
+            .expect("an outer perimeter path");
+        assert!(
+            seam.points[0][0] > 9.0,
+            "seam should avoid the blocked left side: {:?}",
+            seam.points[0]
+        );
     }
 
     #[test]

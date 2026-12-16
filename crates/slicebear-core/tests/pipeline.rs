@@ -11,8 +11,9 @@ use slicebear_core::paths;
 use slicebear_core::placement::{merge_parts, pack_parts};
 use slicebear_core::preset::Preset;
 use slicebear_core::{
-    slice, slice_file, slice_packed, slice_plate, slice_plate_painted, Overrides, PaintKind,
-    SliceReport, SliceRequest,
+    slice, slice_file, slice_packed, slice_plate, slice_plate_painted, LayerMarker,
+    LayerMarkerKind, ObjectOverride, Overrides, PaintKind, SliceReport, SliceRequest,
+    ZRangeModifier,
 };
 
 /// A work directory that removes itself, so repeated runs leave no debris.
@@ -387,12 +388,22 @@ fn a_priced_material_reports_cost_in_the_header_and_stats() {
 
 #[test]
 fn slices_the_bundled_100mm_cube_on_bearpole() {
+    let started = std::time::Instant::now();
     let (report, gcode) = slice_cube(
         "bearpole",
         "pla",
         Preset::Functional,
         &paths::test_model(),
         "bearpole-100",
+    );
+    let slice_elapsed = started.elapsed();
+    eprintln!(
+        "100 mm cube slice time with bridge sampling: {:.1} ms",
+        slice_elapsed.as_secs_f64() * 1000.0
+    );
+    assert!(
+        slice_elapsed < std::time::Duration::from_secs(60),
+        "the 100 mm cube slice took {slice_elapsed:?}"
     );
     // 0.25 mm first layer, then 0.2 mm layers up to the 100 mm top face.
     assert_eq!(report.layers, 500);
@@ -646,6 +657,120 @@ fn a_packed_two_part_plate_slices_through_the_ui_pipeline() {
 }
 
 #[test]
+fn polymer_temperature_mismatch_surfaces_a_warning() {
+    let dir = work_dir("polymer-warning");
+    let model = dir.join("cube20.stl");
+    write_ascii_cube(&model, 20.0);
+    let request = SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "asa".to_string(),
+        preset: Preset::Draft,
+        output: dir.join("asa.gcode"),
+        overrides: Overrides {
+            nozzle_temp_c: Some(210.0),
+            bed_temp_c: Some(60.0),
+            ..Overrides::default()
+        },
+        dispatch: false,
+    };
+    let report = slice(&request).unwrap();
+    assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+    assert!(
+        report.warnings.iter().any(|warning| {
+            warning.contains("ABS/ASA")
+                && warning.contains("nozzle_temp_c")
+                && warning.contains("210")
+        }),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("bed_temp_c") && warning.contains("60")),
+        "{:?}",
+        report.warnings
+    );
+    let gcode = std::fs::read_to_string(&request.output).unwrap();
+    assert_clean_gcode(&gcode);
+}
+
+#[test]
+fn z_range_and_object_overrides_slice_a_two_part_plate() {
+    let dir = work_dir("modifiers-plate");
+    let model = dir.join("cube20.stl");
+    write_ascii_cube(&model, 20.0);
+    let mesh = Mesh::load(&model).unwrap();
+    let machine = Machine::new(load_machine(&paths::config_file("3dls.toml")).unwrap()).unwrap();
+    let parts = pack_parts(
+        vec![
+            ("left".to_string(), mesh.clone()),
+            ("right".to_string(), mesh),
+        ],
+        &machine,
+        2.0,
+        true,
+    )
+    .unwrap();
+    let output = dir.join("plate.gcode");
+    let request = SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "3dls".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: output.clone(),
+        overrides: Overrides {
+            z_range_modifiers: vec![ZRangeModifier {
+                z_min_mm: 5.0,
+                z_max_mm: 15.0,
+                layer_height_mm: Some(0.3),
+                perimeters: Some(4),
+                infill_density: Some(0.5),
+            }],
+            object_overrides: vec![ObjectOverride {
+                object: 1,
+                perimeters: Some(1),
+                infill_density: Some(0.1),
+            }],
+            ..Overrides::default()
+        },
+        dispatch: false,
+    };
+    let report = slice_plate(&request, &parts, "two parts").unwrap();
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    assert!(report.layers > 20);
+    assert!(
+        report.layer_height_max_mm > 0.25,
+        "the Z-band layer height must reach the report, got {:.3} mm",
+        report.layer_height_max_mm
+    );
+    assert!(gcode.contains("M486 A\"part_1\""));
+    assert!(gcode.contains("M486 A\"part_2\""));
+    assert!(gcode.contains("M486 S1"));
+    assert_clean_gcode(&gcode);
+
+    let bad = SliceRequest {
+        output: dir.join("bad.gcode"),
+        overrides: Overrides {
+            object_overrides: vec![ObjectOverride {
+                object: 5,
+                perimeters: Some(2),
+                infill_density: None,
+            }],
+            ..Overrides::default()
+        },
+        ..request
+    };
+    let error = slice_plate(&bad, &parts, "bad").unwrap_err().to_string();
+    assert!(error.contains("Object override"), "{error}");
+    assert!(error.contains("part 6"), "{error}");
+}
+
+#[test]
 fn sequential_printing_finishes_the_shorter_part_before_the_taller_one() {
     let dir = work_dir("sequential-plate");
     let short_model = dir.join("short.stl");
@@ -749,7 +874,8 @@ fn a_painted_support_face_reaches_the_plate_pipeline() {
     paint[triangle] = Some(PaintKind::Support);
 
     let machine = Machine::new(load_machine(&paths::config_file("3dls.toml")).unwrap()).unwrap();
-    let parts = pack_parts(vec![("painted".to_string(), mesh)], &machine, 2.0, true).unwrap();
+    // Keep the fixture orientation so the painted ledge face stays an underside.
+    let parts = pack_parts(vec![("painted".to_string(), mesh)], &machine, 2.0, false).unwrap();
     let plain_output = dir.join("plain.gcode");
     let mut request = SliceRequest {
         model: dir.join("painted.stl"),
@@ -780,6 +906,53 @@ fn a_painted_support_face_reaches_the_plate_pipeline() {
     assert!(
         gcode.contains("TYPE:support"),
         "the painted support face produced no support paths"
+    );
+}
+
+#[test]
+fn painted_seam_prefer_steers_gcode_seam_markers() {
+    let dir = work_dir("painted-seam");
+    let mesh = offset_boxes_mesh(&[(0.0, 0.0, 20.0, 20.0, 20.0, 0.0)]);
+    let right_triangle = mesh
+        .triangles
+        .iter()
+        .position(|tri| tri.iter().all(|point| (point[0] - 20.0).abs() < 1e-9))
+        .expect("a triangle on the right face");
+    let mut paint = vec![None; mesh.triangles.len()];
+    paint[right_triangle] = Some(PaintKind::SeamPrefer);
+
+    let machine = Machine::new(load_machine(&paths::config_file("3dls.toml")).unwrap()).unwrap();
+    let parts = pack_parts(vec![("seam".to_string(), mesh)], &machine, 2.0, false).unwrap();
+    let (_, bounds) = parts[0].mesh.bounds();
+    let output = dir.join("painted-seam.gcode");
+    let request = SliceRequest {
+        model: dir.join("seam.stl"),
+        config_dir: paths::config_dir(),
+        machine_id: "3dls".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output,
+        overrides: Overrides::default(),
+        dispatch: false,
+    };
+    slice_plate_painted(&request, &parts, std::slice::from_ref(&paint), "painted")
+        .expect("painted plate must slice");
+    let gcode = std::fs::read_to_string(&request.output).unwrap();
+    let seams: Vec<(f64, f64)> = gcode
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("; SEAM:"))
+        .filter_map(|coords| {
+            let mut words = coords.split_whitespace();
+            let x = words.next()?.parse::<f64>().ok()?;
+            let y = words.next()?.parse::<f64>().ok()?;
+            Some((x, y))
+        })
+        .collect();
+    assert!(!seams.is_empty(), "outer walls must emit seam markers");
+    assert!(
+        seams.iter().all(|(x, _)| *x > bounds[0] - 1.0),
+        "every seam should sit on the painted right face near x={} : {seams:?}",
+        bounds[0]
     );
 }
 
@@ -1473,6 +1646,76 @@ fn arachne_emits_a_scarfed_variable_width_loop_around_a_hole() {
     assert!(extrusion_moves
         .iter()
         .any(|line| line.contains(" Z") && line.contains(" E")));
+}
+
+#[test]
+fn layer_markers_land_at_requested_layer_boundaries_and_reject_out_of_range() {
+    let dir = work_dir("layer-markers");
+    let model = dir.join("box.stl");
+    write_ascii_box(&model, 20.0, 20.0, 2.0);
+    let output = dir.join("markers.gcode");
+    let report = slice(&SliceRequest {
+        model: model.clone(),
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: output.clone(),
+        overrides: Overrides {
+            layer_height_mm: Some(0.3),
+            layer_markers: vec![
+                LayerMarker {
+                    layer: 2,
+                    kind: LayerMarkerKind::FilamentChange,
+                },
+                LayerMarker {
+                    layer: 1,
+                    kind: LayerMarkerKind::Pause,
+                },
+            ],
+            ..Overrides::default()
+        },
+        dispatch: false,
+    })
+    .unwrap();
+    assert!(report.layers > 2);
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    assert!(gcode.contains("; layer markers: pause at layer 1, color change at layer 2"));
+    let l1 = gcode.find("; LAYER:1\n").expect("layer 1 marker");
+    let l2 = gcode.find("; LAYER:2\n").expect("layer 2 marker");
+    let layer1 = &gcode[l1..l2];
+    let layer2 = &gcode[l2..];
+    assert!(layer1.contains("; PARK: layer 1 at z "));
+    assert!(layer1.contains("PAUSE ; pause at layer 1"));
+    assert!(layer1.contains("; RESUME: layer 1"));
+    assert!(!layer1.contains("change filament at layer 2"));
+    assert!(layer2.contains("; PARK: layer 2 at z "));
+    assert!(layer2.contains("PAUSE ; change filament at layer 2"));
+    assert!(layer2.contains("; RESUME: layer 2"));
+
+    let bad_output = dir.join("bad.gcode");
+    let error = slice(&SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "pla".to_string(),
+        preset: Preset::Draft,
+        output: bad_output.clone(),
+        overrides: Overrides {
+            layer_height_mm: Some(0.3),
+            layer_markers: vec![LayerMarker {
+                layer: 999,
+                kind: LayerMarkerKind::Pause,
+            }],
+            ..Overrides::default()
+        },
+        dispatch: false,
+    })
+    .expect_err("a marker past the last layer must fail")
+    .to_string();
+    assert!(error.contains("out of range"), "{error}");
+    assert!(error.contains("999"), "{error}");
+    assert!(!bad_output.exists());
 }
 
 #[test]
@@ -3020,6 +3263,62 @@ fn split_components_separates_multi_body_mesh_and_packs_cleanly() {
             .sum::<usize>(),
         mesh.triangles.len()
     );
+}
+
+#[test]
+fn planar_cut_halves_pack_and_slice_as_two_parts() {
+    let mesh = offset_boxes_mesh(&[(0.0, 0.0, 20.0, 20.0, 20.0, 0.0)]);
+    let plane = slicebear_core::planar_cut::CutPlane::z(10.0).unwrap();
+    let options = slicebear_core::planar_cut::CutOptions {
+        dowel_sockets: Some(slicebear_core::planar_cut::DowelSockets {
+            count: 2,
+            diameter_mm: 4.0,
+            depth_mm: 6.0,
+        }),
+    };
+    let (negative, positive) =
+        slicebear_core::planar_cut::cut_mesh_with_options(&mesh, &plane, &options).unwrap();
+    assert!(negative.diagnose().is_manifold());
+    assert!(positive.diagnose().is_manifold());
+    assert!(negative.diagnose().components == 1);
+    assert!(positive.diagnose().components == 1);
+    let machine = Machine::new(load_machine(&paths::config_file("3dls.toml")).unwrap()).unwrap();
+    let parts = pack_parts(
+        vec![
+            ("lower".to_string(), negative),
+            ("upper".to_string(), positive),
+        ],
+        &machine,
+        2.0,
+        true,
+    )
+    .unwrap();
+    assert_eq!(parts.len(), 2);
+    let dir = work_dir("planar-cut");
+    let model = dir.join("cube20.stl");
+    write_ascii_cube(&model, 20.0);
+    let output = dir.join("cut.gcode");
+    let report = slice_plate(
+        &SliceRequest {
+            model,
+            config_dir: paths::config_dir(),
+            machine_id: "3dls".to_string(),
+            material_id: "pla".to_string(),
+            preset: Preset::Draft,
+            output: output.clone(),
+            overrides: Overrides::default(),
+            dispatch: false,
+        },
+        &parts,
+        "two cut halves",
+    )
+    .unwrap();
+    let expected_triangles: usize = parts.iter().map(|part| part.mesh.triangles.len()).sum();
+    assert_eq!(report.model.triangles, expected_triangles);
+    assert_eq!(report.open_chains, 0);
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    assert!(gcode.contains("; objects: 2 (part_1, part_2)"));
+    assert_clean_gcode(&gcode);
 }
 
 #[test]

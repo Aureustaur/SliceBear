@@ -13,16 +13,23 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use eframe::egui::{self, Align2, Color32, FontId, Id, LayerId, Order, RichText, Sense};
-use slicebear_core::gcode::{format_cost, format_duration};
+use slicebear_core::gcode::{format_cost, format_duration, RoleCategory};
 use slicebear_core::machine::Envelope;
-use slicebear_core::mesh::Mesh;
+use slicebear_core::mesh::{
+    self, Mesh, Project3mf, ProjectMarker3mf, ProjectMarker3mfKind, ProjectModel3mf,
+    ProjectObjectOverride3mf, ProjectOrientation3mf, ProjectPackage3mf, ProjectPaint3mf,
+    ProjectPaint3mfKind, ProjectPart3mf, ProjectPlate3mf, ProjectTransform3mf,
+    ProjectZRangeModifier3mf, PROJECT_FORMAT_VERSION,
+};
 use slicebear_core::placement::{
     add_parts, merge_parts, overlapping_pairs, pack_parts, pack_plates, Orientation, PackedPart,
     PackedPlate, DEFAULT_PART_GAP_MM,
 };
+use slicebear_core::planar_cut::{cut_mesh_with_options, CutOptions, CutPlane, DowelSockets};
 use slicebear_core::{
-    config, dispatch, slice_plate, slice_plate_painted, DispatchReport, Machine, MeshDiagnostics,
-    Overrides, PaintKind, Preset, RepairReport, SliceReport, SliceRequest,
+    benchbear, config, dispatch, slice_plate, slice_plate_painted, DispatchReport, LayerMarker,
+    LayerMarkerKind, Machine, MeshDiagnostics, ObjectOverride, Overrides, PaintKind, Preset,
+    PrintOutcome, RepairReport, SliceReport, SliceRequest, ZRangeModifier,
 };
 
 use crate::inventory::{Inventory, Spool, SpoolCalibration};
@@ -36,12 +43,14 @@ use crate::product_link::{self, ProductInfo};
 use crate::theme::{color_swatch, ThemeMode, UiPalette};
 use crate::transform::{
     axis_drag_mm, bed_drag_delta, clamp_drag_offset, compose, face_normal, footprint_radius,
-    largest_flat_face_normal, matrix_to_euler, ortho_ray, part_center_3d, ray_hits_box,
-    ray_hits_triangle, rotation_from_to, rotation_matrix, scale_drag_factor, snap_mm,
+    largest_flat_face_normal, linear_matrix, matrix_to_euler, ortho_ray, part_center_3d,
+    ray_hits_box, ray_hits_triangle, rotation_from_to, rotation_matrix, scale_drag_factor, snap_mm,
     transformed_part, PartTransform,
 };
 use calibration::CalibrationState;
 use import::ImportPanel;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use setup::SetupState;
 use wizard::WizardState;
 
@@ -71,7 +80,142 @@ enum PaintMode {
     Off,
     Support,
     Block,
+    SeamPrefer,
+    SeamBlock,
     Erase,
+}
+
+/// The paint label written by a brush mode. `None` means erase.
+fn paint_target(mode: PaintMode) -> Option<Option<PaintKind>> {
+    match mode {
+        PaintMode::Off => None,
+        PaintMode::Support => Some(Some(PaintKind::Support)),
+        PaintMode::Block => Some(Some(PaintKind::Block)),
+        PaintMode::SeamPrefer => Some(Some(PaintKind::SeamPrefer)),
+        PaintMode::SeamBlock => Some(Some(PaintKind::SeamBlock)),
+        PaintMode::Erase => Some(None),
+    }
+}
+
+/// What the Measure tool snapped to on the model surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MeasureSnap {
+    Vertex,
+    Edge,
+    Face,
+}
+
+impl MeasureSnap {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Vertex => "vertex",
+            Self::Edge => "edge",
+            Self::Face => "face",
+        }
+    }
+}
+
+/// One caliper point in world space and the surface feature it snapped to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MeasurePoint {
+    point: [f64; 3],
+    snap: MeasureSnap,
+}
+
+const MEASURE_VERTEX_SNAP_PX: f32 = 10.0;
+const MEASURE_EDGE_SNAP_PX: f32 = 8.0;
+
+fn measure_delta(start: [f64; 3], end: [f64; 3]) -> [f64; 3] {
+    [end[0] - start[0], end[1] - start[1], end[2] - start[2]]
+}
+
+fn measure_distance(start: [f64; 3], end: [f64; 3]) -> f64 {
+    let delta = measure_delta(start, end);
+    (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt()
+}
+
+fn measure_distance_text(start: [f64; 3], end: [f64; 3]) -> String {
+    format!("{:.2} mm", measure_distance(start, end))
+}
+
+fn format_measure_axes(delta: [f64; 3]) -> String {
+    let clean = |value: f64| if value.abs() < 5e-7 { 0.0 } else { value };
+    format!(
+        "dx {:.2}  dy {:.2}  dz {:.2} mm",
+        clean(delta[0]),
+        clean(delta[1]),
+        clean(delta[2])
+    )
+}
+
+/// Snap a ray hit on a triangle to its nearest corner, edge point or face point.
+fn snap_measure_triangle(
+    triangle: &[[f64; 3]; 3],
+    hit: [f64; 3],
+    pointer: egui::Pos2,
+    project: impl Fn([f64; 3]) -> egui::Pos2,
+) -> MeasurePoint {
+    let screen = triangle.map(&project);
+    let mut nearest_vertex: Option<(f32, [f64; 3])> = None;
+    for index in 0..3 {
+        let distance = screen[index].distance(pointer);
+        if distance <= MEASURE_VERTEX_SNAP_PX
+            && nearest_vertex.is_none_or(|(best, _)| distance < best)
+        {
+            nearest_vertex = Some((distance, triangle[index]));
+        }
+    }
+    if let Some((_, point)) = nearest_vertex {
+        return MeasurePoint {
+            point,
+            snap: MeasureSnap::Vertex,
+        };
+    }
+    let mut nearest_edge: Option<(f32, usize, usize, f32)> = None;
+    for (first, second) in [(0usize, 1usize), (1, 2), (2, 0)] {
+        let a = screen[first];
+        let b = screen[second];
+        let segment = b - a;
+        let length_sq = segment.length_sq();
+        let t = if length_sq > 1e-6 {
+            ((pointer - a).dot(segment) / length_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let distance = pointer.distance(a + segment * t);
+        if distance <= MEASURE_EDGE_SNAP_PX && nearest_edge.is_none_or(|(best, ..)| distance < best)
+        {
+            nearest_edge = Some((distance, first, second, t));
+        }
+    }
+    if let Some((_, first, second, t)) = nearest_edge {
+        let a = triangle[first];
+        let b = triangle[second];
+        return MeasurePoint {
+            point: [
+                a[0] + (b[0] - a[0]) * t as f64,
+                a[1] + (b[1] - a[1]) * t as f64,
+                a[2] + (b[2] - a[2]) * t as f64,
+            ],
+            snap: MeasureSnap::Edge,
+        };
+    }
+    MeasurePoint {
+        point: hit,
+        snap: MeasureSnap::Face,
+    }
+}
+
+fn measure_point_f32(point: [f64; 3]) -> [f32; 3] {
+    [point[0] as f32, point[1] as f32, point[2] as f32]
+}
+
+fn measure_snap_color(snap: MeasureSnap) -> Color32 {
+    match snap {
+        MeasureSnap::Vertex => Color32::from_rgb(255, 214, 102),
+        MeasureSnap::Edge => Color32::from_rgb(110, 220, 255),
+        MeasureSnap::Face => Color32::from_rgb(235, 240, 245),
+    }
 }
 
 /// Smooth ~140 ms camera interpolation state for preset snaps and view fits.
@@ -310,8 +454,141 @@ struct Plate {
     base: Vec<PackedPart>,
     /// User transforms for this plate, saved while another plate is active.
     transforms: Vec<PartTransform>,
+    /// Layer markers for this plate, saved while another plate is active.
+    markers: Vec<LayerMarker>,
+    /// Per-part modifiers for this plate, keyed by local part index.
+    object_overrides: BTreeMap<usize, ObjectOverride>,
+    /// Per-Z-band modifiers for this plate.
+    z_range_modifiers: Vec<ZRangeModifier>,
     /// The slice result, kept while another plate is active.
     slice: PlateSlice,
+}
+
+const PAUSE_MARKER_COLOR: Color32 = Color32::from_rgb(255, 174, 82);
+const COLOR_CHANGE_MARKER_COLOR: Color32 = Color32::from_rgb(96, 200, 255);
+
+fn marker_color(kind: LayerMarkerKind) -> Color32 {
+    match kind {
+        LayerMarkerKind::Pause => PAUSE_MARKER_COLOR,
+        LayerMarkerKind::FilamentChange => COLOR_CHANGE_MARKER_COLOR,
+    }
+}
+
+/// Add a marker once and keep the list sorted by layer.
+fn add_layer_marker(markers: &mut Vec<LayerMarker>, layer: usize, kind: LayerMarkerKind) -> bool {
+    let marker = LayerMarker { layer, kind };
+    if markers.contains(&marker) {
+        return false;
+    }
+    markers.push(marker);
+    markers.sort_unstable();
+    markers.dedup();
+    true
+}
+
+fn remove_layer_marker(markers: &mut Vec<LayerMarker>, marker: LayerMarker) -> bool {
+    let before = markers.len();
+    markers.retain(|candidate| *candidate != marker);
+    markers.len() != before
+}
+
+fn layer_marker_fraction(layer: usize, max_layer: usize) -> f32 {
+    if max_layer == 0 {
+        return 0.0;
+    }
+    (layer.min(max_layer) as f32 / max_layer as f32).clamp(0.0, 1.0)
+}
+
+/// Paint layer markers on the vertical or horizontal Layers scrub bar.
+fn paint_layer_markers(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    vertical: bool,
+    max_layer: usize,
+    markers: &[LayerMarker],
+) {
+    if max_layer == 0 || markers.is_empty() {
+        return;
+    }
+    let inner = if vertical {
+        rect.shrink2(egui::vec2(3.0, 8.0))
+    } else {
+        rect.shrink2(egui::vec2(8.0, 3.0))
+    };
+    for marker in markers.iter().filter(|marker| marker.layer <= max_layer) {
+        let t = layer_marker_fraction(marker.layer, max_layer);
+        let color = marker_color(marker.kind);
+        if vertical {
+            let y = inner.bottom() - t * inner.height();
+            painter.line_segment(
+                [
+                    egui::pos2(rect.left() - 4.0, y),
+                    egui::pos2(rect.right() + 4.0, y),
+                ],
+                egui::Stroke::new(2.5_f32, color),
+            );
+        } else {
+            let x = inner.left() + t * inner.width();
+            painter.line_segment(
+                [
+                    egui::pos2(x, rect.top() - 2.0),
+                    egui::pos2(x, rect.bottom() + 2.0),
+                ],
+                egui::Stroke::new(2.5_f32, color),
+            );
+        }
+    }
+}
+
+fn clamp_move_cursor(index: usize, move_count: usize) -> usize {
+    if move_count == 0 {
+        0
+    } else {
+        index.min(move_count - 1)
+    }
+}
+
+fn step_move_cursor(current: usize, move_count: usize, delta: isize) -> usize {
+    if move_count == 0 {
+        return 0;
+    }
+    let max = move_count - 1;
+    let next = (clamp_move_cursor(current, move_count) as isize + delta).clamp(0, max as isize);
+    next as usize
+}
+
+fn sync_move_cursor(
+    layer: usize,
+    scrub_layer: &mut usize,
+    move_index: &mut usize,
+    move_count: usize,
+) {
+    if *scrub_layer != layer {
+        *scrub_layer = layer;
+        *move_index = 0;
+    }
+    *move_index = clamp_move_cursor(*move_index, move_count);
+    *scrub_layer = layer;
+}
+
+fn normalize_object_override(object: usize, mut value: ObjectOverride) -> Option<ObjectOverride> {
+    value.object = object;
+    if value.perimeters.is_none() && value.infill_density.is_none() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+fn role_category_color(category: RoleCategory) -> Color32 {
+    match category {
+        RoleCategory::OuterWall => crate::preview::OUTER_WALL_COLOR,
+        RoleCategory::InnerWall => crate::preview::INNER_WALL_COLOR,
+        RoleCategory::Infill => crate::preview::SPARSE_INFILL_COLOR,
+        RoleCategory::Solid => crate::preview::SOLID_INFILL_COLOR,
+        RoleCategory::Support => crate::preview::SUPPORT_COLOR,
+        RoleCategory::Travel => Color32::from_rgb(126, 176, 206),
+    }
 }
 
 /// Drop the hidden previews that were seen longest ago, until only
@@ -341,7 +618,54 @@ struct PreviewReload {
     rx: Receiver<Result<ToolpathPreview, String>>,
 }
 
-type LoadMessage = Result<LoadedModel, String>;
+enum LoadResult {
+    Model(LoadedModel),
+    Project {
+        path: PathBuf,
+        package: ProjectPackage3mf,
+    },
+}
+
+type LoadMessage = Result<LoadResult, String>;
+
+/// Plater settings kept in a project next to the print overrides.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct ProjectWorkspace {
+    adaptive: bool,
+    supports: bool,
+    brim: bool,
+    brim_width_mm: f64,
+    wall_ordering: String,
+    perimeter_engine: String,
+    reverse_on_odd_overhangs: bool,
+    scarf_seams: bool,
+    scarf_length_mm: f64,
+    scarf_steps: u32,
+    seam_position: String,
+    auto_repair: bool,
+    gap_mm: f64,
+}
+
+impl Default for ProjectWorkspace {
+    fn default() -> Self {
+        Self {
+            adaptive: false,
+            supports: false,
+            brim: false,
+            brim_width_mm: 5.0,
+            wall_ordering: String::new(),
+            perimeter_engine: String::new(),
+            reverse_on_odd_overhangs: false,
+            scarf_seams: false,
+            scarf_length_mm: 0.0,
+            scarf_steps: 0,
+            seam_position: String::new(),
+            auto_repair: true,
+            gap_mm: DEFAULT_PART_GAP_MM,
+        }
+    }
+}
 type SliceMessage = Result<(SliceReport, ToolpathPreview), String>;
 type PackMessage = (u64, Result<Vec<PackedPlate>, String>);
 type DispatchMessage = Result<DispatchReport, String>;
@@ -355,6 +679,11 @@ enum UndoAction {
         models: Vec<LoadedModel>,
     },
     Split {
+        index: usize,
+        original: Box<LoadedModel>,
+        pieces: usize,
+    },
+    Cut {
         index: usize,
         original: Box<LoadedModel>,
         pieces: usize,
@@ -401,6 +730,27 @@ impl UndoAction {
                 };
                 ("Restored the unsplit part", redo)
             }
+            UndoAction::Cut {
+                index,
+                original,
+                pieces,
+            } => {
+                let index = index.min(models.len());
+                let end = index.saturating_add(pieces).min(models.len());
+                let redo = if end > index {
+                    let removed: Vec<LoadedModel> = models
+                        .splice(index..end, std::iter::once(*original))
+                        .collect();
+                    Some(RedoAction::Cut {
+                        index,
+                        pieces: removed,
+                    })
+                } else {
+                    models.insert(index, *original);
+                    None
+                };
+                ("Restored the uncut part", redo)
+            }
         }
     }
 }
@@ -411,6 +761,10 @@ enum RedoAction {
     },
     Clear,
     Split {
+        index: usize,
+        pieces: Vec<LoadedModel>,
+    },
+    Cut {
         index: usize,
         pieces: Vec<LoadedModel>,
     },
@@ -448,6 +802,22 @@ impl RedoAction {
                 Some((
                     "Split the part again",
                     UndoAction::Split {
+                        index,
+                        original,
+                        pieces: count,
+                    },
+                ))
+            }
+            RedoAction::Cut { index, pieces } => {
+                if index >= models.len() || pieces.is_empty() {
+                    return None;
+                }
+                let original = Box::new(models.remove(index));
+                let count = pieces.len();
+                models.splice(index..index, pieces);
+                Some((
+                    "Cut the part again",
+                    UndoAction::Cut {
                         index,
                         original,
                         pieces: count,
@@ -505,9 +875,109 @@ fn split_models_at(models: &mut Vec<LoadedModel>, index: usize) -> Option<(usize
     ))
 }
 
+struct CutDialog {
+    model_index: usize,
+    normal: [f64; 3],
+    distance: f64,
+    dowel_sockets: bool,
+    socket_count: usize,
+    socket_diameter_mm: f64,
+    socket_depth_mm: f64,
+    error: Option<String>,
+}
+
+fn cut_options_from_dialog(dialog: &CutDialog) -> CutOptions {
+    CutOptions {
+        dowel_sockets: dialog.dowel_sockets.then_some(DowelSockets {
+            count: dialog.socket_count,
+            diameter_mm: dialog.socket_diameter_mm,
+            depth_mm: dialog.socket_depth_mm,
+        }),
+    }
+}
+
+fn cut_plane_span(mesh: &Mesh, normal: [f64; 3]) -> Option<(f64, f64)> {
+    if !normal.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+    if length <= 1e-12 {
+        return None;
+    }
+    let unit = [normal[0] / length, normal[1] / length, normal[2] / length];
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    for triangle in &mesh.triangles {
+        for &point in triangle {
+            let value = unit[0] * point[0] + unit[1] * point[1] + unit[2] * point[2];
+            min = min.min(value);
+            max = max.max(value);
+        }
+    }
+    Some((min, max))
+}
+
+fn cut_loaded_model_with_options(
+    model: &LoadedModel,
+    plane: &CutPlane,
+    options: &CutOptions,
+) -> Result<Vec<LoadedModel>, String> {
+    let (negative, positive) =
+        cut_mesh_with_options(&model.mesh, plane, options).map_err(|error| error.to_string())?;
+    let base_name = model.name();
+    let pieces = [negative, positive];
+    let total = pieces.len();
+    Ok(pieces
+        .into_iter()
+        .enumerate()
+        .map(|(index, mesh)| {
+            let diagnostics = mesh.diagnose();
+            let paint = vec![None; mesh.triangles.len()];
+            LoadedModel {
+                path: model.path.clone(),
+                label: Some(format!("{base_name} ({}/{total})", index + 1)),
+                paint,
+                diagnostics,
+                repair_report: None,
+                mesh,
+            }
+        })
+        .collect())
+}
+
+fn cut_models_at_with_options(
+    models: &mut Vec<LoadedModel>,
+    index: usize,
+    plane: &CutPlane,
+    options: &CutOptions,
+) -> Result<UndoAction, String> {
+    let model = models
+        .get(index)
+        .ok_or_else(|| "Choose a part to cut".to_string())?;
+    let pieces = cut_loaded_model_with_options(model, plane, options)?;
+    let original = models.remove(index);
+    let count = pieces.len();
+    models.splice(index..index, pieces);
+    Ok(UndoAction::Cut {
+        index,
+        original: Box::new(original),
+        pieces: count,
+    })
+}
+
 enum SaveSource {
-    Gcode { saved: PathBuf },
-    Mesh { mesh: Mesh, folder: PathBuf },
+    Gcode {
+        saved: PathBuf,
+    },
+    Mesh {
+        mesh: Mesh,
+        folder: PathBuf,
+    },
+    Project {
+        project: Box<Project3mf>,
+        meshes: Vec<Mesh>,
+        folder: PathBuf,
+    },
 }
 
 struct SavePrompt {
@@ -521,11 +991,15 @@ impl SavePrompt {
         matches!(self.source, SaveSource::Mesh { .. })
     }
 
+    fn is_project(&self) -> bool {
+        matches!(self.source, SaveSource::Project { .. })
+    }
+
     fn extension(&self) -> &'static str {
-        if self.is_mesh() {
-            "stl"
-        } else {
-            "gcode"
+        match self.source {
+            SaveSource::Gcode { .. } => "gcode",
+            SaveSource::Mesh { .. } => "stl",
+            SaveSource::Project { .. } => "3mf",
         }
     }
 }
@@ -542,7 +1016,9 @@ fn resolve_save_target(prompt: &SavePrompt) -> Result<PathBuf, String> {
     if target.is_relative() {
         let folder = match &prompt.source {
             SaveSource::Gcode { saved } => saved.parent(),
-            SaveSource::Mesh { folder, .. } => Some(folder.as_path()),
+            SaveSource::Mesh { folder, .. } | SaveSource::Project { folder, .. } => {
+                Some(folder.as_path())
+            }
         };
         if let Some(folder) = folder {
             target = folder.join(target);
@@ -557,6 +1033,335 @@ fn resolve_save_target(prompt: &SavePrompt) -> Result<PathBuf, String> {
 fn save_mesh_target(mesh: &Mesh, target: &Path) -> Result<(), String> {
     mesh.write_binary_stl(target)
         .map_err(|error| error.to_string())
+}
+
+/// Rebuild the model list and plates from project metadata and the raw 3MF meshes.
+fn restore_project_geometry(
+    path: &Path,
+    project: &Project3mf,
+    raw_meshes: &[Mesh],
+) -> Result<(Vec<LoadedModel>, Vec<Plate>), String> {
+    let mut loaded_models = Vec::with_capacity(project.models.len());
+    for (index, (model_meta, raw_mesh)) in project.models.iter().zip(raw_meshes.iter()).enumerate()
+    {
+        if model_meta.triangles != raw_mesh.triangles.len() {
+            return Err(format!(
+                "Model {index} has {} triangles but the geometry has {}",
+                model_meta.triangles,
+                raw_mesh.triangles.len()
+            ));
+        }
+        let mut paint = vec![None; raw_mesh.triangles.len()];
+        for entry in &model_meta.paint {
+            let Some(slot) = paint.get_mut(entry.triangle) else {
+                return Err(format!(
+                    "Model {index} paint triangle {} is out of range",
+                    entry.triangle
+                ));
+            };
+            *slot = Some(match entry.kind {
+                ProjectPaint3mfKind::Support => PaintKind::Support,
+                ProjectPaint3mfKind::Block => PaintKind::Block,
+                ProjectPaint3mfKind::SeamPrefer => PaintKind::SeamPrefer,
+                ProjectPaint3mfKind::SeamBlock => PaintKind::SeamBlock,
+            });
+        }
+        let model_path = if model_meta.path.trim().is_empty() {
+            path.to_path_buf()
+        } else {
+            PathBuf::from(&model_meta.path)
+        };
+        loaded_models.push(LoadedModel {
+            path: model_path,
+            label: model_meta.label.clone(),
+            mesh: raw_mesh.clone(),
+            paint,
+            diagnostics: raw_mesh.diagnose(),
+            repair_report: None,
+        });
+    }
+
+    let mut placed = vec![false; raw_meshes.len()];
+    let mut restored_plates = Vec::with_capacity(project.plates.len());
+    for (plate_index, plate_meta) in project.plates.iter().enumerate() {
+        let mut model_indices = Vec::with_capacity(plate_meta.parts.len());
+        let mut base = Vec::with_capacity(plate_meta.parts.len());
+        let mut transforms = Vec::with_capacity(plate_meta.parts.len());
+        for part in &plate_meta.parts {
+            let Some(raw_mesh) = raw_meshes.get(part.model) else {
+                return Err(format!(
+                    "Plate {} references missing model {}",
+                    plate_index + 1,
+                    part.model
+                ));
+            };
+            if placed[part.model] {
+                return Err(format!("Model {} is placed more than once", part.model));
+            }
+            placed[part.model] = true;
+            let transform = ui_transform(&part.transform);
+            if transform
+                .scale_xyz
+                .iter()
+                .any(|scale| !scale.is_finite() || *scale <= 0.0)
+            {
+                return Err(format!("Part '{}' has an invalid scale", part.name));
+            }
+            let mut part_mesh = raw_mesh
+                .transformed(&part.orientation.matrix, [0.0, 0.0, 0.0])
+                .map_err(|error| format!("Cannot rebuild part '{}': {error}", part.name))?;
+            part_mesh.drop_to_bed();
+            part_mesh.place(part.position_mm);
+            model_indices.push(part.model);
+            base.push(PackedPart {
+                name: part.name.clone(),
+                mesh: part_mesh,
+                footprint_mm: part.footprint_mm,
+                position_mm: part.position_mm,
+                orientation: ui_orientation(&part.orientation),
+            });
+            transforms.push(transform);
+        }
+        let mut markers = Vec::with_capacity(plate_meta.markers.len());
+        for marker in &plate_meta.markers {
+            markers.push(LayerMarker {
+                layer: marker.layer,
+                kind: match marker.kind {
+                    ProjectMarker3mfKind::Pause => LayerMarkerKind::Pause,
+                    ProjectMarker3mfKind::FilamentChange => LayerMarkerKind::FilamentChange,
+                },
+            });
+        }
+        let mut object_overrides = BTreeMap::new();
+        for entry in &plate_meta.object_overrides {
+            if entry.object >= plate_meta.parts.len() {
+                return Err(format!(
+                    "Plate {} override references missing part {}",
+                    plate_index + 1,
+                    entry.object
+                ));
+            }
+            object_overrides.insert(
+                entry.object,
+                ObjectOverride {
+                    object: entry.object,
+                    perimeters: entry.perimeters,
+                    infill_density: entry.infill_density,
+                },
+            );
+        }
+        let z_range_modifiers = plate_meta
+            .z_range_modifiers
+            .iter()
+            .map(|range| ZRangeModifier {
+                z_min_mm: range.z_min_mm,
+                z_max_mm: range.z_max_mm,
+                layer_height_mm: range.layer_height_mm,
+                perimeters: range.perimeters,
+                infill_density: range.infill_density,
+            })
+            .collect();
+        restored_plates.push(Plate {
+            models: model_indices,
+            base,
+            transforms,
+            markers,
+            object_overrides,
+            z_range_modifiers,
+            slice: PlateSlice::default(),
+        });
+    }
+    if let Some(unplaced) = placed.iter().position(|placed| !*placed) {
+        return Err(format!("Model {unplaced} is not placed on any plate"));
+    }
+
+    Ok((loaded_models, restored_plates))
+}
+
+fn toml_project_value<T: Serialize>(value: &T) -> Result<toml::Value, String> {
+    let text = toml::to_string(value)
+        .map_err(|error| format!("Cannot encode project settings: {error}"))?;
+    toml::from_str(&text).map_err(|error| format!("Cannot encode project settings: {error}"))
+}
+
+fn from_toml_project_value<T: DeserializeOwned>(value: &toml::Value) -> Result<T, String> {
+    let text = toml::to_string(value)
+        .map_err(|error| format!("Cannot decode project settings: {error}"))?;
+    toml::from_str(&text).map_err(|error| format!("Cannot decode project settings: {error}"))
+}
+
+fn project_orientation(orientation: &Orientation) -> ProjectOrientation3mf {
+    ProjectOrientation3mf {
+        matrix: orientation.matrix,
+        overhang_mm2: orientation.overhang_mm2,
+        support_mm3: orientation.support_mm3,
+        contact_mm2: orientation.contact_mm2,
+        center_of_mass_height_mm: orientation.center_of_mass_height_mm,
+        height_mm: orientation.height_mm,
+    }
+}
+
+fn ui_orientation(orientation: &ProjectOrientation3mf) -> Orientation {
+    Orientation {
+        matrix: orientation.matrix,
+        overhang_mm2: orientation.overhang_mm2,
+        support_mm3: orientation.support_mm3,
+        contact_mm2: orientation.contact_mm2,
+        center_of_mass_height_mm: orientation.center_of_mass_height_mm,
+        height_mm: orientation.height_mm,
+    }
+}
+
+fn project_transform(transform: &PartTransform) -> ProjectTransform3mf {
+    ProjectTransform3mf {
+        offset_mm: transform.offset_mm,
+        rotation_deg: transform.rotation_deg,
+        scale_xyz: transform.scale_xyz,
+        mirror: transform.mirror,
+        lift_mm: transform.lift_mm,
+    }
+}
+
+fn ui_transform(transform: &ProjectTransform3mf) -> PartTransform {
+    PartTransform {
+        offset_mm: transform.offset_mm,
+        rotation_deg: transform.rotation_deg,
+        scale_xyz: transform.scale_xyz,
+        mirror: transform.mirror,
+        lift_mm: transform.lift_mm,
+    }
+}
+
+fn column_matrix_multiply(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mut out = [[0.0; 3]; 3];
+    for (row, slot) in out.iter_mut().enumerate() {
+        for (column, value) in slot.iter_mut().enumerate() {
+            *value = (0..3).map(|k| a[row][k] * b[k][column]).sum();
+        }
+    }
+    out
+}
+
+fn column_matrix_vector(matrix: &[[f64; 3]; 3], vector: [f64; 3]) -> [f64; 3] {
+    [
+        matrix[0][0] * vector[0] + matrix[0][1] * vector[1] + matrix[0][2] * vector[2],
+        matrix[1][0] * vector[0] + matrix[1][1] * vector[1] + matrix[1][2] * vector[2],
+        matrix[2][0] * vector[0] + matrix[2][1] * vector[1] + matrix[2][2] * vector[2],
+    ]
+}
+
+/// 3MF row-vector transform from the raw model mesh to the placed part mesh.
+fn build_transform_for(
+    raw: &Mesh,
+    base: &PackedPart,
+    transform: &PartTransform,
+) -> Result<[f64; 12], String> {
+    let oriented = raw
+        .transformed(&base.orientation.matrix, [0.0, 0.0, 0.0])
+        .map_err(|error| error.to_string())?;
+    let (oriented_min, oriented_max) = oriented.bounds();
+    let oriented_center = [
+        (oriented_min[0] + oriented_max[0]) * 0.5,
+        (oriented_min[1] + oriented_max[1]) * 0.5,
+    ];
+    let base_translation = [
+        base.position_mm[0] - oriented_center[0],
+        base.position_mm[1] - oriented_center[1],
+        -oriented_min[2],
+    ];
+    let linear = linear_matrix(transform);
+    let placed = if transform.is_identity() {
+        base.mesh.clone()
+    } else {
+        base.mesh
+            .transformed(&linear, [0.0, 0.0, 0.0])
+            .map_err(|error| error.to_string())?
+    };
+    let (placed_min, placed_max) = placed.bounds();
+    let placed_center = [
+        (placed_min[0] + placed_max[0]) * 0.5,
+        (placed_min[1] + placed_max[1]) * 0.5,
+    ];
+    let target = [
+        base.position_mm[0] + transform.offset_mm[0],
+        base.position_mm[1] + transform.offset_mm[1],
+    ];
+    let shifted_base = column_matrix_vector(&linear, base_translation);
+    let translation = [
+        shifted_base[0] + target[0] - placed_center[0],
+        shifted_base[1] + target[1] - placed_center[1],
+        shifted_base[2] - placed_min[2] + transform.lift_mm,
+    ];
+    let matrix = column_matrix_multiply(&linear, &base.orientation.matrix);
+    Ok([
+        matrix[0][0],
+        matrix[1][0],
+        matrix[2][0],
+        matrix[0][1],
+        matrix[1][1],
+        matrix[2][1],
+        matrix[0][2],
+        matrix[1][2],
+        matrix[2][2],
+        translation[0],
+        translation[1],
+        translation[2],
+    ])
+}
+
+fn load_model_file(path: PathBuf, auto_repair: bool) -> Result<LoadedModel, String> {
+    Mesh::load(&path)
+        .map(|raw_mesh| {
+            let (mesh, diagnostics, repair_report) = if auto_repair {
+                let (repaired, report) = raw_mesh.repair();
+                let after = report.after.clone();
+                let kept = report.changed().then_some(report);
+                (repaired, after, kept)
+            } else {
+                let diag = raw_mesh.diagnose();
+                (raw_mesh, diag, None)
+            };
+            let paint = vec![None; mesh.triangles.len()];
+            LoadedModel {
+                path,
+                label: None,
+                mesh,
+                paint,
+                diagnostics,
+                repair_report,
+            }
+        })
+        .map_err(|error| error.to_string())
+}
+
+fn suggested_project_name(models: &[LoadedModel]) -> String {
+    let raw = models
+        .first()
+        .map(|model| {
+            model.label.clone().unwrap_or_else(|| {
+                model
+                    .path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "slicebear-project".to_string())
+            })
+        })
+        .unwrap_or_else(|| "slicebear-project".to_string());
+    let mut clean = String::new();
+    for character in raw.chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+            clean.push(character);
+        } else if !clean.is_empty() && !clean.ends_with('_') {
+            clean.push('_');
+        }
+    }
+    let clean = clean.trim_matches('_');
+    let base = if clean.is_empty() {
+        "slicebear-project"
+    } else {
+        clean
+    };
+    format!("{base}.3mf")
 }
 
 /// File name for an exported STL, derived from the model name or split label.
@@ -797,9 +1602,14 @@ pub struct SliceBearApp {
     pending_face: bool,
     show_overhangs: bool,
     part_context_menu: Option<(egui::Pos2, usize)>,
+    cut_dialog: Option<CutDialog>,
     paint_mode: PaintMode,
     paint_brush_mm: f64,
     painting: bool,
+    measure_mode: bool,
+    measure_start: Option<MeasurePoint>,
+    measure_end: Option<MeasurePoint>,
+    measure_hover: Option<MeasurePoint>,
     pack_error: Option<String>,
     mesh_generation: u64,
     cached_outside: Vec<usize>,
@@ -812,6 +1622,16 @@ pub struct SliceBearApp {
     model_renderer: Option<crate::gl_view::ModelGlRenderer>,
     report: Option<SliceReport>,
     layer: usize,
+    /// Active move in the selected layer, for the intra-layer scrubber.
+    move_index: usize,
+    /// Layer the move cursor belongs to, so a layer change resets it.
+    scrub_layer: usize,
+    /// Pause and filament change markers for the active plate.
+    markers: Vec<LayerMarker>,
+    /// Per-part modifiers for the active plate, keyed by local part index.
+    object_overrides: BTreeMap<usize, ObjectOverride>,
+    /// Per-Z-band modifiers for the active plate.
+    z_range_modifiers: Vec<ZRangeModifier>,
     load_tx: Sender<LoadMessage>,
     load_rx: Receiver<LoadMessage>,
     pending_loads: usize,
@@ -845,10 +1665,13 @@ pub struct SliceBearApp {
     auto_repair: bool,
     spools_tab_enabled: bool,
     benchbear_auto_sync: bool,
+    benchbear_log_jobs: bool,
+    benchbear_sync_job_completion: bool,
     benchbear_url: String,
     benchbear_detected: Option<bool>,
     benchbear_boot_checked: bool,
     benchbear_rx: Option<Receiver<Result<(bool, String), String>>>,
+    benchbear_job_rxs: Vec<Receiver<Result<String, String>>>,
     benchbear_status: Option<String>,
     /// The spool and grams to subtract when a send starts a print.
     pending_stock: Option<(u64, f64)>,
@@ -922,6 +1745,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Z", "Fit the selected model"),
     ("M / R / S", "Move, rotate or scale the selected model"),
     ("Shift+F", "Place a face on the bed"),
+    ("T", "Measure the distance between two points on the model"),
     ("H", "Highlight overhang faces in Model view"),
     ("A", "Arrange the plate"),
     ("Right-click part", "Open part transform menu"),
@@ -1118,9 +1942,14 @@ impl SliceBearApp {
             pending_face: false,
             show_overhangs: false,
             part_context_menu: None,
+            cut_dialog: None,
             paint_mode: PaintMode::Off,
             paint_brush_mm: 4.0,
             painting: false,
+            measure_mode: false,
+            measure_start: None,
+            measure_end: None,
+            measure_hover: None,
             pack_error: None,
             mesh_generation: 1,
             cached_outside: Vec::new(),
@@ -1138,6 +1967,11 @@ impl SliceBearApp {
                 .and_then(crate::gl_view::ModelGlRenderer::new),
             report: None,
             layer: 0,
+            move_index: 0,
+            scrub_layer: 0,
+            markers: Vec::new(),
+            object_overrides: BTreeMap::new(),
+            z_range_modifiers: Vec::new(),
             load_tx,
             load_rx,
             pending_loads: 0,
@@ -1169,6 +2003,8 @@ impl SliceBearApp {
             auto_repair: prefs.auto_repair,
             spools_tab_enabled: prefs.spools_tab_enabled,
             benchbear_auto_sync: prefs.benchbear_auto_sync,
+            benchbear_log_jobs: prefs.benchbear_log_jobs,
+            benchbear_sync_job_completion: prefs.benchbear_sync_job_completion,
             benchbear_url: if prefs.benchbear_url.trim().is_empty() {
                 "http://127.0.0.1:8090".to_string()
             } else {
@@ -1177,6 +2013,7 @@ impl SliceBearApp {
             benchbear_detected: None,
             benchbear_boot_checked: false,
             benchbear_rx: None,
+            benchbear_job_rxs: Vec::new(),
             benchbear_status: None,
             pending_stock: None,
             printer_status: None,
@@ -1296,6 +2133,41 @@ impl SliceBearApp {
         self.models.get(self.active_model_index(local)?)
     }
 
+    fn reset_move_scrub(&mut self) {
+        self.move_index = 0;
+        self.scrub_layer = self.layer;
+    }
+
+    /// Clamp the layer and move cursor, and reset the move when the layer changes.
+    fn sync_move_scrub(&mut self) {
+        let Some(preview) = &self.preview else {
+            self.move_index = 0;
+            self.scrub_layer = 0;
+            return;
+        };
+        let max_layer = preview.layers.len().saturating_sub(1);
+        if self.layer > max_layer {
+            self.layer = max_layer;
+        }
+        let move_count = preview
+            .layers
+            .get(self.layer)
+            .map_or(0, |layer| layer.segments.len());
+        sync_move_cursor(
+            self.layer,
+            &mut self.scrub_layer,
+            &mut self.move_index,
+            move_count,
+        );
+    }
+
+    fn active_move_index(&self) -> Option<usize> {
+        let preview = self.preview.as_ref()?;
+        let layer = preview.layers.get(self.layer)?;
+        (!layer.segments.is_empty())
+            .then(|| clamp_move_cursor(self.move_index, layer.segments.len()))
+    }
+
     /// Take the active slice and view state so it can be stored on its plate.
     fn take_plate_slice(&mut self) -> PlateSlice {
         PlateSlice {
@@ -1326,6 +2198,7 @@ impl SliceBearApp {
         self.layer = self.preview.as_ref().map_or(0, |preview| {
             slice.layer.min(preview.layers.len().saturating_sub(1))
         });
+        self.reset_move_scrub();
         self.show_layers = slice.show_layers && self.preview.is_some();
         self.settings_stale = slice.settings_stale
             || (self.report.is_some() && slice.settings_version != self.settings_version);
@@ -1350,14 +2223,23 @@ impl SliceBearApp {
         let slice = self.take_plate_slice();
         if let Some(plate) = self.plates.get_mut(self.active_plate) {
             plate.transforms = self.transforms.clone();
+            plate.markers = std::mem::take(&mut self.markers);
+            plate.object_overrides = std::mem::take(&mut self.object_overrides);
+            plate.z_range_modifiers = std::mem::take(&mut self.z_range_modifiers);
             plate.slice = slice;
         }
         let base = self.plates[target].base.clone();
         let transforms = self.plates[target].transforms.clone();
+        let target_markers = std::mem::take(&mut self.plates[target].markers);
+        let target_object_overrides = std::mem::take(&mut self.plates[target].object_overrides);
+        let target_z_range_modifiers = std::mem::take(&mut self.plates[target].z_range_modifiers);
         let target_slice = std::mem::take(&mut self.plates[target].slice);
         self.active_plate = target;
         self.packed_base = base;
         self.transforms = transforms;
+        self.markers = target_markers;
+        self.object_overrides = target_object_overrides;
+        self.z_range_modifiers = target_z_range_modifiers;
         self.rebuild_packed();
         self.selected = if self.packed.is_empty() {
             None
@@ -1395,6 +2277,9 @@ impl SliceBearApp {
     /// Remove the visible plate data after the model list changes. A new pack rebuilds it.
     fn drop_plate_view(&mut self) {
         self.plates.clear();
+        self.markers.clear();
+        self.object_overrides.clear();
+        self.z_range_modifiers.clear();
         self.active_plate = 0;
         self.packed.clear();
         self.packed_base.clear();
@@ -1409,8 +2294,12 @@ impl SliceBearApp {
         self.slice_elapsed_secs = None;
         self.settings_stale = false;
         self.layer = 0;
+        self.reset_move_scrub();
         self.pack_error = None;
         self.drag_part = None;
+        self.measure_start = None;
+        self.measure_end = None;
+        self.measure_hover = None;
     }
 
     fn bed_center_extent(bed: BedShape) -> ([f32; 2], f32) {
@@ -1689,6 +2578,9 @@ impl SliceBearApp {
             }
         }
         self.packed = packed;
+        self.measure_start = None;
+        self.measure_end = None;
+        self.measure_hover = None;
         if let Some(problem) = problem {
             self.set_notice(Notice::Error(problem));
         }
@@ -1913,6 +2805,224 @@ impl SliceBearApp {
         }
     }
 
+    fn open_cut_dialog(&mut self, index: usize) {
+        if self.slicing {
+            self.set_notice(Notice::Error(
+                "Cancel the slice before cutting a mesh".to_string(),
+            ));
+            return;
+        }
+        let Some(model) = self.models.get(index) else {
+            return;
+        };
+        let (min, max) = model.mesh.bounds();
+        let sockets = DowelSockets::default();
+        self.cut_dialog = Some(CutDialog {
+            model_index: index,
+            normal: [0.0, 0.0, 1.0],
+            distance: (min[2] + max[2]) * 0.5,
+            dowel_sockets: false,
+            socket_count: sockets.count,
+            socket_diameter_mm: sockets.diameter_mm,
+            socket_depth_mm: sockets.depth_mm,
+            error: None,
+        });
+    }
+
+    fn draw_cut_window(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.cut_dialog.take() else {
+            return;
+        };
+        let Some(model) = self.models.get(dialog.model_index) else {
+            self.set_notice(Notice::Info(
+                "The part to cut is no longer on the plate".to_string(),
+            ));
+            return;
+        };
+        let name = model.name();
+        let bounds = model.mesh.bounds();
+        let slicing = self.slicing;
+        let mut window_open = true;
+        let mut cancel = false;
+        let mut submit = false;
+        egui::Window::new("Planar cut")
+            .open(&mut window_open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(340.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(&name).strong());
+                ui.label(format!(
+                    "Bounds {:.1} × {:.1} × {:.1} mm",
+                    bounds.1[0] - bounds.0[0],
+                    bounds.1[1] - bounds.0[1],
+                    bounds.1[2] - bounds.0[2]
+                ));
+                ui.label("The plane is in part coordinates before transforms.");
+                ui.label("The part splits into two watertight halves, each seated at Z = 0.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    for (label, axis) in [("X mid", 0usize), ("Y mid", 1), ("Z mid", 2)] {
+                        if ui.button(label).clicked() {
+                            let mut normal = [0.0; 3];
+                            normal[axis] = 1.0;
+                            dialog.normal = normal;
+                            dialog.distance = (bounds.0[axis] + bounds.1[axis]) * 0.5;
+                            dialog.error = None;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Normal");
+                    for value in &mut dialog.normal {
+                        ui.add(
+                            egui::DragValue::new(value)
+                                .speed(0.1)
+                                .fixed_decimals(2),
+                        );
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Distance");
+                    ui.add(
+                        egui::DragValue::new(&mut dialog.distance)
+                            .speed(0.5)
+                            .fixed_decimals(2)
+                            .suffix(" mm"),
+                    );
+                });
+                let length = (dialog.normal[0] * dialog.normal[0]
+                    + dialog.normal[1] * dialog.normal[1]
+                    + dialog.normal[2] * dialog.normal[2])
+                    .sqrt();
+                if let Some((min, max)) = cut_plane_span(&model.mesh, dialog.normal) {
+                    let normalized = if length > 1e-12 {
+                        dialog.distance / length
+                    } else {
+                        f64::NAN
+                    };
+                    if normalized >= min && normalized <= max {
+                        ui.label(
+                            RichText::new(format!(
+                                "Part spans {min:.1} to {max:.1} along this normal"
+                            ))
+                            .small()
+                            .color(Color32::from_gray(155)),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "Plane outside the part bounds ({min:.1} to {max:.1} along this normal)"
+                            ))
+                            .small()
+                            .color(Color32::from_rgb(255, 175, 90)),
+                        );
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("Normal must not be zero")
+                            .small()
+                            .color(Color32::from_rgb(255, 125, 125)),
+                    );
+                }
+                ui.add_space(4.0);
+                ui.checkbox(&mut dialog.dowel_sockets, "Dowel sockets")
+                    .on_hover_text("Add matching blind holes to both cut faces for separate alignment pins");
+                if dialog.dowel_sockets {
+                    ui.horizontal(|ui| {
+                        ui.label("Sockets");
+                        ui.add(
+                            egui::DragValue::new(&mut dialog.socket_count)
+                                .speed(1)
+                                .range(1..=4),
+                        );
+                        ui.label("Diameter");
+                        ui.add(
+                            egui::DragValue::new(&mut dialog.socket_diameter_mm)
+                                .speed(0.1)
+                                .range(0.5..=50.0)
+                                .fixed_decimals(1)
+                                .suffix(" mm"),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Depth");
+                        ui.add(
+                            egui::DragValue::new(&mut dialog.socket_depth_mm)
+                                .speed(0.1)
+                                .range(0.5..=200.0)
+                                .fixed_decimals(1)
+                                .suffix(" mm"),
+                        );
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Matching blind holes in both cut faces. Use separate dowel pins. Keeps 1 mm wall clearance.",
+                        )
+                        .small()
+                        .color(Color32::from_gray(155)),
+                    );
+                }
+                if let Some(error) = &dialog.error {
+                    ui.colored_label(Color32::from_rgb(255, 125, 125), error);
+                }
+                ui.add_space(6.0);
+                ui.add_enabled_ui(!slicing, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("Slice in half")
+                            .on_hover_text("Replace the part with two closed halves")
+                            .clicked()
+                        {
+                            submit = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        if !window_open || cancel {
+            self.cut_dialog = None;
+            return;
+        }
+        if submit {
+            let plane = match CutPlane::new(dialog.normal, dialog.distance) {
+                Ok(plane) => plane,
+                Err(error) => {
+                    dialog.error = Some(error.to_string());
+                    self.cut_dialog = Some(dialog);
+                    return;
+                }
+            };
+            let options = cut_options_from_dialog(&dialog);
+            match cut_models_at_with_options(&mut self.models, dialog.model_index, &plane, &options)
+            {
+                Ok(action) => {
+                    let socket_note = if options.dowel_sockets.is_some() {
+                        " with dowel sockets"
+                    } else {
+                        ""
+                    };
+                    self.undo = Some(action);
+                    self.redo = None;
+                    self.drop_plate_view();
+                    self.refresh_auto_output();
+                    self.queue_repack(true);
+                    self.set_notice(Notice::Info(format!(
+                        "Cut {name} into 2 halves{socket_note}"
+                    )));
+                }
+                Err(error) => {
+                    dialog.error = Some(error);
+                    self.cut_dialog = Some(dialog);
+                }
+            }
+            return;
+        }
+        self.cut_dialog = Some(dialog);
+    }
+
     /// Numeric X/Y/Z, rotation and scale fields for the selected part. Returns true
     /// when a value changed and the meshes were re-baked.
     fn transform_inputs(&mut self, ui: &mut egui::Ui, index: usize) -> bool {
@@ -2064,7 +3174,217 @@ impl SliceBearApp {
             {
                 self.reset_selected_transform();
             }
+            if ui
+                .add_enabled(!self.slicing, egui::Button::new("Planar cut...").small())
+                .on_hover_text("Slice this part in half along a plane")
+                .clicked()
+            {
+                if let Some(global) = self.active_model_index(index) {
+                    self.open_cut_dialog(global);
+                }
+            }
         });
+        ui.add_space(4.0);
+        let mut object_override =
+            self.object_overrides
+                .get(&index)
+                .copied()
+                .unwrap_or(ObjectOverride {
+                    object: index,
+                    ..ObjectOverride::default()
+                });
+        object_override.object = index;
+        let mut object_changed = false;
+        let mut z_changed = false;
+        let mut z_modifiers = self.z_range_modifiers.clone();
+        let job_perimeters = self.print_edits.perimeters;
+        let job_infill_pct = self.print_edits.infill_density_pct;
+        let job_layer_height = self.print_edits.layer_height_mm;
+        egui::CollapsingHeader::new("Modifiers")
+            .id_salt("part-modifiers")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(RichText::new("Object override").strong());
+                let mut use_perimeters = object_override.perimeters.is_some();
+                let mut perimeters = object_override.perimeters.unwrap_or(job_perimeters);
+                if ui.checkbox(&mut use_perimeters, "Perimeters").changed() {
+                    object_changed = true;
+                }
+                if use_perimeters {
+                    if ui
+                        .add(egui::Slider::new(&mut perimeters, 1..=16).text("Walls"))
+                        .changed()
+                    {
+                        object_changed = true;
+                    }
+                    object_override.perimeters = Some(perimeters);
+                } else {
+                    object_override.perimeters = None;
+                }
+                let mut use_infill = object_override.infill_density.is_some();
+                let mut infill_pct = object_override
+                    .infill_density
+                    .map(|density| density * 100.0)
+                    .unwrap_or(job_infill_pct);
+                if ui.checkbox(&mut use_infill, "Infill density").changed() {
+                    object_changed = true;
+                }
+                if use_infill {
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut infill_pct, 0.0..=100.0)
+                                .fixed_decimals(0)
+                                .suffix("%")
+                                .text("Infill"),
+                        )
+                        .changed()
+                    {
+                        object_changed = true;
+                    }
+                    object_override.infill_density = Some((infill_pct / 100.0).clamp(0.0, 1.0));
+                } else {
+                    object_override.infill_density = None;
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(RichText::new("Height range bands").strong());
+                let mut remove_band = None;
+                for (band_index, modifier) in z_modifiers.iter_mut().enumerate() {
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("Band {}", band_index + 1));
+                            if ui.small_button("Remove").clicked() {
+                                remove_band = Some(band_index);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Z");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut modifier.z_min_mm)
+                                        .speed(0.1)
+                                        .range(0.0..=1000.0)
+                                        .fixed_decimals(1),
+                                )
+                                .changed()
+                            {
+                                z_changed = true;
+                            }
+                            ui.label("to");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut modifier.z_max_mm)
+                                        .speed(0.1)
+                                        .range(0.0..=1000.0)
+                                        .fixed_decimals(1),
+                                )
+                                .changed()
+                            {
+                                z_changed = true;
+                            }
+                            ui.label("mm");
+                        });
+                        let mut use_layer = modifier.layer_height_mm.is_some();
+                        let mut layer_height = modifier.layer_height_mm.unwrap_or(job_layer_height);
+                        if ui.checkbox(&mut use_layer, "Layer height").changed() {
+                            z_changed = true;
+                        }
+                        if use_layer {
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut layer_height)
+                                        .speed(0.01)
+                                        .range(0.05..=0.6)
+                                        .fixed_decimals(2)
+                                        .suffix(" mm"),
+                                )
+                                .changed()
+                            {
+                                z_changed = true;
+                            }
+                            modifier.layer_height_mm = Some(layer_height);
+                        } else {
+                            modifier.layer_height_mm = None;
+                        }
+                        let mut use_perimeters = modifier.perimeters.is_some();
+                        let mut perimeters = modifier.perimeters.unwrap_or(job_perimeters);
+                        if ui.checkbox(&mut use_perimeters, "Perimeters").changed() {
+                            z_changed = true;
+                        }
+                        if use_perimeters {
+                            if ui
+                                .add(egui::Slider::new(&mut perimeters, 1..=16).text("Walls"))
+                                .changed()
+                            {
+                                z_changed = true;
+                            }
+                            modifier.perimeters = Some(perimeters);
+                        } else {
+                            modifier.perimeters = None;
+                        }
+                        let mut use_infill = modifier.infill_density.is_some();
+                        let mut infill_pct = modifier
+                            .infill_density
+                            .map(|density| density * 100.0)
+                            .unwrap_or(job_infill_pct);
+                        if ui.checkbox(&mut use_infill, "Infill density").changed() {
+                            z_changed = true;
+                        }
+                        if use_infill {
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut infill_pct, 0.0..=100.0)
+                                        .fixed_decimals(0)
+                                        .suffix("%")
+                                        .text("Infill"),
+                                )
+                                .changed()
+                            {
+                                z_changed = true;
+                            }
+                            modifier.infill_density = Some((infill_pct / 100.0).clamp(0.0, 1.0));
+                        } else {
+                            modifier.infill_density = None;
+                        }
+                    });
+                }
+                if let Some(index) = remove_band {
+                    z_modifiers.remove(index);
+                    z_changed = true;
+                }
+                if ui.small_button("Add height band").clicked() {
+                    z_modifiers.push(ZRangeModifier {
+                        z_min_mm: 0.0,
+                        z_max_mm: 10.0,
+                        ..ZRangeModifier::default()
+                    });
+                    z_changed = true;
+                }
+                ui.label(
+                    RichText::new(
+                        "Z bands apply to the whole plate. Object overrides win inside a band.",
+                    )
+                    .small()
+                    .color(UiPalette::from_visuals(ui.visuals()).muted_text),
+                );
+            });
+        if object_changed {
+            match normalize_object_override(index, object_override) {
+                Some(value) => {
+                    self.object_overrides.insert(index, value);
+                }
+                None => {
+                    self.object_overrides.remove(&index);
+                }
+            }
+        }
+        if z_changed {
+            self.z_range_modifiers = z_modifiers;
+        }
+        if object_changed || z_changed {
+            self.mark_settings_stale();
+        }
         changed
     }
 
@@ -2207,6 +3527,173 @@ impl SliceBearApp {
 
     /// Keep a drag inside the printable area, with the same rim margin the packer
     /// leaves. `clamp_drag_offset` holds the rule and its tests.
+    fn clear_measurement(&mut self) {
+        self.measure_start = None;
+        self.measure_end = None;
+        self.measure_hover = None;
+    }
+
+    fn toggle_measure_mode(&mut self) {
+        if self.measure_mode {
+            self.measure_mode = false;
+            self.clear_measurement();
+            return;
+        }
+        if self.show_layers || self.packed.is_empty() {
+            self.set_notice(Notice::Info(
+                "Switch to Model view with a model to measure".to_string(),
+            ));
+            return;
+        }
+        self.measure_mode = true;
+        self.clear_measurement();
+        self.paint_mode = PaintMode::Off;
+        self.painting = false;
+        self.pending_face = false;
+        self.part_context_menu = None;
+        self.drag_part = None;
+        self.gizmo_handle = GizmoHandle::None;
+        self.set_notice(Notice::Info(
+            "Measure: click two points on the model. T or Esc ends.".to_string(),
+        ));
+    }
+
+    fn pick_measure_point(
+        &self,
+        pointer: egui::Pos2,
+        rect: egui::Rect,
+        bed: BedShape,
+    ) -> Option<MeasurePoint> {
+        let (part_index, triangle_index, _, hit) = self.pick_paint_hit(pointer, rect, bed)?;
+        let triangle = self
+            .packed
+            .get(part_index)?
+            .mesh
+            .triangles
+            .get(triangle_index)?;
+        Some(snap_measure_triangle(triangle, hit, pointer, |point| {
+            self.view_point(bed, rect, measure_point_f32(point))
+        }))
+    }
+
+    fn measure_click(&mut self, pointer: egui::Pos2, rect: egui::Rect, bed: BedShape) {
+        let Some(point) = self.pick_measure_point(pointer, rect, bed) else {
+            return;
+        };
+        if self.measure_start.is_none() || self.measure_end.is_some() {
+            self.measure_start = Some(point);
+            self.measure_end = None;
+        } else {
+            self.measure_end = Some(point);
+        }
+        self.measure_hover = Some(point);
+    }
+
+    fn draw_measure_overlay(&self, painter: &egui::Painter, rect: egui::Rect, bed: BedShape) {
+        if !self.measure_mode {
+            return;
+        }
+        let accent = Color32::from_rgb(110, 220, 255);
+        let end = self.measure_end.or(self.measure_hover);
+        if let (Some(start), Some(end)) = (self.measure_start, end) {
+            let start_pos = self.view_point(bed, rect, measure_point_f32(start.point));
+            let end_pos = self.view_point(bed, rect, measure_point_f32(end.point));
+            let preview = self.measure_end.is_none();
+            let line_color = if preview {
+                Color32::from_rgba_unmultiplied(150, 220, 240, 190)
+            } else {
+                accent
+            };
+            painter.line_segment(
+                [start_pos, end_pos],
+                egui::Stroke::new(if preview { 1.5_f32 } else { 2.4_f32 }, line_color),
+            );
+            for (pos, label, color) in [
+                (start_pos, "A", Color32::from_rgb(255, 214, 102)),
+                (end_pos, "B", line_color),
+            ] {
+                painter.circle_filled(pos, 6.0, Color32::from_rgba_unmultiplied(15, 20, 28, 220));
+                painter.circle_stroke(pos, 6.0, egui::Stroke::new(2.0_f32, color));
+                painter.circle_filled(pos, 2.2, color);
+                painter.text(
+                    pos + egui::vec2(9.0, -16.0),
+                    egui::Align2::LEFT_TOP,
+                    label,
+                    egui::FontId::proportional(13.0),
+                    color,
+                );
+            }
+        } else if let Some(start) = self.measure_start {
+            let pos = self.view_point(bed, rect, measure_point_f32(start.point));
+            let color = Color32::from_rgb(255, 214, 102);
+            painter.circle_filled(pos, 6.0, Color32::from_rgba_unmultiplied(15, 20, 28, 220));
+            painter.circle_stroke(pos, 6.0, egui::Stroke::new(2.0_f32, color));
+            painter.circle_filled(pos, 2.2, color);
+        }
+        if let Some(hover) = self.measure_hover {
+            let pos = self.view_point(bed, rect, measure_point_f32(hover.point));
+            let color = measure_snap_color(hover.snap);
+            let radius = match hover.snap {
+                MeasureSnap::Vertex => 8.0,
+                MeasureSnap::Edge => 6.0,
+                MeasureSnap::Face => 4.0,
+            };
+            painter.circle_stroke(pos, radius, egui::Stroke::new(2.0_f32, color));
+            painter.circle_filled(pos, 2.2, color);
+        }
+
+        let has_result = self.measure_start.is_some() && end.is_some();
+        let heading = if self.measure_end.is_some() {
+            "Measure · Click a new point to start again"
+        } else if self.measure_start.is_some() {
+            "Measure · Click the second point"
+        } else {
+            "Measure · Click the first point"
+        };
+        let panel_size = egui::vec2(
+            (rect.width() - 24.0).clamp(220.0, 430.0),
+            if has_result { 74.0 } else { 46.0 },
+        );
+        let panel = egui::Rect::from_min_size(rect.left_top() + egui::vec2(12.0, 12.0), panel_size);
+        painter.rect_filled(panel, 6.0, Color32::from_rgba_unmultiplied(15, 20, 28, 215));
+        painter.rect_stroke(
+            panel,
+            6.0,
+            egui::Stroke::new(1.0_f32, Color32::from_rgb(90, 120, 155)),
+            egui::StrokeKind::Inside,
+        );
+        let x = panel.left() + 10.0;
+        painter.text(
+            egui::pos2(x, panel.top() + 7.0),
+            egui::Align2::LEFT_TOP,
+            heading,
+            egui::FontId::proportional(12.0),
+            Color32::from_gray(205),
+        );
+        if let (Some(start), Some(end)) = (self.measure_start, end) {
+            let delta = measure_delta(start.point, end.point);
+            painter.text(
+                egui::pos2(x, panel.top() + 25.0),
+                egui::Align2::LEFT_TOP,
+                format!("Distance {}", measure_distance_text(start.point, end.point)),
+                egui::FontId::proportional(17.0),
+                Color32::WHITE,
+            );
+            painter.text(
+                egui::pos2(x, panel.top() + 50.0),
+                egui::Align2::LEFT_TOP,
+                format!(
+                    "{}  ·  {} → {}",
+                    format_measure_axes(delta),
+                    start.snap.label(),
+                    end.snap.label()
+                ),
+                egui::FontId::proportional(11.5),
+                Color32::from_gray(205),
+            );
+        }
+    }
+
     fn clamp_offset(&self, bed: BedShape, index: usize, offset: [f64; 2]) -> [f64; 2] {
         let (Some(base), Some(part)) = (self.packed_base.get(index), self.packed.get(index)) else {
             return offset;
@@ -2326,11 +3813,8 @@ impl SliceBearApp {
             }
             triangles.push(index);
         }
-        let target = match self.paint_mode {
-            PaintMode::Support => Some(PaintKind::Support),
-            PaintMode::Block => Some(PaintKind::Block),
-            PaintMode::Erase => None,
-            PaintMode::Off => return,
+        let Some(target) = paint_target(self.paint_mode) else {
+            return;
         };
         let Some(global) = self.active_model_index(part) else {
             return;
@@ -2931,6 +4415,8 @@ impl SliceBearApp {
         }
         if face {
             self.pending_face = true;
+            self.measure_mode = false;
+            self.clear_measurement();
             self.set_notice(Notice::Info(
                 "Click a face to place it on the bed".to_string(),
             ));
@@ -2999,6 +4485,13 @@ impl SliceBearApp {
         self.show_layers = false;
         self.settings_stale = false;
         self.layer = 0;
+        self.reset_move_scrub();
+        self.markers.clear();
+        self.object_overrides.clear();
+        self.z_range_modifiers.clear();
+        self.measure_start = None;
+        self.measure_end = None;
+        self.measure_hover = None;
     }
 
     fn start_due_pack(&mut self) {
@@ -3064,6 +4557,9 @@ impl SliceBearApp {
                                         models: plate.model_indices,
                                         base: plate.parts,
                                         transforms: vec![PartTransform::default(); count],
+                                        markers: Vec::new(),
+                                        object_overrides: BTreeMap::new(),
+                                        z_range_modifiers: Vec::new(),
                                         slice: PlateSlice::default(),
                                     }
                                 })
@@ -3205,36 +4701,23 @@ impl SliceBearApp {
             let ctx = ctx.clone();
             let auto_repair = self.auto_repair;
             std::thread::spawn(move || {
-                let result = Mesh::load(&path)
-                    .map(|raw_mesh| {
-                        let (mesh, diagnostics, repair_report) = if auto_repair {
-                            let (repaired, report) = raw_mesh.repair();
-                            let after = report.after.clone();
-                            let kept = report.changed().then_some(report);
-                            (repaired, after, kept)
-                        } else {
-                            let diag = raw_mesh.diagnose();
-                            (raw_mesh, diag, None)
-                        };
-                        let paint = vec![None; mesh.triangles.len()];
-                        LoadedModel {
-                            path,
-                            label: None,
-                            mesh,
-                            paint,
-                            diagnostics,
-                            repair_report,
-                        }
-                    })
-                    .map_err(|error| error.to_string());
+                let result = if extension == "3mf" {
+                    match mesh::load_3mf_project(&path) {
+                        Ok(Some(package)) => Ok(LoadResult::Project { path, package }),
+                        Ok(None) => load_model_file(path, auto_repair).map(LoadResult::Model),
+                        Err(error) => Err(error.to_string()),
+                    }
+                } else {
+                    load_model_file(path, auto_repair).map(LoadResult::Model)
+                };
                 let _ = tx.send(result);
                 ctx.request_repaint();
             });
         }
         if accepted > 0 {
             self.set_notice(Notice::Info(format!(
-                "Loading {accepted} mesh{}...",
-                if accepted == 1 { "" } else { "es" }
+                "Loading {accepted} file{}...",
+                if accepted == 1 { "" } else { "s" }
             )));
         }
         if !rejected.is_empty() {
@@ -3250,7 +4733,7 @@ impl SliceBearApp {
         let mut loaded = Vec::new();
         loop {
             match self.load_rx.try_recv() {
-                Ok(Ok(model)) => {
+                Ok(Ok(LoadResult::Model(model))) => {
                     self.pending_loads = self.pending_loads.saturating_sub(1);
                     let notice = if model.diagnostics.needs_repair() {
                         Notice::Error(format!(
@@ -3269,6 +4752,16 @@ impl SliceBearApp {
                     };
                     self.set_notice(notice);
                     loaded.push(model);
+                }
+                Ok(Ok(LoadResult::Project { path, package })) => {
+                    self.pending_loads = self.pending_loads.saturating_sub(1);
+                    match self.apply_project_package(&path, package) {
+                        Ok(message) => self.set_notice(Notice::Info(message)),
+                        Err(error) => self.set_notice(Notice::Error(format!(
+                            "Cannot open {}: {error}",
+                            path.display()
+                        ))),
+                    }
                 }
                 Ok(Err(error)) => {
                     self.pending_loads = self.pending_loads.saturating_sub(1);
@@ -3378,6 +4871,9 @@ impl SliceBearApp {
                     models: vec![model_index],
                     base: parts,
                     transforms: vec![PartTransform::default()],
+                    markers: Vec::new(),
+                    object_overrides: BTreeMap::new(),
+                    z_range_modifiers: Vec::new(),
                     slice: PlateSlice::default(),
                 });
                 self.set_notice(Notice::Info(format!(
@@ -3498,6 +4994,350 @@ impl SliceBearApp {
             target,
             error: None,
         });
+    }
+
+    /// Build the 3MF project payload from the current workspace and all plates.
+    fn capture_project(&self) -> Result<(Project3mf, Vec<Mesh>), String> {
+        if self.models.is_empty() {
+            return Err("Add a model before saving a project".to_string());
+        }
+        if self.plates.is_empty()
+            || self.packing
+            || self.pack_due.is_some()
+            || self.pending_loads > 0
+        {
+            return Err("Wait for plate packing to finish before saving a project".to_string());
+        }
+        if self.active_plate >= self.plates.len() {
+            return Err("The active plate is not ready".to_string());
+        }
+        let mut models = Vec::with_capacity(self.models.len());
+        let mut meshes = Vec::with_capacity(self.models.len());
+        for model in &self.models {
+            if model.paint.len() != model.mesh.triangles.len() {
+                return Err(format!(
+                    "Model '{}' has a paint mask that does not match its mesh",
+                    model.name()
+                ));
+            }
+            let paint = model
+                .paint
+                .iter()
+                .enumerate()
+                .filter_map(|(triangle, kind)| {
+                    kind.map(|kind| ProjectPaint3mf {
+                        triangle,
+                        kind: match kind {
+                            PaintKind::Support => ProjectPaint3mfKind::Support,
+                            PaintKind::Block => ProjectPaint3mfKind::Block,
+                            PaintKind::SeamPrefer => ProjectPaint3mfKind::SeamPrefer,
+                            PaintKind::SeamBlock => ProjectPaint3mfKind::SeamBlock,
+                        },
+                    })
+                })
+                .collect();
+            models.push(ProjectModel3mf {
+                label: model.label.clone(),
+                path: model.path.display().to_string(),
+                triangles: model.mesh.triangles.len(),
+                paint,
+            });
+            meshes.push(model.mesh.clone());
+        }
+        let mut plates = Vec::with_capacity(self.plates.len());
+        for (plate_index, plate) in self.plates.iter().enumerate() {
+            let active = plate_index == self.active_plate;
+            let base = if active {
+                &self.packed_base
+            } else {
+                &plate.base
+            };
+            let transforms = if active {
+                &self.transforms
+            } else {
+                &plate.transforms
+            };
+            if base.len() != plate.models.len() || transforms.len() != base.len() {
+                return Err(format!("Plate {} is not ready to save", plate_index + 1));
+            }
+            let markers = if active {
+                &self.markers
+            } else {
+                &plate.markers
+            };
+            let overrides = if active {
+                &self.object_overrides
+            } else {
+                &plate.object_overrides
+            };
+            let ranges = if active {
+                &self.z_range_modifiers
+            } else {
+                &plate.z_range_modifiers
+            };
+            let mut parts = Vec::with_capacity(base.len());
+            for (local, part) in base.iter().enumerate() {
+                let model_index = plate.models[local];
+                let model = self.models.get(model_index).ok_or_else(|| {
+                    format!("Plate {} references a missing model", plate_index + 1)
+                })?;
+                parts.push(ProjectPart3mf {
+                    model: model_index,
+                    name: part.name.clone(),
+                    footprint_mm: part.footprint_mm,
+                    position_mm: part.position_mm,
+                    orientation: project_orientation(&part.orientation),
+                    transform: project_transform(&transforms[local]),
+                    build_transform: build_transform_for(&model.mesh, part, &transforms[local])?,
+                });
+            }
+            plates.push(ProjectPlate3mf {
+                parts,
+                markers: markers
+                    .iter()
+                    .map(|marker| ProjectMarker3mf {
+                        layer: marker.layer,
+                        kind: match marker.kind {
+                            LayerMarkerKind::Pause => ProjectMarker3mfKind::Pause,
+                            LayerMarkerKind::FilamentChange => ProjectMarker3mfKind::FilamentChange,
+                        },
+                    })
+                    .collect(),
+                object_overrides: overrides
+                    .iter()
+                    .map(|(object, value)| ProjectObjectOverride3mf {
+                        object: *object,
+                        perimeters: value.perimeters,
+                        infill_density: value.infill_density,
+                    })
+                    .collect(),
+                z_range_modifiers: ranges
+                    .iter()
+                    .map(|range| ProjectZRangeModifier3mf {
+                        z_min_mm: range.z_min_mm,
+                        z_max_mm: range.z_max_mm,
+                        layer_height_mm: range.layer_height_mm,
+                        perimeters: range.perimeters,
+                        infill_density: range.infill_density,
+                    })
+                    .collect(),
+            });
+        }
+        let mut print_edits = self.print_edits.clone();
+        let has_print_overrides = print_edits.differs || print_edits.dirty;
+        if has_print_overrides {
+            print_edits.differs = true;
+            print_edits.dirty = false;
+        }
+        let print_settings = if has_print_overrides {
+            Some(toml_project_value(&print_edits)?)
+        } else {
+            None
+        };
+        let workspace = ProjectWorkspace {
+            adaptive: self.adaptive,
+            supports: self.supports,
+            brim: self.brim,
+            brim_width_mm: self.brim_width_mm,
+            wall_ordering: self.wall_ordering.clone(),
+            perimeter_engine: self.perimeter_engine.clone(),
+            reverse_on_odd_overhangs: self.reverse_on_odd_overhangs,
+            scarf_seams: self.scarf_seams,
+            scarf_length_mm: self.scarf_length_mm,
+            scarf_steps: self.scarf_steps,
+            seam_position: self.seam_position.clone(),
+            auto_repair: self.auto_repair,
+            gap_mm: self.gap_mm,
+        };
+        let project = Project3mf {
+            version: PROJECT_FORMAT_VERSION,
+            machine_id: self.machine_id.clone(),
+            material_id: self.material_id.clone(),
+            preset: self.preset.label().to_string(),
+            spool_id: self.inventory.selected,
+            active_plate: self.active_plate,
+            models,
+            plates,
+            print_settings,
+            workspace: Some(toml_project_value(&workspace)?),
+        };
+        Ok((project, meshes))
+    }
+
+    fn open_save_project_prompt(&mut self) {
+        let (project, meshes) = match self.capture_project() {
+            Ok(value) => value,
+            Err(error) => {
+                self.set_notice(Notice::Error(error));
+                return;
+            }
+        };
+        let name = suggested_project_name(&self.models);
+        let target = self.browse_dir.join(&name).display().to_string();
+        self.browse_name = name;
+        self.save_prompt = Some(SavePrompt {
+            source: SaveSource::Project {
+                project: Box::new(project),
+                meshes,
+                folder: self.browse_dir.clone(),
+            },
+            target,
+            error: None,
+        });
+    }
+
+    fn apply_project_package(
+        &mut self,
+        path: &Path,
+        package: ProjectPackage3mf,
+    ) -> Result<String, String> {
+        if self.slicing {
+            return Err("Cancel the slice before opening a project".to_string());
+        }
+        let ProjectPackage3mf {
+            project,
+            meshes: raw_meshes,
+        } = package;
+        if project.version != PROJECT_FORMAT_VERSION {
+            return Err(format!(
+                "Unsupported SliceBear project version {} (expected {PROJECT_FORMAT_VERSION})",
+                project.version
+            ));
+        }
+        if project.models.len() != raw_meshes.len() {
+            return Err("Project model count does not match the 3MF geometry".to_string());
+        }
+        if project.plates.is_empty() {
+            return Err("Project contains no plates".to_string());
+        }
+        if project.active_plate >= project.plates.len() {
+            return Err("Project active plate is out of range".to_string());
+        }
+        let preset = Preset::parse(&project.preset).map_err(|error| error.to_string())?;
+        let print_settings = project
+            .print_settings
+            .as_ref()
+            .map(from_toml_project_value::<PrintEdits>)
+            .transpose()?;
+        let workspace = project
+            .workspace
+            .as_ref()
+            .map(from_toml_project_value::<ProjectWorkspace>)
+            .transpose()?;
+
+        let (loaded_models, restored_plates) =
+            restore_project_geometry(path, &project, &raw_meshes)?;
+
+        let mut warnings = Vec::new();
+        let machine_available = self
+            .catalog
+            .as_ref()
+            .is_some_and(|catalog| catalog.machine(&project.machine_id).is_some());
+        if machine_available {
+            self.machine_id = project.machine_id.clone();
+        } else {
+            warnings.push(format!(
+                "machine '{}' is not loaded; kept '{}'",
+                project.machine_id, self.machine_id
+            ));
+        }
+        let material_available = self
+            .catalog
+            .as_ref()
+            .is_some_and(|catalog| catalog.material(&project.material_id).is_some());
+        if material_available {
+            self.material_id = project.material_id.clone();
+        } else {
+            warnings.push(format!(
+                "material '{}' is not loaded; kept '{}'",
+                project.material_id, self.material_id
+            ));
+        }
+        self.preset = preset;
+        self.refresh_profile_drift();
+        self.sync_edits_from_catalog();
+        if let Some(workspace) = workspace {
+            self.adaptive = workspace.adaptive;
+            self.supports = workspace.supports;
+            self.brim = workspace.brim;
+            self.brim_width_mm = workspace.brim_width_mm;
+            self.wall_ordering = workspace.wall_ordering;
+            self.perimeter_engine = workspace.perimeter_engine;
+            self.reverse_on_odd_overhangs = workspace.reverse_on_odd_overhangs;
+            self.scarf_seams = workspace.scarf_seams;
+            self.scarf_length_mm = workspace.scarf_length_mm;
+            self.scarf_steps = workspace.scarf_steps;
+            self.seam_position = workspace.seam_position;
+            self.auto_repair = workspace.auto_repair;
+            self.gap_mm = workspace.gap_mm;
+        }
+        if let Some(mut edits) = print_settings {
+            edits.differs = edits.differs || edits.dirty;
+            edits.dirty = false;
+            self.print_edits = edits;
+        }
+        self.inventory.selected = None;
+        if let Some(spool_id) = project.spool_id {
+            if self.inventory.get(spool_id).is_some() {
+                self.inventory.selected = Some(spool_id);
+            } else {
+                warnings.push(format!("spool {spool_id} is not in the inventory"));
+            }
+        }
+        if let Some(inventory_path) = &self.inventory_path {
+            if let Err(error) = self.inventory.save(inventory_path) {
+                warnings.push(format!("cannot save the filament inventory: {error}"));
+            }
+        }
+
+        // Stop any pack queued for the previous workspace; its result would overwrite
+        // the restored plate transforms.
+        self.pack_generation = self.pack_generation.wrapping_add(1);
+        self.pack_due = None;
+        self.packing = false;
+        self.pack_fit = false;
+        self.drop_plate_view();
+        self.undo = None;
+        self.redo = None;
+        let model_count = loaded_models.len();
+        let plate_count = restored_plates.len();
+        self.models = loaded_models;
+        self.plates = restored_plates;
+        self.active_plate = project.active_plate;
+        let plate = &self.plates[self.active_plate];
+        self.packed_base = plate.base.clone();
+        self.transforms = plate.transforms.clone();
+        self.markers = plate.markers.clone();
+        self.object_overrides = plate.object_overrides.clone();
+        self.z_range_modifiers = plate.z_range_modifiers.clone();
+        self.rebuild_packed();
+        self.selected = if self.packed.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        self.paint_mode = PaintMode::Off;
+        self.painting = false;
+        self.pending_face = false;
+        self.drag_part = None;
+        self.active_tab = WorkspaceTab::Plater;
+        self.confirm_clear = false;
+        self.save_prompt = None;
+        self.transform_undo.clear();
+        self.transform_redo.clear();
+        self.refresh_auto_output();
+        self.fit_view(self.bed());
+        let mut message = format!(
+            "Opened {} ({plate_count} plate{}, {model_count} model{})",
+            path.display(),
+            if plate_count == 1 { "" } else { "s" },
+            if model_count == 1 { "" } else { "s" }
+        );
+        if !warnings.is_empty() {
+            message.push_str(". ");
+            message.push_str(&warnings.join("; "));
+        }
+        Ok(message)
     }
 
     fn request_slice(&mut self, ctx: &egui::Context, send_after: bool) {
@@ -3628,6 +5468,30 @@ impl SliceBearApp {
                     .differs
                     .then_some(self.print_edits.elephant_foot_compensation_mm),
                 ironing: Some(self.print_edits.ironing),
+                fuzzy_skin_thickness_mm: self
+                    .print_edits
+                    .differs
+                    .then_some(self.print_edits.fuzzy_skin_thickness_mm),
+                fuzzy_skin_point_dist_mm: self
+                    .print_edits
+                    .differs
+                    .then_some(self.print_edits.fuzzy_skin_point_dist_mm),
+                fuzzy_skin_seed: self
+                    .print_edits
+                    .differs
+                    .then_some(self.print_edits.fuzzy_skin_seed),
+                gradual_infill_steps: self
+                    .print_edits
+                    .differs
+                    .then_some(self.print_edits.gradual_infill_steps),
+                gradual_infill_step_height_mm: self
+                    .print_edits
+                    .differs
+                    .then_some(self.print_edits.gradual_infill_step_height_mm),
+                bridge_flow_ratio: self
+                    .print_edits
+                    .differs
+                    .then_some(self.print_edits.bridge_flow_ratio),
                 sequential: Some(self.print_edits.sequential),
                 wall_ordering: Some(self.wall_ordering.clone()),
                 perimeter_engine: Some(self.perimeter_engine.clone()),
@@ -3644,6 +5508,14 @@ impl SliceBearApp {
                 pressure_advance: spool_cal.pressure_advance,
                 retract_override_mm: spool_cal.retract_mm,
                 wipe_mm: spool_cal.wipe_mm,
+                layer_markers: self.markers.clone(),
+                z_range_modifiers: self.z_range_modifiers.clone(),
+                object_overrides: self
+                    .object_overrides
+                    .values()
+                    .copied()
+                    .filter(|value| value.perimeters.is_some() || value.infill_density.is_some())
+                    .collect(),
             },
             dispatch: false,
         };
@@ -3829,15 +5701,27 @@ impl SliceBearApp {
         (grams > 0.0 && self.inventory.get(id).is_some()).then_some((id, grams))
     }
 
-    fn start_benchbear_sync(&mut self, ctx: &egui::Context, push_from_benchbear: bool) {
-        if self.benchbear_rx.is_some() {
-            return;
+    fn sync_logged_job_completion(
+        profile: &config::MachineProfile,
+        filename: &str,
+        base_url: &str,
+        job_id: i64,
+    ) -> Result<String, String> {
+        let timeout = std::time::Duration::from_secs(24 * 60 * 60);
+        match dispatch::wait_for_completion(profile, filename, timeout) {
+            PrintOutcome::Completed => benchbear::mark_print_job_done(base_url, job_id)
+                .map(|_| format!("Marked BenchBear print job #{job_id} done"))
+                .map_err(|error| format!("BenchBear completion sync failed: {error}")),
+            PrintOutcome::Stopped(state) => Err(format!(
+                "BenchBear print job #{job_id} not marked done: printer reported {state}"
+            )),
+            PrintOutcome::TimedOut => Err(format!(
+                "BenchBear job #{job_id} was not marked done: no completion in 24 hours"
+            )),
         }
-        if !push_from_benchbear {
-            if let Some(path) = crate::prefs::inventory_path() {
-                let _ = self.inventory.save(&path);
-            }
-        }
+    }
+
+    fn benchbear_base_url(&self) -> String {
         let base = std::env::var("BENCHBEAR_URL")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -3849,7 +5733,58 @@ impl SliceBearApp {
                     u.to_string()
                 }
             });
-        let base = base.trim_end_matches("/").to_string();
+        base.trim_end_matches('/').to_string()
+    }
+
+    /// Append a late status to the visible info message, or show it when no notice is
+    /// visible. A visible error stays in place.
+    fn append_notice(&mut self, detail: &str) {
+        match &mut self.notice {
+            Some(Notice::Info(text)) => {
+                if !text.is_empty() {
+                    text.push_str("; ");
+                }
+                text.push_str(detail);
+            }
+            Some(Notice::Error(_)) => {}
+            None => self.notice = Some(Notice::Info(detail.to_string())),
+        }
+    }
+
+    fn poll_benchbear_job(&mut self) {
+        let mut results = Vec::new();
+        self.benchbear_job_rxs.retain(|rx| loop {
+            match rx.try_recv() {
+                Ok(result) => results.push(result),
+                Err(mpsc::TryRecvError::Empty) => return true,
+                Err(mpsc::TryRecvError::Disconnected) => return false,
+            }
+        });
+        for result in results {
+            match result {
+                Ok(message) => {
+                    self.benchbear_detected = Some(true);
+                    self.benchbear_status = Some(message.clone());
+                    self.append_notice(&message);
+                }
+                Err(error) => {
+                    self.benchbear_status = Some(error.clone());
+                    self.append_notice(&error);
+                }
+            }
+        }
+    }
+
+    fn start_benchbear_sync(&mut self, ctx: &egui::Context, push_from_benchbear: bool) {
+        if self.benchbear_rx.is_some() {
+            return;
+        }
+        if !push_from_benchbear {
+            if let Some(path) = crate::prefs::inventory_path() {
+                let _ = self.inventory.save(&path);
+            }
+        }
+        let base = self.benchbear_base_url();
         let endpoint = if push_from_benchbear {
             format!("{base}/api/printing/slicebear/push")
         } else {
@@ -4516,6 +6451,7 @@ impl SliceBearApp {
                             .iter()
                             .rposition(|layer| !layer.segments.is_empty())
                             .unwrap_or(0);
+                        self.reset_move_scrub();
                         let file_name = target
                             .file_name()
                             .map(|name| name.to_string_lossy().to_string())
@@ -4525,8 +6461,13 @@ impl SliceBearApp {
                                 let _ = std::fs::remove_file(prev);
                             }
                         }
+                        let warning_note = if report.warnings.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" Warning: {}", report.warnings.join(" "))
+                        };
                         self.set_notice(Notice::Info(format!(
-                            "Sliced {file_name} ({} layers, {} in {})",
+                            "Sliced {file_name} ({} layers, {} in {}).{warning_note}",
                             report.layers,
                             format_bytes(report.output_bytes),
                             elapsed
@@ -4620,6 +6561,7 @@ impl SliceBearApp {
                     .iter()
                     .rposition(|layer| !layer.segments.is_empty())
                     .unwrap_or(0);
+                self.reset_move_scrub();
                 self.preview = Some(preview);
                 self.preview_generation = self.preview_generation.wrapping_add(1);
                 self.show_layers = true;
@@ -4654,10 +6596,12 @@ impl SliceBearApp {
         let mut export_gcode = false;
         let mut clear = false;
         let mut reload = false;
+        let mut save_project = false;
         let mut reset_view = false;
         let mut remove_part = None;
         let mut repair_part = None;
         let mut split_part = None;
+        let mut cut_part = None;
         let mut export_part = None;
         let mut transform_inputs = false;
         let mut send_slice = false;
@@ -4734,6 +6678,26 @@ impl SliceBearApp {
                                     .small()
                                     .color(footer_palette.muted_text),
                                 );
+                                if let Some(warning) =
+                                    self.inventory.stock_warning(report.stats.filament_g)
+                                {
+                                    ui.colored_label(
+                                        footer_palette.warn_text,
+                                        format!(
+                                            "Low spool: {:.0} g left, {:.0} g needed ({})",
+                                            warning.remaining_g,
+                                            warning.needed_g,
+                                            warning.spool_name
+                                        ),
+                                    )
+                                    .on_hover_text(format!(
+                                        "This print needs about {:.1} g but {} has {:.1} g left ({:.1} g short). Replace or refill the spool before starting.",
+                                        warning.needed_g,
+                                        warning.spool_name,
+                                        warning.remaining_g,
+                                        warning.short_g
+                                    ));
+                                }
                             }
                             // The slice action stays first: after a settings change it is
                             // still what the user wants, not the export.
@@ -4755,10 +6719,42 @@ impl SliceBearApp {
                             if let Some(dest) = &destination {
                                 let spacing = ui.spacing().item_spacing.x;
                                 let half = ((ui.available_width() - spacing) * 0.5).max(80.0);
-                                ui.checkbox(
-                                    &mut self.auto_start_on_send,
-                                    "Send and print immediately",
-                                );
+                                let stock_warning = self.report.as_ref().and_then(|report| {
+                                    self.inventory.stock_warning(report.stats.filament_g)
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.checkbox(
+                                        &mut self.auto_start_on_send,
+                                        "Send and print immediately",
+                                    );
+                                    if ui
+                                        .checkbox(
+                                            &mut self.benchbear_log_jobs,
+                                            "Log print job to BenchBear",
+                                        )
+                                        .on_hover_text(
+                                            "Create a BenchBear print job with the file name, estimated grams/minutes, machine and active spool. A BenchBear outage does not block the printer send.",
+                                        )
+                                        .changed()
+                                    {
+                                        self.prefs_changed_at =
+                                            Some(std::time::Instant::now());
+                                    }
+                                    if self.benchbear_log_jobs
+                                        && ui
+                                            .checkbox(
+                                                &mut self.benchbear_sync_job_completion,
+                                                "Mark logged jobs done on completion",
+                                            )
+                                            .on_hover_text(
+                                                "Mark the logged BenchBear job done when Moonraker or OctoPrint reports the print finished, so BenchBear deducts the spool once. SliceBear must stay open while the print runs.",
+                                            )
+                                            .changed()
+                                    {
+                                        self.prefs_changed_at =
+                                            Some(std::time::Instant::now());
+                                    }
+                                });
                                 ui.horizontal(|ui| {
                                     if ui
                                         .add(
@@ -4791,6 +6787,14 @@ impl SliceBearApp {
                                                 self.printer_error.as_deref().unwrap_or(""),
                                                 90
                                             )
+                                        )
+                                    } else if let Some(warning) = &stock_warning {
+                                        format!(
+                                            "Send sliced G-code to {dest}. Warning: {} has {:.1} g left and this print needs about {:.1} g ({:.1} g short).",
+                                            warning.spool_name,
+                                            warning.remaining_g,
+                                            warning.needed_g,
+                                            warning.short_g
                                         )
                                     } else {
                                         format!("Send sliced G-code to {dest} (Ctrl+Shift+Enter)")
@@ -5286,6 +7290,14 @@ impl SliceBearApp {
                                 ui.close_menu();
                             }
                             if ui
+                                .add_enabled(!self.slicing, egui::Button::new("Planar cut..."))
+                                .on_hover_text("Slice this part in half along a plane")
+                                .clicked()
+                            {
+                                cut_part = Some(global);
+                                ui.close_menu();
+                            }
+                            if ui
                                 .add_enabled(!self.slicing, egui::Button::new("Export STL..."))
                                 .clicked()
                             {
@@ -5347,7 +7359,7 @@ impl SliceBearApp {
                 ui.horizontal(|ui| {
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.add_path)
-                            .hint_text("Path to a mesh")
+                            .hint_text("Path to a mesh or SliceBear project .3mf")
                             .desired_width((ui.available_width() - 74.0).max(120.0)),
                     );
                     if self.focus_add_path {
@@ -5363,9 +7375,26 @@ impl SliceBearApp {
                         }
                     }
                 });
-                if ui.button("Reload profiles").clicked() {
-                    reload = true;
-                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.models.is_empty()
+                                && !self.packing
+                                && !self.slicing
+                                && self.pending_loads == 0,
+                            egui::Button::new("Save project..."),
+                        )
+                        .on_hover_text(
+                            "Save all plates, models, paint masks and settings as a 3MF project",
+                        )
+                        .clicked()
+                    {
+                        save_project = true;
+                    }
+                    if ui.button("Reload profiles").clicked() {
+                        reload = true;
+                    }
+                });
                 if let Some(error) = &self.pack_error {
                     ui.add_space(6.0);
                     ui.colored_label(Color32::from_rgb(255, 125, 125), error);
@@ -5375,6 +7404,11 @@ impl SliceBearApp {
                     ui.separator();
                     ui.add_space(6.0);
                     ui.label(RichText::new("Last slice").strong());
+                    for warning in &report.warnings {
+                        ui.label(
+                            RichText::new(warning).color(UiPalette::from_visuals(ui.visuals()).warn_text),
+                        );
+                    }
                     if let Some(seconds) = self.slice_elapsed_secs {
                         ui.label(format!("Sliced in {}", format_slice_time(seconds)));
                     }
@@ -5396,6 +7430,51 @@ impl SliceBearApp {
                         format_volume(report.stats.volume_mm3),
                         report.stats.filament_g
                     ));
+                    let role_palette = UiPalette::from_visuals(ui.visuals());
+                    let total_seconds = report.stats.print_seconds;
+                    ui.add_space(4.0);
+                    egui::Frame::NONE
+                        .fill(role_palette.card_fill)
+                        .stroke(egui::Stroke::new(1.0_f32, role_palette.card_stroke))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(7, 6))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(RichText::new("Time & filament by role").small().strong());
+                            egui::Grid::new("slice-role-breakdown")
+                                .num_columns(4)
+                                .spacing([8.0, 3.0])
+                                .show(ui, |ui| {
+                                    for heading in ["Role", "%", "Time", "Mass"] {
+                                        ui.label(
+                                            RichText::new(heading)
+                                                .small()
+                                                .color(role_palette.muted_text),
+                                        );
+                                    }
+                                    ui.end_row();
+                                    for category in RoleCategory::ALL {
+                                        let entry = report.stats.role_stats[category.index()];
+                                        ui.horizontal(|ui| {
+                                            color_swatch(ui, role_category_color(category), 8.0);
+                                            ui.label(RichText::new(category.label()).small());
+                                        });
+                                        let pct = if total_seconds > 0.0 {
+                                            entry.seconds / total_seconds * 100.0
+                                        } else {
+                                            0.0
+                                        };
+                                        ui.label(
+                                            RichText::new(format!("{pct:4.1}%"))
+                                                .small()
+                                                .color(role_palette.muted_text),
+                                        );
+                                        ui.label(RichText::new(format_duration(entry.seconds)).small());
+                                        ui.label(RichText::new(format!("{:.2} g", entry.filament_g)).small());
+                                        ui.end_row();
+                                    }
+                                });
+                        });
                     if let Some(spool) = self.inventory.selected() {
                         ui.label(format!(
                             "Spool {}: {:.0} g left; this print needs {:.1} g",
@@ -5493,6 +7572,9 @@ impl SliceBearApp {
         if let Some(index) = split_part {
             self.split_model(index);
         }
+        if let Some(index) = cut_part {
+            self.open_cut_dialog(index);
+        }
         if let Some((local, global)) = export_part {
             self.open_export_stl_prompt(local, global);
         }
@@ -5508,6 +7590,9 @@ impl SliceBearApp {
                 self.drop_plate_view();
                 repack = true;
             }
+        }
+        if save_project {
+            self.open_save_project_prompt();
         }
         if reload {
             self.reload_catalog();
@@ -5659,6 +7744,8 @@ impl SliceBearApp {
                         .clicked()
                     {
                         show_layers = true;
+                        self.measure_mode = false;
+                        self.clear_measurement();
                     }
                     if layers_visible
                         && ui
@@ -5703,6 +7790,19 @@ impl SliceBearApp {
                         .clicked()
                 {
                     self.show_overhangs = !self.show_overhangs;
+                }
+                if !layers_visible
+                    && !self.packed.is_empty()
+                    && ui
+                        .add(crate::theme::toggle_button(
+                            self.measure_mode,
+                            "Measure",
+                            UiPalette::from_visuals(ui.visuals()),
+                        ))
+                        .on_hover_text("Measure the distance between two snapped points (T)")
+                        .clicked()
+                {
+                    self.toggle_measure_mode();
                 }
                 let can_snap = !layers_visible || self.layers_3d;
                 if can_snap {
@@ -5765,6 +7865,8 @@ impl SliceBearApp {
                 "Drag orbit  ·  Shift/right-drag pan  ·  Wheel zoom  ·  Keys 0/1/3/4/5"
             } else if self.paint_mode != PaintMode::Off {
                 "Drag on the model to paint  ·  Alt/Shift/right-drag orbits  ·  Wheel zoom"
+            } else if self.measure_mode {
+                "Click two points to measure  ·  Drag orbits  ·  Shift-drag pans  ·  Wheel zoom"
             } else {
                 "Click a part to select  ·  Drag to move  ·  M/R/S keys  ·  Shift-drag pans  ·  Alt-drag orbits"
             };
@@ -5799,6 +7901,8 @@ impl SliceBearApp {
                         if self.pending_face {
                             self.paint_mode = PaintMode::Off;
                             self.painting = false;
+                            self.measure_mode = false;
+                            self.clear_measurement();
                             if self.selected.is_none() && !self.packed.is_empty() {
                                 self.selected = Some(0);
                             }
@@ -5868,9 +7972,19 @@ impl SliceBearApp {
                             "Paint a face to keep support out below it",
                         ),
                         (
+                            PaintMode::SeamPrefer,
+                            "Seam enforcer",
+                            "Paint a face where outer-wall seams should go",
+                        ),
+                        (
+                            PaintMode::SeamBlock,
+                            "Seam blocker",
+                            "Paint a face where outer-wall seams should stay away",
+                        ),
+                        (
                             PaintMode::Erase,
                             "Erase",
-                            "Paint over a support or blocker mark to erase it",
+                            "Paint over any mark to erase it",
                         ),
                     ] {
                         if ui
@@ -5886,7 +8000,13 @@ impl SliceBearApp {
                             self.pending_face = false;
                             self.painting = false;
                             if self.paint_mode != PaintMode::Off {
-                                if self.paint_mode != PaintMode::Erase && !self.supports {
+                                self.measure_mode = false;
+                                self.clear_measurement();
+                                let support_paint = matches!(
+                                    self.paint_mode,
+                                    PaintMode::Support | PaintMode::Block
+                                );
+                                if support_paint && !self.supports {
                                     self.supports = true;
                                     self.mark_settings_stale();
                                 }
@@ -5920,14 +8040,18 @@ impl SliceBearApp {
                 });
                 let paint_palette = UiPalette::from_visuals(ui.visuals());
                 ui.label(
-                    RichText::new("Marked faces: green = support, red = blocker.")
-                        .small()
-                        .color(paint_palette.subtle_text),
+                    RichText::new(
+                        "Marked faces: green = support, red = blocker, blue = seam enforcer, purple = seam blocker. Yellow dots = seams.",
+                    )
+                    .small()
+                    .color(paint_palette.subtle_text),
                 );
             }
             if show_model && self.show_layers {
                 self.show_layers = false;
                 self.fit_view(bed);
+                self.measure_mode = false;
+                self.clear_measurement();
             }
             if show_layers && !layers_visible {
                 self.show_layers = true;
@@ -5962,6 +8086,10 @@ impl SliceBearApp {
                 });
                 self.layer = next;
             }
+            if has_layers {
+                self.sync_move_scrub();
+            }
+            let active_move = self.active_move_index();
             let available = ui.available_size();
             let canvas_size = egui::vec2(
                 available.x,
@@ -5996,13 +8124,28 @@ impl SliceBearApp {
                     self.zoom_view(factor, response.hover_pos().map(|pointer| (pointer, rect)));
                 }
                 let editable = !show_layers && self.packed.len() == self.transforms.len();
-                if editable && !ui.ctx().wants_keyboard_input() {
+                let paint_active = self.paint_mode != PaintMode::Off && !show_layers;
+                let measure_active = self.measure_mode && !show_layers;
+                if editable && !measure_active && !ui.ctx().wants_keyboard_input() {
                     self.apply_part_keys(ui);
                 }
-                let paint_active = self.paint_mode != PaintMode::Off && !show_layers;
                 let modifiers = ui.input(|input| input.modifiers);
+                if measure_active {
+                    self.measure_hover = if over_compass {
+                        None
+                    } else {
+                        response
+                            .hover_pos()
+                            .and_then(|pointer| self.pick_measure_point(pointer, rect, bed))
+                    };
+                    if response.hovered() && !over_compass {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                    }
+                } else if self.measure_hover.is_some() {
+                    self.measure_hover = None;
+                }
                 // Update hovered gizmo handle when idle over the 3D viewport.
-                if editable && is_3d && !paint_active && !self.pending_face && self.drag_part.is_none() && !over_compass {
+                if editable && is_3d && !paint_active && !measure_active && !self.pending_face && self.drag_part.is_none() && !over_compass {
                     self.hovered_gizmo = match (self.selected, response.hover_pos()) {
                         (Some(idx), Some(pointer)) => {
                             let h = self.pick_gizmo_handle(idx, pointer, rect, bed);
@@ -6026,7 +8169,9 @@ impl SliceBearApp {
                 if response.clicked() && !over_compass {
                     self.part_context_menu = None;
                     if let Some(pointer) = response.interact_pointer_pos() {
-                        if paint_active {
+                        if measure_active {
+                            self.measure_click(pointer, rect, bed);
+                        } else if paint_active {
                             self.paint_at(pointer, rect, bed);
                         } else if self.pending_face {
                             self.pending_face = false;
@@ -6044,7 +8189,7 @@ impl SliceBearApp {
                         }
                     }
                 }
-                if response.secondary_clicked() && editable && is_3d && !paint_active && !over_compass {
+                if response.secondary_clicked() && editable && is_3d && !paint_active && !measure_active && !over_compass {
                     let pointer_opt = response.interact_pointer_pos();
                     let moved = ui.input(|input| {
                         input
@@ -6072,6 +8217,9 @@ impl SliceBearApp {
                         if let Some(pointer) = response.interact_pointer_pos() {
                             self.paint_at(pointer, rect, bed);
                         }
+                    } else if measure_active && !camera_drag {
+                        self.gizmo_handle = GizmoHandle::None;
+                        self.orbit_focus = self.orbit_point(bed, rect);
                     } else {
                         let orbit = self.pending_face || camera_drag;
                         let pointer_opt = response.interact_pointer_pos();
@@ -6137,7 +8285,7 @@ impl SliceBearApp {
                     || response.dragged_by(egui::PointerButton::Secondary)
                 {
                     self.camera_tween = None;
-                    if paint_active && is_3d {
+                    if (paint_active || measure_active) && is_3d {
                         let delta = ui.input(|input| input.pointer.delta());
                         if self.orbit_focus.is_none() {
                             self.orbit_focus = self.orbit_point(bed, rect);
@@ -6161,7 +8309,7 @@ impl SliceBearApp {
                     }
                     self.orbit_focus = None;
                 }
-                if response.double_clicked() && !paint_active && !over_compass {
+                if response.double_clicked() && !paint_active && !measure_active && !over_compass {
                     self.reset_view_smooth(ui.ctx(), bed);
                 }
             }
@@ -6183,6 +8331,7 @@ impl SliceBearApp {
                                 self.view_pan,
                                 self.show_travel,
                                 self.preview_color,
+                                active_move,
                             );
                         } else {
                             crate::preview::draw_toolpath_3d(
@@ -6198,8 +8347,20 @@ impl SliceBearApp {
                                 self.view_pan,
                                 self.show_travel,
                                 self.preview_color,
+                                active_move,
                             );
                         }
+                        crate::preview::draw_toolpath_seam_markers_3d(
+                            &painter,
+                            rect,
+                            bed,
+                            preview,
+                            self.layer,
+                            self.view_yaw,
+                            self.view_pitch,
+                            self.view_zoom,
+                            self.view_pan,
+                        );
                     } else {
                         preview.draw(
                             &painter,
@@ -6210,6 +8371,7 @@ impl SliceBearApp {
                             self.view_pan,
                             self.show_travel,
                             self.preview_color,
+                            active_move,
                         );
                     }
                 }
@@ -6294,9 +8456,10 @@ impl SliceBearApp {
                         self.view_pan,
                     );
                 }
-                if !self.pending_face && self.paint_mode == PaintMode::Off {
+                if !self.pending_face && self.paint_mode == PaintMode::Off && !self.measure_mode {
                     self.draw_transform_gizmo(&painter, rect, bed);
                 }
+                self.draw_measure_overlay(&painter, rect, bed);
                 let mut lines = Vec::new();
                 if !self.cached_outside.is_empty() {
                     let names: Vec<&str> = self
@@ -6507,7 +8670,11 @@ impl SliceBearApp {
                                                                     .into_iter()
                                                                     .zip(preview.role_path_mm)
                                                             {
-                                                                if len <= 0.01 && total_mm > 0.0 {
+                                                                if len <= 0.01
+                                                                    && total_mm > 0.0
+                                                                    && role
+                                                                        != crate::preview::FeatureRole::Bridge
+                                                                {
                                                                     continue;
                                                                 }
                                                                 ui.horizontal(|ui| {
@@ -6678,10 +8845,12 @@ impl SliceBearApp {
                                                 }
                                             }
                                             ui.add_space(4.0);
-                                            ui.horizontal(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
                                                 ui.checkbox(&mut self.show_travel, "Show travel");
                                                 color_swatch(ui, crate::preview::HOP_COLOR, 8.0);
                                                 ui.label(RichText::new("Hop").small());
+                                                color_swatch(ui, crate::preview::BRIDGE_COLOR, 8.0);
+                                                ui.label(RichText::new("Bridge infill").small());
                                             });
                                         }
                                     });
@@ -6713,10 +8882,17 @@ impl SliceBearApp {
                                                     .color(Color32::from_rgb(255, 174, 82)),
                                             );
                                             ui.spacing_mut().slider_width = scrub_h;
-                                            ui.add(
+                                            let response = ui.add(
                                                 egui::Slider::new(&mut self.layer, 0..=max)
                                                     .vertical()
                                                     .show_value(false),
+                                            );
+                                            paint_layer_markers(
+                                                ui.painter(),
+                                                response.rect,
+                                                true,
+                                                max,
+                                                &self.markers,
                                             );
                                             ui.label(
                                                 RichText::new(format!("{z_mm:.1}"))
@@ -6735,10 +8911,17 @@ impl SliceBearApp {
                         if ui.small_button("Prev").clicked() {
                             self.layer = layer.saturating_sub(1);
                         }
-                        ui.add(
+                        let layer_slider = ui.add(
                             egui::Slider::new(&mut self.layer, 0..=max)
                                 .show_value(false)
                                 .text("Layer"),
+                        );
+                        paint_layer_markers(
+                            ui.painter(),
+                            layer_slider.rect,
+                            false,
+                            max,
+                            &self.markers,
                         );
                         if ui.small_button("Next").clicked() {
                             self.layer = (layer + 1).min(max);
@@ -6753,6 +8936,115 @@ impl SliceBearApp {
                             preview.layers[layer].segments.len()
                         ));
                     });
+                    {
+                        let layer_segments = &preview.layers[layer].segments;
+                        let move_count = layer_segments.len();
+                        let max_move = move_count.saturating_sub(1);
+                        let mut move_index = clamp_move_cursor(self.move_index, move_count);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Move").small());
+                            if ui.small_button("Prev").clicked() {
+                                move_index = step_move_cursor(move_index, move_count, -1);
+                            }
+                            ui.add_enabled(
+                                move_count > 0,
+                                egui::Slider::new(&mut move_index, 0..=max_move).show_value(false),
+                            );
+                            if ui.small_button("Next").clicked() {
+                                move_index = step_move_cursor(move_index, move_count, 1);
+                            }
+                            if move_count == 0 {
+                                ui.label(
+                                    RichText::new("No moves in this layer")
+                                        .small()
+                                        .color(UiPalette::from_visuals(ui.visuals()).muted_text),
+                                );
+                            } else {
+                                let segment = &layer_segments[move_index];
+                                ui.label(format!("{} / {}", move_index + 1, move_count));
+                                ui.label(RichText::new(segment.move_label()).small());
+                                ui.label(format!("{:.2} mm", segment.length_mm()));
+                            }
+                        });
+                        self.move_index = move_index;
+                        self.scrub_layer = layer;
+                    }
+                    let mut add_marker: Option<LayerMarkerKind> = None;
+                    let mut remove_marker: Option<LayerMarker> = None;
+                    let mut jump_marker: Option<usize> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Layer markers").small());
+                        if ui
+                            .small_button("Pause here")
+                            .on_hover_text(format!(
+                                "Insert PAUSE at layer {} (; LAYER:{layer})",
+                                layer + 1
+                            ))
+                            .clicked()
+                        {
+                            add_marker = Some(LayerMarkerKind::Pause);
+                        }
+                        if ui
+                            .small_button("Color change here")
+                            .on_hover_text(format!(
+                                "Insert a manual filament change at layer {} (; LAYER:{layer})",
+                                layer + 1
+                            ))
+                            .clicked()
+                        {
+                            add_marker = Some(LayerMarkerKind::FilamentChange);
+                        }
+                        color_swatch(ui, PAUSE_MARKER_COLOR, 8.0);
+                        ui.label(RichText::new("Pause").small());
+                        color_swatch(ui, COLOR_CHANGE_MARKER_COLOR, 8.0);
+                        ui.label(RichText::new("Color change").small());
+                        for marker in &self.markers {
+                            let label = format!(
+                                "{} L{}",
+                                if marker.kind == LayerMarkerKind::Pause {
+                                    "Pause"
+                                } else {
+                                    "Swap"
+                                },
+                                marker.layer + 1
+                            );
+                            if ui
+                                .add(egui::Button::new(RichText::new(label).small()).frame(false))
+                                .on_hover_text(format!(
+                                    "Jump to layer {} (; LAYER:{})",
+                                    marker.layer + 1,
+                                    marker.layer
+                                ))
+                                .clicked()
+                            {
+                                jump_marker = Some(marker.layer);
+                            }
+                            if ui
+                                .small_button("x")
+                                .on_hover_text(format!(
+                                    "Remove {} at layer {}",
+                                    marker.kind.label(),
+                                    marker.layer
+                                ))
+                                .clicked()
+                            {
+                                remove_marker = Some(*marker);
+                            }
+                        }
+                    });
+                    if let Some(target_layer) = jump_marker {
+                        self.layer = target_layer.min(max);
+                    }
+                    if let Some(marker) = remove_marker {
+                        if remove_layer_marker(&mut self.markers, marker) {
+                            self.mark_settings_stale();
+                        }
+                    }
+                    if let Some(kind) = add_marker {
+                        if add_layer_marker(&mut self.markers, layer, kind) {
+                            self.mark_settings_stale();
+                        }
+                    }
                     // The colour modes get their own row: in one row they were clipped
                     // off the right edge of a 1280 px window.
                     ui.horizontal_wrapped(|ui| {
@@ -6829,6 +9121,12 @@ impl SliceBearApp {
             }
             return;
         }
+        if self.cut_dialog.is_some() {
+            if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.cut_dialog = None;
+            }
+            return;
+        }
         if self.shortcuts_open {
             if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
                 self.shortcuts_open = false;
@@ -6842,7 +9140,7 @@ impl SliceBearApp {
         if ctx.wants_keyboard_input() {
             return;
         }
-        let (fit, add, slice, slice_and_send, remove, escape) = ctx.input(|input| {
+        let (fit, add, slice, slice_and_send, remove, escape, measure) = ctx.input(|input| {
             let cmd = input.modifiers.ctrl || input.modifiers.command;
             let enter = input.key_pressed(egui::Key::Enter);
             (
@@ -6855,6 +9153,11 @@ impl SliceBearApp {
                 cmd && input.modifiers.shift && enter,
                 input.key_pressed(egui::Key::Delete) || input.key_pressed(egui::Key::Backspace),
                 input.key_pressed(egui::Key::Escape),
+                !input.modifiers.ctrl
+                    && !input.modifiers.command
+                    && !input.modifiers.alt
+                    && !input.modifiers.shift
+                    && input.key_pressed(egui::Key::T),
             )
         });
         if escape {
@@ -6862,7 +9165,14 @@ impl SliceBearApp {
             self.pending_face = false;
             self.paint_mode = PaintMode::Off;
             self.painting = false;
+            if self.measure_mode {
+                self.measure_mode = false;
+            }
+            self.clear_measurement();
             self.notice = None;
+        }
+        if measure && self.active_tab == WorkspaceTab::Plater {
+            self.toggle_measure_mode();
         }
         if fit {
             self.fit_view_smooth(ctx, self.bed());
@@ -6933,6 +9243,8 @@ impl SliceBearApp {
                         self.pending_face = true;
                         self.paint_mode = PaintMode::Off;
                         self.painting = false;
+                        self.measure_mode = false;
+                        self.clear_measurement();
                         self.set_notice(Notice::Info(
                             "Click a highlighted face to place it on the bed (Esc to cancel)"
                                 .to_string(),
@@ -6983,6 +9295,12 @@ impl SliceBearApp {
                         }
                         close = true;
                     }
+                    if btn(ui, "Planar cut...") {
+                        if let Some(global) = self.active_model_index(part_index) {
+                            self.open_cut_dialog(global);
+                        }
+                        close = true;
+                    }
                     if btn(ui, "Export STL...") {
                         if let Some(global) = self.active_model_index(part_index) {
                             self.open_export_stl_prompt(part_index, global);
@@ -7026,7 +9344,6 @@ impl SliceBearApp {
             .save_prompt
             .as_ref()
             .map_or("gcode", SavePrompt::extension);
-        let wanted_mesh = self.save_prompt.as_ref().is_some_and(SavePrompt::is_mesh);
         let mut entries = Vec::new();
         let mut read_error = None;
         match std::fs::read_dir(&directory) {
@@ -7101,11 +9418,7 @@ impl SliceBearApp {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.browse_name)
-                            .hint_text(if wanted_mesh {
-                                "File name.stl"
-                            } else {
-                                "File name.gcode"
-                            })
+                            .hint_text(format!("File name.{wanted_extension}"))
                             .desired_width(300.0),
                     );
                     if ui.button("Use this name").clicked() {
@@ -7243,22 +9556,88 @@ impl SliceBearApp {
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| target.display().to_string());
+        let auto_start = self.auto_start_on_send;
+        let completion_sync = self.benchbear_sync_job_completion
+            && matches!(
+                profile
+                    .network
+                    .as_ref()
+                    .map(|network| network.protocol.as_str()),
+                Some("moonraker" | "octoprint")
+            );
         self.pending_stock = self.spool_usage();
+        let log_request = if self.benchbear_log_jobs {
+            self.report.as_ref().map(|report| {
+                let minutes = ((report.stats.print_seconds / 60.0).round() as i64).max(1);
+                (
+                    self.benchbear_base_url(),
+                    benchbear::PrintJobLog {
+                        title: file_name.clone(),
+                        file_path: target.display().to_string(),
+                        machine_id: self.machine_id.clone(),
+                        spool_id: self.inventory.selected,
+                        grams_used: report.stats.filament_g,
+                        minutes,
+                        started: auto_start,
+                    },
+                )
+            })
+        } else {
+            None
+        };
+        let (log_tx, log_rx) = mpsc::channel();
+        if log_request.is_some() {
+            self.benchbear_job_rxs.push(log_rx);
+        }
         let (tx, rx) = mpsc::channel();
         self.dispatch_rx = Some(rx);
         self.dispatch_saved = Some(target.clone());
         self.notice = Some(Notice::Info(format!("Sending {file_name}...")));
         let ctx = ctx.clone();
-        let auto_start = self.auto_start_on_send;
         let mut profile = profile;
         if let Some(net) = profile.network.as_mut() {
             net.auto_start_print = auto_start;
         }
+        let log_request = log_request.map(|(base, job)| (base, job, log_tx));
         std::thread::spawn(move || {
-            let result =
+            let outcome =
                 dispatch::send(&profile, &gcode, &target).map_err(|error| error.to_string());
-            let _ = tx.send(result);
+            let sent = outcome.is_ok();
+            let started = outcome
+                .as_ref()
+                .map(|report| report.started)
+                .unwrap_or(false);
+            let _ = tx.send(outcome);
             ctx.request_repaint();
+            if !sent {
+                return;
+            }
+            if let Some((base, mut job, log_tx)) = log_request {
+                job.started = started;
+                match benchbear::log_print_job(&base, &job) {
+                    Ok(logged) => {
+                        let message = match logged.id {
+                            Some(id) => format!("Logged print job to BenchBear (#{id})"),
+                            None => "Logged print job to BenchBear".to_string(),
+                        };
+                        let _ = log_tx.send(Ok(message));
+                        ctx.request_repaint();
+                        if completion_sync {
+                            if let Some(job_id) = logged.id {
+                                let message = Self::sync_logged_job_completion(
+                                    &profile, &job.title, &base, job_id,
+                                );
+                                let _ = log_tx.send(message);
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = log_tx.send(Err(format!("BenchBear job log failed: {error}")));
+                        ctx.request_repaint();
+                    }
+                }
+            }
         });
     }
 
@@ -7345,6 +9724,11 @@ impl SliceBearApp {
         let result = match &prompt.source {
             SaveSource::Gcode { saved } => copy_slice_to_target(saved, &target),
             SaveSource::Mesh { mesh, .. } => save_mesh_target(mesh, &target),
+            SaveSource::Project {
+                project, meshes, ..
+            } => {
+                mesh::write_3mf_project(&target, project, meshes).map_err(|error| error.to_string())
+            }
         };
         if let Err(error) = result {
             return self.fail_save(prompt, error);
@@ -7373,12 +9757,16 @@ impl SliceBearApp {
             return;
         };
         let is_mesh = prompt.is_mesh();
+        let is_project = prompt.is_project();
+        let extension = prompt.extension();
         let mut save = false;
         let mut browse = false;
         let mut close = false;
         let mut open_folder = false;
         egui::Window::new(if is_mesh {
             "Export STL"
+        } else if is_project {
+            "Save SliceBear project"
         } else {
             "Save G-code to Drive"
         })
@@ -7391,6 +9779,8 @@ impl SliceBearApp {
         .show(ctx, |ui| {
             ui.label(if is_mesh {
                 "Choose where to save the binary STL of this part."
+            } else if is_project {
+                "Choose where to save all plates, models, paint and settings as a 3MF project."
             } else {
                 "Choose where to save the sliced G-code file on your computer."
             });
@@ -7399,11 +9789,7 @@ impl SliceBearApp {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut prompt.target)
-                        .hint_text(if is_mesh {
-                            "part name.stl"
-                        } else {
-                            "part name.gcode"
-                        })
+                        .hint_text(format!("part name.{extension}"))
                         .desired_width(400.0),
                 );
                 if ui.button("Browse...").clicked() {
@@ -7482,6 +9868,8 @@ impl SliceBearApp {
             check_updates_on_launch: self.check_updates_on_launch,
             spools_tab_enabled: self.spools_tab_enabled,
             benchbear_auto_sync: self.benchbear_auto_sync,
+            benchbear_log_jobs: self.benchbear_log_jobs,
+            benchbear_sync_job_completion: self.benchbear_sync_job_completion,
             benchbear_url: self.benchbear_url.clone(),
             // Unmodified settings come from the profile again, so an external profile
             // edit stays visible. Only overrides need to survive the restart.
@@ -7722,6 +10110,7 @@ impl eframe::App for SliceBearApp {
             self.active_tab = WorkspaceTab::Plater;
         }
         self.poll_benchbear();
+        self.poll_benchbear_job();
         self.step_camera_tween(ctx);
         self.top_tab_bar(ctx);
         self.shortcuts_window(ctx);
@@ -7768,6 +10157,7 @@ impl eframe::App for SliceBearApp {
         }
         self.draw_output_browser(ctx);
         self.draw_save_window(ctx);
+        self.draw_cut_window(ctx);
         self.draw_inventory(ctx);
         self.draw_setup_window(ctx);
         self.draw_wizard_window(ctx);
@@ -8042,14 +10432,17 @@ fn preset_label(preset: Preset) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        camera_screen_offset, copy_slice_to_target, fit_transform, format_bytes, format_filament,
-        format_slice_time, format_travel, format_volume, network_destination, orbit_focus_from_pan,
-        orbit_pan_for_focus, orientation_lines, resolve_machine, resolve_material,
-        resolve_save_target, save_mesh_target, saved_print_settings, split_loaded_model,
-        split_models_at, status_text, suggested_stl_name, trim_stored_previews,
-        view_preset_for_key, Catalog, LoadedModel, Plate, PlateSlice, Preset, PrintEdits,
-        SavePrompt, SaveSource, UiPrefs, UndoAction, ViewPreset, BOTTOM_PITCH, FRONT_PITCH,
-        MAX_STORED_PREVIEWS, PITCH_MAX, PITCH_MIN, SIDE_YAW, TOP_PITCH,
+        build_transform_for, camera_screen_offset, copy_slice_to_target,
+        cut_loaded_model_with_options, cut_models_at_with_options, cut_options_from_dialog,
+        cut_plane_span, fit_transform, format_bytes, format_filament, format_slice_time,
+        format_travel, format_volume, from_toml_project_value, network_destination,
+        orbit_focus_from_pan, orbit_pan_for_focus, orientation_lines, resolve_machine,
+        resolve_material, resolve_save_target, restore_project_geometry, save_mesh_target,
+        saved_print_settings, split_loaded_model, split_models_at, status_text, suggested_stl_name,
+        toml_project_value, trim_stored_previews, view_preset_for_key, Catalog, LoadedModel, Plate,
+        PlateSlice, Preset, PrintEdits, ProjectWorkspace, SavePrompt, SaveSource, UiPrefs,
+        UndoAction, ViewPreset, BOTTOM_PITCH, FRONT_PITCH, MAX_STORED_PREVIEWS, PITCH_MAX,
+        PITCH_MIN, SIDE_YAW, TOP_PITCH,
     };
     use eframe::egui;
     use slicebear_core::dispatch::PrinterStatus;
@@ -8376,6 +10769,302 @@ mod tests {
     }
 
     #[test]
+    fn project_save_prompt_resolves_to_a_3mf_file() {
+        let project = slicebear_core::mesh::Project3mf {
+            version: slicebear_core::mesh::PROJECT_FORMAT_VERSION,
+            machine_id: "3dls".to_string(),
+            material_id: "petg".to_string(),
+            preset: "strong".to_string(),
+            spool_id: None,
+            active_plate: 0,
+            models: Vec::new(),
+            plates: Vec::new(),
+            print_settings: None,
+            workspace: None,
+        };
+        let prompt = SavePrompt {
+            source: SaveSource::Project {
+                project: Box::new(project),
+                meshes: Vec::new(),
+                folder: std::path::PathBuf::from("/tmp/slicebear"),
+            },
+            target: "painted plate".to_string(),
+            error: None,
+        };
+        assert!(prompt.is_project());
+        assert_eq!(prompt.extension(), "3mf");
+        assert_eq!(
+            resolve_save_target(&prompt).unwrap(),
+            std::path::PathBuf::from("/tmp/slicebear/painted plate.3mf")
+        );
+    }
+
+    #[test]
+    fn project_build_transform_matches_the_ui_part_transform() {
+        let raw = slicebear_core::mesh::Mesh::new(cube_tris(10.0, 0.0)).unwrap();
+        let mut base_mesh = raw.clone();
+        base_mesh.place([40.0, 50.0]);
+        let base = slicebear_core::placement::PackedPart {
+            name: "part".to_string(),
+            mesh: base_mesh,
+            footprint_mm: [10.0, 10.0],
+            position_mm: [40.0, 50.0],
+            orientation: Orientation {
+                matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                overhang_mm2: 0.0,
+                support_mm3: 0.0,
+                contact_mm2: 10.0,
+                center_of_mass_height_mm: 5.0,
+                height_mm: 10.0,
+            },
+        };
+        let transform = super::PartTransform {
+            offset_mm: [3.0, -2.0],
+            rotation_deg: [0.0, 0.0, 90.0],
+            scale_xyz: [1.5, 1.0, 1.0],
+            mirror: [false, false, false],
+            lift_mm: 1.25,
+        };
+        let matrix = build_transform_for(&raw, &base, &transform).unwrap();
+        let expected = super::transformed_part(&base, &transform).unwrap();
+        assert_eq!(expected.mesh.triangles.len(), raw.triangles.len());
+        for (triangle_index, (raw_triangle, expected_triangle)) in raw
+            .triangles
+            .iter()
+            .zip(&expected.mesh.triangles)
+            .enumerate()
+        {
+            for (vertex, expected_vertex) in raw_triangle.iter().zip(expected_triangle) {
+                let world = [
+                    vertex[0] * matrix[0]
+                        + vertex[1] * matrix[3]
+                        + vertex[2] * matrix[6]
+                        + matrix[9],
+                    vertex[0] * matrix[1]
+                        + vertex[1] * matrix[4]
+                        + vertex[2] * matrix[7]
+                        + matrix[10],
+                    vertex[0] * matrix[2]
+                        + vertex[1] * matrix[5]
+                        + vertex[2] * matrix[8]
+                        + matrix[11],
+                ];
+                for axis in 0..3 {
+                    assert!(
+                        (world[axis] - expected_vertex[axis]).abs() < 1e-6,
+                        "triangle {triangle_index} axis {axis}: {world:?} != {expected_vertex:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn project_workspace_toml_round_trips() {
+        let workspace = ProjectWorkspace {
+            adaptive: true,
+            supports: true,
+            brim: true,
+            brim_width_mm: 7.5,
+            wall_ordering: "inner-outer".to_string(),
+            perimeter_engine: "arachne".to_string(),
+            reverse_on_odd_overhangs: true,
+            scarf_seams: true,
+            scarf_length_mm: 12.0,
+            scarf_steps: 8,
+            seam_position: "back".to_string(),
+            auto_repair: false,
+            gap_mm: 3.5,
+        };
+        let value = toml_project_value(&workspace).unwrap();
+        let restored: ProjectWorkspace = from_toml_project_value(&value).unwrap();
+        assert!(restored.adaptive);
+        assert!(restored.supports);
+        assert!(restored.brim);
+        assert!((restored.brim_width_mm - 7.5).abs() < 1e-9);
+        assert_eq!(restored.wall_ordering, "inner-outer");
+        assert_eq!(restored.perimeter_engine, "arachne");
+        assert!(restored.reverse_on_odd_overhangs);
+        assert!(restored.scarf_seams);
+        assert!((restored.scarf_length_mm - 12.0).abs() < 1e-9);
+        assert_eq!(restored.scarf_steps, 8);
+        assert_eq!(restored.seam_position, "back");
+        assert!(!restored.auto_repair);
+        assert!((restored.gap_mm - 3.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn restoring_a_project_rebuilds_plates_paint_and_local_edits() {
+        use slicebear_core::mesh::{
+            Project3mf, ProjectMarker3mf, ProjectMarker3mfKind, ProjectModel3mf,
+            ProjectObjectOverride3mf, ProjectOrientation3mf, ProjectPaint3mf, ProjectPaint3mfKind,
+            ProjectPart3mf, ProjectPlate3mf, ProjectTransform3mf, ProjectZRangeModifier3mf,
+            PROJECT_FORMAT_VERSION,
+        };
+        let raw = slicebear_core::mesh::Mesh::new(cube_tris(10.0, 0.0)).unwrap();
+        let orientation = ProjectOrientation3mf {
+            matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            overhang_mm2: 0.0,
+            support_mm3: 0.0,
+            contact_mm2: 10.0,
+            center_of_mass_height_mm: 5.0,
+            height_mm: 10.0,
+        };
+        let project = Project3mf {
+            version: PROJECT_FORMAT_VERSION,
+            machine_id: "3dls".to_string(),
+            material_id: "petg".to_string(),
+            preset: "strong".to_string(),
+            spool_id: Some(42),
+            active_plate: 1,
+            models: vec![
+                ProjectModel3mf {
+                    label: Some("painted".to_string()),
+                    path: "painted.stl".to_string(),
+                    triangles: raw.triangles.len(),
+                    paint: vec![ProjectPaint3mf {
+                        triangle: 3,
+                        kind: ProjectPaint3mfKind::Support,
+                    }],
+                },
+                ProjectModel3mf {
+                    label: None,
+                    path: "plain.stl".to_string(),
+                    triangles: raw.triangles.len(),
+                    paint: vec![ProjectPaint3mf {
+                        triangle: 4,
+                        kind: ProjectPaint3mfKind::SeamBlock,
+                    }],
+                },
+            ],
+            plates: vec![
+                ProjectPlate3mf {
+                    parts: vec![ProjectPart3mf {
+                        model: 0,
+                        name: "painted part".to_string(),
+                        footprint_mm: [15.0, 10.0],
+                        position_mm: [40.0, 50.0],
+                        orientation: orientation.clone(),
+                        transform: ProjectTransform3mf {
+                            offset_mm: [3.0, -2.0],
+                            rotation_deg: [0.0, 0.0, 90.0],
+                            scale_xyz: [1.5, 1.0, 1.0],
+                            mirror: [false, false, false],
+                            lift_mm: 1.0,
+                        },
+                        build_transform: super::build_transform_for(
+                            &raw,
+                            &slicebear_core::placement::PackedPart {
+                                name: "painted part".to_string(),
+                                mesh: {
+                                    let mut mesh = raw.clone();
+                                    mesh.place([40.0, 50.0]);
+                                    mesh
+                                },
+                                footprint_mm: [10.0, 10.0],
+                                position_mm: [40.0, 50.0],
+                                orientation: Orientation {
+                                    matrix: orientation.matrix,
+                                    overhang_mm2: 0.0,
+                                    support_mm3: 0.0,
+                                    contact_mm2: 10.0,
+                                    center_of_mass_height_mm: 5.0,
+                                    height_mm: 10.0,
+                                },
+                            },
+                            &super::PartTransform {
+                                offset_mm: [3.0, -2.0],
+                                rotation_deg: [0.0, 0.0, 90.0],
+                                scale_xyz: [1.5, 1.0, 1.0],
+                                mirror: [false, false, false],
+                                lift_mm: 1.0,
+                            },
+                        )
+                        .unwrap(),
+                    }],
+                    markers: vec![ProjectMarker3mf {
+                        layer: 2,
+                        kind: ProjectMarker3mfKind::Pause,
+                    }],
+                    object_overrides: vec![ProjectObjectOverride3mf {
+                        object: 0,
+                        perimeters: Some(4),
+                        infill_density: Some(0.3),
+                    }],
+                    z_range_modifiers: vec![ProjectZRangeModifier3mf {
+                        z_min_mm: 0.0,
+                        z_max_mm: 0.24,
+                        layer_height_mm: Some(0.12),
+                        perimeters: None,
+                        infill_density: None,
+                    }],
+                },
+                ProjectPlate3mf {
+                    parts: vec![ProjectPart3mf {
+                        model: 1,
+                        name: "plain part".to_string(),
+                        footprint_mm: [10.0, 10.0],
+                        position_mm: [120.0, 60.0],
+                        orientation: orientation.clone(),
+                        transform: ProjectTransform3mf {
+                            offset_mm: [0.0, 0.0],
+                            rotation_deg: [0.0, 0.0, 0.0],
+                            scale_xyz: [1.0, 1.0, 1.0],
+                            mirror: [false, false, false],
+                            lift_mm: 0.0,
+                        },
+                        build_transform: [
+                            1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+                        ],
+                    }],
+                    markers: Vec::new(),
+                    object_overrides: Vec::new(),
+                    z_range_modifiers: Vec::new(),
+                },
+            ],
+            print_settings: None,
+            workspace: None,
+        };
+        let (models, plates) = restore_project_geometry(
+            std::path::Path::new("workspace.3mf"),
+            &project,
+            &[raw.clone(), raw.clone()],
+        )
+        .unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].name(), "painted");
+        assert_eq!(models[0].paint[3], Some(super::PaintKind::Support));
+        assert!(models[0].paint.iter().enumerate().all(|(index, kind)| {
+            if index == 3 {
+                *kind == Some(super::PaintKind::Support)
+            } else {
+                kind.is_none()
+            }
+        }));
+        assert_eq!(models[1].paint[4], Some(super::PaintKind::SeamBlock));
+        assert_eq!(plates.len(), 2);
+        assert_eq!(plates[0].models, vec![0]);
+        assert_eq!(plates[1].models, vec![1]);
+        assert_eq!(plates[0].base[0].name, "painted part");
+        assert_eq!(plates[0].base[0].position_mm, [40.0, 50.0]);
+        let (min, max) = plates[0].base[0].mesh.bounds();
+        assert!((min[0] - 35.0).abs() < 1e-9);
+        assert!((max[0] - 45.0).abs() < 1e-9);
+        assert!((min[1] - 45.0).abs() < 1e-9);
+        assert!((max[1] - 55.0).abs() < 1e-9);
+        assert!((min[2]).abs() < 1e-9);
+        assert!((max[2] - 10.0).abs() < 1e-9);
+        assert_eq!(plates[0].transforms[0].offset_mm, [3.0, -2.0]);
+        assert_eq!(plates[0].transforms[0].rotation_deg, [0.0, 0.0, 90.0]);
+        assert_eq!(plates[0].transforms[0].lift_mm, 1.0);
+        assert_eq!(plates[0].markers.len(), 1);
+        assert_eq!(plates[0].markers[0].layer, 2);
+        assert_eq!(plates[0].object_overrides[&0].perimeters, Some(4));
+        assert_eq!(plates[0].z_range_modifiers.len(), 1);
+        assert_eq!(plates[0].z_range_modifiers[0].layer_height_mm, Some(0.12));
+    }
+
+    #[test]
     fn stl_export_name_uses_a_clean_split_label() {
         let mesh = slicebear_core::mesh::Mesh::new(cube_tris(10.0, 0.0)).unwrap();
         let mut model = test_loaded_model(mesh);
@@ -8386,12 +11075,67 @@ mod tests {
     }
 
     #[test]
+    fn object_override_normalizes_and_drops_empty_values() {
+        let empty = super::ObjectOverride {
+            object: 3,
+            ..super::ObjectOverride::default()
+        };
+        assert!(super::normalize_object_override(2, empty).is_none());
+        let filled = super::ObjectOverride {
+            object: 9,
+            perimeters: Some(2),
+            infill_density: None,
+        };
+        let normalized = super::normalize_object_override(4, filled).unwrap();
+        assert_eq!(normalized.object, 4);
+        assert_eq!(normalized.perimeters, Some(2));
+        assert_eq!(normalized.infill_density, None);
+        let density_only = super::ObjectOverride {
+            object: 0,
+            perimeters: None,
+            infill_density: Some(0.35),
+        };
+        assert_eq!(
+            super::normalize_object_override(5, density_only)
+                .unwrap()
+                .infill_density,
+            Some(0.35)
+        );
+    }
+
+    #[test]
+    fn move_cursor_steps_clamps_and_resets_when_the_layer_changes() {
+        assert_eq!(super::clamp_move_cursor(7, 0), 0);
+        assert_eq!(super::clamp_move_cursor(7, 4), 3);
+        assert_eq!(super::step_move_cursor(0, 4, -1), 0);
+        assert_eq!(super::step_move_cursor(0, 4, 1), 1);
+        assert_eq!(super::step_move_cursor(3, 4, 1), 3);
+        assert_eq!(super::step_move_cursor(2, 0, 1), 0);
+
+        let mut scrub_layer = 0;
+        let mut move_index = 2;
+        super::sync_move_cursor(0, &mut scrub_layer, &mut move_index, 5);
+        assert_eq!(move_index, 2, "same layer keeps the selected move");
+        super::sync_move_cursor(1, &mut scrub_layer, &mut move_index, 4);
+        assert_eq!(scrub_layer, 1);
+        assert_eq!(move_index, 0, "a new layer starts at move zero");
+        move_index = 9;
+        super::sync_move_cursor(1, &mut scrub_layer, &mut move_index, 4);
+        assert_eq!(move_index, 3, "the cursor stays in range");
+        super::sync_move_cursor(1, &mut scrub_layer, &mut move_index, 0);
+        assert_eq!(move_index, 0);
+    }
+
+    #[test]
     fn stored_previews_drop_the_plates_seen_longest_ago() {
         fn plate_with_preview(used_at: u64) -> Plate {
             Plate {
                 models: Vec::new(),
                 base: Vec::new(),
                 transforms: Vec::new(),
+                markers: Vec::new(),
+                object_overrides: super::BTreeMap::new(),
+                z_range_modifiers: Vec::new(),
                 slice: PlateSlice {
                     preview: Some(crate::preview::ToolpathPreview::default()),
                     used_at,
@@ -8416,6 +11160,50 @@ mod tests {
             .collect();
         assert_eq!(kept, vec![2, 3], "only the newest hidden previews stay");
         assert_eq!(MAX_STORED_PREVIEWS, 2);
+    }
+
+    #[test]
+    fn layer_marker_helpers_sort_deduplicate_and_remove() {
+        let mut markers = Vec::new();
+        assert!(super::add_layer_marker(
+            &mut markers,
+            4,
+            super::LayerMarkerKind::FilamentChange
+        ));
+        assert!(super::add_layer_marker(
+            &mut markers,
+            1,
+            super::LayerMarkerKind::Pause
+        ));
+        assert!(!super::add_layer_marker(
+            &mut markers,
+            1,
+            super::LayerMarkerKind::Pause
+        ));
+        assert_eq!(
+            markers,
+            vec![
+                super::LayerMarker {
+                    layer: 1,
+                    kind: super::LayerMarkerKind::Pause,
+                },
+                super::LayerMarker {
+                    layer: 4,
+                    kind: super::LayerMarkerKind::FilamentChange,
+                },
+            ]
+        );
+        assert!((super::layer_marker_fraction(1, 4) - 0.25).abs() < 1e-6);
+        assert_eq!(super::layer_marker_fraction(9, 4), 1.0);
+        assert_eq!(super::layer_marker_fraction(1, 0), 0.0);
+        assert!(super::remove_layer_marker(
+            &mut markers,
+            super::LayerMarker {
+                layer: 1,
+                kind: super::LayerMarkerKind::Pause,
+            }
+        ));
+        assert_eq!(markers.len(), 1);
     }
 
     #[test]
@@ -8490,6 +11278,28 @@ mod tests {
         assert_eq!(end_pan, egui::vec2(20.0, -10.0));
     }
 
+    #[test]
+    fn paint_target_maps_support_and_seam_modes() {
+        assert_eq!(super::paint_target(super::PaintMode::Off), None);
+        assert_eq!(
+            super::paint_target(super::PaintMode::Support),
+            Some(Some(slicebear_core::PaintKind::Support))
+        );
+        assert_eq!(
+            super::paint_target(super::PaintMode::Block),
+            Some(Some(slicebear_core::PaintKind::Block))
+        );
+        assert_eq!(
+            super::paint_target(super::PaintMode::SeamPrefer),
+            Some(Some(slicebear_core::PaintKind::SeamPrefer))
+        );
+        assert_eq!(
+            super::paint_target(super::PaintMode::SeamBlock),
+            Some(Some(slicebear_core::PaintKind::SeamBlock))
+        );
+        assert_eq!(super::paint_target(super::PaintMode::Erase), Some(None));
+    }
+
     fn cube_tris(size: f64, x_offset: f64) -> Vec<[[f64; 3]; 3]> {
         let p = [
             [x_offset, 0.0, 0.0],
@@ -8534,6 +11344,172 @@ mod tests {
             diagnostics,
             repair_report: None,
         }
+    }
+
+    #[test]
+    fn cut_plane_span_is_normalized_and_rejects_zero_normal() {
+        let mesh = slicebear_core::mesh::Mesh::new(cube_tris(20.0, 0.0)).unwrap();
+        let (min, max) = cut_plane_span(&mesh, [0.0, 0.0, 2.0]).unwrap();
+        assert!((min - 0.0).abs() < 1e-6);
+        assert!((max - 20.0).abs() < 1e-6);
+        assert!(cut_plane_span(&mesh, [0.0, 0.0, 0.0]).is_none());
+    }
+
+    #[test]
+    fn cut_loaded_model_makes_two_manifold_halves_seated_at_zero() {
+        let mesh = slicebear_core::mesh::Mesh::new(cube_tris(20.0, 0.0)).unwrap();
+        let model = test_loaded_model(mesh);
+        let pieces = cut_loaded_model_with_options(
+            &model,
+            &super::CutPlane::z(10.0).unwrap(),
+            &super::CutOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(pieces[0].name(), "multi.stl (1/2)");
+        assert_eq!(pieces[1].name(), "multi.stl (2/2)");
+        for piece in &pieces {
+            assert!(piece.diagnostics.is_manifold(), "{:?}", piece.diagnostics);
+            assert_eq!(piece.diagnostics.components, 1);
+            let (min, max) = piece.mesh.bounds();
+            assert!(min[2].abs() < 1e-6, "half must sit at z=0: {}", min[2]);
+            assert!((max[2] - 10.0).abs() < 1e-6, "half height {}", max[2]);
+            assert_eq!(piece.paint.len(), piece.mesh.triangles.len());
+            assert!(piece.paint.iter().all(Option::is_none));
+            assert!(piece.repair_report.is_none());
+        }
+    }
+
+    #[test]
+    fn cut_models_at_replaces_one_part_and_undo_restores_it() {
+        let mesh = slicebear_core::mesh::Mesh::new(cube_tris(20.0, 0.0)).unwrap();
+        let original = test_loaded_model(mesh);
+        let tris = original.mesh.triangles.clone();
+        let mut models = vec![original];
+        let action = cut_models_at_with_options(
+            &mut models,
+            0,
+            &super::CutPlane::z(10.0).unwrap(),
+            &super::CutOptions::default(),
+        )
+        .expect("a cube cuts into two halves");
+        assert_eq!(models.len(), 2);
+        assert!(matches!(
+            action,
+            UndoAction::Cut {
+                index: 0,
+                pieces: 2,
+                ..
+            }
+        ));
+        let (message, redo) = action.restore(&mut models);
+        assert_eq!(message, "Restored the uncut part");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].mesh.triangles, tris);
+        assert_eq!(models[0].name(), "multi.stl");
+
+        let (message, undo) = redo
+            .expect("the cut undo can redo")
+            .apply(&mut models)
+            .expect("the cut redo applies");
+        assert_eq!(message, "Cut the part again");
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].name(), "multi.stl (1/2)");
+        assert_eq!(models[1].name(), "multi.stl (2/2)");
+
+        let (message, _) = undo.restore(&mut models);
+        assert_eq!(message, "Restored the uncut part");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].mesh.triangles, tris);
+    }
+
+    #[test]
+    fn cut_models_at_rejects_a_plane_outside_the_part_without_changes() {
+        let mesh = slicebear_core::mesh::Mesh::new(cube_tris(20.0, 0.0)).unwrap();
+        let original = test_loaded_model(mesh);
+        let tris = original.mesh.triangles.clone();
+        let mut models = vec![original];
+        let error = cut_models_at_with_options(
+            &mut models,
+            0,
+            &super::CutPlane::z(30.0).unwrap(),
+            &super::CutOptions::default(),
+        )
+        .err()
+        .expect("a plane above the cube must fail");
+        assert!(error.contains("does not pass through"), "{error}");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].mesh.triangles, tris);
+        assert_eq!(models[0].name(), "multi.stl");
+    }
+
+    #[test]
+    fn cut_loaded_model_with_dowel_sockets_adds_blind_pockets() {
+        let mesh = slicebear_core::mesh::Mesh::new(cube_tris(20.0, 0.0)).unwrap();
+        let model = test_loaded_model(mesh);
+        let plane = super::CutPlane::z(10.0).unwrap();
+        let plain =
+            cut_loaded_model_with_options(&model, &plane, &super::CutOptions::default()).unwrap();
+        let options = super::CutOptions {
+            dowel_sockets: Some(super::DowelSockets {
+                count: 2,
+                diameter_mm: 4.0,
+                depth_mm: 6.0,
+            }),
+        };
+        let socketed = cut_loaded_model_with_options(&model, &plane, &options).unwrap();
+        assert_eq!(socketed.len(), 2);
+        for (plain_piece, socket_piece) in plain.iter().zip(&socketed) {
+            assert!(
+                socket_piece.diagnostics.is_manifold(),
+                "{:?}",
+                socket_piece.diagnostics
+            );
+            assert_eq!(socket_piece.diagnostics.components, 1);
+            let (min, max) = socket_piece.mesh.bounds();
+            assert!(min[2].abs() < 1e-6);
+            assert!((max[2] - 10.0).abs() < 1e-6);
+            assert!(socket_piece.mesh.triangles.len() > plain_piece.mesh.triangles.len());
+        }
+    }
+
+    #[test]
+    fn cut_options_from_dialog_maps_socket_controls() {
+        let mut dialog = super::CutDialog {
+            model_index: 0,
+            normal: [0.0, 0.0, 1.0],
+            distance: 10.0,
+            dowel_sockets: false,
+            socket_count: 2,
+            socket_diameter_mm: 4.0,
+            socket_depth_mm: 6.0,
+            error: None,
+        };
+        assert!(cut_options_from_dialog(&dialog).dowel_sockets.is_none());
+        dialog.dowel_sockets = true;
+        dialog.socket_count = 3;
+        dialog.socket_diameter_mm = 3.5;
+        dialog.socket_depth_mm = 5.0;
+        let sockets = cut_options_from_dialog(&dialog)
+            .dowel_sockets
+            .expect("checked sockets produce options");
+        assert_eq!(sockets.count, 3);
+        assert!((sockets.diameter_mm - 3.5).abs() < 1e-9);
+        assert!((sockets.depth_mm - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cut_loaded_model_reports_no_room_for_dowel_sockets() {
+        let mesh = slicebear_core::mesh::Mesh::new(cube_tris(6.0, 0.0)).unwrap();
+        let model = test_loaded_model(mesh);
+        let options = super::CutOptions {
+            dowel_sockets: Some(super::DowelSockets::default()),
+        };
+        let error =
+            cut_loaded_model_with_options(&model, &super::CutPlane::z(3.0).unwrap(), &options)
+                .err()
+                .expect("a 6 mm cube has no room for 4 mm sockets");
+        assert!(error.contains("no room for 2 dowel sockets"), "{error}");
     }
 
     #[test]
@@ -8651,6 +11627,93 @@ mod tests {
         assert_eq!(message, "Restored the cleared plate");
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].mesh.triangles, tris);
+    }
+
+    #[test]
+    fn measure_snap_prefers_vertex_then_edge_then_face() {
+        let triangle = [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [0.0, 20.0, 0.0]];
+        let origin = egui::pos2(100.0, 100.0);
+        let project = |point: [f64; 3]| {
+            egui::pos2(
+                origin.x + point[0] as f32 * 10.0,
+                origin.y - point[1] as f32 * 10.0,
+            )
+        };
+        let vertex = super::snap_measure_triangle(
+            &triangle,
+            [5.0, 5.0, 0.0],
+            project([0.0, 0.0, 0.0]) + egui::vec2(3.0, 4.0),
+            project,
+        );
+        assert_eq!(vertex.snap, super::MeasureSnap::Vertex);
+        assert_eq!(vertex.point, [0.0, 0.0, 0.0]);
+
+        let edge = super::snap_measure_triangle(
+            &triangle,
+            [5.0, 5.0, 0.0],
+            project([10.0, 0.0, 0.0]) + egui::vec2(0.0, -1.0),
+            project,
+        );
+        assert_eq!(edge.snap, super::MeasureSnap::Edge);
+        assert!((edge.point[0] - 10.0).abs() < 1e-9);
+        assert!(edge.point[1].abs() < 1e-9);
+        assert!(edge.point[2].abs() < 1e-9);
+
+        let face = super::snap_measure_triangle(
+            &triangle,
+            [5.0, 3.0, 0.0],
+            egui::pos2(origin.x + 50.0, origin.y - 30.0),
+            project,
+        );
+        assert_eq!(face.snap, super::MeasureSnap::Face);
+        assert_eq!(face.point, [5.0, 3.0, 0.0]);
+    }
+
+    #[test]
+    fn measure_cube_corners_under_orbit_and_zoom_show_20_mm() {
+        let tris = cube_tris(20.0, 0.0);
+        let triangle = &tris[1];
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let centre = [10.0_f32, 10.0_f32];
+        let yaw = 0.65_f32;
+        let pitch = 0.75_f32;
+        let zoom = 1.35_f32;
+        let scale = rect.width().min(rect.height()) / 200.0 * zoom;
+        let project = |point: [f64; 3]| {
+            rect.center()
+                + camera_screen_offset(
+                    [point[0] as f32, point[1] as f32, point[2] as f32],
+                    centre,
+                    yaw,
+                    pitch,
+                    scale,
+                )
+        };
+        let start = super::snap_measure_triangle(
+            triangle,
+            [5.0, 4.0, 0.0],
+            project([0.0, 0.0, 0.0]) + egui::vec2(2.0, -2.0),
+            project,
+        );
+        let end = super::snap_measure_triangle(
+            triangle,
+            [12.0, 6.0, 0.0],
+            project([20.0, 0.0, 0.0]) + egui::vec2(-2.0, 2.0),
+            project,
+        );
+        assert_eq!(start.snap, super::MeasureSnap::Vertex);
+        assert_eq!(end.snap, super::MeasureSnap::Vertex);
+        assert_eq!(start.point, [0.0, 0.0, 0.0]);
+        assert_eq!(end.point, [20.0, 0.0, 0.0]);
+        assert_eq!(
+            super::measure_distance_text(start.point, end.point),
+            "20.00 mm"
+        );
+        let delta = super::measure_delta(start.point, end.point);
+        assert_eq!(
+            super::format_measure_axes(delta),
+            "dx 20.00  dy 0.00  dz 0.00 mm"
+        );
     }
 
     #[test]

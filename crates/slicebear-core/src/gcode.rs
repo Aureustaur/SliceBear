@@ -13,6 +13,7 @@ use crate::mesh::ModelInfo;
 use crate::planner::{PlanSettings, PlannedLayer, Role, SUPPORT_BRIM_MM};
 use crate::preset::Preset;
 use crate::support::SupportSettings;
+use crate::{LayerMarker, LayerMarkerKind};
 
 pub struct GcodeInput<'a> {
     pub machine: &'a Machine,
@@ -27,6 +28,81 @@ pub struct GcodeInput<'a> {
     pub objects: &'a [crate::objects::PlateObject],
     /// The support settings the planner used, so the header can state them.
     pub support: &'a SupportSettings,
+    /// Sorted, deduplicated pause and filament change markers.
+    pub markers: &'a [LayerMarker],
+}
+
+/// Toolpath role groups for the time and filament breakdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleCategory {
+    OuterWall,
+    InnerWall,
+    Infill,
+    Solid,
+    Support,
+    Travel,
+}
+
+impl RoleCategory {
+    pub const ALL: [RoleCategory; 6] = [
+        Self::OuterWall,
+        Self::InnerWall,
+        Self::Infill,
+        Self::Solid,
+        Self::Support,
+        Self::Travel,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::OuterWall => 0,
+            Self::InnerWall => 1,
+            Self::Infill => 2,
+            Self::Solid => 3,
+            Self::Support => 4,
+            Self::Travel => 5,
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::OuterWall => "outer_wall",
+            Self::InnerWall => "inner_wall",
+            Self::Infill => "infill",
+            Self::Solid => "solid",
+            Self::Support => "support",
+            Self::Travel => "travel",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OuterWall => "Outer wall",
+            Self::InnerWall => "Inner wall",
+            Self::Infill => "Infill",
+            Self::Solid => "Solid",
+            Self::Support => "Support",
+            Self::Travel => "Travel",
+        }
+    }
+
+    pub const fn from_role(role: Role) -> Self {
+        match role {
+            Role::OuterPerimeter | Role::Skirt | Role::Brim => Self::OuterWall,
+            Role::InnerPerimeter => Self::InnerWall,
+            Role::SparseInfill => Self::Infill,
+            Role::SolidInfill | Role::Ironing => Self::Solid,
+            Role::Support | Role::SupportInterface => Self::Support,
+        }
+    }
+}
+
+/// Estimated time and filament use for one [`RoleCategory`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RoleStats {
+    pub seconds: f64,
+    pub filament_mm: f64,
+    pub filament_g: f64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -62,6 +138,8 @@ pub struct Stats {
     pub flow_limited_min_mm_s: f64,
     pub arc_moves: u64,
     pub hop_moves: u64,
+    /// Time and filament split by toolpath role. The sum matches the totals above.
+    pub role_stats: [RoleStats; RoleCategory::ALL.len()],
 }
 
 /// Independent re-parse of an emitted program.
@@ -518,6 +596,8 @@ struct Emitter<'a> {
     /// Bead-width scale the solver asked for on the current path. 1.0 outside a
     /// solver-evaluated path.
     path_flow_scale: f64,
+    /// True while the current path is a bridge, for bridge flow scaling.
+    path_bridge: bool,
     solver: Option<crate::solver::pipeline::SolverPipeline>,
     solver_temp_c: Option<f64>,
     stats: Stats,
@@ -551,6 +631,7 @@ impl<'a> Emitter<'a> {
             layer_speed_scale: 1.0,
             path_speed_cap: None,
             path_flow_scale: 1.0,
+            path_bridge: false,
             solver: input.machine.profile.traits.clone().map(|traits| {
                 let kin = if let Some(pitch) =
                     traits.motion.as_ref().and_then(|m| m.leadscrew_pitch_mm)
@@ -625,8 +706,9 @@ impl<'a> Emitter<'a> {
             }
             let print_index = layer.print_index;
             self.layer_index = print_index;
-            self.comment(format!("LAYER:{index}"));
             let layer_z = self.quantize_z(layer.z);
+            self.comment(format!("LAYER:{index}"));
+            self.layer_marker_block(index, layer_z, layer)?;
             self.comment(format!("Z:{layer_z:.3}"));
             if let Some(summary) = &layer.auto_infill_summary {
                 self.comment(format!("AUTO_INFILL:{summary}"));
@@ -651,8 +733,8 @@ impl<'a> Emitter<'a> {
                     self.stats.travel_moves += 1;
                     self.stats.travel_mm += dist;
                     self.stats.moves += 1;
-                    self.stats.print_seconds +=
-                        travel_seconds(dist, feed / 60.0, self.accel_mm_s2(), false);
+                    let seconds = travel_seconds(dist, feed / 60.0, self.accel_mm_s2(), false);
+                    self.add_role_time(RoleCategory::Travel, seconds);
                     self.stats.max_radius_mm = self.stats.max_radius_mm.max(check.radius());
                     self.stats.max_x_mm = self.stats.max_x_mm.max(x.abs());
                     self.stats.max_y_mm = self.stats.max_y_mm.max(y.abs());
@@ -923,9 +1005,20 @@ impl<'a> Emitter<'a> {
                         }
                     }
                 }
+                if run.closed && run.role == Role::OuterPerimeter {
+                    if let Some(seam) = run.points.first() {
+                        self.comment(format!(
+                            "SEAM: {:.3} {:.3}",
+                            round_coord(seam[0]),
+                            round_coord(seam[1])
+                        ));
+                    }
+                }
+                self.path_bridge = run.bridge;
                 self.emit_path(run, layer.thickness_mm)?;
                 self.path_speed_cap = None;
                 self.path_flow_scale = 1.0;
+                self.path_bridge = false;
             }
             if (f64::from(self.fan) - base_fan).abs() > 0.5 {
                 self.set_fan(base_fan)?;
@@ -1367,6 +1460,15 @@ impl<'a> Emitter<'a> {
             self.input.model.size_mm[2]
         ));
         self.comment(format!("layers: {layer_count}"));
+        if !self.input.markers.is_empty() {
+            let markers: Vec<String> = self
+                .input
+                .markers
+                .iter()
+                .map(|marker| format!("{} at layer {}", marker.kind.label(), marker.layer))
+                .collect();
+            self.comment(format!("layer markers: {}", markers.join(", ")));
+        }
         let cost = if self.stats.cost > 0.0 {
             format!(
                 ", cost about {}",
@@ -1440,6 +1542,141 @@ impl<'a> Emitter<'a> {
         self.input.machine.profile.motion.quantize_z(z)
     }
 
+    /// Park safely and emit the requested pause or filament swap commands at the
+    /// start of a layer. The next layer's first path is reached above the print,
+    /// then `set_layer` lowers the nozzle to the layer height.
+    fn layer_marker_block(
+        &mut self,
+        index: usize,
+        layer_z: f64,
+        layer: &PlannedLayer,
+    ) -> Result<()> {
+        let mut markers: Vec<LayerMarker> = self
+            .input
+            .markers
+            .iter()
+            .copied()
+            .filter(|marker| marker.layer == index)
+            .collect();
+        markers.sort_unstable();
+        markers.dedup();
+        if markers.is_empty() {
+            return Ok(());
+        }
+        self.close_object();
+        if self.had_extrusion && !self.retracted {
+            self.retract()?;
+        }
+        self.hopped = false;
+        let center = self.input.machine.target_center();
+        let park_xy = [round_coord(center[0]), round_coord(center[1])];
+        let ceiling = self.input.machine.profile.bounds.max_z_mm;
+        let mut park_z = self.quantize_z((layer_z + 20.0).min(ceiling));
+        if park_z < layer_z {
+            park_z = layer_z;
+        }
+        let from = self.pos.unwrap_or(Point3::new(0.0, 0.0, layer_z));
+        while park_z > layer_z + 1e-9 {
+            let target = Point3::new(from.x, from.y, park_z);
+            if self.input.machine.check_move(from, target).is_ok() {
+                break;
+            }
+            park_z = self.quantize_z(park_z - 1.0);
+        }
+        self.comment(format!(
+            "PARK: layer {index} at z {park_z:.3} xy {:.3} {:.3}",
+            park_xy[0], park_xy[1]
+        ));
+        self.move_z(park_z)?;
+        self.travel_to(
+            Point3::new(park_xy[0], park_xy[1], park_z),
+            self.travel_feed_mm_min(),
+            false,
+        )?;
+        let firmware = self.input.machine.profile.machine.firmware;
+        for marker in &markers {
+            self.comment(format!(
+                "MARKER: {} at layer {}",
+                marker.kind.label(),
+                marker.layer
+            ));
+            self.line("M400 ; wait for moves before layer marker");
+            let custom = match marker.kind {
+                LayerMarkerKind::Pause => self.input.machine.profile.gcode.pause.trim().to_string(),
+                LayerMarkerKind::FilamentChange => self
+                    .input
+                    .machine
+                    .profile
+                    .gcode
+                    .filament_change
+                    .trim()
+                    .to_string(),
+            };
+            if !custom.is_empty() {
+                let rendered = self.render(&custom);
+                for line in rendered.trim_matches('\n').lines() {
+                    self.line(line);
+                }
+            } else {
+                match (firmware, marker.kind) {
+                    (Firmware::Klipper, LayerMarkerKind::Pause) => {
+                        self.line(format!(
+                            "PAUSE ; pause at layer {} (send RESUME to continue)",
+                            marker.layer
+                        ));
+                    }
+                    (Firmware::Klipper, LayerMarkerKind::FilamentChange) => {
+                        self.line(format!(
+                            "PAUSE ; change filament at layer {}, then send RESUME",
+                            marker.layer
+                        ));
+                    }
+                    (Firmware::Marlin, LayerMarkerKind::Pause) => {
+                        self.line(format!(
+                            "M0 Pause at layer {} ; resume from the printer display",
+                            marker.layer
+                        ));
+                    }
+                    (Firmware::Marlin, LayerMarkerKind::FilamentChange) => {
+                        self.line(format!("M600 ; change filament at layer {}", marker.layer));
+                    }
+                }
+            }
+        }
+        self.line("G90 ; restore absolute XYZ after layer marker");
+        self.line("M83 ; restore relative extrusion after layer marker");
+        if let Some(first) = layer.paths.first().and_then(|path| path.points.first()) {
+            let first = [round_coord(first[0]), round_coord(first[1])];
+            let center_point = self
+                .pos
+                .unwrap_or(Point3::new(park_xy[0], park_xy[1], park_z));
+            let mut resume_z = park_z;
+            while resume_z > layer_z + 1e-9
+                && self
+                    .input
+                    .machine
+                    .check_move(center_point, Point3::new(first[0], first[1], resume_z))
+                    .is_err()
+            {
+                resume_z = self.quantize_z(resume_z - 1.0);
+            }
+            if resume_z < layer_z {
+                resume_z = layer_z;
+            }
+            if (resume_z - park_z).abs() > 1e-9 {
+                self.move_z(resume_z)?;
+            }
+            self.travel_to(
+                Point3::new(first[0], first[1], resume_z),
+                self.travel_feed_mm_min(),
+                false,
+            )?;
+        }
+        self.comment(format!("RESUME: layer {index}"));
+        self.hopped = false;
+        Ok(())
+    }
+
     fn set_layer(&mut self, z: f64) -> Result<()> {
         // Seal the previous layer before the Z move so the seam cannot ooze.
         if self.had_extrusion && !self.retracted {
@@ -1477,7 +1714,8 @@ impl<'a> Emitter<'a> {
             }
         }
         self.stats.moves += 1;
-        self.stats.print_seconds += move_seconds(distance, feed / 60.0, self.accel_mm_s2());
+        let seconds = move_seconds(distance, feed / 60.0, self.accel_mm_s2());
+        self.add_role_time(RoleCategory::Travel, seconds);
         Ok(())
     }
 
@@ -1625,7 +1863,8 @@ impl<'a> Emitter<'a> {
         }
         self.stats.travel_mm += distance2([from.x, from.y], [target.x, target.y]);
         self.stats.moves += 1;
-        self.stats.print_seconds += travel_seconds(distance, feed / 60.0, self.accel_mm_s2(), hop);
+        let seconds = travel_seconds(distance, feed / 60.0, self.accel_mm_s2(), hop);
+        self.add_role_time(RoleCategory::Travel, seconds);
         self.stats.max_radius_mm = self.stats.max_radius_mm.max(target.radius());
         self.stats.max_x_mm = self.stats.max_x_mm.max(target.x.abs());
         self.stats.max_y_mm = self.stats.max_y_mm.max(target.y.abs());
@@ -1671,7 +1910,8 @@ impl<'a> Emitter<'a> {
         ));
         self.pos = Some(target);
         self.stats.moves += 1;
-        self.stats.print_seconds += move_seconds(distance, feed / 60.0, self.accel_mm_s2());
+        let seconds = move_seconds(distance, feed / 60.0, self.accel_mm_s2());
+        self.add_role_time(RoleCategory::Travel, seconds);
         Ok(())
     }
 
@@ -1814,11 +2054,12 @@ impl<'a> Emitter<'a> {
                 fmt_feed(self.retract_feed_mm_min())
             ));
             self.stats.retractions += 1;
-            self.stats.print_seconds += move_seconds(
+            let seconds = move_seconds(
                 self.retract_mm,
                 self.retract_feed_mm_min() / 60.0,
                 self.accel_mm_s2(),
             );
+            self.add_role_time(RoleCategory::Travel, seconds);
         }
         self.retracted = true;
         Ok(())
@@ -1834,11 +2075,12 @@ impl<'a> Emitter<'a> {
                 fmt_e(self.retract_mm),
                 fmt_feed(self.retract_feed_mm_min())
             ));
-            self.stats.print_seconds += move_seconds(
+            let seconds = move_seconds(
                 self.retract_mm,
                 self.retract_feed_mm_min() / 60.0,
                 self.accel_mm_s2(),
             );
+            self.add_role_time(RoleCategory::Travel, seconds);
         }
         self.retracted = false;
         Ok(())
@@ -1899,6 +2141,16 @@ impl<'a> Emitter<'a> {
         move_seconds(length, speed, self.accel_mm_s2())
     }
 
+    fn add_role_time(&mut self, category: RoleCategory, seconds: f64) {
+        self.stats.print_seconds += seconds;
+        self.stats.role_stats[category.index()].seconds += seconds;
+    }
+
+    fn add_role_filament(&mut self, category: RoleCategory, filament_mm: f64) {
+        self.stats.filament_mm += filament_mm;
+        self.stats.role_stats[category.index()].filament_mm += filament_mm;
+    }
+
     /// Fill the mass and cost from the emitted filament. The header is written after
     /// this, so its estimate line can state them.
     fn finish_estimate(&mut self) {
@@ -1908,6 +2160,13 @@ impl<'a> Emitter<'a> {
             self.filament_area,
             material.density_g_cm3,
         );
+        for entry in &mut self.stats.role_stats {
+            entry.filament_g = filament_grams(
+                entry.filament_mm,
+                self.filament_area,
+                material.density_g_cm3,
+            );
+        }
         self.stats.cost = self.stats.filament_g / 1000.0 * material.cost_per_kg.max(0.0);
     }
 
@@ -1941,6 +2200,9 @@ impl<'a> Emitter<'a> {
     /// the profile width, so the nozzle presses the existing top skin flat instead of
     /// laying a full-height bead.
     fn role_flow(&self, role: Role) -> f64 {
+        if role == Role::SolidInfill && self.path_bridge {
+            return self.input.settings.bridge_flow_ratio.clamp(0.5, 1.5);
+        }
         match role {
             Role::Ironing => (self.input.settings.ironing_flow_pct / 100.0).clamp(0.0, 1.0),
             _ => 1.0,
@@ -2036,7 +2298,38 @@ impl<'a> Emitter<'a> {
         if path.points.is_empty() {
             return Ok(());
         }
-        self.stats.print_seconds += self.path_time_s(path, height);
+        let thickness = self.input.settings.fuzzy_skin_thickness_mm.clamp(0.0, 1.5);
+        let fuzzy_active = path.role == Role::OuterPerimeter
+            && !path.scarf_seam
+            && thickness > 0.0
+            && path.points.len() >= 2;
+        let mut fuzzy_storage = None;
+        if fuzzy_active {
+            let spacing = self.input.settings.fuzzy_skin_point_dist_mm.clamp(0.1, 5.0);
+            let seed = self.input.settings.fuzzy_skin_seed;
+            let z = self.layer_z;
+            let machine = self.input.machine;
+            let points = fuzzy_skin_points(
+                &path.points,
+                path.closed,
+                spacing,
+                thickness,
+                seed,
+                z,
+                |point| {
+                    machine
+                        .check_point(Point3::new(point[0], point[1], z))
+                        .is_ok()
+                },
+            );
+            fuzzy_storage = Some(crate::planner::PlannedPath {
+                points,
+                ..path.clone()
+            });
+        }
+        let path = fuzzy_storage.as_ref().unwrap_or(path);
+        let seconds = self.path_time_s(path, height);
+        self.add_role_time(RoleCategory::from_role(path.role), seconds);
         let uniform_width = path.point_widths_mm.is_empty()
             || path
                 .point_widths_mm
@@ -2044,32 +2337,33 @@ impl<'a> Emitter<'a> {
                 .all(|width| (width - path.width_mm).abs() <= 1e-6);
         // Every uniform-width path goes through the fitter. On a machine with arc
         // fitting it becomes G2/G3 arcs; on 3DLS the fitter only drops collinear
-        // points and keeps linear G1 segments. Scarf seams and variable-width
-        // Arachne beads need their own point-by-point emission.
+        // points and keeps linear G1 segments. Scarf seams, fuzzy skin and
+        // variable-width Arachne beads need their own point-by-point emission.
         let has_point_z = path.point_z_mm.len() == path.points.len() && !path.point_z_mm.is_empty();
-        if !path.scarf_seam && uniform_width && !has_point_z {
+        if !path.scarf_seam && uniform_width && !has_point_z && !fuzzy_active {
             return self.emit_fitted_path(path, height);
         }
         self.travel(path.points[0], path.crosses_boundary)?;
         if path.closed {
             // Decimate uniform-width scarf loops within the machine's chordal tolerance
             // so raw 0.01 mm STL micro-facets don't bloat G-code outside the ramp.
-            let decimated_ring: Option<Vec<Point>> = if uniform_width && path.points.len() > 3 {
-                let tol = self
-                    .input
-                    .machine
-                    .profile
-                    .motion
-                    .arc_fitting
-                    .chordal_tolerance_mm;
-                let mut pts = arc_fitting::decimate(&path.points, tol, true);
-                if pts.len() > 1 && distance2(pts[0], *pts.last().unwrap()) <= 1e-9 {
-                    pts.pop();
-                }
-                (pts.len() >= 3).then_some(pts)
-            } else {
-                None
-            };
+            let decimated_ring: Option<Vec<Point>> =
+                if !fuzzy_active && uniform_width && path.points.len() > 3 {
+                    let tol = self
+                        .input
+                        .machine
+                        .profile
+                        .motion
+                        .arc_fitting
+                        .chordal_tolerance_mm;
+                    let mut pts = arc_fitting::decimate(&path.points, tol, true);
+                    if pts.len() > 1 && distance2(pts[0], *pts.last().unwrap()) <= 1e-9 {
+                        pts.pop();
+                    }
+                    (pts.len() >= 3).then_some(pts)
+                } else {
+                    None
+                };
             let ring_points: &[Point] = decimated_ring.as_deref().unwrap_or(&path.points);
             let total = (0..ring_points.len())
                 .map(|i| distance2(ring_points[i], ring_points[(i + 1) % ring_points.len()]))
@@ -2258,7 +2552,7 @@ impl<'a> Emitter<'a> {
         self.stats.arc_moves += 1;
         self.stats.moves += 1;
         self.stats.path_mm += length_mm;
-        self.stats.filament_mm += filament;
+        self.add_role_filament(RoleCategory::from_role(role), filament);
         self.stats.volume_mm3 += volume;
         self.stats.max_radius_mm = self.stats.max_radius_mm.max(target.radius());
         self.stats.max_x_mm = self.stats.max_x_mm.max(target.x.abs());
@@ -2317,7 +2611,7 @@ impl<'a> Emitter<'a> {
         self.stats.extrude_moves += 1;
         self.stats.moves += 1;
         self.stats.path_mm += length;
-        self.stats.filament_mm += filament;
+        self.add_role_filament(RoleCategory::from_role(role), filament);
         self.stats.volume_mm3 += volume;
         self.stats.max_radius_mm = self.stats.max_radius_mm.max(target.radius());
         self.stats.max_x_mm = self.stats.max_x_mm.max(target.x.abs());
@@ -2512,6 +2806,84 @@ pub fn audit(gcode: &str, machine: &Machine) -> Result<Audit> {
     audit.min_z_mm = if min_z.is_finite() { min_z } else { 0.0 };
     audit.max_z_mm = if max_z.is_finite() { max_z } else { 0.0 };
     Ok(audit)
+}
+
+/// Deterministic signed fuzzy-skin offset in -1..=1 for one point and seed.
+fn fuzzy_noise(seed: u32, x: f64, y: f64, z: f64) -> f64 {
+    let quantize = |value: f64| (value * 1000.0).round() as i64 as u64;
+    let mut hash = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ quantize(x).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ quantize(y)
+            .rotate_left(23)
+            .wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ quantize(z).rotate_left(47);
+    hash ^= hash >> 30;
+    hash = hash.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    hash ^= hash >> 27;
+    hash = hash.wrapping_mul(0x94D0_49BB_1331_11EB);
+    hash ^= hash >> 31;
+    let unit = (hash >> 11) as f64 / (1u64 << 53) as f64;
+    let wave = ((x * 0.731 + y * 1.137 + z * 0.619 + seed as f64 * 0.618_033_988_749_894_9)
+        * std::f64::consts::TAU)
+        .sin();
+    (unit * 1.2 - 0.6 + wave * 0.4).clamp(-1.0, 1.0)
+}
+
+/// Resample a path at `spacing_mm` and offset each point along the local normal by
+/// a deterministic fuzzy-skin amount. Points are only kept when `inside` accepts the
+/// offset position; otherwise the unperturbed point is used so the machine envelope
+/// remains valid.
+fn fuzzy_skin_points(
+    points: &[Point],
+    closed: bool,
+    spacing_mm: f64,
+    thickness_mm: f64,
+    seed: u32,
+    z: f64,
+    inside: impl Fn(Point) -> bool,
+) -> Vec<Point> {
+    if points.len() < 2 || thickness_mm <= 0.0 {
+        return points.to_vec();
+    }
+    let spacing = spacing_mm.max(0.05);
+    let segments = if closed {
+        points.len()
+    } else {
+        points.len() - 1
+    };
+    let mut out = Vec::new();
+    for index in 0..segments {
+        let from = points[index];
+        let to = points[(index + 1) % points.len()];
+        let dx = to[0] - from[0];
+        let dy = to[1] - from[1];
+        let length = (dx * dx + dy * dy).sqrt();
+        if length <= 1e-9 {
+            continue;
+        }
+        let steps = ((length / spacing).ceil() as usize).max(1);
+        let normal = [-dy / length, dx / length];
+        let last = if closed || index + 1 < segments {
+            steps.saturating_sub(1)
+        } else {
+            steps
+        };
+        for step in 0..=last {
+            let t = step as f64 / steps as f64;
+            let base = [from[0] + dx * t, from[1] + dy * t];
+            let noise = fuzzy_noise(seed, base[0], base[1], z);
+            let candidate = [
+                base[0] + normal[0] * thickness_mm * noise,
+                base[1] + normal[1] * thickness_mm * noise,
+            ];
+            out.push(if inside(candidate) { candidate } else { base });
+        }
+    }
+    if out.is_empty() {
+        points.to_vec()
+    } else {
+        out
+    }
 }
 
 fn small_perimeter_cap(
@@ -2744,6 +3116,104 @@ mod tests {
         assert_eq!(
             runs.iter().map(|run| run.bridge).collect::<Vec<_>>(),
             vec![false, true, false]
+        );
+    }
+
+    #[test]
+    fn fuzzy_skin_points_are_deterministic_bounded_and_fallback_safely() {
+        let square = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        let first = fuzzy_skin_points(&square, true, 0.5, 0.3, 7, 0.4, |_| true);
+        let second = fuzzy_skin_points(&square, true, 0.5, 0.3, 7, 0.4, |_| true);
+        assert_eq!(
+            first, second,
+            "same seed and points must give the same path"
+        );
+        assert_ne!(first, square, "fuzzy skin must offset the outer wall");
+        let other_seed = fuzzy_skin_points(&square, true, 0.5, 0.3, 8, 0.4, |_| true);
+        assert_ne!(first, other_seed, "a new seed must change the pattern");
+        for point in &first {
+            let edge_distance = point[0]
+                .abs()
+                .min((point[0] - 10.0).abs())
+                .min(point[1].abs())
+                .min((point[1] - 10.0).abs());
+            assert!(
+                edge_distance <= 0.3 + 1e-9,
+                "offset point {point:?} left the thickness envelope"
+            );
+        }
+        let fallback = fuzzy_skin_points(&square, true, 0.5, 0.3, 7, 0.4, |_| false);
+        assert!(!fallback.is_empty());
+        for point in &fallback {
+            assert!(
+                point[0].abs() < 1e-9
+                    || (point[0] - 10.0).abs() < 1e-9
+                    || point[1].abs() < 1e-9
+                    || (point[1] - 10.0).abs() < 1e-9,
+                "fallback point {point:?} must stay on the unperturbed wall"
+            );
+        }
+    }
+
+    #[test]
+    fn fuzzy_skin_emission_is_deterministic_per_seed_and_audits_clean() {
+        let mut profile =
+            crate::config::load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        profile.print.fuzzy_skin_thickness_mm = 0.3;
+        profile.print.fuzzy_skin_point_dist_mm = 0.5;
+        profile.print.fuzzy_skin_seed = 7;
+        let machine = Machine::new(profile.clone()).unwrap();
+        let (first, _) =
+            emit_test_box_stats_with_profile(profile.clone(), 1.0, false, &[0.25, 0.45], &[]);
+        let (second, _) =
+            emit_test_box_stats_with_profile(profile.clone(), 1.0, false, &[0.25, 0.45], &[]);
+        assert_eq!(first, second, "fuzzy emission must be deterministic");
+        audit(&first, &machine).unwrap();
+        let mut other_seed = profile.clone();
+        other_seed.print.fuzzy_skin_seed = 8;
+        let (seeded, _) =
+            emit_test_box_stats_with_profile(other_seed, 1.0, false, &[0.25, 0.45], &[]);
+        assert_ne!(
+            first, seeded,
+            "different seeds must produce different G-code"
+        );
+        let mut off = profile;
+        off.print.fuzzy_skin_thickness_mm = 0.0;
+        let (plain, _) = emit_test_box_stats_with_profile(off, 1.0, false, &[0.25, 0.45], &[]);
+        assert_ne!(
+            first, plain,
+            "fuzzy G-code must differ from fuzzy-off G-code"
+        );
+    }
+
+    #[test]
+    fn bridge_flow_ratio_scales_bridge_extrusion_and_audits_clean() {
+        let profile =
+            crate::config::load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        let (plain, machine_plain) = emit_test_bridge(profile.clone(), 1.0);
+        let (reduced, machine_reduced) = emit_test_bridge(profile.clone(), 0.8);
+        audit(&plain, &machine_plain).unwrap();
+        audit(&reduced, &machine_reduced).unwrap();
+        let total_e = |gcode: &str| -> f64 {
+            gcode
+                .lines()
+                .filter(|line| {
+                    line.starts_with("G1 ") && line.contains(" X") && line.contains(" E")
+                })
+                .filter_map(|line| {
+                    line.split_whitespace()
+                        .find_map(|token| token.strip_prefix('E'))
+                        .and_then(|value| value.parse::<f64>().ok())
+                })
+                .map(f64::abs)
+                .sum()
+        };
+        let full_e = total_e(&plain);
+        let reduced_e = total_e(&reduced);
+        assert!(full_e > 0.0, "the bridge must extrude material");
+        assert!(
+            reduced_e < full_e * 0.9 && reduced_e > full_e * 0.65,
+            "bridge flow ratio 0.8 must reduce bridge E: {reduced_e} vs {full_e}"
         );
     }
 
@@ -3093,23 +3563,55 @@ mod tests {
     }
 
     fn emit_two_layer_box(flow_l0: f64, avoid_crossing: bool) -> String {
+        emit_test_box("bearpole.toml", flow_l0, avoid_crossing, &[0.25, 0.45], &[])
+    }
+
+    fn emit_test_box(
+        machine_file: &str,
+        flow_l0: f64,
+        avoid_crossing: bool,
+        heights: &[f64],
+        markers: &[LayerMarker],
+    ) -> String {
+        emit_test_box_stats(machine_file, flow_l0, avoid_crossing, heights, markers).0
+    }
+
+    fn emit_test_box_stats(
+        machine_file: &str,
+        flow_l0: f64,
+        avoid_crossing: bool,
+        heights: &[f64],
+        markers: &[LayerMarker],
+    ) -> (String, Stats) {
         let profile =
-            crate::config::load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+            crate::config::load_machine(&crate::paths::config_file(machine_file)).unwrap();
+        emit_test_box_stats_with_profile(profile, flow_l0, avoid_crossing, heights, markers)
+    }
+
+    fn emit_test_box_stats_with_profile(
+        profile: crate::config::MachineProfile,
+        flow_l0: f64,
+        avoid_crossing: bool,
+        heights: &[f64],
+        markers: &[LayerMarker],
+    ) -> (String, Stats) {
         let machine = Machine::new(profile).unwrap();
+        let machine_id = machine.profile.machine.id.clone();
         let mut material =
             crate::config::load_materials(&crate::paths::config_file("materials.toml"))
                 .unwrap()
                 .get("pla")
                 .unwrap()
-                .resolved("bearpole");
+                .resolved(&machine_id);
         material.flow_ratio = 1.0;
         material.first_layer_flow_ratio = flow_l0;
         material.avoid_crossing_perimeters = avoid_crossing;
+        let top = heights.iter().copied().fold(0.0f64, f64::max);
 
         let info = crate::mesh::ModelInfo {
             name: "box.stl".to_string(),
             triangles: 12,
-            size_mm: [20.0, 20.0, 0.45],
+            size_mm: [20.0, 20.0, top],
         };
         let settings = PlanSettings {
             layer_height_mm: 0.2,
@@ -3136,6 +3638,12 @@ mod tests {
             ironing: false,
             ironing_spacing_mm: 0.1,
             ironing_flow_pct: 10.0,
+            fuzzy_skin_thickness_mm: machine.profile.print.fuzzy_skin_thickness_mm,
+            fuzzy_skin_point_dist_mm: machine.profile.print.fuzzy_skin_point_dist_mm,
+            fuzzy_skin_seed: machine.profile.print.fuzzy_skin_seed,
+            gradual_infill_steps: machine.profile.print.gradual_infill_steps,
+            gradual_infill_step_height_mm: machine.profile.print.gradual_infill_step_height_mm,
+            bridge_flow_ratio: machine.profile.print.bridge_flow_ratio,
             scarf_seams: false,
             seam_position: crate::planner::SeamPosition::Nearest,
             scarf_length_mm: 12.0,
@@ -3149,25 +3657,24 @@ mod tests {
             avoid_crossing_perimeters: avoid_crossing,
             plate: Some(machine.plate()),
             objects: Vec::new(),
+            z_range_modifiers: Vec::new(),
+            object_overrides: Vec::new(),
         };
+        let [cx, cy] = machine.target_center();
         let sq = vec![vec![
-            [-10.0, -10.0],
-            [10.0, -10.0],
-            [10.0, 10.0],
-            [-10.0, 10.0],
+            [cx - 10.0, cy - 10.0],
+            [cx + 10.0, cy - 10.0],
+            [cx + 10.0, cy + 10.0],
+            [cx - 10.0, cy + 10.0],
         ]];
-        let raw = vec![
-            crate::slicer::RawLayer {
-                z: 0.25,
+        let raw: Vec<crate::slicer::RawLayer> = heights
+            .iter()
+            .map(|z| crate::slicer::RawLayer {
+                z: *z,
                 shapes: vec![sq.clone()],
                 open_chains: 0,
-            },
-            crate::slicer::RawLayer {
-                z: 0.45,
-                shapes: vec![sq],
-                open_chains: 0,
-            },
-        ];
+            })
+            .collect();
         let planned = crate::planner::plan(&raw, &settings, None);
         let support = crate::support::SupportSettings::from_config(
             &machine.profile,
@@ -3189,8 +3696,194 @@ mod tests {
             overhang_cooling: false,
             objects: &[],
             support: &support,
+            markers,
         };
-        emit(&input, &planned).unwrap().0
+        emit(&input, &planned).unwrap()
+    }
+
+    fn emit_test_bridge(profile: crate::config::MachineProfile, ratio: f64) -> (String, Machine) {
+        let mut profile = profile;
+        profile.print.bridge_flow_ratio = ratio;
+        let machine = Machine::new(profile).unwrap();
+        let machine_id = machine.profile.machine.id.clone();
+        let material = crate::config::load_materials(&crate::paths::config_file("materials.toml"))
+            .unwrap()
+            .get("pla")
+            .unwrap()
+            .resolved(&machine_id);
+        let info = crate::mesh::ModelInfo {
+            name: "bridge.stl".to_string(),
+            triangles: 12,
+            size_mm: [20.0, 20.0, 0.2],
+        };
+        let settings = PlanSettings {
+            layer_height_mm: 0.2,
+            first_layer_height_mm: 0.2,
+            width_mm: 0.45,
+            first_layer_width_mm: 0.45,
+            perimeters: 1,
+            infill_density: 0.0,
+            infill_pattern: crate::config::InfillPattern::Rectilinear,
+            draft_auto_infill: false,
+            top_solid_layers: 1,
+            bottom_solid_layers: 1,
+            infill_overlap_pct: 25.0,
+            wall_ordering: crate::planner::WallOrdering::InnerOuter,
+            arachne: false,
+            nozzle_diameter_mm: 0.4,
+            min_feature_size_ratio: 0.65,
+            max_line_width_ratio: 1.35,
+            reverse_on_odd_overhangs: false,
+            elephant_foot_compensation_mm: 0.0,
+            xy_hole_compensation_mm: 0.0,
+            xy_contour_compensation_mm: 0.0,
+            extra_perimeters_on_overhangs: false,
+            ironing: false,
+            ironing_spacing_mm: 0.1,
+            ironing_flow_pct: 10.0,
+            fuzzy_skin_thickness_mm: 0.0,
+            fuzzy_skin_point_dist_mm: 0.8,
+            fuzzy_skin_seed: 0,
+            gradual_infill_steps: 0,
+            gradual_infill_step_height_mm: 1.0,
+            bridge_flow_ratio: ratio,
+            scarf_seams: false,
+            seam_position: crate::planner::SeamPosition::Nearest,
+            scarf_length_mm: 12.0,
+            scarf_steps: 14,
+            scarf_z_ramp_start_ratio: 0.5,
+            support_interface_spacing_mm: 0.45,
+            auto_brim_mm: 0.0,
+            skirt_loops: 0,
+            skirt_distance_mm: 3.0,
+            first_layer_z_offset_mm: 0.0,
+            avoid_crossing_perimeters: false,
+            plate: Some(machine.plate()),
+            objects: Vec::new(),
+            z_range_modifiers: Vec::new(),
+            object_overrides: Vec::new(),
+        };
+        let [cx, cy] = machine.target_center();
+        let path = crate::planner::PlannedPath {
+            role: Role::SolidInfill,
+            points: vec![[cx - 5.0, cy], [cx + 5.0, cy]],
+            closed: false,
+            width_mm: 0.45,
+            crosses_boundary: false,
+            overhang: true,
+            overhang_ratio: 1.0,
+            bridge: true,
+            scarf_seam: false,
+            object: None,
+            point_overhang: Vec::new(),
+            point_widths_mm: Vec::new(),
+            point_z_mm: Vec::new(),
+        };
+        let layer = PlannedLayer {
+            index: 0,
+            z: 0.2,
+            thickness_mm: 0.2,
+            paths: vec![path],
+            walls: Vec::new(),
+            print_index: 0,
+            safe_travel_z_mm: None,
+            auto_infill_summary: None,
+        };
+        let support = crate::support::SupportSettings::from_config(
+            &machine.profile,
+            &material,
+            settings.layer_height_mm,
+        );
+        let flow = crate::config::FlowLimit::resolve(
+            machine.profile.extruder.max_volumetric_flow_mm3_s,
+            material.max_volumetric_flow_mm3_s,
+        );
+        let input = GcodeInput {
+            machine: &machine,
+            material: &material,
+            preset: crate::preset::Preset::Functional,
+            flow,
+            model: &info,
+            settings: &settings,
+            adaptive: false,
+            overhang_cooling: false,
+            objects: &[],
+            support: &support,
+            markers: &[],
+        };
+        let (gcode, _) = emit(&input, &[layer]).unwrap();
+        (gcode, machine)
+    }
+
+    #[test]
+    fn role_breakdown_sums_to_total_time_and_filament() {
+        let (_, stats) = emit_test_box_stats("bearpole.toml", 1.0, false, &[0.25, 0.45], &[]);
+        let time: f64 = stats.role_stats.iter().map(|role| role.seconds).sum();
+        let filament: f64 = stats.role_stats.iter().map(|role| role.filament_mm).sum();
+        let grams: f64 = stats.role_stats.iter().map(|role| role.filament_g).sum();
+        assert!(stats.print_seconds > 0.0);
+        assert!((time - stats.print_seconds).abs() < 1e-6);
+        assert!((filament - stats.filament_mm).abs() < 1e-6);
+        assert!((grams - stats.filament_g).abs() < 1e-6);
+        assert_eq!(
+            stats.role_stats[RoleCategory::Travel.index()].filament_mm,
+            0.0
+        );
+        assert!(stats.role_stats[RoleCategory::Travel.index()].seconds > 0.0);
+        assert!(
+            stats.role_stats[RoleCategory::OuterWall.index()].filament_g > 0.0,
+            "the box has printed walls"
+        );
+    }
+
+    #[test]
+    fn role_categories_map_every_toolpath_role_and_key() {
+        let keys: Vec<&str> = RoleCategory::ALL.iter().map(|role| role.key()).collect();
+        assert_eq!(
+            keys,
+            [
+                "outer_wall",
+                "inner_wall",
+                "infill",
+                "solid",
+                "support",
+                "travel"
+            ]
+        );
+        for (index, category) in RoleCategory::ALL.into_iter().enumerate() {
+            assert_eq!(category.index(), index);
+            assert!(!category.label().is_empty());
+        }
+        assert_eq!(
+            RoleCategory::from_role(Role::OuterPerimeter),
+            RoleCategory::OuterWall
+        );
+        assert_eq!(
+            RoleCategory::from_role(Role::Skirt),
+            RoleCategory::OuterWall
+        );
+        assert_eq!(RoleCategory::from_role(Role::Brim), RoleCategory::OuterWall);
+        assert_eq!(
+            RoleCategory::from_role(Role::InnerPerimeter),
+            RoleCategory::InnerWall
+        );
+        assert_eq!(
+            RoleCategory::from_role(Role::SparseInfill),
+            RoleCategory::Infill
+        );
+        assert_eq!(
+            RoleCategory::from_role(Role::SolidInfill),
+            RoleCategory::Solid
+        );
+        assert_eq!(RoleCategory::from_role(Role::Ironing), RoleCategory::Solid);
+        assert_eq!(
+            RoleCategory::from_role(Role::Support),
+            RoleCategory::Support
+        );
+        assert_eq!(
+            RoleCategory::from_role(Role::SupportInterface),
+            RoleCategory::Support
+        );
     }
 
     #[test]
@@ -3258,6 +3951,128 @@ mod tests {
     }
 
     #[test]
+    fn layer_markers_emit_klipper_pause_and_color_change_at_exact_layers() {
+        let markers = [
+            LayerMarker {
+                layer: 1,
+                kind: LayerMarkerKind::Pause,
+            },
+            LayerMarker {
+                layer: 2,
+                kind: LayerMarkerKind::FilamentChange,
+            },
+        ];
+        let gcode = emit_test_box("bearpole.toml", 1.0, false, &[0.25, 0.45, 0.65], &markers);
+        let machine = Machine::new(
+            crate::config::load_machine(&crate::paths::config_file("bearpole.toml")).unwrap(),
+        )
+        .unwrap();
+        audit(&gcode, &machine).unwrap();
+        assert!(gcode.contains("; layer markers: pause at layer 1, color change at layer 2"));
+        let l0 = gcode.find("; LAYER:0\n").unwrap();
+        let l1 = gcode.find("; LAYER:1\n").unwrap();
+        let l2 = gcode.find("; LAYER:2\n").unwrap();
+        let layer0 = &gcode[l0..l1];
+        let layer1 = &gcode[l1..l2];
+        let layer2 = &gcode[l2..];
+        assert!(!layer0.contains("; MARKER:"));
+        assert!(!layer0.contains("PAUSE"));
+        let retract1 = layer1.find("G1 E-").expect("retract before park");
+        let park1 = layer1.find("; PARK: layer 1 at z ").expect("park comment");
+        let marker1 = layer1
+            .find("; MARKER: pause at layer 1")
+            .expect("pause marker");
+        let wait1 = layer1
+            .find("M400 ; wait for moves before layer marker")
+            .expect("move wait before pause");
+        let pause1 = layer1
+            .find("PAUSE ; pause at layer 1 (send RESUME to continue)")
+            .expect("Klipper PAUSE");
+        let restore_xyz = layer1
+            .find("G90 ; restore absolute XYZ after layer marker")
+            .expect("XY mode restore");
+        let restore_e = layer1
+            .find("M83 ; restore relative extrusion after layer marker")
+            .expect("extrusion mode restore");
+        let resume1 = layer1.find("; RESUME: layer 1").expect("resume comment");
+        let first_type1 = layer1.find("; TYPE:").expect("first path after resume");
+        assert!(retract1 < park1);
+        assert!(park1 < marker1 && marker1 < wait1 && wait1 < pause1);
+        assert!(pause1 < restore_xyz && restore_xyz < restore_e && restore_e < resume1);
+        assert!(resume1 < first_type1);
+        assert!(layer2.contains("; MARKER: color change at layer 2"));
+        assert!(layer2.contains("PAUSE ; change filament at layer 2, then send RESUME"));
+        assert!(layer2.contains("; PARK: layer 2 at z "));
+        assert!(layer2.contains("; RESUME: layer 2"));
+        assert!(!layer2.contains("pause at layer 1"));
+        assert_eq!(gcode.matches("PAUSE ;").count(), 2);
+        assert!(!gcode.contains("M600"));
+        assert!(!gcode.contains("\nM0 "));
+    }
+
+    #[test]
+    fn layer_markers_emit_marlin_m0_and_m600_at_exact_layers() {
+        let markers = [
+            LayerMarker {
+                layer: 1,
+                kind: LayerMarkerKind::Pause,
+            },
+            LayerMarker {
+                layer: 2,
+                kind: LayerMarkerKind::FilamentChange,
+            },
+        ];
+        let gcode = emit_test_box("3dls.toml", 1.0, false, &[0.25, 0.45, 0.65], &markers);
+        let machine = Machine::new(
+            crate::config::load_machine(&crate::paths::config_file("3dls.toml")).unwrap(),
+        )
+        .unwrap();
+        audit(&gcode, &machine).unwrap();
+        assert!(gcode.contains("; layer markers: pause at layer 1, color change at layer 2"));
+        let l1 = gcode.find("; LAYER:1\n").unwrap();
+        let l2 = gcode.find("; LAYER:2\n").unwrap();
+        let layer1 = &gcode[l1..l2];
+        let layer2 = &gcode[l2..];
+        assert!(layer1.contains("; PARK: layer 1 at z "));
+        assert!(layer1.contains("M400 ; wait for moves before layer marker"));
+        assert!(layer1.contains("M0 Pause at layer 1 ; resume from the printer display"));
+        assert!(layer1.contains("G90 ; restore absolute XYZ after layer marker"));
+        assert!(layer1.contains("M83 ; restore relative extrusion after layer marker"));
+        assert!(layer1.contains("; RESUME: layer 1"));
+        assert!(!layer1.contains("M600"));
+        assert!(!layer1.contains("PAUSE"));
+        assert!(layer2.contains("; PARK: layer 2 at z "));
+        assert!(layer2.contains("M600 ; change filament at layer 2"));
+        assert!(layer2.contains("; RESUME: layer 2"));
+        assert!(!layer2.contains("M0 Pause"));
+        assert!(!layer2.contains("\nPAUSE"));
+        assert_eq!(gcode.matches("M600 ;").count(), 1);
+    }
+
+    #[test]
+    fn custom_layer_marker_gcode_replaces_firmware_defaults() {
+        let markers = [
+            LayerMarker {
+                layer: 1,
+                kind: LayerMarkerKind::Pause,
+            },
+            LayerMarker {
+                layer: 2,
+                kind: LayerMarkerKind::FilamentChange,
+            },
+        ];
+        let mut profile =
+            crate::config::load_machine(&crate::paths::config_file("bearpole.toml")).unwrap();
+        profile.gcode.pause = "M117 Pause bed={bed_temp}".to_string();
+        profile.gcode.filament_change = "M600\nM117 Change {material}".to_string();
+        let (gcode, _) =
+            emit_test_box_stats_with_profile(profile, 1.0, false, &[0.25, 0.45, 0.65], &markers);
+        assert!(gcode.contains("\nM117 Pause bed="));
+        assert!(gcode.contains("\nM600\nM117 Change PLA"));
+        assert_eq!(gcode.matches("M600\nM117 Change").count(), 1);
+    }
+
+    #[test]
     fn support_body_uses_perimeter_speed_while_interface_uses_solid_speed() {
         let mut raw_profile =
             crate::config::load_machine(&crate::paths::config_file("bearpole.toml"))
@@ -3300,6 +4115,12 @@ mod tests {
             ironing: false,
             ironing_spacing_mm: 0.1,
             ironing_flow_pct: 10.0,
+            fuzzy_skin_thickness_mm: machine.profile.print.fuzzy_skin_thickness_mm,
+            fuzzy_skin_point_dist_mm: machine.profile.print.fuzzy_skin_point_dist_mm,
+            fuzzy_skin_seed: machine.profile.print.fuzzy_skin_seed,
+            gradual_infill_steps: machine.profile.print.gradual_infill_steps,
+            gradual_infill_step_height_mm: machine.profile.print.gradual_infill_step_height_mm,
+            bridge_flow_ratio: machine.profile.print.bridge_flow_ratio,
             scarf_seams: false,
             seam_position: crate::planner::SeamPosition::Nearest,
             scarf_length_mm: 12.0,
@@ -3313,6 +4134,8 @@ mod tests {
             avoid_crossing_perimeters: false,
             plate: Some(machine.plate()),
             objects: Vec::new(),
+            z_range_modifiers: Vec::new(),
+            object_overrides: Vec::new(),
         };
         let raw = vec![
             crate::slicer::RawLayer {
@@ -3349,6 +4172,7 @@ mod tests {
             overhang_cooling: false,
             objects: &[],
             support: &support,
+            markers: &[],
         };
         let (gcode, _) = emit(&input, &planned).unwrap();
         let l0_end = gcode.find("; LAYER:1").unwrap();

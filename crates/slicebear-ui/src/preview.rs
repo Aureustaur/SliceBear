@@ -18,6 +18,7 @@ const BED_FILL: Color32 = Color32::from_rgb(46, 56, 68);
 const BED_GRID: Color32 = Color32::from_rgb(82, 98, 115);
 const BED_GRID_MAJOR: Color32 = Color32::from_rgb(126, 146, 166);
 const BED_OUTLINE: Color32 = Color32::from_rgb(168, 194, 214);
+const SEAM_MARKER_COLOR: Color32 = Color32::from_rgb(255, 208, 72);
 
 /// One-centimetre grid lines, with a brighter line every five centimetres.
 fn bed_grid_stroke(mm: f64) -> Stroke {
@@ -363,6 +364,8 @@ pub const OVERHANG_COLOR: Color32 = Color32::from_rgb(76, 172, 250);
 pub const BRIDGE_COLOR: Color32 = Color32::from_rgb(104, 134, 255);
 pub const BRIM_COLOR: Color32 = Color32::from_rgb(94, 174, 168);
 pub const IRONING_COLOR: Color32 = Color32::from_rgb(116, 205, 232);
+/// Colour of the active move and its nozzle marker while scrubbing inside a layer.
+pub const ACTIVE_MOVE_COLOR: Color32 = Color32::from_rgb(255, 238, 120);
 
 /// Parsed `; TYPE:...` feature role for PrusaSlicer-style toolpath colouring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -623,6 +626,23 @@ pub fn thermal_load_colour(flow_mm3_s: f32, ceiling_mm3_s: f32) -> Color32 {
 }
 
 impl Segment {
+    pub fn length_mm(&self) -> f64 {
+        let dx = self.b[0] - self.a[0];
+        let dy = self.b[1] - self.a[1];
+        (dx * dx + dy * dy).sqrt()
+    }
+
+    /// Role or move kind for the move scrubber readout.
+    pub fn move_label(&self) -> &'static str {
+        if self.extruding {
+            self.role.label()
+        } else if self.hop {
+            "Z-hop"
+        } else {
+            "Travel"
+        }
+    }
+
     /// Colour and line width for one move under the chosen overlay.
     pub fn colour(&self, mode: PreviewColor, ceiling_mm3_s: f32) -> (Color32, f32) {
         if self.hop && !self.extruding {
@@ -659,6 +679,8 @@ impl Segment {
 pub struct PreviewLayer {
     pub z: f64,
     pub segments: Vec<Segment>,
+    /// Outer-wall seam points in millimetres, parsed from `; SEAM: X Y` comments.
+    pub seam_markers: Vec<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -699,6 +721,14 @@ impl ToolpathPreview {
                 if let Some(kind) = comment.strip_prefix("TYPE:") {
                     role = FeatureRole::from_type_comment(kind);
                     support = matches!(role, FeatureRole::Support | FeatureRole::SupportInterface);
+                } else if let Some(seam) = comment.strip_prefix("SEAM:") {
+                    let values: Vec<f64> = seam
+                        .split_whitespace()
+                        .filter_map(|value| value.parse::<f64>().ok())
+                        .collect();
+                    if values.len() == 2 {
+                        current.seam_markers.push([values[0], values[1]]);
+                    }
                 } else if comment.starts_with("LAYER:") {
                     if seen_layer_comment {
                         preview.layers.push(std::mem::take(&mut current));
@@ -902,6 +932,7 @@ impl ToolpathPreview {
         pan: egui::Vec2,
         show_travel: bool,
         color_mode: PreviewColor,
+        active_move: Option<usize>,
     ) {
         let painter = painter.with_clip_rect(rect);
         draw_bed(&painter, rect, bed, zoom, pan);
@@ -920,7 +951,38 @@ impl ToolpathPreview {
                 Stroke::new(width, color),
             );
         }
+        for seam in &layer.seam_markers {
+            let pos = transform.point(*seam);
+            painter.circle_filled(pos, 3.0, SEAM_MARKER_COLOR);
+            painter.circle_stroke(
+                pos,
+                3.0_f32,
+                Stroke::new(1.0_f32, Color32::from_rgb(30, 35, 45)),
+            );
+        }
+        if let Some(segment) = active_move.and_then(|index| layer.segments.get(index)) {
+            paint_active_move(
+                &painter,
+                transform.point(segment.a),
+                transform.point(segment.b),
+                segment.extruding,
+            );
+        }
     }
+}
+
+/// Draw one highlighted segment with a nozzle marker at its end.
+pub fn paint_active_move(painter: &egui::Painter, a: Pos2, b: Pos2, extruding: bool) {
+    let halo = if extruding { 6.0_f32 } else { 4.5_f32 };
+    let core = if extruding { 3.0_f32 } else { 2.2_f32 };
+    painter.line_segment(
+        [a, b],
+        Stroke::new(halo, Color32::from_rgba_unmultiplied(10, 20, 30, 190)),
+    );
+    painter.line_segment([a, b], Stroke::new(core, ACTIVE_MOVE_COLOR));
+    painter.circle_filled(b, 4.5, Color32::from_rgba_unmultiplied(15, 18, 22, 235));
+    painter.circle_stroke(b, 4.5, Stroke::new(2.0_f32, ACTIVE_MOVE_COLOR));
+    painter.circle_filled(b, 1.4, Color32::WHITE);
 }
 
 fn word_value(line: &str, key: char) -> Option<f64> {
@@ -1685,6 +1747,8 @@ pub fn draw_meshes_3d(
                 let colour = match kind {
                     PaintKind::Support => Color32::from_rgb(72, 208, 132),
                     PaintKind::Block => Color32::from_rgb(236, 104, 76),
+                    PaintKind::SeamPrefer => Color32::from_rgb(64, 172, 255),
+                    PaintKind::SeamBlock => Color32::from_rgb(190, 96, 235),
                 };
                 shade(colour, 0.35 + 0.65 * lit)
             } else if is_face_target {
@@ -1828,6 +1892,105 @@ pub fn draw_toolpath_bed_backdrop(
     draw_bed_plate_3d(&painter, &project, bed, bed_min, bed_dims);
 }
 
+/// Draw the highlighted active move and nozzle marker over the 3D GPU pass.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_toolpath_active_move_3d(
+    painter: &egui::Painter,
+    rect: Rect,
+    bed: BedShape,
+    preview: &ToolpathPreview,
+    layer: usize,
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+    pan: egui::Vec2,
+    active_move: Option<usize>,
+) {
+    let Some(index) = active_move else {
+        return;
+    };
+    let Some(path_layer) = preview.layers.get(layer) else {
+        return;
+    };
+    let Some(segment) = path_layer.segments.get(index) else {
+        return;
+    };
+    let painter = painter.with_clip_rect(rect);
+    let (bed_min, bed_dims) = match bed {
+        BedShape::Box {
+            width_mm,
+            height_mm,
+        } => ([0.0, 0.0], [width_mm, height_mm]),
+        BedShape::Delta { radius_mm } => {
+            ([-radius_mm, -radius_mm], [2.0 * radius_mm, 2.0 * radius_mm])
+        }
+    };
+    let center = [
+        bed_min[0] + bed_dims[0] * 0.5,
+        bed_min[1] + bed_dims[1] * 0.5,
+    ];
+    let extent = bed_dims[0].max(bed_dims[1]) as f32;
+    let scale = (rect.width().min(rect.height()) * 0.68 / extent.max(1.0)) * zoom;
+    let project = |v: [f64; 3]| -> Pos2 {
+        project_mesh_point(v, center, yaw, pitch, scale, rect.center(), pan).0
+    };
+    paint_active_move(
+        &painter,
+        project([segment.a[0], segment.a[1], path_layer.z]),
+        project([segment.b[0], segment.b[1], path_layer.z]),
+        segment.extruding,
+    );
+}
+
+/// Draw seam markers for the selected layer over the 3D toolpath view.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_toolpath_seam_markers_3d(
+    painter: &egui::Painter,
+    rect: Rect,
+    bed: BedShape,
+    preview: &ToolpathPreview,
+    layer: usize,
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+    pan: egui::Vec2,
+) {
+    let Some(path_layer) = preview.layers.get(layer) else {
+        return;
+    };
+    if path_layer.seam_markers.is_empty() {
+        return;
+    }
+    let painter = painter.with_clip_rect(rect);
+    let (bed_min, bed_dims) = match bed {
+        BedShape::Box {
+            width_mm,
+            height_mm,
+        } => ([0.0, 0.0], [width_mm, height_mm]),
+        BedShape::Delta { radius_mm } => {
+            ([-radius_mm, -radius_mm], [2.0 * radius_mm, 2.0 * radius_mm])
+        }
+    };
+    let center = [
+        bed_min[0] + bed_dims[0] * 0.5,
+        bed_min[1] + bed_dims[1] * 0.5,
+    ];
+    let extent = bed_dims[0].max(bed_dims[1]) as f32;
+    let scale = (rect.width().min(rect.height()) * 0.68 / extent.max(1.0)) * zoom;
+    let project = |v: [f64; 3]| -> Pos2 {
+        project_mesh_point(v, center, yaw, pitch, scale, rect.center(), pan).0
+    };
+    for seam in &path_layer.seam_markers {
+        let pos = project([seam[0], seam[1], path_layer.z]);
+        painter.circle_filled(pos, 3.0, SEAM_MARKER_COLOR);
+        painter.circle_stroke(
+            pos,
+            3.0_f32,
+            Stroke::new(1.0_f32, Color32::from_rgb(30, 35, 45)),
+        );
+    }
+}
+
 /// Draw non-extruding travel and Z-hop lines for the active top layer over the GPU pass.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_toolpath_active_travels(
@@ -1900,6 +2063,7 @@ pub fn draw_toolpath_3d(
     pan: egui::Vec2,
     show_travel: bool,
     color_mode: PreviewColor,
+    active_move: Option<usize>,
 ) {
     let painter = painter.with_clip_rect(rect);
     painter.rect_filled(rect, 6.0, CANVAS_FILL);
@@ -2000,6 +2164,15 @@ pub fn draw_toolpath_3d(
                 );
             }
         }
+    }
+    if let Some(segment) = active_move.and_then(|index| preview.layers[current].segments.get(index))
+    {
+        paint_active_move(
+            &painter,
+            project([segment.a[0], segment.a[1], preview.layers[current].z]).0,
+            project([segment.b[0], segment.b[1], preview.layers[current].z]).0,
+            segment.extruding,
+        );
     }
 }
 
@@ -2231,6 +2404,14 @@ mod tests {
     }
 
     #[test]
+    fn parses_seam_markers_from_comments() {
+        let preview = ToolpathPreview::parse(
+            ";LAYER:0\n;Z:0.2\n; SEAM: 9.775 -9.775\nG0 X0 Y0\nG1 X1 Y0 E0.1\n",
+        );
+        assert_eq!(preview.layers[0].seam_markers, vec![[9.775, -9.775]]);
+    }
+
+    #[test]
     fn parses_the_melt_rate_and_fan_of_a_move() {
         let gcode = "\
 ; flow limit: 15.000 mm3/s (machine 22.000, material 15.000)
@@ -2292,6 +2473,51 @@ G1 X10 Y0 E0.5 F1800
         assert_eq!(
             travel.colour(PreviewColor::Cooling, 15.0),
             travel.colour(PreviewColor::Role, 15.0)
+        );
+    }
+
+    #[test]
+    fn move_labels_and_lengths_follow_the_segment_kind() {
+        let mut segment = Segment {
+            a: [0.0, 0.0],
+            b: [3.0, 4.0],
+            extruding: true,
+            arc: false,
+            hop: false,
+            flow_mm3_s: 0.0,
+            fan_pct: 100.0,
+            support: false,
+            role: FeatureRole::Bridge,
+        };
+        assert!((segment.length_mm() - 5.0).abs() < 1e-9);
+        assert_eq!(segment.move_label(), "Bridge infill");
+        segment.extruding = false;
+        assert_eq!(segment.move_label(), "Travel");
+        segment.hop = true;
+        assert_eq!(segment.move_label(), "Z-hop");
+    }
+
+    #[test]
+    fn bridge_paths_are_counted_and_named_for_the_legend() {
+        let gcode = "\
+; LAYER:0
+; Z:0.2
+G90
+G0 X0 Y0
+; TYPE:bridge
+G1 X10 Y0 E1 F1800
+; TYPE:model
+G1 X20 Y0 E2
+";
+        let preview = ToolpathPreview::parse(gcode);
+        assert!(preview.role_path_mm[FeatureRole::Bridge.index()] > 0.0);
+        assert!(FeatureRole::Bridge.label().contains("Bridge"));
+        assert_eq!(FeatureRole::Bridge.color(), BRIDGE_COLOR);
+        assert_eq!(
+            preview.layers[0].segments[0]
+                .colour(PreviewColor::Role, 15.0)
+                .0,
+            BRIDGE_COLOR
         );
     }
 

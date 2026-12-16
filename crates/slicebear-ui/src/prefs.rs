@@ -39,6 +39,10 @@ pub struct UiPrefs {
     pub spools_tab_enabled: bool,
     /// Auto-detect BenchBear on startup and auto-sync spools when available.
     pub benchbear_auto_sync: bool,
+    /// Log sent print jobs to BenchBear with `POST /api/printing/jobs`.
+    pub benchbear_log_jobs: bool,
+    /// Mark logged BenchBear jobs done when the printer reports completion.
+    pub benchbear_sync_job_completion: bool,
     /// Base URL for local BenchBear instance.
     pub benchbear_url: String,
     /// Only set when the Print Settings differ from the profile.
@@ -68,6 +72,8 @@ impl Default for UiPrefs {
             check_updates_on_launch: false,
             spools_tab_enabled: true,
             benchbear_auto_sync: false,
+            benchbear_log_jobs: false,
+            benchbear_sync_job_completion: false,
             benchbear_url: "http://127.0.0.1:8090".to_string(),
             print: None,
         }
@@ -138,6 +144,8 @@ mod tests {
             check_updates_on_launch: true,
             spools_tab_enabled: true,
             benchbear_auto_sync: true,
+            benchbear_log_jobs: true,
+            benchbear_sync_job_completion: true,
             benchbear_url: "http://127.0.0.1:8090".to_string(),
             machine: "bearpole".to_string(),
             material: "pla".to_string(),
@@ -168,6 +176,11 @@ mod tests {
         assert_eq!(prefs.theme, ThemeMode::Dark);
         assert_eq!(prefs.machine, "");
         assert!(prefs.auto_prepare, "the Quick setting default is on");
+        assert!(!prefs.benchbear_log_jobs, "print job logging is opt-in");
+        assert!(
+            !prefs.benchbear_sync_job_completion,
+            "completion sync is opt-in"
+        );
         assert!(prefs.print.is_none());
     }
 

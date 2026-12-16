@@ -328,6 +328,23 @@ impl Inventory {
         self.get(self.selected?)
     }
 
+    /// Check whether the selected spool has enough grams for the next print.
+    /// Returns `None` when no spool is selected, the estimate is not positive, or
+    /// the spool has enough filament.
+    pub fn stock_warning(&self, needed_g: f64) -> Option<StockWarning> {
+        if !needed_g.is_finite() || needed_g <= 0.0 {
+            return None;
+        }
+        let spool = self.selected()?;
+        let short_g = needed_g - spool.remaining_g;
+        (short_g > 0.01).then(|| StockWarning {
+            spool_name: spool.name.clone(),
+            remaining_g: spool.remaining_g,
+            needed_g,
+            short_g,
+        })
+    }
+
     /// Subtract the used filament from a spool. The result names the spool so the
     /// caller can put it in the notice.
     pub fn take_grams(&mut self, id: u64, grams: f64) -> Option<StockUse> {
@@ -350,6 +367,15 @@ pub struct StockUse {
     pub used_g: f64,
     pub left_g: f64,
     pub short: bool,
+}
+
+/// A selected spool that does not have enough filament for the estimated print.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StockWarning {
+    pub spool_name: String,
+    pub remaining_g: f64,
+    pub needed_g: f64,
+    pub short_g: f64,
 }
 
 pub fn hex_to_rgb(text: &str) -> Option<[u8; 3]> {
@@ -455,6 +481,24 @@ mod tests {
         assert_eq!(back.spools[0].name, "PLA Black");
         assert_eq!(back.selected, Some(id));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn stock_warning_reports_a_short_selected_spool() {
+        let mut inventory = Inventory::default();
+        assert!(inventory.stock_warning(50.0).is_none());
+        let id = inventory.add(spool("PLA Black"));
+        inventory.selected = Some(id);
+        inventory.spools[0].remaining_g = 40.0;
+        assert!(inventory.stock_warning(25.0).is_none());
+        let warning = inventory.stock_warning(60.0).expect("short spool warning");
+        assert_eq!(warning.spool_name, "PLA Black");
+        assert_eq!(warning.remaining_g, 40.0);
+        assert_eq!(warning.needed_g, 60.0);
+        assert!((warning.short_g - 20.0).abs() < 1e-9);
+        assert!(inventory.stock_warning(0.0).is_none());
+        inventory.selected = None;
+        assert!(inventory.stock_warning(60.0).is_none());
     }
 
     #[test]

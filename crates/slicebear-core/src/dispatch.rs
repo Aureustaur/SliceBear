@@ -73,6 +73,14 @@ pub fn status(profile: &MachineProfile) -> Result<Option<PrinterStatus>> {
     }
 }
 
+/// How a tracked sent print ended, as reported by the printer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrintOutcome {
+    Completed,
+    Stopped(String),
+    TimedOut,
+}
+
 /// What a successful dispatch did. The target is safe to print: it never contains an API
 /// key or request body.
 #[derive(Debug, Clone)]
@@ -268,6 +276,113 @@ fn send_octoprint(
         started: network.auto_start_print,
         woke,
     })
+}
+
+/// Poll the printer until the named print completes, stops, or `timeout` passes.
+///
+/// Only Moonraker and OctoPrint have a live job state. The watch waits until the
+/// named file is seen printing, so a stale `complete` or `operational` state from
+/// an earlier print cannot finish a new job. Transient status errors are ignored.
+pub fn wait_for_completion(
+    profile: &MachineProfile,
+    filename: &str,
+    timeout: Duration,
+) -> PrintOutcome {
+    let Some(network) = profile.network.as_ref() else {
+        return PrintOutcome::TimedOut;
+    };
+    if !matches!(network.protocol.as_str(), "moonraker" | "octoprint") {
+        return PrintOutcome::TimedOut;
+    }
+    let protocol = network.protocol.clone();
+    wait_for_completion_with(&protocol, filename, timeout, Duration::from_secs(5), || {
+        status(profile)
+    })
+}
+
+fn wait_for_completion_with<F>(
+    protocol: &str,
+    filename: &str,
+    timeout: Duration,
+    poll_interval: Duration,
+    mut read: F,
+) -> PrintOutcome
+where
+    F: FnMut() -> Result<Option<PrinterStatus>>,
+{
+    let deadline = std::time::Instant::now() + timeout;
+    let mut seen_printing = false;
+    loop {
+        if let Ok(Some(status)) = read() {
+            if let Some(outcome) = check_completion(protocol, &status, filename, &mut seen_printing)
+            {
+                return outcome;
+            }
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return PrintOutcome::TimedOut;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(poll_interval.min(remaining));
+    }
+}
+
+fn check_completion(
+    protocol: &str,
+    status: &PrinterStatus,
+    filename: &str,
+    seen_printing: &mut bool,
+) -> Option<PrintOutcome> {
+    let job_matches = status
+        .job
+        .as_deref()
+        .is_some_and(|job| same_job_name(job, filename));
+    let job_ok = job_matches || status.job.is_none();
+    let state = status.state.to_ascii_lowercase();
+    match protocol {
+        "moonraker" => match state.as_str() {
+            "printing" | "paused" if job_matches => {
+                *seen_printing = true;
+                None
+            }
+            "complete" if *seen_printing && job_ok => Some(PrintOutcome::Completed),
+            "standby" | "error" | "cancelled" | "canceled" if *seen_printing && job_ok => {
+                Some(PrintOutcome::Stopped(state))
+            }
+            _ => None,
+        },
+        "octoprint" => match state.as_str() {
+            "printing" | "paused" | "starting" | "finishing" | "resuming" if job_matches => {
+                *seen_printing = true;
+                None
+            }
+            "operational" if *seen_printing && job_ok => {
+                if status.progress.unwrap_or(0.0) >= 0.99 {
+                    Some(PrintOutcome::Completed)
+                } else {
+                    Some(PrintOutcome::Stopped("interrupted".to_string()))
+                }
+            }
+            "cancelling" | "cancelled" | "canceled" if *seen_printing => {
+                Some(PrintOutcome::Stopped(state))
+            }
+            _ if *seen_printing
+                && (state.starts_with("error") || state.contains("after error")) =>
+            {
+                Some(PrintOutcome::Stopped(state))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn same_job_name(reported: &str, expected: &str) -> bool {
+    fn basename(path: &str) -> &str {
+        path.rsplit(['/', '\\']).next().unwrap_or(path)
+    }
+    basename(reported.trim()).eq_ignore_ascii_case(basename(expected.trim()))
 }
 
 fn get_text(
@@ -740,6 +855,140 @@ Connection: close
             .to_string();
         let _ = handle.join().unwrap();
         assert!(error.contains("HTTP 500"), "{error}");
+    }
+
+    fn status_of(state: &str, job: Option<&str>, progress: Option<f64>) -> PrinterStatus {
+        PrinterStatus {
+            state: state.to_string(),
+            job: job.map(str::to_string),
+            progress,
+        }
+    }
+
+    fn watch(
+        protocol: &str,
+        filename: &str,
+        timeout: Duration,
+        script: Vec<PrinterStatus>,
+    ) -> PrintOutcome {
+        let mut steps = script.into_iter();
+        wait_for_completion_with(
+            protocol,
+            filename,
+            timeout,
+            Duration::from_millis(1),
+            || Ok(steps.next()),
+        )
+    }
+
+    #[test]
+    fn waiting_for_a_moonraker_print_finishes_on_complete() {
+        let outcome = watch(
+            "moonraker",
+            "cube.gcode",
+            Duration::from_secs(1),
+            vec![
+                status_of("printing", Some("cube.gcode"), Some(0.5)),
+                status_of("complete", Some("cube.gcode"), Some(1.0)),
+            ],
+        );
+        assert_eq!(outcome, PrintOutcome::Completed);
+    }
+
+    #[test]
+    fn waiting_for_a_queued_moonraker_print_needs_a_start_first() {
+        let outcome = watch(
+            "moonraker",
+            "cube.gcode",
+            Duration::from_secs(1),
+            vec![
+                status_of("standby", Some("cube.gcode"), None),
+                status_of("printing", Some("cube.gcode"), Some(0.1)),
+                status_of("complete", Some("cube.gcode"), Some(1.0)),
+            ],
+        );
+        assert_eq!(outcome, PrintOutcome::Completed);
+    }
+
+    #[test]
+    fn a_stale_complete_state_does_not_finish_a_job() {
+        let outcome = watch(
+            "moonraker",
+            "cube.gcode",
+            Duration::ZERO,
+            vec![status_of("complete", Some("cube.gcode"), Some(1.0))],
+        );
+        assert_eq!(outcome, PrintOutcome::TimedOut);
+    }
+
+    #[test]
+    fn waiting_for_an_octoprint_print_finishes_at_full_progress() {
+        let outcome = watch(
+            "octoprint",
+            "cube.gcode",
+            Duration::from_secs(1),
+            vec![
+                status_of("printing", Some("cube.gcode"), Some(0.4)),
+                status_of("operational", Some("cube.gcode"), Some(1.0)),
+            ],
+        );
+        assert_eq!(outcome, PrintOutcome::Completed);
+    }
+
+    #[test]
+    fn an_octoprint_cancelled_print_stops_when_progress_resets() {
+        let outcome = watch(
+            "octoprint",
+            "cube.gcode",
+            Duration::from_secs(1),
+            vec![
+                status_of("printing", Some("cube.gcode"), Some(0.4)),
+                status_of("operational", Some("cube.gcode"), None),
+            ],
+        );
+        assert_eq!(outcome, PrintOutcome::Stopped("interrupted".to_string()));
+    }
+
+    #[test]
+    fn an_octoprint_error_stops_the_watch() {
+        let outcome = watch(
+            "octoprint",
+            "cube.gcode",
+            Duration::from_secs(1),
+            vec![
+                status_of("printing", Some("cube.gcode"), Some(0.4)),
+                status_of("Error: SerialException", Some("cube.gcode"), Some(0.4)),
+            ],
+        );
+        assert_eq!(
+            outcome,
+            PrintOutcome::Stopped("error: serialexception".to_string())
+        );
+    }
+
+    #[test]
+    fn a_completed_print_with_another_name_is_ignored() {
+        let outcome = watch(
+            "moonraker",
+            "cube.gcode",
+            Duration::ZERO,
+            vec![status_of("complete", Some("other.gcode"), Some(1.0))],
+        );
+        assert_eq!(outcome, PrintOutcome::TimedOut);
+    }
+
+    #[test]
+    fn a_cancelled_print_stops_the_watch_without_completing() {
+        let outcome = watch(
+            "moonraker",
+            "cube.gcode",
+            Duration::from_secs(1),
+            vec![
+                status_of("printing", Some("cube.gcode"), Some(0.2)),
+                status_of("cancelled", Some("cube.gcode"), Some(0.2)),
+            ],
+        );
+        assert_eq!(outcome, PrintOutcome::Stopped("cancelled".to_string()));
     }
 
     #[test]

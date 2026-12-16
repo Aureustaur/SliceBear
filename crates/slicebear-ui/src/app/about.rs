@@ -167,6 +167,33 @@ impl SliceBearApp {
                     {
                         self.prefs_changed_at = Some(std::time::Instant::now());
                     }
+                    if ui
+                        .checkbox(
+                            &mut self.benchbear_log_jobs,
+                            "Log print jobs to BenchBear when sending",
+                        )
+                        .on_hover_text(
+                            "Create a BenchBear print job when Send to Printer succeeds. Offline BenchBear never blocks the send.",
+                        )
+                        .changed()
+                    {
+                        self.prefs_changed_at = Some(std::time::Instant::now());
+                    }
+                    if ui
+                        .add_enabled(
+                            self.benchbear_log_jobs,
+                            egui::Checkbox::new(
+                                &mut self.benchbear_sync_job_completion,
+                                "Mark logged jobs done when the printer reports completion",
+                            ),
+                        )
+                        .on_hover_text(
+                            "Poll Moonraker or OctoPrint while SliceBear stays open and mark the logged BenchBear job done when the print completes. BenchBear deducts the linked spool once.",
+                        )
+                        .changed()
+                    {
+                        self.prefs_changed_at = Some(std::time::Instant::now());
+                    }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label("BenchBear URL:");

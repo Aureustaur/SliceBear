@@ -410,6 +410,13 @@ impl SliceBearApp {
                 }
                 ui.end_row();
             });
+        for warning in slicebear_core::config::polymer_temperature_warnings(
+            slicebear_core::config::Polymer::from_label(&self.filament_edits.polymer),
+            self.filament_edits.nozzle_temp_c as f64,
+            self.filament_edits.bed_temp_c as f64,
+        ) {
+            ui.label(RichText::new(warning).color(palette.warn_text));
+        }
         if let Some(machine) = self
             .catalog
             .as_ref()

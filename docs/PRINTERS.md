@@ -358,6 +358,36 @@ run a low-flow pass over each exposed top skin. The pass uses 0.1 mm lines at 10
 flow; `ironing_spacing_mm` and `ironing_flow_pct` change those values. It prints only
 the topmost layer of each local top, not every solid top shell layer.
 
+Fuzzy skin is off by default and applies to outer perimeters only. `fuzzy_skin_thickness_mm`
+(`0 .. 1.5`, default `0`, where `0` disables it), `fuzzy_skin_point_dist_mm` (`0.1 .. 5`,
+default `0.8`) and `fuzzy_skin_seed` (unsigned integer, default `0`) control it. The emitter
+resamples each outer perimeter at the point distance and offsets each point along the local
+normal by a deterministic seeded hash plus sine of its `(x, y, z)` coordinates, scaled by the
+thickness. If a machine-envelope check rejects an offset, that point stays at its original
+position. Fuzzy paths skip arc fitting and decimation and the emitted G-code must pass the
+normal envelope audit. Use `--fuzzy-skin-thickness`, `--fuzzy-skin-point-dist` and
+`--fuzzy-skin-seed`, or the advanced **Print Settings** controls.
+
+Gradual infill is off by default. `gradual_infill_steps` (`0 .. 8`, default `0`) and
+`gradual_infill_step_height_mm` (`0.2 .. 20`, default `1.0`) halve sparse infill density at
+each height band toward the middle of the model, starting from both the bottom and top skins.
+Solid skins keep their normal dense fill, and explicit Z-range or per-object infill overrides
+still apply before the halving. Use `--gradual-infill-steps` and
+`--gradual-infill-step-height`, or the advanced **Print Settings** controls.
+
+`bridge_flow_ratio` (`0.5 .. 1.5`, default `1.0`) multiplies extrusion on bridge solid-infill
+paths; non-bridge solid infill and sparse infill keep their normal flow. Use
+`--bridge-flow-ratio` or the advanced **Print Settings** control.
+
+Graduated overhang slowdown is off by default under `[speeds]`. Set
+`overhang_slowdown_enabled = true` to cap perimeter speed by overhang exposure:
+`overhang_10_pct_mm_s` (10–25%, default `60`), `overhang_25_pct_mm_s` (25–50%, default `45`),
+`overhang_50_pct_mm_s` (50–75%, default `30`) and `overhang_75_pct_mm_s` (75%+, default `20`).
+Each value accepts `1 .. 200` mm/s; bridges and infill are not capped. The Speeds card in
+**Print Settings** edits the toggle and all four tier speeds. Tree support XY clearance is
+set by `tree_clearance_mm` in the table above (desktop **XY model clearance**, `0 .. 4` mm,
+default `0.6`).
+
 XY dimensional compensation is off by default. `xy_contour_compensation_mm`
 (`-1 .. 1`, default `0`) moves outer contours before slicing: positive values enlarge
 the outside and negative values shrink it. `xy_hole_compensation_mm` (`-1 .. 1`,
@@ -378,6 +408,19 @@ slicer rejects the plate when a part does not fit. The mode needs one object per
 (the `slice_plate`/packed-plate path) and does not support tree supports. Between parts
 the nozzle lifts to the machine's gantry clearance, travels at that Z, then descends
 at the next part.
+
+Pause and manual filament color change markers are per-slice runtime options, not
+profile keys. Use repeatable CLI flags `--pause-at <LAYER>` and
+`--color-change-at <LAYER>`, or **Pause here** / **Color change here** in the
+**Layers** view. Layers are zero-based and match the emitted `; LAYER:<n>`
+comment. The emitter places the command immediately after that boundary comment
+and parks first: it closes the active object, retracts if needed, lifts to safe Z,
+moves to the plate center, waits with `M400`, then emits `PAUSE` for Klipper or
+`M0` (pause) / `M600` (color change) for Marlin. It restores `G90` and `M83`,
+resumes over the first path above the print, and lets the normal layer move lower
+the nozzle. `; PARK:` and `; RESUME:` comments mark the transition. A marker past
+the last layer is an error, and the app clears markers when a plate is repacked or
+a model changes because the layer numbering changes.
 
 Perimeter path order can be selected with `wall_ordering = "inner_outer"` (the
 compatibility default), `"outer_inner"` or `"inner_outer_inner"`. The latter prints the
@@ -403,6 +446,14 @@ checked by the regular machine-envelope and feedrate audit. The ramp is split at
 configured step boundaries, including when those boundaries fall inside a long contour
 edge. Position selects the nearest current nozzle position, aligns the seam point with
 the previous layer, or starts at the rear (maximum Y) side of the perimeter.
+
+Painted seam zones override the position choice. In `slicebear-ui`, the **Seam enforcer**
+brush marks faces where outer-wall seams should go, and the **Seam blocker** brush marks
+faces where seams should stay away. The planner prefers a painted enforcer, then a neutral
+vertex, and avoids painted blockers; a blocker wins at a point that touches both. Seam
+placement uses these marks even when scarf seams are off. The emitter writes `; SEAM: X Y`
+comments for closed outer perimeters, and Layers view shows the points as yellow dots on
+the selected layer.
 
 `print.perimeter_engine = "arachne"` enables sampled variable-width paths for simple
 elongated thin walls, using a fixed one-to-four bead count across each feature, plus
@@ -505,7 +556,9 @@ import adds a caution to check it before printing.
 which thermal constants to use. The heater-limited flow estimate and the dynamic
 temperature window both read it, so PETG is not modelled as PLA. An imported
 material takes the polymer from the vendor filament type; leave the key out and
-the material is PLA.
+the material is PLA. A polymer that conflicts with `nozzle_temp_c` or `bed_temp_c`
+does not stop the slice, but it adds a warning to the slice report, CLI output,
+filament editor and desktop **Last slice** panel.
 
 `density_g_cm3` (`0.5 .. 3.0`, default `1.24`) sets the filament density used
 for the grams estimate. Optional `cost_per_kg` (`>= 0`) and `currency` (at most 8
@@ -533,11 +586,19 @@ works.
 
 ## `[gcode]`
 
-`start` and `end` must be non-empty. Only `{bed_temp}`, `{nozzle_temp}`,
-`{machine}`, `{material}` and `{safe_z}` may appear as placeholders; any other
-brace expression is a configuration error. The templates are audited like
-generated code, so a `G1 Z…` in a start macro must respect the machine's Z
-ceiling (see `[motion]`).
+`start` and `end` must be non-empty. `pause` and `filament_change` are optional
+strings; when empty or omitted, layer markers emit the firmware default
+(`PAUSE` on Klipper, or `M0` / `M600` on Marlin), and when set they replace that
+command. Only `{bed_temp}`, `{nozzle_temp}`, `{machine}`, `{material}` and
+`{safe_z}` may appear as placeholders in these four templates; any other brace
+expression is a configuration error. The templates are audited like generated
+code, so a `G1 Z…` in a start macro must respect the machine's Z ceiling (see
+`[motion]`).
+
+The desktop app's **Printers** page edits all four templates in **Custom G-code**
+and the common build settings in **Build Volume** and **Extruder & Nozzle**. A
+save writes multiline templates as TOML literal strings and keeps the comments
+around the edited keys; an invalid profile is rejected before the file changes.
 
 ## `[traits]` (optional)
 
@@ -757,6 +818,12 @@ On slice, spool calibration resolves in precedence order:
 
 In `slicebear-ui`, open the **Spools** tab and use the **Printer scope** selector (`Default (all printers)` or a specific printer) to inspect or edit overrides; the Plater sidebar displays the resolved summary as `Spool tuning (<machine_id>)`. Use **Send to BenchBear** and **Get from BenchBear** in the **Spools** tab for manual two-way sync with BenchBear (`v1.9.0+`), which stores the same per-printer map in SQLite and preserves `[spools.machines.<machine_id>]` entries on round-trip push.
 
+SliceBear can also log each sent print as a BenchBear job. Turn on **Log print job to BenchBear** beside **Send to Printer**, or in **Settings → BenchBear Integration**; the app saves this in `ui.toml` as `benchbear_log_jobs` (off by default). After a successful printer upload, SliceBear reads `GET /api/printing` to map the active machine profile id and active spool id to BenchBear's numeric row ids through each row's `slicebear_id`. It then posts to `POST /api/printing/jobs` with title (the G-code file name), `file_path`, `kind = "gcode"`, `grams_used` from the slice estimate, `minutes` rounded to the nearest minute (minimum 1), `status = "printing"` when the printer started the job or `"queued"` otherwise, the resolved `machine_id` and `spool_id`, and notes containing the SliceBear ids. If a machine or spool has not been synced to BenchBear yet, the job still records with a null link and a note that says which row is missing. Logging runs after the printer send returns, so BenchBear being offline never blocks or fails printing; the app adds a non-fatal notice with the log result.
+
+To keep BenchBear stock accurate, turn on **Mark logged jobs done on completion** beside the logging checkbox or in **Settings → BenchBear Integration**; it is saved as `benchbear_sync_job_completion` in `ui.toml` (off by default, enabled only when job logging is on). After the job is logged with a BenchBear id, SliceBear polls the printer every 5 seconds while the app stays open for up to 24 hours. The watch waits until the named file is seen `printing` or `paused`, so a stale `complete` or `operational` state from an earlier print cannot mark the new job done. Moonraker then completes on `complete` and stops on `standby`, `error` or `cancelled`. OctoPrint completes when a print it saw `printing` returns to `operational` at 99% or more progress; `operational` with lower or missing progress stops as interrupted, and cancellation or error states stop without marking the job done. On completion SliceBear calls `POST /api/printing/jobs/{id}/status` with `{"status":"done"}`. BenchBear deducts the linked spool once the first time the job becomes `done`. A stopped print, timeout or BenchBear error adds a non-fatal notice and never changes the printer send. A print that finishes before the first status check sees it printing is not marked done automatically.
+
+Before dispatch, SliceBear also checks the active spool's `remaining_g` against the slice estimate. If the spool is short, the footer shows **Low spool: X g left, Y g needed (spool name)** and the **Send to Printer** tooltip gives the shortfall. This is a warning only; replace or refill the spool, or correct the spool weight in **Spools**, before starting.
+
 ## Mesh health and repair
 
 SliceBear checks each mesh before slicing and repairs common STL defects with a
@@ -780,9 +847,21 @@ shows an **OK**, **Repaired**, or **! Mesh** badge in the Models list, **Repair 
 the part context menu runs the pass on demand, and **Auto-repair meshes** toggles the
 automatic pass on import and before slicing.
 
+The boundary fill pass groups coplanar loops and bridges inner hole loops into the outer
+cap before ear clipping, so hollow cross-sections stay open instead of being sealed across
+the bore. In the Plater, **Planar cut...** (Models list menu, part right-click menu, or
+selected-part panel) opens a plane dialog with **X mid** / **Y mid** / **Z mid** shortcuts,
+editable normal and distance, and a bounds hint. **Slice in half** cuts a manifold part
+along `n · p = d` into two numbered watertight halves seated at Z = 0, then repacks the
+plate; Undo and Redo restore and reapply the cut. Check **Dowel sockets** to add matching
+blind cylindrical holes to both cut faces for separate alignment pins. Set **Sockets**
+(1–4), **Diameter** and **Depth**. Sockets keep 1 mm of wall, spacing and bottom
+clearance. The cut reports an error in the dialog when the cross-section is too small or
+the depth breaks through a half.
+
 To save the result, run `slicebear repair <in> -o <out>` or use **Export STL...** in the
 Models list or part context menu. Both write a deterministic binary STL with a fixed
-header and the repaired (or split) mesh. A repaired mesh loaded back from the exported
+header and the repaired (or split or cut) mesh. A repaired mesh loaded back from the exported
 file stays watertight. The desktop export uses the part's current plate position and
 transform when the plate is packed; the CLI exports the repaired mesh coordinates as
 loaded.

@@ -4,6 +4,42 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## v1.24.0 — 2026-12-16
+
+Adds part-prep and calibration tools, layer-level print control and modifiers, portable 3MF project files, planar cutting with dowel sockets, seam paint, surface finishes, editable printer profiles, and BenchBear print-job logging with spool preflight and completion sync.
+
+### Slicer & CLI
+
+- **Split to objects.** Multi-shell STLs and 3MFs split into independent plate parts with paint kept and one-step Undo and Redo.
+- **Mirror and per-axis scale.** Adds **Mirror X / Y / Z** and locked or independent X/Y/Z scale. Odd mirror counts flip triangle winding so normals and overhang checks stay outward.
+- **XY hole, XY contour and elephant-foot compensation.** Offsets outer contours and holes independently on every layer and insets the first layer for elephant-foot clearance. CLI flags, runtime overrides, profile saving and Print Settings sliders share the same validated ranges.
+- **Binary STL export and repair command.** `Mesh::write_binary_stl`, **Export STL...** in the part menus, and `slicebear repair <in> -o <out>` write deterministic binary STL after repair or split.
+- **Layer pause and color-change markers.** `--pause-at` / `--color-change-at` and Plater markers emit safe park/resume blocks with `PAUSE`, `M0` or `M600` at exact layer boundaries and draw ticks on the Layers scrub bar.
+- **Height-range and per-object modifiers.** Plate-wide Z bands can change layer height, perimeters and infill density; selected parts can override perimeter count and sparse infill. Modifiers save with the plate and validate before slicing.
+- **Overlapping-shell union and polymer warnings.** Non-zero fill turns overlapping closed shells into one solid while opposite-winding holes stay hollow. Polymer temperature mismatches with the nozzle or bed settings show in the filament editor, CLI and Plater notice.
+- **Role time and mass breakdown.** `Stats` splits print seconds and filament grams by outer wall, inner wall, infill, solid, support and travel, shown in the **Last slice** card.
+- **Planar cut with dowel sockets.** `CutPlane`, `cut_mesh` and `cut_mesh_with_options` split a watertight part along any plane into two capped manifold halves at `z = 0`, optionally with matching blind dowel sockets.
+- **Seam enforcer and blocker paint.** New seam paint modes steer outer-wall seam placement; closed perimeters write `; SEAM: X Y` comments for preview markers.
+- **3MF project save and load.** Writes a standard 3MF package plus `Metadata/slicebear_project.toml` with plates, transforms, paint, markers, modifiers, settings and selected machine/material/spool IDs. Opening the `.3mf` restores the workspace without repacking.
+- **Fuzzy skin, gradual infill and bridge flow.** Adds deterministic fuzzy outer walls, banded gradual sparse infill, bridge extrusion flow scaling, and CLI flags and Print Settings controls for all six values. Graduated overhang slowdown and tree XY clearance are verified and documented.
+- **Custom printer profile editing.** The Printers page edits build volume, filament diameter and custom Start, End, Pause and Filament change G-code while preserving comments and validating before writing.
+
+### Desktop app & Plater
+
+- **Part tools in the Plater.** Split to objects, mirror, scale, repair, binary STL export, planar cut and Undo/Redo are available from the model list, selected-part panel and 3D right-click menu.
+- **Planar cut dialog.** Offers X/Y/Z midplanes, editable normal and distance, bounds hint, dowel socket count/diameter/depth, and clear errors for invalid cuts or sockets.
+- **Project files.** **Save project...** writes all plates as `.3mf`; opening the file through the path box, drag-and-drop or CLI restores the exact workspace.
+- **Layers and inspection.** The intra-layer move slider highlights the active move with a nozzle marker in 2D and 3D, and the role legend and breakdown card show bridge infill and per-role time, mass and cost.
+- **Modifiers and paint.** Selected parts gain a **Modifiers** drawer and a plate-wide height-band editor; Paint adds seam enforcer and blocker brushes, and seam markers draw in Layers view.
+- **Viewport caliper.** **Measure** (`T`) snaps to vertices, edges or faces and shows distance plus `dx`, `dy`, `dz` in mm under orbit, pan and zoom.
+- **BenchBear controls.** The send footer gains **Log print job to BenchBear** and **Mark logged jobs done on completion**, and the same settings appear in **Settings → BenchBear Integration**, saved in `ui.toml`.
+- **Spool stock preflight.** When the selected spool has less filament than the slice estimate, the footer shows a **Low spool** warning and the send tooltip gives the shortfall without blocking the send.
+
+### BenchBear integration
+
+- **Print-job logging on send.** After a successful printer upload, SliceBear resolves the machine and active spool through `GET /api/printing` (`slicebear_id` to numeric IDs) and posts a `gcode` job to `POST /api/printing/jobs` with the file name/path, estimated grams/minutes, status, links and SliceBear IDs in the notes. Unsynced rows still record with null links, and BenchBear errors never block or fail the printer send.
+- **Optional completion sync.** While SliceBear stays open, it polls Moonraker or OctoPrint for up to 24 hours after logging a job with an ID. Once the named print is seen printing and then completes, it posts `{"status":"done"}` to `POST /api/printing/jobs/{id}/status`, so BenchBear deducts the linked spool once. Cancelled, errored, interrupted or timed-out prints stop without marking the job done.
+
 ## v1.23.0 — 2026-12-15
 
 Adds native 3D mesh diagnostics and automatic repair in `slicebear-core`, a `--no-repair` CLI opt-out, and mesh health badges and repair actions in the desktop app.

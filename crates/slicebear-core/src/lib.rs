@@ -6,6 +6,7 @@
 //! infill planning with `i_overlay` -> envelope-checked G-code -> audit.
 
 pub mod arc_fitting;
+pub mod benchbear;
 pub mod best_practices;
 pub mod calibration;
 pub mod config;
@@ -22,6 +23,7 @@ pub mod objects;
 pub mod paint;
 pub mod physics;
 pub mod placement;
+pub mod planar_cut;
 pub mod planner;
 pub mod preset;
 pub mod quick_tune;
@@ -33,8 +35,9 @@ pub mod thermal;
 pub mod thumbnail;
 pub mod updater;
 
+pub use benchbear::{LoggedPrintJob, PrintJobLog};
 pub use config::{FlowLimit, MachineProfile, Material, MaterialLibrary};
-pub use dispatch::DispatchReport;
+pub use dispatch::{DispatchReport, PrintOutcome};
 pub use error::{Error, Result};
 pub use gcode::{Audit, Stats};
 pub use machine::{Machine, Point3};
@@ -42,6 +45,7 @@ pub use mesh::{Mesh, ModelInfo};
 pub use mesh_repair::{split_components, split_components_indexed, MeshDiagnostics, RepairReport};
 pub use paint::{PaintKind, PaintedFace};
 pub use placement::{orient, overlapping_pairs, pack_parts, pack_plates, PackedPart, PackedPlate};
+pub use planar_cut::{cut_mesh, cut_mesh_with_options, CutOptions, CutPlane, DowelSockets};
 pub use planner::{InfillPattern, PlanSettings, PlannedLayer};
 pub use preset::{Preset, PresetParams};
 
@@ -75,6 +79,53 @@ pub mod paths {
     }
 }
 
+/// The kind of manual intervention requested at a layer boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LayerMarkerKind {
+    Pause,
+    FilamentChange,
+}
+
+impl LayerMarkerKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::FilamentChange => "color change",
+        }
+    }
+}
+
+/// A pause or filament swap at a zero-based `; LAYER:<n>` boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LayerMarker {
+    pub layer: usize,
+    pub kind: LayerMarkerKind,
+}
+
+/// Overrides for one Z band of the print.
+///
+/// A layer belongs to the band when its top Z is at least `z_min_mm` and less than
+/// `z_max_mm`. Bands apply in list order; a later value wins over an earlier one.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ZRangeModifier {
+    pub z_min_mm: f64,
+    pub z_max_mm: f64,
+    pub layer_height_mm: Option<f64>,
+    pub perimeters: Option<u32>,
+    pub infill_density: Option<f64>,
+}
+
+/// Overrides for one part on the plate.
+///
+/// `object` is the zero-based part index on the active plate. Printer paths are
+/// matched to the part hull, and the override wins over a Z-band value.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ObjectOverride {
+    pub object: usize,
+    pub perimeters: Option<u32>,
+    pub infill_density: Option<f64>,
+}
+
 /// Optional command line overrides applied on top of the preset.
 #[derive(Debug, Clone, Default)]
 pub struct Overrides {
@@ -101,6 +152,15 @@ pub struct Overrides {
     pub elephant_foot_compensation_mm: Option<f64>,
     /// Run or skip the low-flow ironing pass. `None` keeps the profile value.
     pub ironing: Option<bool>,
+    /// Outer-wall fuzzy skin amplitude, distance and seed. `None` keeps the profile value.
+    pub fuzzy_skin_thickness_mm: Option<f64>,
+    pub fuzzy_skin_point_dist_mm: Option<f64>,
+    pub fuzzy_skin_seed: Option<u32>,
+    /// Gradual sparse-infill halving steps and step height.
+    pub gradual_infill_steps: Option<u32>,
+    pub gradual_infill_step_height_mm: Option<f64>,
+    /// Bridge extrusion multiplier. `None` keeps the profile value.
+    pub bridge_flow_ratio: Option<f64>,
     /// Print one object at a time. `None` keeps the profile value.
     pub sequential: Option<bool>,
     /// Optional runtime override for the perimeter path sequence.
@@ -122,6 +182,12 @@ pub struct Overrides {
     pub pressure_advance: Option<f64>,
     pub retract_override_mm: Option<f64>,
     pub wipe_mm: Option<f64>,
+    /// Pause and manual filament change markers, indexed like `; LAYER:<n>`.
+    pub layer_markers: Vec<LayerMarker>,
+    /// Per-Z-band layer height, perimeter and infill overrides.
+    pub z_range_modifiers: Vec<ZRangeModifier>,
+    /// Per-part perimeter and infill overrides, keyed by plate part index.
+    pub object_overrides: Vec<ObjectOverride>,
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +216,8 @@ pub struct SliceReport {
     pub mesh_repair: Option<RepairReport>,
     pub layers: usize,
     pub open_chains: usize,
+    /// Non-fatal profile warnings, such as a polymer and temperature mismatch.
+    pub warnings: Vec<String>,
     pub adaptive: bool,
     pub layer_height_min_mm: f64,
     pub layer_height_max_mm: f64,
@@ -285,7 +353,8 @@ pub fn slice_plate(
 
 /// Slice a packed plate with face paint labels. `paint` has one label list per part,
 /// parallel to the part triangles. Painted `Support` faces force supports below them;
-/// painted `Block` faces clear supports below them.
+/// painted `Block` faces clear supports below them. Painted `SeamPrefer` faces pull
+/// outer-wall seams toward them, and painted `SeamBlock` faces keep seams away.
 pub fn slice_plate_painted(
     request: &SliceRequest,
     parts: &[placement::PackedPart],
@@ -376,6 +445,7 @@ fn slice_impl(
         }
     }
     material.validate()?;
+    let warnings = material.temperature_warnings();
     // A [print.materials.*] block that names no material would be dead weight and, worse,
     // silent: that filament would print with the machine's PLA defaults.
     config::validate_material_profiles(&profile, &library)?;
@@ -415,6 +485,7 @@ fn slice_impl(
         model.place(machine.target_center());
     }
     let objects = objects.unwrap_or_else(|| vec![objects::from_mesh(&model)]);
+    validate_modifiers(&request.overrides, &machine, objects.len())?;
     if request
         .overrides
         .sequential
@@ -444,10 +515,16 @@ fn slice_impl(
     check_footprint(&machine, &model)?;
 
     let height = model.bounds().1[2];
+    let band_layer_height = request
+        .overrides
+        .z_range_modifiers
+        .iter()
+        .any(|modifier| modifier.layer_height_mm.is_some());
     let adaptive = request
         .overrides
         .adaptive
-        .unwrap_or(machine.profile.print.adaptive_layer_height);
+        .unwrap_or(machine.profile.print.adaptive_layer_height)
+        && !band_layer_height;
     let planes = if adaptive {
         adaptive_layer_planes(
             &model,
@@ -458,10 +535,11 @@ fn slice_impl(
             height,
         )
     } else {
-        layer_planes(
+        layer_planes_with_modifiers(
             machine.profile.machine.first_layer_height_mm,
             params.layer_height_mm,
             height,
+            &request.overrides.z_range_modifiers,
         )
     };
     // Snap the slice planes, not only the emitted Z words: otherwise the reported layer
@@ -554,6 +632,30 @@ fn slice_impl(
             .unwrap_or(machine.profile.print.ironing),
         ironing_spacing_mm: machine.profile.print.ironing_spacing_mm,
         ironing_flow_pct: machine.profile.print.ironing_flow_pct,
+        fuzzy_skin_thickness_mm: request
+            .overrides
+            .fuzzy_skin_thickness_mm
+            .unwrap_or(machine.profile.print.fuzzy_skin_thickness_mm),
+        fuzzy_skin_point_dist_mm: request
+            .overrides
+            .fuzzy_skin_point_dist_mm
+            .unwrap_or(machine.profile.print.fuzzy_skin_point_dist_mm),
+        fuzzy_skin_seed: request
+            .overrides
+            .fuzzy_skin_seed
+            .unwrap_or(machine.profile.print.fuzzy_skin_seed),
+        gradual_infill_steps: request
+            .overrides
+            .gradual_infill_steps
+            .unwrap_or(machine.profile.print.gradual_infill_steps),
+        gradual_infill_step_height_mm: request
+            .overrides
+            .gradual_infill_step_height_mm
+            .unwrap_or(machine.profile.print.gradual_infill_step_height_mm),
+        bridge_flow_ratio: request
+            .overrides
+            .bridge_flow_ratio
+            .unwrap_or(machine.profile.print.bridge_flow_ratio),
         scarf_seams: request
             .overrides
             .scarf_seams
@@ -593,6 +695,8 @@ fn slice_impl(
         avoid_crossing_perimeters: material.avoid_crossing_perimeters,
         plate: Some(machine.plate()),
         objects: objects.clone(),
+        z_range_modifiers: request.overrides.z_range_modifiers.clone(),
+        object_overrides: request.overrides.object_overrides.clone(),
     };
     let mut support_settings =
         support::SupportSettings::from_config(&machine.profile, &material, params.layer_height_mm);
@@ -624,7 +728,8 @@ fn slice_impl(
     } else {
         None
     };
-    let planned = planner::plan(&raw_layers, &settings, support_regions.as_ref());
+    let planned =
+        planner::plan_with_paint(&raw_layers, &settings, support_regions.as_ref(), painted);
     let planned = match sequential_order {
         Some(order) => {
             sequential_planned_layers(planned, &order, machine.profile.motion.gantry_clearance_mm)
@@ -639,6 +744,28 @@ fn slice_impl(
         .iter()
         .map(|layer| layer.thickness_mm)
         .fold(f64::NEG_INFINITY, f64::max);
+    let mut layer_markers = request.overrides.layer_markers.clone();
+    layer_markers.sort_unstable();
+    layer_markers.dedup();
+    if let Some(marker) = layer_markers
+        .iter()
+        .find(|marker| marker.layer >= planned.len())
+    {
+        let valid = if planned.is_empty() {
+            "the print has no layers".to_string()
+        } else {
+            format!(
+                "the print has {} layer(s), indexed 0..={}",
+                planned.len(),
+                planned.len().saturating_sub(1)
+            )
+        };
+        return Err(Error::config(format!(
+            "layer marker at layer {} ({}) is out of range: {valid}; ; LAYER:<n> uses the same zero-based index",
+            marker.layer,
+            marker.kind.label()
+        )));
+    }
 
     let flow = FlowLimit::resolve(
         machine.profile.extruder.max_volumetric_flow_mm3_s,
@@ -656,6 +783,7 @@ fn slice_impl(
         overhang_cooling,
         objects: &objects,
         support: &support_settings,
+        markers: &layer_markers,
     };
     let (gcode, stats) = gcode::emit(&input, &planned)?;
     let audit = gcode::audit(&gcode, &machine)?;
@@ -680,6 +808,7 @@ fn slice_impl(
         mesh_repair,
         layers: stats.layers,
         open_chains,
+        warnings,
         adaptive,
         layer_height_min_mm: if layer_height_min_mm.is_finite() {
             layer_height_min_mm
@@ -841,6 +970,7 @@ fn quantize_planes(planes: &[f64], step_mm: f64, min_mm: f64, max_mm: f64, top: 
 }
 
 fn resolve_params(profile: &MachineProfile, request: &SliceRequest) -> Result<PresetParams> {
+    validate_recipe_overrides(&request.overrides)?;
     let mut params = request.preset.params();
     // Precedence: this machine's proven values for the selected preset, then its block for
     // this material (for example [print:3DLS PETG] running 15%), beat the generic preset
@@ -896,6 +1026,46 @@ fn resolve_params(profile: &MachineProfile, request: &SliceRequest) -> Result<Pr
         )));
     }
     Ok(params)
+}
+
+/// Check the runtime scalars that feed fuzzy skin, gradual infill and bridge flow.
+fn validate_recipe_overrides(overrides: &Overrides) -> Result<()> {
+    if let Some(value) = overrides.fuzzy_skin_thickness_mm {
+        if !value.is_finite() || !(0.0..=1.5).contains(&value) {
+            return Err(Error::config(format!(
+                "fuzzy skin thickness must be within 0..=1.5 mm (got {value})"
+            )));
+        }
+    }
+    if let Some(value) = overrides.fuzzy_skin_point_dist_mm {
+        if !value.is_finite() || !(0.1..=5.0).contains(&value) {
+            return Err(Error::config(format!(
+                "fuzzy skin point distance must be within 0.1..=5.0 mm (got {value})"
+            )));
+        }
+    }
+    if let Some(value) = overrides.gradual_infill_steps {
+        if value > 8 {
+            return Err(Error::config(format!(
+                "gradual infill steps must be within 0..=8 (got {value})"
+            )));
+        }
+    }
+    if let Some(value) = overrides.gradual_infill_step_height_mm {
+        if !value.is_finite() || !(0.2..=20.0).contains(&value) {
+            return Err(Error::config(format!(
+                "gradual infill step height must be within 0.2..=20 mm (got {value})"
+            )));
+        }
+    }
+    if let Some(value) = overrides.bridge_flow_ratio {
+        if !value.is_finite() || !(0.5..=1.5).contains(&value) {
+            return Err(Error::config(format!(
+                "bridge flow ratio must be within 0.5..=1.5 (got {value})"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Resolve `--infill-pattern auto`. Structural materials with a gyroid preference keep
@@ -1102,7 +1272,20 @@ fn check_footprint(machine: &Machine, model: &mesh::Mesh) -> Result<()> {
 /// later plane is one layer height above the previous one. The model top always gets
 /// its own plane, sliced a whisker below the face, so the last bead reaches the top
 /// surface instead of stopping one layer short.
+#[cfg(test)]
 fn layer_planes(first_layer_height: f64, layer_height: f64, height: f64) -> Vec<f64> {
+    layer_planes_with_modifiers(first_layer_height, layer_height, height, &[])
+}
+
+/// Layer planes with optional per-Z-band layer heights. The layer that starts at Z
+/// uses the first modifier whose band contains Z. A first-layer height is unchanged
+/// unless a band starts on the first plane.
+fn layer_planes_with_modifiers(
+    first_layer_height: f64,
+    layer_height: f64,
+    height: f64,
+    modifiers: &[ZRangeModifier],
+) -> Vec<f64> {
     const TOP_EPS: f64 = 1e-3;
     let mut planes = Vec::new();
     if height <= 1e-9 {
@@ -1111,13 +1294,109 @@ fn layer_planes(first_layer_height: f64, layer_height: f64, height: f64) -> Vec<
     let mut z = first_layer_height.min(height);
     while z < height - TOP_EPS {
         planes.push(z);
-        z += layer_height;
+        let step = modifiers
+            .iter()
+            .find(|modifier| {
+                modifier.layer_height_mm.is_some()
+                    && z >= modifier.z_min_mm - 1e-9
+                    && z < modifier.z_max_mm - 1e-9
+            })
+            .and_then(|modifier| modifier.layer_height_mm)
+            .unwrap_or(layer_height)
+            .max(0.01);
+        z += step;
     }
     let top = height - TOP_EPS;
     if planes.last().is_none_or(|last| top - last > 1e-9) {
         planes.push(top);
     }
     planes
+}
+
+fn validate_modifiers(overrides: &Overrides, machine: &Machine, object_count: usize) -> Result<()> {
+    for (index, modifier) in overrides.z_range_modifiers.iter().enumerate() {
+        if !modifier.z_min_mm.is_finite()
+            || !modifier.z_max_mm.is_finite()
+            || modifier.z_min_mm < 0.0
+            || modifier.z_max_mm <= modifier.z_min_mm
+        {
+            return Err(Error::config(format!(
+                "Z-range modifier {} needs 0 <= z_min < z_max (got {:.2}..{:.2} mm)",
+                index + 1,
+                modifier.z_min_mm,
+                modifier.z_max_mm
+            )));
+        }
+        if let Some(height) = modifier.layer_height_mm {
+            let limits = &machine.profile.machine;
+            if !height.is_finite()
+                || height < limits.min_layer_height_mm - 1e-9
+                || height > limits.max_layer_height_mm + 1e-9
+            {
+                return Err(Error::config(format!(
+                    "Z-range modifier {} layer height {:.3} mm is outside the {} range {:.3}..{:.3} mm",
+                    index + 1,
+                    height,
+                    limits.name,
+                    limits.min_layer_height_mm,
+                    limits.max_layer_height_mm
+                )));
+            }
+        }
+        if let Some(perimeters) = modifier.perimeters {
+            if perimeters == 0 || perimeters > 16 {
+                return Err(Error::config(format!(
+                    "Z-range modifier {} perimeters must be within 1..=16 (got {perimeters})",
+                    index + 1
+                )));
+            }
+        }
+        if let Some(density) = modifier.infill_density {
+            if !(0.0..=1.0).contains(&density) {
+                return Err(Error::config(format!(
+                    "Z-range modifier {} infill density must be within 0%..100% (got {:.1}%)",
+                    index + 1,
+                    density * 100.0
+                )));
+            }
+        }
+    }
+    let mut seen_objects = Vec::new();
+    for (index, object) in overrides.object_overrides.iter().enumerate() {
+        if object.object >= object_count {
+            return Err(Error::config(format!(
+                "Object override {} refers to part {} but the plate has {object_count} part(s)",
+                index + 1,
+                object.object + 1
+            )));
+        }
+        if seen_objects.contains(&object.object) {
+            return Err(Error::config(format!(
+                "Object override {} repeats part {}; keep one override per part",
+                index + 1,
+                object.object + 1
+            )));
+        }
+        seen_objects.push(object.object);
+        if let Some(perimeters) = object.perimeters {
+            if perimeters == 0 || perimeters > 16 {
+                return Err(Error::config(format!(
+                    "Object override {} perimeters must be within 1..=16 (got {perimeters})",
+                    index + 1
+                )));
+            }
+        }
+        if let Some(density) = object.infill_density {
+            if !(0.0..=1.0).contains(&density) {
+                return Err(Error::config(format!(
+                    "Object override {} infill density must be within 0%..100% (got {:.1}%)",
+                    index + 1,
+                    density * 100.0
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Convenience wrapper used by the CLI and the integration tests.
@@ -1153,6 +1432,99 @@ mod tests {
         assert!((planes[3] - 0.85).abs() < 1e-9);
         // The top plane is sliced a whisker below the face.
         assert!((planes[4] - 1.0).abs() < 2e-3);
+    }
+
+    #[test]
+    fn layer_planes_use_the_z_range_layer_height_inside_the_band() {
+        let planes = layer_planes_with_modifiers(
+            0.2,
+            0.2,
+            2.0,
+            &[ZRangeModifier {
+                z_min_mm: 0.8,
+                z_max_mm: 1.4,
+                layer_height_mm: Some(0.4),
+                perimeters: None,
+                infill_density: None,
+            }],
+        );
+        assert!(planes
+            .windows(2)
+            .any(|pair| { (pair[0] - 0.8).abs() < 1e-9 && (pair[1] - 1.2).abs() < 1e-9 }));
+        assert!(planes
+            .windows(2)
+            .any(|pair| { (pair[0] - 1.2).abs() < 1e-9 && (pair[1] - 1.6).abs() < 1e-9 }));
+        assert!(planes
+            .windows(2)
+            .any(|pair| ((pair[1] - pair[0]) - 0.2).abs() < 1e-9));
+        assert!((planes.last().unwrap() - 1.999).abs() < 2e-3);
+    }
+
+    #[test]
+    fn modifier_validation_rejects_bad_bands_and_parts() {
+        let machine =
+            Machine::new(config::load_machine(&paths::config_file("bearpole.toml")).unwrap())
+                .unwrap();
+        let bad_band = Overrides {
+            z_range_modifiers: vec![ZRangeModifier {
+                z_min_mm: 2.0,
+                z_max_mm: 1.0,
+                ..ZRangeModifier::default()
+            }],
+            ..Overrides::default()
+        };
+        assert!(validate_modifiers(&bad_band, &machine, 1).is_err());
+        let bad_height = Overrides {
+            z_range_modifiers: vec![ZRangeModifier {
+                z_min_mm: 0.0,
+                z_max_mm: 2.0,
+                layer_height_mm: Some(5.0),
+                ..ZRangeModifier::default()
+            }],
+            ..Overrides::default()
+        };
+        assert!(validate_modifiers(&bad_height, &machine, 1).is_err());
+        let bad_object = Overrides {
+            object_overrides: vec![ObjectOverride {
+                object: 2,
+                perimeters: Some(2),
+                infill_density: None,
+            }],
+            ..Overrides::default()
+        };
+        assert!(validate_modifiers(&bad_object, &machine, 2).is_err());
+        let duplicate = Overrides {
+            object_overrides: vec![
+                ObjectOverride {
+                    object: 1,
+                    perimeters: Some(2),
+                    infill_density: None,
+                },
+                ObjectOverride {
+                    object: 1,
+                    perimeters: Some(3),
+                    infill_density: None,
+                },
+            ],
+            ..Overrides::default()
+        };
+        assert!(validate_modifiers(&duplicate, &machine, 2).is_err());
+        let good = Overrides {
+            z_range_modifiers: vec![ZRangeModifier {
+                z_min_mm: 1.0,
+                z_max_mm: 2.0,
+                layer_height_mm: Some(0.3),
+                perimeters: Some(2),
+                infill_density: Some(0.5),
+            }],
+            object_overrides: vec![ObjectOverride {
+                object: 1,
+                perimeters: Some(1),
+                infill_density: Some(0.4),
+            }],
+            ..Overrides::default()
+        };
+        assert!(validate_modifiers(&good, &machine, 2).is_ok());
     }
 
     #[test]
