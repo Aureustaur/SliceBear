@@ -782,17 +782,25 @@ temperature. A max-flow result does not raise the machine's
 `[extruder].max_volumetric_flow_mm3_s`; the effective ceiling stays
 `min(machine, material)`.
 
-In the desktop app's **Calibrate** tab (including Quick Tune passes), when an active filament spool matching the selected material is chosen, the *"Also save calibrated value to active spool (<name>) for <machine>"* checkbox is enabled by default. Leaving it checked also writes the measured result (such as `nozzle_temp_c`, `retract_mm`, or `wipe_mm`) into that spool's `[spools.machines.<machine_id>]` table in `filament.toml`, so per-spool tuning stays separate per printer without altering other spools or printers.
+### Per-spool write-back & additional calibrations
 
-Four additional calibration tools are built into the **Calibrate** tab (and honor enclosure chamber target, `G4` heat-soak dwell, and aux/exhaust fan settings):
+In the desktop app's **Calibrate** tab (including Quick Tune passes), when an active filament spool matching the selected material is chosen, *"Also save calibrated value to active spool (<name>) for <machine>"* is enabled by default. Leaving it checked also writes the measured result (such as `nozzle_temp_c`, `retract_mm`, or `wipe_mm`) into `[spools.machines.<machine_id>]` in `filament.toml`, keeping per-spool tuning separate per printer.
 
-- **Flow Ratio Tiles:** 5 flat top-surface tiles stepping `flow_ratio` around the current value. Writes `flow_ratio` to the machine material override (and active spool if checked).
-- **Dimensional & Holes Coupon:** `40×20×4 mm` block with `5 mm` and `10 mm` reference bores. Enter caliper measurements to compute and save `shrinkage_xy_pct` (material override), `xy_hole_compensation_mm` (`[print]`), and `elephant_foot_compensation_mm` (`[print]`).
+Additional calibration tools built into **Calibrate** (honoring chamber target, `G4` heat-soak dwell, and aux/exhaust fans):
+
+- **Flow Ratio Tiles:** 5 flat top-surface tiles stepping `flow_ratio` around the current value. Writes to the machine material override (and active spool if checked).
+- **Dimensional & Holes Coupon:** `40×20×4 mm` block with `5 mm` and `10 mm` reference bores. Caliper inputs compute and save `shrinkage_xy_pct`, `xy_hole_compensation_mm`, and `elephant_foot_compensation_mm`.
 - **First-Layer Squish Patches:** 5 single-layer patches stepping `first_layer_flow_ratio`.
-- **VFA Speed Sweep:** Single-wall speed-banded tower (`40..=200 mm/s`). Records resonance bands directly into `[traits.motion].avoid_speed_bands`, which `SolverPipeline` automatically dodges.
-- **1-Print Master Calibration Plate:** Compact multi-zone plate (`<= 104×80 mm`, fits small beds, deltas, and CoreXY) combining First-Layer Squish, Flow Ratio Tiles, Dimensional & Holes Coupon, Pressure/Linear Advance L-chevron (with scoped PA/LA restored immediately after each chevron), and Retract & Wipe stringing posts, plus optional Max Flow or VFA Sweep fin (`New Spool` locked-temp mode) or a 5-zone Temp & Bridge tower printed above `4.0 mm` (`Cold-Start` mode). Modules are toggleable with one-click presets and a single **Write Result to Profile** save card; also available via CLI as `slicebear calibrate master --master-mode new-spool|cold-start --master-fin none|max-flow|vfa -o plate.gcode`.
+- **VFA Speed Sweep:** Single-wall speed-banded tower (`40..=200 mm/s`). Saves resonance bands into `[traits.motion].avoid_speed_bands` for automatic `SolverPipeline` dodging.
+- **1-Print Master Calibration Plate (`<= 104×80 mm`):**
+  - **New Spool (locked temp):** First-Layer Squish, Flow Ratio Tiles, Dimensional & Holes Coupon, scoped PA/LA L-chevron (restored after each chevron), and Retract & Wipe stringing posts, plus optional Max Flow or VFA Sweep fin.
+  - **Cold-Start (staged temp):** Flat coupons at nominal temp through `4.0 mm`, followed by a 5-zone Temp & Bridge tower above `4.0 mm`.
+  - Toggleable modules, one-click presets, and unified multi-result write-back; CLI: `slicebear calibrate master --master-mode new-spool|cold-start --master-fin none|max-flow|vfa -o plate.gcode`.
 
-Use **Effective Tuning Inspector** (on **Print Settings** and **Filaments**) to see which override layer supplied each resolved value, and the **Tuning Scorecard** (on **Calibration** and **Setup & Tune**) to jump straight to any remaining default parameter. The **New Printer Wizard** can also bootstrap a full profile directly from a live Moonraker URL or pasted Klipper `printer.cfg` / Marlin `M503` dump, and the **Mod Wizard** includes preset dropdowns for common aftermarket hotends and extruders.
+**Inspectors & wizards:**
+- **Effective Tuning Inspector** (*Why these values?* on **Print Settings** and **Filaments**): shows which override layer supplied each resolved value.
+- **Tuning Scorecard** (on **Calibration** and **Setup & Tune**): jumps straight to any remaining default parameter.
+- **New Printer Wizard & Mod Wizard:** bootstrap profiles from Moonraker, Klipper `printer.cfg`, or Marlin `M503`, and pick aftermarket hotends/extruders from built-in presets.
 
 ## Filament spools and per-printer calibration (`filament.toml`)
 
@@ -849,13 +857,21 @@ On slice, spool calibration resolves in precedence order:
 3. Spool-wide default on the active `[[spools]]` entry
 4. Per-printer spool table (`[spools.machines.<machine_id>]`)
 
-In `slicebear-ui`, open the **Spools** tab and use the **Printer scope** selector (`Default (all printers)` or a specific printer) to inspect or edit overrides; the Plater sidebar displays the resolved summary as `Spool tuning (<machine_id>)`. Use **Send to BenchBear** and **Get from BenchBear** in the **Spools** tab for manual two-way sync with BenchBear (`v1.9.0+`), which stores the same per-printer map in SQLite and preserves `[spools.machines.<machine_id>]` entries on round-trip push.
+In `slicebear-ui`, open **Spools** and use **Printer scope** (`Default (all printers)` or a specific machine) to edit overrides; the Plater sidebar displays `Spool tuning (<machine_id>)`. Use **Send to BenchBear** and **Get from BenchBear** for manual two-way sync with BenchBear (`v1.9.0+`), which preserves `[spools.machines.<machine_id>]` round-trip.
 
-SliceBear can also log each sent print as a BenchBear job. Turn on **Log print job to BenchBear** beside **Send to Printer**, or in **Settings → BenchBear Integration**; the app saves this in `ui.toml` as `benchbear_log_jobs` (off by default). After a successful printer upload, SliceBear reads `GET /api/printing` to map the active machine profile id and active spool id to BenchBear's numeric row ids through each row's `slicebear_id`. It then posts to `POST /api/printing/jobs` with title (the G-code file name), `file_path`, `kind = "gcode"`, `grams_used` from the slice estimate, `minutes` rounded to the nearest minute (minimum 1), `status = "printing"` when the printer started the job or `"queued"` otherwise, the resolved `machine_id` and `spool_id`, and notes containing the SliceBear ids. If a machine or spool has not been synced to BenchBear yet, the job still records with a null link and a note that says which row is missing. Logging runs after the printer send returns, so BenchBear being offline never blocks or fails printing; the app adds a non-fatal notice with the log result.
+### BenchBear sync, print-job logging & completion tracking
 
-To keep BenchBear stock accurate, turn on **Mark logged jobs done on completion** beside the logging checkbox or in **Settings → BenchBear Integration**; it is saved as `benchbear_sync_job_completion` in `ui.toml` (off by default, enabled only when job logging is on). After the job is logged with a BenchBear id, SliceBear polls the printer every 5 seconds while the app stays open for up to 24 hours. The watch waits until the named file is seen `printing` or `paused`, so a stale `complete` or `operational` state from an earlier print cannot mark the new job done. Moonraker then completes on `complete` and stops on `standby`, `error` or `cancelled`. OctoPrint completes when a print it saw `printing` returns to `operational` at 99% or more progress; `operational` with lower or missing progress stops as interrupted, and cancellation or error states stop without marking the job done. On completion SliceBear calls `POST /api/printing/jobs/{id}/status` with `{"status":"done"}`. BenchBear deducts the linked spool once the first time the job becomes `done`. A stopped print, timeout or BenchBear error adds a non-fatal notice and never changes the printer send. A print that finishes before the first status check sees it printing is not marked done automatically.
-
-Before dispatch, SliceBear also checks the active spool's `remaining_g` against the slice estimate. If the spool is short, the footer shows **Low spool: X g left, Y g needed (spool name)** and the **Send to Printer** tooltip gives the shortfall. This is a warning only; replace or refill the spool, or correct the spool weight in **Spools**, before starting.
+- **Low-spool preflight warning:** Before dispatch, SliceBear compares `remaining_g` with the slice estimate. If short, the footer displays **Low spool: X g left, Y g needed (spool name)** and the send tooltip shows the shortfall (non-blocking).
+- **Opt-in job logging (`benchbear_log_jobs`):** Toggle **Log print job to BenchBear** beside **Send to Printer** or in **Settings → BenchBear Integration** (off by default).
+  - After upload, SliceBear reads `GET /api/printing` to map `slicebear_id` values to BenchBear numeric row IDs.
+  - Posts a `gcode` job to `POST /api/printing/jobs` with `file_path`, title, `grams_used`, rounded `minutes` (min `1`), status (`"printing"` or `"queued"`), resolved `machine_id`/`spool_id`, and notes (unsynced rows log with `null` links).
+  - Runs after the printer upload returns, so an offline BenchBear never blocks printing.
+- **Opt-in completion sync (`benchbear_sync_job_completion`):** Toggle **Mark logged jobs done on completion** (enabled only when job logging is on; off by default).
+  - Polls the printer every 5 s for up to 24 hours while SliceBear stays open.
+  - Waits until the named file is seen `printing` or `paused`, preventing stale earlier completions from closing the new job.
+  - **Moonraker:** completes on `complete`; stops on `standby`, `error`, or `cancelled`.
+  - **OctoPrint:** completes when a seen `printing` job returns to `operational` at `>= 99%` progress; stops on lower/missing progress, cancellation, or error.
+  - On completion, posts `{"status":"done"}` to `POST /api/printing/jobs/{id}/status` (triggering BenchBear's one-time spool deduction). Errors, timeouts, and prints finishing before the first poll add a non-fatal notice.
 
 ## Mesh health and repair
 

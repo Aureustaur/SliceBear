@@ -77,12 +77,23 @@ Note: `PLA` and `PLA+` stay on the machine's base `[speeds]` so `Draft / Functio
 
 ## 5. Recommended Calibration & Quick-Tune Order
 
-1. **Hardware Fingerprint** *(once per printer or after hotend/extruder/blower mods)* — measures real max volumetric flow, clean acceleration ceiling, and blower spin-up lead time.
+For the fastest end-to-end tuning on `v2.0.0`, start with the **1-Print Master Calibration Plate** (`<= 104×80 mm`, available in **Calibrate** and via `slicebear calibrate master`):
+- **New Spool (locked temp):** Combines First-Layer Squish, Flow Ratio Tiles, Dimensional & Holes Coupon, scoped PA/LA L-chevron, and Retract & Wipe stringing posts, plus optional Max Flow or VFA Sweep fin.
+- **Cold-Start (staged temp):** Prints flat coupons at nominal temp through `4.0 mm`, then a 5-zone Temp & Bridge tower above `4.0 mm`.
+
+Or run standalone tests in this order:
+
+1. **Hardware Fingerprint** *(once per printer or after hotend/extruder/blower mods)* — measures max volumetric flow, clean acceleration ceiling, and blower spin-up lead time.
 2. **Quick Tune 1: Temp & Bridge** *(~10 min, ~4 g per new spool)* — 5 tactile zones (`nozzle - 10 °C` to `nozzle + 10 °C` in `5 °C` steps). Locks in `nozzle_temp_c`.
 3. **Quick Tune 2: Retract & Wipe** *(~6 min, ~2 g per new polymer/spool)* — 5 tactile zones locked to the Pass 1 temperature:
    - **Direct Drive**: `0.40 – 1.60 mm` (step `0.30`) for PLA/ASA; `0.60 – 1.80 mm` (step `0.30`, wipe `0.5 – 2.5 mm`) for PETG; `0.00 – 0.80 mm` (step `0.20`) for TPU.
    - **Bowden**: `2.00 – 5.00 mm` (step `0.75`) for PLA/ASA; `2.60 – 5.00 mm` (step `0.60`, wipe `0.5 – 2.5 mm`) for PETG; `0.50 – 2.50 mm` (step `0.50`) for TPU.
-4. **Pressure Advance** *(once per polymer family)* — `0.00 – 0.08` (step `0.01`) on Direct Drive; `0.20 – 0.80` (step `0.10`) on Bowden.
-5. **Optional Max Flow Tower** — refine a specific filament's `max_volumetric_flow_mm3_s` without re-running the full Fingerprint.
+4. **First-Layer Squish Patches & Flow Ratio Tiles** — fine-tunes `first_layer_flow_ratio` and `flow_ratio`.
+5. **Dimensional & Holes Coupon** — measures caliper error to compute `shrinkage_xy_pct`, `xy_hole_compensation_mm`, and `elephant_foot_compensation_mm`.
+6. **Pressure Advance** *(once per polymer family)* — `0.00 – 0.08` (step `0.01`) on Direct Drive; `0.20 – 0.80` (step `0.10`) on Bowden.
+7. **VFA Speed Sweep** *(optional)* — records resonance bands into `[traits.motion].avoid_speed_bands` for automatic `SolverPipeline` dodging.
+8. **Optional Max Flow Tower** — refines a filament's `max_volumetric_flow_mm3_s` without re-running the full Fingerprint.
 
-> **Per-spool & per-printer write-back:** In the **Calibrate** tab (including Quick Tune passes), *"Also save calibrated value to active spool (<name>) for <machine>"* is checked by default whenever an active spool matches the selected material. Measured results are written to `[spools.machines.<machine_id>]` in `filament.toml`, letting a single spool keep distinct tuned values per printer and sync cleanly with BenchBear (`v1.9.0+`).
+Use the **Tuning Scorecard** (on **Calibration** and **Setup & Tune**) to track uncalibrated parameters per `(machine × material)` and launch tests in one click, and the **Effective Tuning Inspector** (on **Print Settings** and **Filaments**) to verify which layer supplies each active value.
+
+> **Per-spool & per-printer write-back:** In the **Calibrate** tab (including Quick Tune and Master Plate), *"Also save calibrated value to active spool (<name>) for <machine>"* is checked by default whenever an active spool matches the selected material. Measured results write to `[spools.machines.<machine_id>]` in `filament.toml`, letting each spool keep distinct tuned values per printer and sync cleanly with BenchBear (`v1.9.0+`).
