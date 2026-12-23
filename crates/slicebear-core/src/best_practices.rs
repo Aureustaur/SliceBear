@@ -1285,7 +1285,58 @@ mod tests {
 
     #[test]
     fn from_firmware_snapshot_builds_valid_delta_and_enclosed_corexy_profiles() {
-        let bearpole_cfg = include_str!("../../../reference/printer_updated-v2.cfg");
+        let bearpole_cfg = r#"
+[printer]
+kinematics: delta
+max_velocity: 350
+max_accel: 4000
+delta_radius: 151.6
+print_radius: 130
+
+[stepper_a]
+arm_length: 315.0
+angle: 210.0
+position_endstop: 336.5
+
+[stepper_b]
+arm_length: 315.0
+angle: 330.0
+position_endstop: 336.5
+
+[stepper_c]
+arm_length: 315.0
+angle: 90.0
+position_endstop: 336.5
+
+[extruder]
+nozzle_diameter: 0.4
+filament_diameter: 1.75
+max_temp: 300
+pressure_advance: 0.04
+
+[heater_bed]
+max_temp: 110
+
+[probe_eddy_current btt_eddy]
+x_offset: 0.0
+y_offset: 0.0
+
+[lis2dw]
+cs_pin: PB12
+
+[gcode_macro START_PRINT]
+gcode:
+  {% set BED = params.BED|default(60)|float %}
+  {% set EXTRUDER = params.EXTRUDER|default(210)|float %}
+  M140 S{BED}
+  M104 S{EXTRUDER}
+
+#*# [input_shaper]
+#*# shaper_type_x = 2hump_ei
+#*# shaper_freq_x = 39.6
+#*# shaper_type_y = 2hump_ei
+#*# shaper_freq_y = 39.2
+"#;
         let bp_snap = crate::introspect::klipper::parse_printer_cfg(bearpole_cfg);
         let bp_spec = StarterProfileSpec::from_firmware_snapshot(
             "bp_imported".to_string(),
