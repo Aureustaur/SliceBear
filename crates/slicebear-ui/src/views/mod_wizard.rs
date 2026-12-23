@@ -6,6 +6,7 @@ use std::path::Path;
 use eframe::egui::{self, Color32, RichText};
 use slicebear_core::config::{upsert_toml_key, MachineProfile};
 use slicebear_core::physics::{
+    catalog::{EXTRUDER_PRESETS, HOTEND_PRESETS},
     cooling_model::estimate_cooling_dynamics,
     hotend_model::{estimate_melt_capacity, PolymerThermalProps},
     motion_model::{estimate_extruder_dynamics, estimate_motion_limits},
@@ -29,6 +30,7 @@ pub struct ModWizardState {
     pub shaper_type_y: Option<String>,
     pub shaper_freq_x_hz: f64,
     pub shaper_freq_y_hz: f64,
+    pub avoid_speed_bands: Vec<[f64; 2]>,
     pub blower_type: BlowerType,
     pub spinup_ms: u32,
     pub min_pwm_pct: f64,
@@ -58,6 +60,7 @@ impl Default for ModWizardState {
             shaper_type_y: None,
             shaper_freq_x_hz: 45.0,
             shaper_freq_y_hz: 45.0,
+            avoid_speed_bands: Vec::new(),
             blower_type: BlowerType::Radial5015,
             spinup_ms: 350,
             min_pwm_pct: 15.0,
@@ -134,6 +137,7 @@ impl ModWizardState {
                 self.shaper_type_y = m.shaper_type_y.clone();
                 self.shaper_freq_x_hz = m.shaper_freq_x_hz.unwrap_or(0.0);
                 self.shaper_freq_y_hz = m.shaper_freq_y_hz.unwrap_or(0.0);
+                self.avoid_speed_bands = m.avoid_speed_bands.clone();
             }
             if let Some(c) = &t.cooling {
                 self.blower_type = c.blower_type.clone();
@@ -339,7 +343,78 @@ impl ModWizardState {
                 &format!("{:.1}", self.shaper_freq_y_hz),
             );
         }
+        let bands: Vec<String> = self
+            .avoid_speed_bands
+            .iter()
+            .filter(|[a, b]| b > a && *b > 0.0)
+            .map(|[a, b]| format!("[{a:.1}, {b:.1}]"))
+            .collect();
+        text = upsert_toml_key(
+            &text,
+            "traits.motion",
+            "avoid_speed_bands",
+            &format!("[{}]", bands.join(", ")),
+        );
         text
+    }
+
+    pub fn apply_hotend_extruder_to_toml(&mut self, toml_path: &Path) -> Result<(), String> {
+        let mut text = fs::read_to_string(toml_path)
+            .map_err(|e| format!("Failed to read {}: {e}", toml_path.display()))?;
+        let nozzle_mat = match self.nozzle_material {
+            NozzleMaterial::Brass => "brass",
+            NozzleMaterial::Copper => "copper",
+            NozzleMaterial::HardenedSteel => "hardened_steel",
+            NozzleMaterial::TungstenCarbide => "tungsten_carbide",
+            NozzleMaterial::ChtBrass => "cht_brass",
+            NozzleMaterial::ChtHardened => "cht_hardened",
+        };
+        let topo = match self.topology {
+            DriveTopology::DirectDrive => "direct_drive",
+            DriveTopology::Bowden => "bowden",
+            DriveTopology::RemoteDirect => "remote_direct",
+        };
+        text = upsert_toml_key(
+            &text,
+            "traits.hotend",
+            "melt_zone_mm",
+            &format!("{:.1}", self.melt_zone_mm),
+        );
+        text = upsert_toml_key(
+            &text,
+            "traits.hotend",
+            "heater_watts",
+            &format!("{:.1}", self.heater_watts),
+        );
+        text = upsert_toml_key(
+            &text,
+            "traits.hotend",
+            "nozzle_material",
+            &format!("\"{nozzle_mat}\""),
+        );
+        text = upsert_toml_key(&text, "traits.extruder", "topology", &format!("\"{topo}\""));
+        text = upsert_toml_key(
+            &text,
+            "traits.extruder",
+            "gear_ratio",
+            &format!("{:.2}", self.gear_ratio),
+        );
+        text = upsert_toml_key(
+            &text,
+            "traits.extruder",
+            "filament_path_mm",
+            &format!("{:.1}", self.filament_path_mm),
+        );
+        let profile: MachineProfile = toml::from_str(&text)
+            .map_err(|e| format!("Updated profile would be invalid; nothing was written: {e}"))?;
+        profile
+            .validate()
+            .map_err(|e| format!("Updated profile would be invalid; nothing was written: {e}"))?;
+        write_with_backup(toml_path, &text)?;
+
+        self.error_msg = None;
+        self.status_msg = Some("Saved hotend & extruder traits to profile".to_string());
+        Ok(())
     }
 
     pub fn apply_motion_to_toml(&mut self, toml_path: &Path) -> Result<(), String> {
@@ -438,6 +513,34 @@ impl ModWizardState {
             .num_columns(2)
             .spacing([12.0, 4.0])
             .show(ui, |ui| {
+                ui.label("Hotend preset:");
+                egui::ComboBox::from_id_salt("mod_wizard_hotend_preset")
+                    .selected_text("Select to prefill...")
+                    .show_ui(ui, |ui| {
+                        for preset in HOTEND_PRESETS {
+                            if ui.selectable_label(false, preset.label).clicked() {
+                                self.melt_zone_mm = preset.melt_zone_mm;
+                                self.heater_watts = preset.heater_watts;
+                                self.nozzle_material = preset.nozzle_material.clone();
+                            }
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Extruder preset:");
+                egui::ComboBox::from_id_salt("mod_wizard_extruder_preset")
+                    .selected_text("Select to prefill...")
+                    .show_ui(ui, |ui| {
+                        for preset in EXTRUDER_PRESETS {
+                            if ui.selectable_label(false, preset.label).clicked() {
+                                self.topology = preset.topology.clone();
+                                self.gear_ratio = preset.gear_ratio;
+                                self.filament_path_mm = preset.filament_path_mm;
+                            }
+                        }
+                    });
+                ui.end_row();
+
                 ui.label("Melt zone (mm):");
                 ui.add(
                     egui::DragValue::new(&mut self.melt_zone_mm)
@@ -487,6 +590,37 @@ impl ModWizardState {
                 })
                 .response
                 .on_hover_text("Measured Klipper Input Shaper resonance frequencies in Hz (0 if unmeasured). Higher frequency allows cleaner high accel.");
+                ui.end_row();
+
+                ui.label("VFA avoid bands (mm/s):");
+                ui.vertical(|ui| {
+                    let mut remove_idx = None;
+                    for (idx, band) in self.avoid_speed_bands.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut band[0])
+                                    .speed(1.0)
+                                    .range(5.0..=500.0)
+                                    .prefix("lo "),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut band[1])
+                                    .speed(1.0)
+                                    .range(5.0..=500.0)
+                                    .prefix("hi "),
+                            );
+                            if ui.small_button("×").clicked() {
+                                remove_idx = Some(idx);
+                            }
+                        });
+                    }
+                    if let Some(idx) = remove_idx {
+                        self.avoid_speed_bands.remove(idx);
+                    }
+                    if ui.small_button("+ Add band").clicked() {
+                        self.avoid_speed_bands.push([65.0, 85.0]);
+                    }
+                });
                 ui.end_row();
 
                 ui.label("Blower type:");
@@ -872,6 +1006,16 @@ impl ModWizardState {
                 }
             }
             if ui
+                .button("Save Hotend & Extruder Only")
+                .on_hover_text("Save only [traits.hotend] and [traits.extruder] without changing calibrated flow, retract, cooling, or motion limits.")
+                .clicked()
+            {
+                match self.apply_hotend_extruder_to_toml(toml_path) {
+                    Ok(()) => updated = true,
+                    Err(e) => self.error_msg = Some(e),
+                }
+            }
+            if ui
                 .button("Apply Physics Baselines to Profile")
                 .on_hover_text("Compute safe melt flow, motion, and cooling baselines from your hardware and write them to the printer profile.")
                 .clicked()
@@ -1009,6 +1153,49 @@ mod tests {
         assert_eq!(motion.shaper_type_x.as_deref(), Some("2hump_ei"));
         assert_eq!(motion.shaper_freq_x_hz, Some(39.6));
         assert_eq!(motion.shaper_freq_y_hz, Some(39.2));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_hotend_extruder_and_vfa_bands_preserve_unrelated_limits() {
+        let dir = std::env::temp_dir().join(format!(
+            "slicebear-mod-wizard-hotend-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bearpole.toml");
+        fs::write(&path, include_str!("../../../../configs/bearpole.toml")).unwrap();
+
+        let before = slicebear_core::config::load_machine(&path).unwrap();
+        let mut wizard = ModWizardState {
+            melt_zone_mm: 23.0,
+            heater_watts: 60.0,
+            nozzle_material: NozzleMaterial::Copper,
+            topology: DriveTopology::DirectDrive,
+            gear_ratio: 7.0,
+            filament_path_mm: 32.0,
+            avoid_speed_bands: vec![[65.0, 85.0]],
+            ..Default::default()
+        };
+        wizard.apply_hotend_extruder_to_toml(&path).unwrap();
+        wizard.apply_motion_to_toml(&path).unwrap();
+        let after = slicebear_core::config::load_machine(&path).unwrap();
+
+        assert_eq!(
+            after.extruder.max_volumetric_flow_mm3_s,
+            before.extruder.max_volumetric_flow_mm3_s
+        );
+        assert_eq!(
+            after.traits.as_ref().unwrap().cooling,
+            before.traits.as_ref().unwrap().cooling
+        );
+        let hotend = after.traits.as_ref().unwrap().hotend.as_ref().unwrap();
+        assert!((hotend.melt_zone_mm - 23.0).abs() < 1e-6);
+        assert_eq!(hotend.nozzle_material, NozzleMaterial::Copper);
+        let motion = after.traits.as_ref().unwrap().motion.as_ref().unwrap();
+        assert_eq!(motion.avoid_speed_bands, vec![[65.0, 85.0]]);
 
         let _ = fs::remove_dir_all(&dir);
     }

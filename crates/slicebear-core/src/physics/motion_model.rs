@@ -55,13 +55,19 @@ pub fn estimate_motion_limits(motion: &MotionTrait) -> MotionLimits {
     let mass = motion.moving_mass_g.max(50.0);
     let mass_accel = (4500.0 * (250.0 / mass).powf(0.75)).clamp(800.0, 15000.0);
 
-    // Input shaper ceiling (MZV/EI rule of thumb: ~ (freq / 40)^2 * 4500).
+    // Input shaper ceiling weighted by Klipper shaper type (default 1.0 = MZV).
+    let factor_x =
+        crate::solver::curvature_accel::shaper_accel_factor(motion.shaper_type_x.as_deref());
+    let factor_y =
+        crate::solver::curvature_accel::shaper_accel_factor(motion.shaper_type_y.as_deref());
     let shaper_accel = match (motion.shaper_freq_x_hz, motion.shaper_freq_y_hz) {
         (Some(fx), Some(fy)) => {
-            let f = fx.min(fy).max(15.0);
-            Some((f / 40.0).powi(2) * 4500.0)
+            let ax = (fx.max(15.0) / 40.0).powi(2) * 4500.0 * factor_x;
+            let ay = (fy.max(15.0) / 40.0).powi(2) * 4500.0 * factor_y;
+            Some(ax.min(ay))
         }
-        (Some(f), None) | (None, Some(f)) => Some((f.max(15.0) / 40.0).powi(2) * 4500.0),
+        (Some(f), None) => Some((f.max(15.0) / 40.0).powi(2) * 4500.0 * factor_x),
+        (None, Some(f)) => Some((f.max(15.0) / 40.0).powi(2) * 4500.0 * factor_y),
         (None, None) => None,
     };
 
@@ -124,5 +130,25 @@ mod tests {
         assert_eq!(lim.leadscrew_max_speed_mm_s, Some(120.0));
         assert!(lim.recommended_accel_mm_s2 <= 4600.0);
         assert!(lim.outer_wall_accel_mm_s2 < lim.recommended_accel_mm_s2);
+    }
+
+    #[test]
+    fn heavier_shaper_type_lowers_recommended_accel() {
+        let base = MotionTrait {
+            moving_mass_g: 250.0,
+            leadscrew_pitch_mm: None,
+            shaper_type_x: Some("mzv".into()),
+            shaper_type_y: Some("mzv".into()),
+            shaper_freq_x_hz: Some(40.0),
+            shaper_freq_y_hz: Some(40.0),
+            avoid_speed_bands: Vec::new(),
+        };
+        let mut two_hump = base.clone();
+        two_hump.shaper_type_x = Some("2hump_ei".into());
+        two_hump.shaper_type_y = Some("2hump_ei".into());
+        assert!(
+            estimate_motion_limits(&two_hump).recommended_accel_mm_s2
+                < estimate_motion_limits(&base).recommended_accel_mm_s2
+        );
     }
 }

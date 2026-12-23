@@ -5,7 +5,6 @@ use crate::physics::{
     traits::HardwareTraits,
 };
 use crate::solver::{
-    curvature_accel::solve_curvature_caps,
     directional_cooling::evaluate_overhang_cooling,
     dynamic_temp::{plan_dynamic_temps, DynamicTempConfig, TempCommand, TempSegment},
     kinematics_guard::{evaluate_envelope_guard, EnvelopeKinematics},
@@ -113,12 +112,29 @@ impl SolverPipeline {
         // 1b. Curvature-coupled acceleration & input-shaper damping along the polyline
         if points.len() >= 3 {
             if let Some(motion) = self.traits.as_ref().and_then(|t| t.motion.as_ref()) {
-                let shaper_freq = match (motion.shaper_freq_x_hz, motion.shaper_freq_y_hz) {
-                    (Some(x), Some(y)) => Some(x.min(y)),
-                    (Some(x), None) => Some(x),
-                    (None, Some(y)) => Some(y),
-                    (None, None) => None,
-                };
+                let (shaper_freq, shaper_type) =
+                    match (motion.shaper_freq_x_hz, motion.shaper_freq_y_hz) {
+                        (Some(fx), Some(fy)) => {
+                            let ax = fx
+                                * fx
+                                * super::curvature_accel::shaper_accel_factor(
+                                    motion.shaper_type_x.as_deref(),
+                                );
+                            let ay = fy
+                                * fy
+                                * super::curvature_accel::shaper_accel_factor(
+                                    motion.shaper_type_y.as_deref(),
+                                );
+                            if ax <= ay {
+                                (Some(fx), motion.shaper_type_x.as_deref())
+                            } else {
+                                (Some(fy), motion.shaper_type_y.as_deref())
+                            }
+                        }
+                        (Some(fx), None) => (Some(fx), motion.shaper_type_x.as_deref()),
+                        (None, Some(fy)) => (Some(fy), motion.shaper_type_y.as_deref()),
+                        (None, None) => (None, None),
+                    };
                 let closed_pts;
                 let pts = if closed {
                     let mut v = points.to_vec();
@@ -128,7 +144,13 @@ impl SolverPipeline {
                 } else {
                     points
                 };
-                let caps = solve_curvature_caps(pts, accel, speed, shaper_freq);
+                let caps = super::curvature_accel::solve_curvature_caps_typed(
+                    pts,
+                    accel,
+                    speed,
+                    shaper_freq,
+                    shaper_type,
+                );
                 if !caps.is_empty() {
                     let min_speed = caps
                         .iter()
@@ -141,6 +163,20 @@ impl SolverPipeline {
                     speed = speed.min(min_speed).max(5.0);
                     accel = accel.min(min_accel).max(100.0);
                 }
+            }
+        }
+
+        // 1c. VFA / frame-resonance deadband speed dodging
+        if let Some(motion) = self.traits.as_ref().and_then(|t| t.motion.as_ref()) {
+            if !motion.avoid_speed_bands.is_empty() {
+                let dodged = super::vfa_dodge::dodge_vfa_speed(
+                    speed,
+                    10.0,
+                    inp.requested_speed_mm_s.max(10.0),
+                    &motion.avoid_speed_bands,
+                    1.5,
+                );
+                speed = dodged.speed_mm_s;
             }
         }
 
@@ -368,6 +404,47 @@ mod tests {
         let curve_out = pipe.evaluate_path_with_points(input, &curve, false);
         assert!(curve_out.speed_mm_s < straight_out.speed_mm_s);
         assert!(curve_out.accel_mm_s2 < straight_out.accel_mm_s2);
+    }
+
+    #[test]
+    fn vfa_avoid_speed_band_nudges_requested_speed() {
+        let traits = HardwareTraits {
+            hotend: None,
+            extruder: None,
+            motion: Some(MotionTrait {
+                moving_mass_g: 250.0,
+                leadscrew_pitch_mm: None,
+                shaper_type_x: Some("mzv".into()),
+                shaper_type_y: Some("mzv".into()),
+                shaper_freq_x_hz: None,
+                shaper_freq_y_hz: None,
+                avoid_speed_bands: vec![[65.0, 85.0]],
+            }),
+            cooling: None,
+        };
+        let mut pipe = SolverPipeline::new(
+            Some(traits),
+            EnvelopeKinematics::BeltCartesian,
+            210.0,
+            Polymer::Pla,
+        );
+        let inp = PathEvalInput {
+            centroid_xy: [0.0, 0.0],
+            length_mm: 20.0,
+            width_mm: 0.45,
+            layer_height_mm: 0.2,
+            requested_speed_mm_s: 75.0,
+            requested_accel_mm_s2: 3000.0,
+            is_outer_wall: true,
+            is_overhang_or_bridge: false,
+            overhang_normal_xy: [0.0, 1.0],
+        };
+        let out = pipe.evaluate_path(inp);
+        assert!(
+            out.speed_mm_s < 65.0 || out.speed_mm_s > 85.0,
+            "expected VFA dodge outside [65, 85], got {}",
+            out.speed_mm_s
+        );
     }
 
     #[test]
