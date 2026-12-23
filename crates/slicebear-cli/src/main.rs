@@ -180,6 +180,14 @@ struct SliceArgs {
     #[arg(long, conflicts_with = "supports")]
     no_supports: bool,
 
+    /// Support style: tree or snug.
+    #[arg(long, value_name = "STYLE")]
+    support_style: Option<String>,
+
+    /// Restrict supports to regions that reach the build plate directly.
+    #[arg(long)]
+    support_build_plate_only: bool,
+
     /// XY hole compensation in millimetres. Positive enlarges holes; negative shrinks them.
     #[arg(long, value_name = "MM", allow_negative_numbers = true)]
     xy_hole_compensation: Option<f64>,
@@ -459,6 +467,7 @@ fn run(args: SliceArgs) -> Result<()> {
             anyhow::bail!("--bridge-flow-ratio must be between 0.5 and 1.5");
         }
     }
+    let support_style = stage_five_choice(args.support_style, "support-style", &["tree", "snug"])?;
     let layer_markers = layer_markers_from_args(&args.pause_at, &args.color_change_at);
 
     let request = SliceRequest {
@@ -470,6 +479,12 @@ fn run(args: SliceArgs) -> Result<()> {
         output: args.output,
         overrides: Overrides {
             brim_width_mm: None,
+            support_style,
+            support_build_plate_only: args.support_build_plate_only.then_some(true),
+            outer_wall_width_mm: None,
+            inner_wall_width_mm: None,
+            infill_width_mm: None,
+            top_surface_width_mm: None,
             brim_type: args.brim_type,
             mouse_ear_radius_mm: args.mouse_ear_radius,
             draft_shield: args.draft_shield.then_some(true),

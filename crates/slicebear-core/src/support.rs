@@ -74,10 +74,18 @@ pub struct SupportRegions {
     pub interface: Vec<Shapes>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SupportStyle {
+    #[default]
+    Tree,
+    Snug,
+}
+
 /// Settings derived from the machine profile and the resolved material.
 #[derive(Debug, Clone, Copy)]
 pub struct SupportSettings {
     pub enabled: bool,
+    pub style: SupportStyle,
     pub bridge_span_mm: f64,
     /// Vertical clearance honoured by the interface plane: the first interface disc
     /// prints `z_gap_mm` (the material's `support_z_gap_mm`) below the supported
@@ -108,6 +116,10 @@ impl SupportSettings {
         let print = &profile.print;
         SupportSettings {
             enabled: print.tree_supports,
+            style: match print.support_style.as_str() {
+                "snug" => SupportStyle::Snug,
+                _ => SupportStyle::Tree,
+            },
             build_plate_only: print.tree_build_plate_only,
             min_overhang_area_mm2: print.tree_min_overhang_area_mm2,
             critical_overhang_deg: print.critical_overhang_deg,
@@ -1473,6 +1485,147 @@ pub fn support_regions_per_layer(
     }
 }
 
+/// Generate straight-down snug support columns directly beneath overhang footprints.
+/// When `build_plate_only` is set, overhang regions resting over lower model geometry
+/// are omitted so every snug column stands directly on the build plate.
+pub fn generate_snug_regions(
+    overhangs: &[OverhangLayer],
+    layers: &[RawLayer],
+    settings: &SupportSettings,
+) -> SupportRegions {
+    let n = layers.len();
+    if n == 0 {
+        return SupportRegions {
+            body: Vec::new(),
+            interface: Vec::new(),
+        };
+    }
+    let clearance = settings.clearance_mm.max(0.2);
+    let gap_planes = (settings.z_gap_mm / settings.layer_height_mm.max(1e-6)).floor() as usize;
+    let iface_layers = settings.interface_layers.max(1) as usize;
+
+    // Precompute cumulative model footprints when restricting to build plate only.
+    let cumulative_model: Vec<Shapes> = if settings.build_plate_only {
+        let mut acc: Shapes = Vec::new();
+        let mut out = Vec::with_capacity(n);
+        for layer in layers {
+            if !layer.shapes.is_empty() {
+                acc = if acc.is_empty() {
+                    layer.shapes.clone()
+                } else {
+                    union(&acc, &layer.shapes)
+                };
+            }
+            out.push(if acc.is_empty() {
+                Vec::new()
+            } else {
+                crate::geom::outset(&acc, clearance)
+            });
+        }
+        out
+    } else {
+        Vec::new()
+    };
+
+    let mut seeds: Vec<Shapes> = vec![Vec::new(); n];
+    let mut iface_seeds: Vec<Shapes> = vec![Vec::new(); n];
+    for over in overhangs {
+        if over.shapes.is_empty() || over.index == 0 {
+            continue;
+        }
+        let Some(top_plane) = over.index.checked_sub(1 + gap_planes) else {
+            continue;
+        };
+        if top_plane >= n {
+            continue;
+        }
+        let mut filtered: Shapes = Vec::new();
+        for shape in &over.shapes {
+            if !over.forced
+                && settings.min_overhang_area_mm2 > 0.0
+                && crate::geom::area(std::slice::from_ref(shape)) < settings.min_overhang_area_mm2
+            {
+                continue;
+            }
+            filtered.push(shape.clone());
+        }
+        if filtered.is_empty() {
+            continue;
+        }
+        let seed = if settings.build_plate_only && !cumulative_model[top_plane].is_empty() {
+            difference(&filtered, &cumulative_model[top_plane])
+        } else {
+            filtered
+        };
+        if seed.is_empty() {
+            continue;
+        }
+        seeds[top_plane] = if seeds[top_plane].is_empty() {
+            seed.clone()
+        } else {
+            union(&seeds[top_plane], &seed)
+        };
+        for offset in 0..iface_layers {
+            let Some(p) = top_plane.checked_sub(offset) else {
+                break;
+            };
+            iface_seeds[p] = if iface_seeds[p].is_empty() {
+                seed.clone()
+            } else {
+                union(&iface_seeds[p], &seed)
+            };
+        }
+    }
+
+    let mut body: Vec<Shapes> = vec![Vec::new(); n];
+    let mut interface: Vec<Shapes> = vec![Vec::new(); n];
+    let mut column: Shapes = Vec::new();
+    for p in (0..n).rev() {
+        if !seeds[p].is_empty() {
+            column = if column.is_empty() {
+                seeds[p].clone()
+            } else {
+                union(&column, &seeds[p])
+            };
+        }
+        if column.is_empty() {
+            continue;
+        }
+        let clipped = if !layers[p].shapes.is_empty() {
+            let keepout = crate::geom::outset(&layers[p].shapes, clearance);
+            difference(&column, &keepout)
+        } else {
+            column.clone()
+        };
+        column = clipped
+            .into_iter()
+            .filter(|shape| crate::geom::area(std::slice::from_ref(shape)) >= 0.20)
+            .collect();
+        if column.is_empty() {
+            continue;
+        }
+        let iface_p = if !iface_seeds[p].is_empty() {
+            crate::geom::intersection(&column, &iface_seeds[p])
+                .into_iter()
+                .filter(|shape| crate::geom::area(std::slice::from_ref(shape)) >= 0.20)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let body_p = if !iface_p.is_empty() {
+            difference(&column, &iface_p)
+                .into_iter()
+                .filter(|shape| crate::geom::area(std::slice::from_ref(shape)) >= 0.20)
+                .collect()
+        } else {
+            column.clone()
+        };
+        interface[p] = iface_p;
+        body[p] = body_p;
+    }
+    SupportRegions { body, interface }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1494,6 +1647,7 @@ mod tests {
     fn settings(spacing: f64) -> SupportSettings {
         SupportSettings {
             enabled: true,
+            style: SupportStyle::Tree,
             build_plate_only: false,
             min_overhang_area_mm2: 0.0,
             critical_overhang_deg: 45.0,
@@ -2805,6 +2959,60 @@ mod tests {
         assert!(
             b25_min_x < 0.0 && b25_max_x > 2.5,
             "body plane 25 must support both left and right sides, got x=[{b25_min_x:.2}, {b25_max_x:.2}]"
+        );
+    }
+
+    #[test]
+    fn snug_supports_project_straight_down_and_respect_plate_only() {
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| -> Shapes {
+            crate::geom::normalize(&[vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]])
+        };
+        // Two overhangs: one over empty bed (x=20..30), one above a lower shelf (x=0..10).
+        let base_with_shelf = rect(0.0, 0.0, 12.0, 10.0);
+        let top_cantilever = union(&rect(0.0, 0.0, 12.0, 10.0), &rect(20.0, 0.0, 30.0, 10.0));
+        let mut layers = Vec::new();
+        for i in 0..10 {
+            let shapes = if i < 5 {
+                base_with_shelf.clone()
+            } else {
+                top_cantilever.clone()
+            };
+            layers.push(RawLayer {
+                z: (i + 1) as f64 * 0.2,
+                shapes,
+                open_chains: 0,
+            });
+        }
+        let over = OverhangLayer {
+            index: 5,
+            z: 1.2,
+            shapes: union(&rect(2.0, 2.0, 8.0, 8.0), &rect(22.0, 2.0, 28.0, 8.0)),
+            probes: Vec::new(),
+            forced: true,
+        };
+        let mut s = settings(6.0);
+        s.style = SupportStyle::Snug;
+        s.build_plate_only = false;
+        s.z_gap_mm = 0.0;
+        s.interface_layers = 1;
+        let all = generate_snug_regions(std::slice::from_ref(&over), &layers, &s);
+        assert!(area(&all.interface[4]) > 20.0);
+        assert!(area(&all.body[0]) > 20.0);
+
+        s.build_plate_only = true;
+        let plate_only = generate_snug_regions(&[over], &layers, &s);
+        assert!(
+            area(&plate_only.body[0]) > 20.0,
+            "bed-reachable overhang must keep snug column"
+        );
+        // The overhang above the shelf (x=2..8) must be excluded when plate_only = true.
+        let shelf_probe = rect(2.0, 2.0, 8.0, 8.0);
+        assert!(
+            area(&crate::geom::intersection(
+                &plate_only.interface[4],
+                &shelf_probe
+            )) < 0.5,
+            "shelf-blocked overhang must be skipped when build_plate_only is true"
         );
     }
 }

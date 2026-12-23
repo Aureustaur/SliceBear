@@ -142,6 +142,12 @@ pub struct Overrides {
     /// Turn tree supports on or off. `None` keeps the machine profile value, so an
     /// explicit choice wins in both directions.
     pub supports: Option<bool>,
+    pub support_style: Option<String>,
+    pub support_build_plate_only: Option<bool>,
+    pub outer_wall_width_mm: Option<f64>,
+    pub inner_wall_width_mm: Option<f64>,
+    pub infill_width_mm: Option<f64>,
+    pub top_surface_width_mm: Option<f64>,
     pub brim_width_mm: Option<f64>,
     pub brim_type: Option<String>,
     pub mouse_ear_radius_mm: Option<f64>,
@@ -594,6 +600,22 @@ fn slice_impl(
         first_layer_height_mm: machine.profile.machine.first_layer_height_mm,
         width_mm: machine.profile.machine.extrusion_width_mm,
         first_layer_width_mm: machine.profile.machine.first_layer_extrusion_width_mm,
+        outer_wall_width_mm: request
+            .overrides
+            .outer_wall_width_mm
+            .or(machine.profile.print.outer_wall_width_mm),
+        inner_wall_width_mm: request
+            .overrides
+            .inner_wall_width_mm
+            .or(machine.profile.print.inner_wall_width_mm),
+        infill_width_mm: request
+            .overrides
+            .infill_width_mm
+            .or(machine.profile.print.infill_width_mm),
+        top_surface_width_mm: request
+            .overrides
+            .top_surface_width_mm
+            .or(machine.profile.print.top_surface_width_mm),
         perimeters: params.perimeters,
         infill_density: params.infill_density,
         infill_pattern: params.infill_pattern,
@@ -733,6 +755,15 @@ fn slice_impl(
     if let Some(supports) = request.overrides.supports {
         support_settings.enabled = supports;
     }
+    if let Some(style) = request.overrides.support_style.as_deref() {
+        support_settings.style = match style {
+            "snug" => support::SupportStyle::Snug,
+            _ => support::SupportStyle::Tree,
+        };
+    }
+    if let Some(plate_only) = request.overrides.support_build_plate_only {
+        support_settings.build_plate_only = plate_only;
+    }
     // Painting support is an explicit request even when the profile has automatic
     // supports off. A blocker alone does not need a support pass.
     support_settings.enabled |=
@@ -747,9 +778,21 @@ fn slice_impl(
         if let Some(painted) = painted {
             support::add_painted_supports(&mut overhangs, &raw_layers, painted);
         }
-        let trees = support::grow_trees(&raw_layers, &overhangs, &machine, &support_settings);
-        let mut regions =
-            support::support_regions_per_layer(&trees, &overhangs, &raw_layers, &support_settings);
+        let mut regions = match support_settings.style {
+            support::SupportStyle::Tree => {
+                let trees =
+                    support::grow_trees(&raw_layers, &overhangs, &machine, &support_settings);
+                support::support_regions_per_layer(
+                    &trees,
+                    &overhangs,
+                    &raw_layers,
+                    &support_settings,
+                )
+            }
+            support::SupportStyle::Snug => {
+                support::generate_snug_regions(&overhangs, &raw_layers, &support_settings)
+            }
+        };
         if let Some(painted) = painted {
             let blockers = support::painted_blockers(&raw_layers, painted);
             support::apply_painted_blockers(&mut regions, &blockers);

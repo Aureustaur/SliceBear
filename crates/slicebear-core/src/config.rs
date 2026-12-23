@@ -369,6 +369,10 @@ fn default_mouse_ear_radius_mm() -> f64 {
     8.0
 }
 
+fn default_support_style() -> String {
+    "tree".to_string()
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrintConfig {
@@ -457,6 +461,19 @@ pub struct PrintConfig {
     /// Print a single-wall draft shield around the part's full-height footprint.
     #[serde(default)]
     pub draft_shield: bool,
+    /// Optional per-role extrusion widths (mm) for layers above Layer 0. `None` uses the
+    /// machine's `extrusion_width_mm`.
+    #[serde(default)]
+    pub outer_wall_width_mm: Option<f64>,
+    #[serde(default)]
+    pub inner_wall_width_mm: Option<f64>,
+    #[serde(default)]
+    pub infill_width_mm: Option<f64>,
+    #[serde(default)]
+    pub top_surface_width_mm: Option<f64>,
+    /// Support generation style: `"tree"` (organic branches) or `"snug"` (straight columns).
+    #[serde(default = "default_support_style")]
+    pub support_style: String,
     /// Generate organic (tree) supports under unsupported overhangs. Off by default so
     /// fixed slices keep their existing toolpaths; enable it here or with `--supports`.
     #[serde(default)]
@@ -1428,6 +1445,21 @@ impl MachineProfile {
         self.extruder.validate()?;
         self.cooling.validate()?;
         self.print.validate()?;
+        for (name, opt) in [
+            ("print.outer_wall_width_mm", self.print.outer_wall_width_mm),
+            ("print.inner_wall_width_mm", self.print.inner_wall_width_mm),
+            ("print.infill_width_mm", self.print.infill_width_mm),
+            (
+                "print.top_surface_width_mm",
+                self.print.top_surface_width_mm,
+            ),
+        ] {
+            if let Some(w) = opt {
+                let lo = m.nozzle_diameter_mm * 0.5;
+                let hi = m.nozzle_diameter_mm * 2.5;
+                in_range(w, lo, hi, name)?;
+            }
+        }
         in_range(self.seam.scarf_length_mm, 1.0, 30.0, "seam.scarf_length_mm")?;
         if !matches!(self.seam.position.as_str(), "nearest" | "aligned" | "rear") {
             return Err(Error::config(
@@ -1938,6 +1970,10 @@ impl PrintConfig {
             2.0,
             25.0,
             "print.mouse_ear_radius_mm",
+        )?;
+        require(
+            matches!(self.support_style.as_str(), "tree" | "snug"),
+            "print.support_style must be 'tree' or 'snug'",
         )?;
         in_range(
             self.tree_min_overhang_area_mm2,

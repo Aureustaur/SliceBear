@@ -90,6 +90,13 @@ pub struct PrintEdits {
     pub brim_type: String,
     pub mouse_ear_radius_mm: f64,
     pub draft_shield: bool,
+    /// Optional per-role extrusion widths (mm); 0.0 uses the machine default.
+    pub outer_wall_width_mm: f64,
+    pub inner_wall_width_mm: f64,
+    pub infill_width_mm: f64,
+    pub top_surface_width_mm: f64,
+    /// Support style: `"tree"` or `"snug"`.
+    pub support_style: String,
     pub overhang_cooling: bool,
     pub support_branch_spacing_mm: f64,
     pub support_trunk_diameter_mm: f64,
@@ -148,6 +155,11 @@ impl Default for PrintEdits {
             brim_type: "full".to_string(),
             mouse_ear_radius_mm: 8.0,
             draft_shield: false,
+            outer_wall_width_mm: 0.0,
+            inner_wall_width_mm: 0.0,
+            infill_width_mm: 0.0,
+            top_surface_width_mm: 0.0,
+            support_style: "tree".to_string(),
             overhang_cooling: false,
             support_branch_spacing_mm: 6.0,
             support_trunk_diameter_mm: 6.0,
@@ -224,6 +236,11 @@ impl PrintEdits {
             brim_type: resolved.print.brim_type.clone(),
             mouse_ear_radius_mm: resolved.print.mouse_ear_radius_mm,
             draft_shield: resolved.print.draft_shield,
+            outer_wall_width_mm: resolved.print.outer_wall_width_mm.unwrap_or(0.0),
+            inner_wall_width_mm: resolved.print.inner_wall_width_mm.unwrap_or(0.0),
+            infill_width_mm: resolved.print.infill_width_mm.unwrap_or(0.0),
+            top_surface_width_mm: resolved.print.top_surface_width_mm.unwrap_or(0.0),
+            support_style: resolved.print.support_style.clone(),
             overhang_cooling: resolved.cooling.overhang_boost_enabled,
             support_branch_spacing_mm: resolved.print.tree_branch_spacing_mm,
             support_trunk_diameter_mm: resolved.print.tree_trunk_diameter_mm,
@@ -815,6 +832,29 @@ pub fn save_print_edits_to_machine(
         "print",
         "draft_shield",
         if edits.draft_shield { "true" } else { "false" },
+    );
+    for (key, value) in [
+        ("outer_wall_width_mm", edits.outer_wall_width_mm),
+        ("inner_wall_width_mm", edits.inner_wall_width_mm),
+        ("infill_width_mm", edits.infill_width_mm),
+        ("top_surface_width_mm", edits.top_surface_width_mm),
+    ] {
+        if value > 0.0 {
+            text = upsert_toml_key(&text, "print", key, &format!("{value:.3}"));
+        }
+    }
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "support_style",
+        &format!(
+            "\"{}\"",
+            if edits.support_style == "snug" {
+                "snug"
+            } else {
+                "tree"
+            }
+        ),
     );
     text = upsert_toml_key(
         &text,

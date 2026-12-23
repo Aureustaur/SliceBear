@@ -1134,6 +1134,54 @@ impl SliceBearApp {
                                         &mut self.print_edits.overhang_cooling
                                     )
                                 );
+                                changed |= row!(
+                                    search,
+                                    "Outer wall width (0 = auto)",
+                                    num(
+                                        ui,
+                                        "Outer wall width (0 = auto)",
+                                        &mut self.print_edits.outer_wall_width_mm,
+                                        0.0..=2.5,
+                                        2,
+                                        " mm"
+                                    )
+                                );
+                                changed |= row!(
+                                    search,
+                                    "Inner wall width (0 = auto)",
+                                    num(
+                                        ui,
+                                        "Inner wall width (0 = auto)",
+                                        &mut self.print_edits.inner_wall_width_mm,
+                                        0.0..=2.5,
+                                        2,
+                                        " mm"
+                                    )
+                                );
+                                changed |= row!(
+                                    search,
+                                    "Infill width (0 = auto)",
+                                    num(
+                                        ui,
+                                        "Infill width (0 = auto)",
+                                        &mut self.print_edits.infill_width_mm,
+                                        0.0..=2.5,
+                                        2,
+                                        " mm"
+                                    )
+                                );
+                                changed |= row!(
+                                    search,
+                                    "Top surface width (0 = auto)",
+                                    num(
+                                        ui,
+                                        "Top surface width (0 = auto)",
+                                        &mut self.print_edits.top_surface_width_mm,
+                                        0.0..=2.5,
+                                        2,
+                                        " mm"
+                                    )
+                                );
                             }
                         },
                     );
@@ -1145,6 +1193,10 @@ impl SliceBearApp {
                             self.print_edits.top_solid_layers = base.top_solid_layers;
                             self.print_edits.bottom_solid_layers = base.bottom_solid_layers;
                             self.print_edits.overhang_cooling = base.overhang_cooling;
+                            self.print_edits.outer_wall_width_mm = base.outer_wall_width_mm;
+                            self.print_edits.inner_wall_width_mm = base.inner_wall_width_mm;
+                            self.print_edits.infill_width_mm = base.infill_width_mm;
+                            self.print_edits.top_surface_width_mm = base.top_surface_width_mm;
                         }
                         if let Some(profile) = &base_profile {
                             self.adaptive = profile.print.adaptive_layer_height;
@@ -1427,7 +1479,17 @@ impl SliceBearApp {
                             changed |= row!(
                                 search,
                                 "Generate organic tree supports",
-                                check(ui, "Generate organic tree supports", &mut self.supports)
+                                check(ui, "Generate supports", &mut self.supports)
+                            );
+                            changed |= row!(
+                                search,
+                                "Support style",
+                                choice(
+                                    ui,
+                                    "ps-support-style",
+                                    &mut self.print_edits.support_style,
+                                    &[("tree", "Tree (organic)"), ("snug", "Snug (columns)")]
+                                )
                             );
                             changed |= row!(
                                 search,
@@ -1527,6 +1589,7 @@ impl SliceBearApp {
                             self.print_edits.support_clearance_mm = base.support_clearance_mm;
                             self.print_edits.support_build_plate_only =
                                 base.support_build_plate_only;
+                            self.print_edits.support_style = base.support_style.clone();
                             self.print_edits.support_min_overhang_area_mm2 =
                                 base.support_min_overhang_area_mm2;
                         }

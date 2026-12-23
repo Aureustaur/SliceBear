@@ -3443,3 +3443,35 @@ fn mouse_ear_brim_draft_shield_heat_soak_and_xy_shrinkage_work() {
         "expected XY shrinkage scaling to push outer wall beyond 160 mm, got {max_x}"
     );
 }
+
+#[test]
+fn snug_supports_slice_cleanly_end_to_end() {
+    let dir = work_dir("snug-supports");
+    let model = dir.join("bridge_t.stl");
+    // Tall column with wide cantilevered roof starting at Z=4 mm.
+    write_ascii_boxes(&model, &[(6.0, 10.0, 4.0, 0.0), (26.0, 10.0, 2.0, 4.0)]);
+    let output = dir.join("snug.gcode");
+    let report = slice(&SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "bearpole".to_string(),
+        material_id: "pla_plus".to_string(),
+        preset: Preset::Functional,
+        output: output.clone(),
+        overrides: Overrides {
+            supports: Some(true),
+            support_style: Some("snug".to_string()),
+            support_build_plate_only: Some(true),
+            ..Overrides::default()
+        },
+        dispatch: false,
+    })
+    .unwrap();
+    assert!(report.layers > 5);
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    assert_clean_gcode(&gcode);
+    assert!(
+        gcode.contains("; TYPE:support"),
+        "snug supports must emit support toolpaths"
+    );
+}

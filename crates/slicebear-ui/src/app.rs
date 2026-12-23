@@ -5450,6 +5450,26 @@ impl SliceBearApp {
                 adaptive: Some(self.adaptive),
                 overhang_cooling: Some(self.print_edits.overhang_cooling),
                 supports: Some(self.supports),
+                support_style: self
+                    .print_edits
+                    .differs
+                    .then(|| self.print_edits.support_style.clone()),
+                support_build_plate_only: self
+                    .print_edits
+                    .differs
+                    .then_some(self.print_edits.support_build_plate_only),
+                outer_wall_width_mm: (self.print_edits.differs
+                    && self.print_edits.outer_wall_width_mm > 0.0)
+                    .then_some(self.print_edits.outer_wall_width_mm),
+                inner_wall_width_mm: (self.print_edits.differs
+                    && self.print_edits.inner_wall_width_mm > 0.0)
+                    .then_some(self.print_edits.inner_wall_width_mm),
+                infill_width_mm: (self.print_edits.differs
+                    && self.print_edits.infill_width_mm > 0.0)
+                    .then_some(self.print_edits.infill_width_mm),
+                top_surface_width_mm: (self.print_edits.differs
+                    && self.print_edits.top_surface_width_mm > 0.0)
+                    .then_some(self.print_edits.top_surface_width_mm),
                 brim_width_mm: Some(if self.brim { self.brim_width_mm } else { 0.0 }),
                 brim_type: self
                     .print_edits
@@ -7141,10 +7161,40 @@ impl SliceBearApp {
                     // page marks the profile editor as modified.
                     self.mark_settings_stale();
                 }
-                if quick_check(ui, &mut self.supports, "Tree supports") {
-                    // A session override, like adaptive layers: never a profile edit here.
-                    self.mark_settings_stale();
-                }
+                ui.horizontal(|ui| {
+                    let mut resp = ui.checkbox(&mut self.supports, "Supports");
+                    if let Some(help) = settings::setting_help("Tree supports") {
+                        resp = resp.on_hover_ui(|ui| {
+                            settings::render_help_tooltip(ui, "Supports", &help)
+                        });
+                        settings::help_badge(ui, "Tree supports", "Supports");
+                    }
+                    if resp.changed() {
+                        // A session override, like adaptive layers: never a profile edit here.
+                        self.mark_settings_stale();
+                    }
+                    if self.supports {
+                        ui.add_space(4.0);
+                        let is_snug = self.print_edits.support_style == "snug";
+                        if ui.selectable_label(!is_snug, "Tree").clicked() && is_snug {
+                            self.print_edits.support_style = "tree".to_string();
+                            self.print_edits.differs = true;
+                            self.mark_settings_stale();
+                        }
+                        if ui.selectable_label(is_snug, "Snug").clicked() && !is_snug {
+                            self.print_edits.support_style = "snug".to_string();
+                            self.print_edits.differs = true;
+                            self.mark_settings_stale();
+                        }
+                        if ui
+                            .checkbox(&mut self.print_edits.support_build_plate_only, "Plate only")
+                            .changed()
+                        {
+                            self.print_edits.differs = true;
+                            self.mark_settings_stale();
+                        }
+                    }
+                });
                 if quick_check(ui, &mut self.brim, "Brim") {
                     self.prefs_changed_at = Some(std::time::Instant::now());
                     self.mark_settings_stale();

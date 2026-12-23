@@ -16,8 +16,36 @@ pub struct RawLayer {
 }
 
 /// Slice the mesh at every requested plane (in parallel across CPU cores, preserving
-/// exact plane order for deterministic output).
+/// exact plane order for deterministic output). When `planes` is sorted ascending,
+/// triangles are pre-bucketed by their Z interval so each plane only tests triangles
+/// that actually cross it.
 pub fn slice_mesh(mesh: &Mesh, planes: &[f64]) -> Vec<RawLayer> {
+    if planes.len() > 1 && planes.windows(2).all(|w| w[0] <= w[1]) {
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); planes.len()];
+        for (tri_idx, tri) in mesh.triangles.iter().enumerate() {
+            let z_min = tri[0][2].min(tri[1][2]).min(tri[2][2]);
+            let z_max = tri[0][2].max(tri[1][2]).max(tri[2][2]);
+            if !z_min.is_finite() || !z_max.is_finite() || z_min == z_max {
+                continue;
+            }
+            // Match `plane_segments`: `tri_z >= z` is "above", so a triangle crosses
+            // plane `z` iff `z_min < z <= z_max`.
+            let lo = planes.partition_point(|&z| z <= z_min);
+            let hi = planes.partition_point(|&z| z <= z_max);
+            for bucket in &mut buckets[lo..hi] {
+                bucket.push(tri_idx);
+            }
+        }
+        return crate::geom::par_map(planes, |p, &z| {
+            let segments = plane_segments_indexed(&mesh.triangles, &buckets[p], z);
+            let (contours, open_chains) = chain_segments(&segments);
+            RawLayer {
+                z,
+                shapes: normalize_nonzero(&contours),
+                open_chains,
+            }
+        });
+    }
     crate::geom::par_map(planes, |_, &z| {
         let (contours, open_chains) = layer_contours(&mesh.triangles, z);
         RawLayer {
@@ -34,38 +62,55 @@ pub fn layer_contours(triangles: &[Tri], z: f64) -> (Vec<Contour>, usize) {
     chain_segments(&segments)
 }
 
-/// Intersect every triangle with the plane. A vertex exactly on the plane is
+/// Intersect one triangle with horizontal plane `z`. A vertex exactly on the plane is
 /// classified as "above" so that every edge is crossed at most once.
+fn intersect_triangle_with_plane(tri: &Tri, z: f64) -> Option<(Point, Point)> {
+    let d = [tri[0][2] - z, tri[1][2] - z, tri[2][2] - z];
+    let above = [d[0] >= 0.0, d[1] >= 0.0, d[2] >= 0.0];
+    if above[0] == above[1] && above[1] == above[2] {
+        return None;
+    }
+    let mut points: Vec<Point> = Vec::with_capacity(2);
+    for (i, j) in [(0usize, 1usize), (1, 2), (2, 0)] {
+        if above[i] == above[j] {
+            continue;
+        }
+        let denominator = d[i] - d[j];
+        if denominator.abs() < 1e-15 {
+            continue;
+        }
+        let t = d[i] / denominator;
+        points.push([
+            tri[i][0] + (tri[j][0] - tri[i][0]) * t,
+            tri[i][1] + (tri[j][1] - tri[i][1]) * t,
+        ]);
+    }
+    if points.len() == 2 {
+        let length =
+            ((points[1][0] - points[0][0]).powi(2) + (points[1][1] - points[0][1]).powi(2)).sqrt();
+        if length > SNAP {
+            return Some((points[0], points[1]));
+        }
+    }
+    None
+}
+
+fn plane_segments_indexed(triangles: &[Tri], indices: &[usize], z: f64) -> Vec<(Point, Point)> {
+    let mut segments = Vec::with_capacity(indices.len());
+    for &idx in indices {
+        if let Some(seg) = intersect_triangle_with_plane(&triangles[idx], z) {
+            segments.push(seg);
+        }
+    }
+    segments
+}
+
+/// Intersect every triangle with the plane.
 fn plane_segments(triangles: &[Tri], z: f64) -> Vec<(Point, Point)> {
     let mut segments = Vec::new();
     for tri in triangles {
-        let d = [tri[0][2] - z, tri[1][2] - z, tri[2][2] - z];
-        let above = [d[0] >= 0.0, d[1] >= 0.0, d[2] >= 0.0];
-        if above[0] == above[1] && above[1] == above[2] {
-            continue;
-        }
-        let mut points: Vec<Point> = Vec::with_capacity(2);
-        for (i, j) in [(0usize, 1usize), (1, 2), (2, 0)] {
-            if above[i] == above[j] {
-                continue;
-            }
-            let denominator = d[i] - d[j];
-            if denominator.abs() < 1e-15 {
-                continue;
-            }
-            let t = d[i] / denominator;
-            points.push([
-                tri[i][0] + (tri[j][0] - tri[i][0]) * t,
-                tri[i][1] + (tri[j][1] - tri[i][1]) * t,
-            ]);
-        }
-        if points.len() == 2 {
-            let length = ((points[1][0] - points[0][0]).powi(2)
-                + (points[1][1] - points[0][1]).powi(2))
-            .sqrt();
-            if length > SNAP {
-                segments.push((points[0], points[1]));
-            }
+        if let Some(seg) = intersect_triangle_with_plane(tri, z) {
+            segments.push(seg);
         }
     }
     segments
@@ -338,5 +383,32 @@ mod tests {
         let (contours, open) = layer_contours(&mesh.triangles, 25.0);
         assert!(contours.is_empty());
         assert_eq!(open, 0);
+    }
+
+    #[test]
+    fn slice_mesh_bucketing_matches_brute_force() {
+        let mut tris = cube_at(20.0, [0.0, 0.0, 0.0]).triangles.clone();
+        tris.extend(cube_at(10.0, [5.0, 5.0, 20.0]).triangles);
+        let mesh = Mesh::new(tris).unwrap();
+        // Include exact z_min (0.0), shared seam (20.0), z_max (30.0), above (35.0), and interiors.
+        let planes = [0.0, 0.2, 5.0, 19.99, 20.0, 20.01, 25.0, 30.0, 35.0];
+        let bucketed = slice_mesh(&mesh, &planes);
+        for (layer, &z) in bucketed.iter().zip(planes.iter()) {
+            let (contours, open_chains) = layer_contours(&mesh.triangles, z);
+            let brute = normalize_nonzero(&contours);
+            assert_eq!(
+                layer.open_chains, open_chains,
+                "open_chains mismatch at z={z}"
+            );
+            assert_eq!(
+                layer.shapes.len(),
+                brute.len(),
+                "shape count mismatch at z={z}"
+            );
+            assert!(
+                (crate::geom::area(&layer.shapes) - crate::geom::area(&brute)).abs() < 1e-6,
+                "area mismatch at z={z}"
+            );
+        }
     }
 }
