@@ -8,8 +8,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::config::{
-    self, load_machine, load_materials, normalize_material_id, upsert_toml_key, Firmware,
-    MachineProfile, Material,
+    self, normalize_material_id, upsert_toml_key, Firmware, MachineProfile, Material,
 };
 use crate::error::{Error, Result};
 use crate::gcode::render_template;
@@ -966,7 +965,47 @@ pub struct ProfileWrite {
     pub value: f64,
 }
 
-/// Write the measured result into the selected profile.
+fn atomic_write(path: &Path, text: &str) -> Result<()> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let temporary = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    std::fs::write(&temporary, text).map_err(|error| Error::io(path.display(), error))?;
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(Error::io(path.display(), error));
+    }
+    Ok(())
+}
+
+fn validate_machine_toml(path: &Path, text: &str) -> Result<()> {
+    let profile: MachineProfile =
+        toml::from_str(text).map_err(|error| Error::parse(path.display(), error))?;
+    if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+        if profile.machine.id != stem {
+            return Err(Error::config(format!(
+                "{}: [machine].id is '{}' but the file is named '{}'",
+                path.display(),
+                profile.machine.id,
+                stem
+            )));
+        }
+    }
+    crate::Machine::new(profile)
+        .map(|_| ())
+        .map_err(|error| error.with_config_prefix(&path.display().to_string()))
+}
+
+fn validate_materials_toml(path: &Path, text: &str) -> Result<()> {
+    let library: config::MaterialLibrary =
+        toml::from_str(text).map_err(|error| Error::parse(path.display(), error))?;
+    library
+        .validate()
+        .map_err(|error| error.with_config_prefix(&path.display().to_string()))
+}
+
+/// Write a calibration result into the selected machine or material TOML file.
 ///
 /// Temperature and flow results go to the material's per-machine override. A Marlin
 /// pressure-advance result writes `linear_advance_k` there too; a Klipper result writes
@@ -1051,17 +1090,12 @@ pub fn write_result(
     let original =
         std::fs::read_to_string(&path).map_err(|error| Error::io(path.display(), error))?;
     let updated = upsert_toml_key(&original, &section, &key, &formatted);
-    std::fs::write(&path, &updated).map_err(|error| Error::io(path.display(), error))?;
-
-    let check = if is_material {
-        load_materials(&path).map(|_| ())
+    if is_material {
+        validate_materials_toml(&path, &updated)?;
     } else {
-        load_machine(&path).map(|_| ())
-    };
-    if let Err(error) = check {
-        let _ = std::fs::write(&path, &original);
-        return Err(error);
+        validate_machine_toml(&path, &updated)?;
     }
+    atomic_write(&path, &updated)?;
 
     Ok(ProfileWrite {
         path,
@@ -1094,11 +1128,8 @@ pub fn write_fingerprint_result(
             value,
         });
     }
-    std::fs::write(&path, &updated).map_err(|error| Error::io(path.display(), error))?;
-    if let Err(error) = load_machine(&path) {
-        let _ = std::fs::write(&path, &original);
-        return Err(error);
-    }
+    validate_machine_toml(&path, &updated)?;
+    atomic_write(&path, &updated)?;
     Ok(writes)
 }
 
@@ -1154,8 +1185,8 @@ mod tests {
         assert_eq!(params.nozzle_temp_c, 210.0);
         assert_eq!(params.first_layer_nozzle_temp_c, 225.0);
         assert_eq!(params.bed_temp_c, 65.0);
-        assert_eq!(params.fan_min_pct, 25.0);
-        assert_eq!(params.fan_max_pct, 75.0);
+        assert_eq!(params.fan_min_pct, 4.0);
+        assert_eq!(params.fan_max_pct, 8.0);
         assert_eq!(params.disable_fan_first_layers, 3);
         assert_eq!(params.full_fan_speed_layer, 5);
         assert_eq!(params.flow_limit_mm3_s, 14.1);
@@ -1315,9 +1346,9 @@ mod tests {
         let params = bear_params();
         assert_eq!(params.fan_pct(0), 0.0);
         assert_eq!(params.fan_pct(2), 0.0);
-        assert!((params.fan_pct(3) - 25.0).abs() < 1e-9);
-        assert!((params.fan_pct(4) - 50.0).abs() < 1e-9);
-        assert!((params.fan_pct(5) - 75.0).abs() < 1e-9);
+        assert!((params.fan_pct(3) - 4.0).abs() < 1e-9);
+        assert!((params.fan_pct(4) - 6.0).abs() < 1e-9);
+        assert!((params.fan_pct(5) - 8.0).abs() < 1e-9);
         let out = generate(
             &CalibrationKind::TempTower {
                 start_c: 220.0,
@@ -1328,10 +1359,9 @@ mod tests {
             &params,
         );
         assert!(out.gcode.contains("M106 S0"));
-        assert!(out.gcode.contains("M106 S64"));
-        // 50% of 255 is 127.5; the emitter's percent * 2.55 form rounds it down.
-        assert!(out.gcode.contains("M106 S127"));
-        assert!(out.gcode.contains("M106 S191"));
+        assert!(out.gcode.contains("M106 S10"));
+        assert!(out.gcode.contains("M106 S15"));
+        assert!(out.gcode.contains("M106 S20"));
     }
 
     #[test]

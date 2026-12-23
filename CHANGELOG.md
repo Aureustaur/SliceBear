@@ -4,6 +4,25 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## v1.25.0 — 2026-12-23
+
+Adds a **Creality K1** profile with `load_cell` probe support, fleet-wide **ASA** profiles across Bearpole, 3DLS, and K1, reconciled Bearpole and 3DLS profiles, safer Mod Wizard cooling/duct saving, and core fan/solver bug fixes.
+
+### Profiles & Materials
+
+- **Creality K1 profile (`configs/k1.toml`).** Adds a standard 220×220×250 mm Creality K1 profile (rooted Klipper + Moonraker on port 7125, `load_cell` probe, 22.0 mm³/s ceramic hotend, 0.6 mm direct-drive retract, 12000 mm/s² max accel) with `draft`/`strong` presets and `petg`/`asa`/`tpu` overrides, registered in `shipped.rs`.
+- **ASA profiles across all machines.** Adds `[print.materials.asa]` and per-machine `[materials.asa.overrides.*]` blocks for Bearpole, 3DLS, and Creality K1 (260/265 °C nozzle, 100 °C bed, 0.8 mm wipe, 1.05× first-layer flow, 5–6 mm auto-brim, and gentle cooling bands).
+- **Bearpole & 3DLS reconciliation.** Restores Bearpole's calibrated hardware limits (`4000 mm/s²` accel, `14.1 mm³/s` flow, `0.5 mm` retract, base PLA `[speeds]` and `[print]`), fixes Bearpole's `[traits.cooling]` to `cpap_esc` while preserving the painted 340° duct arc (`[[280.0, 620.0]]`), raises Bearpole Draft `max_print_speed_mm_s` (`80` → `250 mm/s`), fixes Bearpole PETG CPAP cooling (`0–4%`, bridge `10%`), syncs Bearpole PLA+ calibration (`210 °C`, `0.70 mm` retract, `0.50 mm` wipe), and raises 3DLS `strong`/`petg` `max_print_speed_mm_s` (`80` → `100 mm/s`).
+
+### Slicer & Solver Fixes
+
+- **`load_cell` probe support.** Allows `probe.type = "load_cell"` in config validation, adaptive meshing, printer settings UI, and TOML saving.
+- **Core fan & solver fixes.** Fixes three percentage-vs-PWM (`0..100` vs `0..255`) comparisons on `Emitter::fan` in `gcode.rs`, prevents `SolverPipeline` from installing `path_speed_cap` when it did not throttle below `req_speed`, avoids double-scaling `BlowerType::CpapEsc` percentages through `map_pwm_with_floor` in `layer_balance.rs`, and gates `evaluate_envelope_guard` on `traits.motion` and `weld_grid` on `traits.hotend` so cooling-only duct maps do not alter non-overhang speeds, accel, or fan output.
+
+### Desktop App
+
+- **Mod Wizard safety & seeding.** Resets wizard state when switching machines, seeds topology/blower/CFM/spin-up/min-PWM from `[extruder]` and `[cooling]` when `[traits]` is absent, and adds a **Save Duct & Cooling Only** button that updates `[traits.cooling]` (including `min_pwm_pct`) without touching calibrated flow, retraction, or acceleration limits.
+
 ## v1.24.0 — 2026-12-16
 
 Adds part-prep and calibration tools, layer-level print control and modifiers, portable 3MF project files, planar cutting with dowel sockets, seam paint, surface finishes, editable printer profiles, and BenchBear print-job logging with spool preflight and completion sync.

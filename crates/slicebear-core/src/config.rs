@@ -1400,8 +1400,11 @@ impl MachineProfile {
             network.validate()?;
         }
         require(
-            matches!(self.probe.probe_type.as_str(), "none" | "bltouch" | "eddy"),
-            "probe.type must be 'none', 'bltouch' or 'eddy'",
+            matches!(
+                self.probe.probe_type.as_str(),
+                "none" | "bltouch" | "eddy" | "load_cell"
+            ),
+            "probe.type must be 'none', 'bltouch', 'eddy' or 'load_cell'",
         )?;
         in_range(
             self.probe.adaptive_margin_mm,
@@ -1411,7 +1414,7 @@ impl MachineProfile {
         )?;
         require(
             !self.probe.mesh_in_gcode || self.probe.probe_type != "none",
-            "probe.mesh_in_gcode needs a probe: set probe.type to 'bltouch' or 'eddy'",
+            "probe.mesh_in_gcode needs a probe: set probe.type to 'bltouch', 'eddy' or 'load_cell'",
         )?;
         self.gcode.validate()?;
         Ok(())

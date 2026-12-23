@@ -1,8 +1,8 @@
 # SliceBear material library.
 #
-# This is the example machines' library: the per-machine overrides below are keyed by
-# `bearpole` and `3dls`. examples/materials.toml carries the same schema with base values
-# only, for printers that have no tuned overrides yet.
+# This is the fleet material library: the per-machine overrides below are keyed by
+# `bearpole`, `3dls`, and `k1`. examples/materials.toml carries the same schema with base
+# values only, for printers that have no tuned overrides yet.
 #
 # Base values are the machine-independent profile. Per-machine overrides carry the
 # values proven on the example machine, so the two examples each run their own
@@ -55,7 +55,7 @@ first_layer_nozzle_temp_c = 215
 bed_temp_c = 60
 first_layer_bed_temp_c = 60
 # docs/SPEC.md: PLA runs "up to hotend limits". The per-machine cap is the real bound:
-# Bearpole 15 mm3/s (Lion PLA Delta), 3DLS 22 mm3/s (K1 ceramic ceiling).
+# Bearpole 14.1 mm3/s (Lion PLA Delta), 3DLS / K1 22 mm3/s (K1 ceramic ceiling).
 max_volumetric_flow_mm3_s = 22.0
 fan_min_pct = 35
 fan_max_pct = 100
@@ -77,8 +77,9 @@ nozzle_temp_c = 210            # Lion PLA Delta temperature
 first_layer_nozzle_temp_c = 225
 bed_temp_c = 65                # Lion PLA Delta bed_temperature
 first_layer_bed_temp_c = 65
-fan_min_pct = 25               # Lion PLA Delta min_fan_speed
-fan_max_pct = 75               # Lion PLA Delta max_fan_speed
+fan_min_pct = 4
+fan_max_pct = 8
+bridge_fan_pct = 15
 disable_fan_first_layers = 3
 full_fan_speed_layer = 5
 
@@ -95,6 +96,17 @@ fan_min_pct = 35               # Lion PLA 3DLS min_fan_speed
 fan_max_pct = 100              # Lion PLA 3DLS max_fan_speed
 disable_fan_first_layers = 3
 full_fan_speed_layer = 0
+
+[materials.pla.overrides.k1]
+nozzle_temp_c = 215
+first_layer_nozzle_temp_c = 220
+bed_temp_c = 60
+first_layer_bed_temp_c = 60
+fan_min_pct = 50
+fan_max_pct = 100
+bridge_fan_pct = 100
+disable_fan_first_layers = 2
+full_fan_speed_layer = 4
 
 [materials.pla_plus]
 name = "PLA+"
@@ -128,45 +140,61 @@ first_layer_z_offset_mm = 0.0
 density_g_cm3 = 1.24
 
 [materials.pla_plus.overrides.bearpole]
-fan_min_pct = 20               # Lion PLA PLUS Delta min_fan_speed
-fan_max_pct = 100
+nozzle_temp_c = 210
+fan_min_pct = 4
+fan_max_pct = 8
+bridge_fan_pct = 15
 disable_fan_first_layers = 5
+retract_override_mm = 0.70
+wipe_mm = 0.50
 
 [materials.petg]
 name = "PETG"
 polymer = "petg"                # amorphous: no latent heat, so the hotend melts more per watt
 nozzle_temp_c = 240            # Lion PETG temperature
 first_layer_nozzle_temp_c = 245
-bed_temp_c = 75                # Lion PETG bed_temperature
-first_layer_bed_temp_c = 75
+bed_temp_c = 80                # prevent corner warping without softening tall lower ribs
+first_layer_bed_temp_c = 85
 max_volumetric_flow_mm3_s = 15.0
-# docs/SPEC.md PETG strategy: no part fan. The proven Lion PETG profile stores
-# min_fan_speed 30 and max_fan_speed 100, but cooling = 0 and fan_always_on = 0, so the
-# fan never ran: the sliced plate carries no M106 command. The test part delaminated
-# while this file ran a 10-30% band on the CPAP blower, and Lion's bridge_fan_speed = 0 already
-# means no separate bridge speed, so the fan stays off. A band belongs here only when a
-# filament is proven to need it.
-# Retraction: 1.15x the machine's firmware baseline (1.2 mm Bearpole, 0.8 mm 3DLS), which
-# replaces the old 0.6 mm SPEC figure. A test run can override the length outright.
-# Wipe: 2 mm back along the last printed path after each retraction, so the tip is clean
-# before a travel between parts. PLA leaves wipe_mm at its default of 0.
-fan_min_pct = 0
-fan_max_pct = 0
-bridge_fan_pct = 0
-disable_fan_first_layers = 2
-full_fan_speed_layer = 0
-retract_multiplier = 1.15
-wipe_mm = 2.0
+# Gentle PETG cooling (15-30% fan, 45% on bridges) after 4 off layers gives clean overhangs,
+# crisp small upper features, and easy breakaway supports without hurting layer adhesion.
+# Retraction uses 1.0x the machine baseline (0.5 mm Bearpole / 0.8 mm 3DLS / 0.6 mm K1) with a
+# 0.5 mm wipe so seam starts stay full without stringing. Open 2-layer 0.80 mm support interfaces
+# prevent chemical welding onto PETG overhangs.
+fan_min_pct = 15
+fan_max_pct = 30
+bridge_fan_pct = 45
+disable_fan_first_layers = 4
+full_fan_speed_layer = 6
+retract_multiplier = 1.0
+wipe_mm = 0.5
 avoid_crossing_perimeters = true
 preferred_infill = "gyroid"
 support_z_gap_mm = 0.25
-support_interface_layers = 3
-support_interface_spacing_mm = 0.50
+support_interface_layers = 2
+support_interface_spacing_mm = 0.80
 auto_brim_mm = 0.0
-# Keep nominal first-layer height (0.25 mm on Bearpole) so a 0.40 mm nozzle keeps good bed squish;
-# an extra +0.04 mm pushed Layer 0 to 0.29 mm (72.5% of nozzle diameter) and hurt adhesion.
+first_layer_flow_ratio = 1.08
 first_layer_z_offset_mm = 0.0
 density_g_cm3 = 1.27
+
+[materials.petg.overrides.bearpole]
+# Keep CPAP airflow gentler than Bearpole PLA (4-8%) to protect PETG layer bonding.
+fan_min_pct = 0
+fan_max_pct = 4
+bridge_fan_pct = 10
+disable_fan_first_layers = 4
+full_fan_speed_layer = 6
+
+[materials.petg.overrides.k1]
+nozzle_temp_c = 245
+first_layer_nozzle_temp_c = 250
+bed_temp_c = 80
+first_layer_bed_temp_c = 85
+max_volumetric_flow_mm3_s = 16.0
+fan_min_pct = 15
+fan_max_pct = 35
+bridge_fan_pct = 50
 
 [materials.asa]
 name = "ASA"
@@ -182,14 +210,48 @@ bridge_fan_pct = 15            # ASA-Tuff bridge_fan_speed
 disable_fan_first_layers = 4
 full_fan_speed_layer = 6
 retract_multiplier = 1.0
+wipe_mm = 0.8
 avoid_crossing_perimeters = false
 preferred_infill = "rectilinear"
 support_z_gap_mm = 0.22
 support_interface_layers = 3
 support_interface_spacing_mm = 0.50
 auto_brim_mm = 5.0
+first_layer_flow_ratio = 1.05
 first_layer_z_offset_mm = 0.0
 density_g_cm3 = 1.07
+
+[materials.asa.overrides.bearpole]
+# Ensure Bearpole Klipper [extruder] max_temp is raised above 270 C before running 260/265 C ASA.
+bed_temp_c = 100
+first_layer_bed_temp_c = 100
+fan_min_pct = 0
+fan_max_pct = 3
+bridge_fan_pct = 6
+disable_fan_first_layers = 5
+full_fan_speed_layer = 8
+auto_brim_mm = 6.0
+
+[materials.asa.overrides.k1]
+bed_temp_c = 100
+first_layer_bed_temp_c = 100
+max_volumetric_flow_mm3_s = 18.0
+fan_min_pct = 0
+fan_max_pct = 15
+bridge_fan_pct = 25
+disable_fan_first_layers = 4
+full_fan_speed_layer = 6
+auto_brim_mm = 5.0
+
+[materials.asa.overrides.3dls]
+bed_temp_c = 100
+first_layer_bed_temp_c = 100
+fan_min_pct = 0
+fan_max_pct = 15
+bridge_fan_pct = 20
+disable_fan_first_layers = 5
+full_fan_speed_layer = 8
+auto_brim_mm = 6.0
 
 [materials.tpu]
 name = "TPU"

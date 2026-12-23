@@ -29,10 +29,10 @@ fn bearpole_matches_the_klipper_reference() {
     assert!(!profile.motion.allow_z_hop);
 
     assert!((profile.extruder.max_volumetric_flow_mm3_s - 14.1).abs() < 1e-9);
-    assert!((profile.extruder.base_retract_mm - 1.2).abs() < 1e-9);
+    assert!((profile.extruder.base_retract_mm - 0.5).abs() < 1e-9);
     assert!((profile.extruder.retract_speed_mm_s - 35.0).abs() < 1e-9);
-    // [print:FLSun Super Racer] only_retract_when_crossing_perimeters = 1.
-    assert!(profile.extruder.retract_on_crossing_only);
+    // Bearpole direct drive retracts uniformly on non-crossing travels too.
+    assert!(!profile.extruder.retract_on_crossing_only);
 
     assert!((profile.cooling.min_spin_floor_pct - 12.0).abs() < 1e-9);
     assert!((profile.cooling.max_power_cap_pct - 40.0).abs() < 1e-9);
@@ -115,7 +115,7 @@ fn each_machine_keeps_its_own_print_profile_per_material() {
 
     // With no material profile both keep their own machine defaults.
     assert!(
-        bearpole
+        !bearpole
             .for_material("pla")
             .extruder
             .retract_on_crossing_only
@@ -164,23 +164,79 @@ fn each_machine_keeps_its_own_print_profile_per_material() {
     assert_eq!(petg_3dls.print.infill_pattern.as_deref(), Some("grid"));
     assert_eq!(three_dls.for_material("pla").print.infill_density_pct, None);
 
-    // A material with no print profile of its own keeps the machine defaults.
-    let asa_bearpole = bearpole.for_material("asa");
-    assert_eq!(
-        asa_bearpole.print.top_solid_layers,
-        bearpole.print.top_solid_layers
-    );
-    assert!(
-        (asa_bearpole.motion.travel_speed_mm_s - bearpole.motion.travel_speed_mm_s).abs() < 1e-9
-    );
+    // All three fleet machines now carry tuned ASA print profiles.
+    let k1 = load_machine(&paths::config_file("k1.toml")).unwrap();
+    for (name, machine) in [("bearpole", &bearpole), ("3dls", &three_dls), ("k1", &k1)] {
+        let asa = machine.for_material("asa");
+        assert_eq!(
+            asa.print.infill_density_pct,
+            Some(20.0),
+            "{name} ASA infill"
+        );
+        assert_eq!(
+            asa.print.infill_pattern.as_deref(),
+            Some("rectilinear"),
+            "{name} ASA pattern"
+        );
+        assert_eq!(asa.print.perimeters, Some(3), "{name} ASA perimeters");
+    }
 }
 
 #[test]
 fn machine_builders_accept_the_reconciled_profiles() {
-    for name in ["bearpole.toml", "3dls.toml"] {
+    for name in ["bearpole.toml", "3dls.toml", "k1.toml"] {
         let profile = load_machine(&paths::config_file(name)).unwrap();
         Machine::new(profile).unwrap_or_else(|error| panic!("{name}: {error}"));
     }
+}
+
+#[test]
+fn creality_k1_profile_loads_and_validates() {
+    let profile = load_machine(&paths::config_file("k1.toml")).unwrap();
+    assert_eq!(profile.machine.id, "k1");
+    assert_eq!(profile.machine.name, "Creality K1");
+    assert_eq!(profile.bounds.shape, BoundShape::Box);
+    assert!((profile.bounds.bed_x_mm.unwrap() - 220.0).abs() < 1e-9);
+    assert!((profile.bounds.bed_y_mm.unwrap() - 220.0).abs() < 1e-9);
+    assert!((profile.bounds.max_z_mm - 250.0).abs() < 1e-9);
+    assert_eq!(profile.probe.probe_type, "load_cell");
+    assert!((profile.extruder.max_volumetric_flow_mm3_s - 22.0).abs() < 1e-9);
+    assert!((profile.extruder.base_retract_mm - 0.6).abs() < 1e-9);
+    assert_eq!(profile.network.as_ref().unwrap().protocol, "moonraker");
+    Machine::new(profile).unwrap();
+}
+
+#[test]
+fn asa_profiles_exist_and_resolve_for_all_machines() {
+    let library = load_materials(&paths::config_file("materials.toml")).unwrap();
+    let asa = library.get("asa").unwrap();
+    for id in ["bearpole", "3dls", "k1"] {
+        let machine = load_machine(&paths::config_file(&format!("{id}.toml"))).unwrap();
+        let resolved_print = machine.for_material("asa");
+        assert!(
+            machine.print.materials.contains_key("asa"),
+            "{id} must define [print.materials.asa]"
+        );
+        assert_eq!(resolved_print.print.infill_density_pct, Some(20.0));
+        let mat = asa.resolved(id);
+        assert!((mat.nozzle_temp_c - 260.0).abs() < 1e-9, "{id} ASA nozzle");
+        assert!(
+            (mat.first_layer_nozzle_temp_c - 265.0).abs() < 1e-9,
+            "{id} ASA L0 nozzle"
+        );
+        assert!((mat.bed_temp_c - 100.0).abs() < 1e-9, "{id} ASA bed");
+        assert!(mat.fan_min_pct == 0.0, "{id} ASA fan min");
+        assert!(mat.fan_max_pct <= 15.0, "{id} ASA fan max");
+    }
+    // Bearpole CPAP stays gentler for ASA than PLA (8%) and PETG (4%).
+    assert!(
+        asa.resolved("bearpole").fan_max_pct
+            < library
+                .get("petg")
+                .unwrap()
+                .resolved("bearpole")
+                .fan_max_pct
+    );
 }
 
 #[test]
@@ -192,8 +248,8 @@ fn material_overrides_follow_each_machine() {
     assert!((on_bearpole.nozzle_temp_c - 210.0).abs() < 1e-9);
     assert!((on_bearpole.first_layer_nozzle_temp_c - 225.0).abs() < 1e-9);
     assert!((on_bearpole.bed_temp_c - 65.0).abs() < 1e-9);
-    assert!((on_bearpole.fan_min_pct - 25.0).abs() < 1e-9);
-    assert!((on_bearpole.fan_max_pct - 75.0).abs() < 1e-9);
+    assert!((on_bearpole.fan_min_pct - 4.0).abs() < 1e-9);
+    assert!((on_bearpole.fan_max_pct - 8.0).abs() < 1e-9);
 
     let on_3dls = pla.resolved("3dls");
     assert!((on_3dls.nozzle_temp_c - 205.0).abs() < 1e-9);
@@ -205,12 +261,13 @@ fn material_overrides_follow_each_machine() {
     let petg = library.get("petg").unwrap().resolved("bearpole");
     assert!((petg.nozzle_temp_c - 240.0).abs() < 1e-9);
     assert!((petg.first_layer_nozzle_temp_c - 245.0).abs() < 1e-9);
-    assert!((petg.bed_temp_c - 75.0).abs() < 1e-9);
+    assert!((petg.bed_temp_c - 80.0).abs() < 1e-9);
+    assert!((petg.fan_max_pct - 4.0).abs() < 1e-9);
 
     let asa = library.get("asa").unwrap().resolved("3dls");
     assert!((asa.nozzle_temp_c - 260.0).abs() < 1e-9);
-    assert!((asa.bed_temp_c - 95.0).abs() < 1e-9);
-    assert!((asa.fan_max_pct - 20.0).abs() < 1e-9);
+    assert!((asa.bed_temp_c - 100.0).abs() < 1e-9);
+    assert!((asa.fan_max_pct - 15.0).abs() < 1e-9);
 }
 
 #[test]

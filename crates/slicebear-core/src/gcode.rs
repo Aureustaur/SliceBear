@@ -369,6 +369,11 @@ fn path_fan(
     (base + (100.0 - base) * boost / 100.0).clamp(0.0, 100.0)
 }
 
+/// Convert a logical fan percentage (0..100) to an 8-bit `M106 S` PWM value.
+fn fan_pwm(percent: f64) -> i32 {
+    (percent.clamp(0.0, 100.0) * 2.55).round() as i32
+}
+
 /// The fan after the weld-time solver's boost. The boost may not push the fan past the
 /// material's ceiling, may not switch the fan on when the schedule keeps it off, and
 /// never changes a bridge run, which keeps the bridge fan.
@@ -897,7 +902,7 @@ impl<'a> Emitter<'a> {
                     self.current_type = Some(feature_type);
                 }
                 self.select_object(run.object);
-                if (*fan - f64::from(self.fan)).abs() > 0.5 {
+                if self.fan_differs(*fan) {
                     self.set_fan(*fan)?;
                     if *fan > base_fan + 0.5 {
                         match command_reasons[run_idx] {
@@ -982,10 +987,12 @@ impl<'a> Emitter<'a> {
                         })
                     });
                     if let Some(out) = eval {
-                        self.path_speed_cap = Some(match self.path_speed_cap {
-                            Some(cap) => cap.min(out.speed_mm_s),
-                            None => out.speed_mm_s,
-                        });
+                        if out.speed_mm_s < req_speed - 0.1 {
+                            self.path_speed_cap = Some(match self.path_speed_cap {
+                                Some(cap) => cap.min(out.speed_mm_s),
+                                None => out.speed_mm_s,
+                            });
+                        }
                         // Weld-time flow boost: a wider bead on this path, so the
                         // emitted `E` and the melt ceiling both use it.
                         self.path_flow_scale = out.flow_multiplier;
@@ -999,7 +1006,7 @@ impl<'a> Emitter<'a> {
                                 self.input.material.fan_max_pct,
                                 run.bridge,
                             );
-                            if (adj_fan - f64::from(self.fan)).abs() > 0.5 {
+                            if self.fan_differs(adj_fan) {
                                 self.set_fan(adj_fan)?;
                             }
                         }
@@ -1020,7 +1027,7 @@ impl<'a> Emitter<'a> {
                 self.path_flow_scale = 1.0;
                 self.path_bridge = false;
             }
-            if (f64::from(self.fan) - base_fan).abs() > 0.5 {
+            if self.fan_differs(base_fan) {
                 self.set_fan(base_fan)?;
             }
             if print_index > 0 {
@@ -1062,7 +1069,7 @@ impl<'a> Emitter<'a> {
     /// `probe.mesh_in_gcode` is set.
     fn adaptive_mesh(&self) -> bool {
         let probe = &self.input.machine.profile.probe;
-        probe.probe_type == "eddy"
+        matches!(probe.probe_type.as_str(), "eddy" | "load_cell")
             && probe.adaptive_mesh
             && self.input.machine.profile.machine.firmware == Firmware::Klipper
             && !self.input.objects.is_empty()
@@ -1512,9 +1519,13 @@ impl<'a> Emitter<'a> {
         material.fan_min_pct + (material.fan_max_pct - material.fan_min_pct) * t
     }
 
+    fn fan_differs(&self, percent: f64) -> bool {
+        fan_pwm(percent) != self.fan
+    }
+
     fn set_fan(&mut self, percent: f64) -> Result<()> {
         let percent = percent.clamp(0.0, 100.0);
-        let value = (percent * 2.55).round() as i32;
+        let value = fan_pwm(percent);
         if value == self.fan {
             return Ok(());
         }
@@ -4082,6 +4093,8 @@ mod tests {
         raw_profile.speeds.solid_infill_mm_s = 45.0;
         raw_profile.speeds.first_layer_mm_s = 25.0;
         raw_profile.extruder.max_volumetric_flow_mm3_s = 25.0;
+        raw_profile.cooling.min_layer_time_s = 0.0;
+        raw_profile.traits = None;
         let machine = Machine::new(raw_profile).unwrap();
         let material = crate::config::load_materials(&crate::paths::config_file("materials.toml"))
             .unwrap()

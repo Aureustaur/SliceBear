@@ -5,9 +5,11 @@ use crate::physics::{
     traits::HardwareTraits,
 };
 use crate::solver::{
+    curvature_accel::solve_curvature_caps,
     directional_cooling::evaluate_overhang_cooling,
     dynamic_temp::{plan_dynamic_temps, DynamicTempConfig, TempCommand, TempSegment},
     kinematics_guard::{evaluate_envelope_guard, EnvelopeKinematics},
+    layer_balance::{plan_layer_cooling, CoolingSegment, LayerBalancePlan},
     thermal_reservoir::{ThermalMove, ThermalReservoirSolver},
     vfa_dodge::dodge_vfa_speed,
     weld_time::{WeldTimeConfig, WeldTimeGrid},
@@ -86,15 +88,61 @@ impl SolverPipeline {
 
     /// Evaluate all active Stage 11-12 physics passes for a single extrusion path.
     pub fn evaluate_path(&mut self, inp: PathEvalInput) -> PathEvalOutput {
+        self.evaluate_path_with_points(inp, &[], false)
+    }
+
+    /// Evaluate all active Stage 11-12 physics passes using the path polyline for curvature caps.
+    pub fn evaluate_path_with_points(
+        &mut self,
+        inp: PathEvalInput,
+        points: &[[f64; 2]],
+        closed: bool,
+    ) -> PathEvalOutput {
         let mut speed = inp.requested_speed_mm_s.max(5.0);
         let mut accel = inp.requested_accel_mm_s2.max(100.0);
         let mut fan_delta = 0.0;
         let mut flow_mult = 1.0;
 
         // 1. Kinematics envelope guard (delta outer rim / leadscrew whip)
-        let env = evaluate_envelope_guard(inp.centroid_xy, speed, accel, self.kinematics);
-        speed = env.speed_mm_s;
-        accel = env.accel_mm_s2;
+        if self.traits.as_ref().is_some_and(|t| t.motion.is_some()) {
+            let env = evaluate_envelope_guard(inp.centroid_xy, speed, accel, self.kinematics);
+            speed = env.speed_mm_s;
+            accel = env.accel_mm_s2;
+        }
+
+        // 1b. Curvature-coupled acceleration & input-shaper damping along the polyline
+        if points.len() >= 3 {
+            if let Some(motion) = self.traits.as_ref().and_then(|t| t.motion.as_ref()) {
+                let shaper_freq = match (motion.shaper_freq_x_hz, motion.shaper_freq_y_hz) {
+                    (Some(x), Some(y)) => Some(x.min(y)),
+                    (Some(x), None) => Some(x),
+                    (None, Some(y)) => Some(y),
+                    (None, None) => None,
+                };
+                let closed_pts;
+                let pts = if closed {
+                    let mut v = points.to_vec();
+                    v.push(points[0]);
+                    closed_pts = v;
+                    closed_pts.as_slice()
+                } else {
+                    points
+                };
+                let caps = solve_curvature_caps(pts, accel, speed, shaper_freq);
+                if !caps.is_empty() {
+                    let min_speed = caps
+                        .iter()
+                        .map(|c| c.speed_mm_s)
+                        .fold(f64::INFINITY, f64::min);
+                    let min_accel = caps
+                        .iter()
+                        .map(|c| c.accel_mm_s2)
+                        .fold(f64::INFINITY, f64::min);
+                    speed = speed.min(min_speed).max(5.0);
+                    accel = accel.min(min_accel).max(100.0);
+                }
+            }
+        }
 
         // 2. Directional cooling vector for overhangs/bridges
         if inp.is_overhang_or_bridge {
@@ -106,12 +154,14 @@ impl SolverPipeline {
         }
 
         // 3. Local XY weld-time grid
-        let weld = self
-            .weld_grid
-            .evaluate_and_stamp(inp.centroid_xy, self.elapsed_s);
-        speed *= weld.speed_scale;
-        fan_delta += weld.fan_delta_pct;
-        flow_mult *= weld.flow_multiplier;
+        if self.traits.as_ref().is_some_and(|t| t.hotend.is_some()) {
+            let weld = self
+                .weld_grid
+                .evaluate_and_stamp(inp.centroid_xy, self.elapsed_s);
+            speed *= weld.speed_scale;
+            fan_delta += weld.fan_delta_pct;
+            flow_mult *= weld.flow_multiplier;
+        }
 
         // 4. Thermal reservoir melt-flow throttling
         let area = inp.width_mm.max(0.1) * inp.layer_height_mm.max(0.04);
@@ -153,6 +203,19 @@ impl SolverPipeline {
         };
         let cfg = DynamicTempConfig::for_polymer(base_temp_c, self.polymer);
         plan_dynamic_temps(segments, hotend, &cfg)
+    }
+
+    /// Compute blower-aware pre-triggered fan commands and min-layer-time speed scale.
+    pub fn plan_layer_cooling(
+        &self,
+        segments: &[CoolingSegment],
+        min_layer_time_s: f64,
+        min_speed_scale: f64,
+    ) -> Option<LayerBalancePlan> {
+        self.traits
+            .as_ref()
+            .and_then(|t| t.cooling.as_ref())
+            .map(|cooling| plan_layer_cooling(segments, cooling, min_layer_time_s, min_speed_scale))
     }
 }
 
@@ -257,5 +320,139 @@ mod tests {
             petg_out.speed_mm_s,
             pla_out.speed_mm_s
         );
+    }
+
+    #[test]
+    fn curvature_pass_throttles_tight_curve_more_than_straight_line() {
+        let traits = HardwareTraits {
+            hotend: None,
+            extruder: None,
+            motion: Some(MotionTrait {
+                moving_mass_g: 220.0,
+                leadscrew_pitch_mm: None,
+                shaper_freq_x_hz: Some(45.0),
+                shaper_freq_y_hz: Some(45.0),
+                avoid_speed_bands: Vec::new(),
+            }),
+            cooling: None,
+        };
+        let mut pipe = SolverPipeline::new(
+            Some(traits),
+            EnvelopeKinematics::BeltCartesian,
+            210.0,
+            Polymer::Pla,
+        );
+        let input = PathEvalInput {
+            centroid_xy: [0.0, 0.0],
+            length_mm: 10.0,
+            width_mm: 0.45,
+            layer_height_mm: 0.2,
+            requested_speed_mm_s: 200.0,
+            requested_accel_mm_s2: 4000.0,
+            is_outer_wall: true,
+            is_overhang_or_bridge: false,
+            overhang_normal_xy: [0.0, 1.0],
+        };
+        let straight = [[0.0, 0.0], [5.0, 0.0], [10.0, 0.0]];
+        let curve: Vec<[f64; 2]> = (0..=8)
+            .map(|i| {
+                let a = (i as f64 / 8.0) * std::f64::consts::FRAC_PI_2;
+                [2.0 * a.cos(), 2.0 * a.sin()]
+            })
+            .collect();
+        let straight_out = pipe.evaluate_path_with_points(input, &straight, false);
+        let curve_out = pipe.evaluate_path_with_points(input, &curve, false);
+        assert!(curve_out.speed_mm_s < straight_out.speed_mm_s);
+        assert!(curve_out.accel_mm_s2 < straight_out.accel_mm_s2);
+    }
+
+    #[test]
+    fn layer_cooling_plan_pretriggers_when_cooling_trait_present_and_none_without() {
+        let bare =
+            SolverPipeline::new(None, EnvelopeKinematics::BeltCartesian, 210.0, Polymer::Pla);
+        let segs = vec![
+            CoolingSegment {
+                duration_s: 0.4,
+                target_fan_pct: 30.0,
+                is_overhang_or_bridge: false,
+            },
+            CoolingSegment {
+                duration_s: 0.5,
+                target_fan_pct: 100.0,
+                is_overhang_or_bridge: true,
+            },
+        ];
+        assert!(bare.plan_layer_cooling(&segs, 10.0, 0.2).is_none());
+
+        let traits = HardwareTraits {
+            hotend: None,
+            extruder: None,
+            motion: None,
+            cooling: Some(CoolingTrait {
+                blower_type: BlowerType::CpapEsc,
+                spinup_ms: 650,
+                spindown_ms: 900,
+                min_pwm_pct: 15.0,
+                max_cfm: 14.0,
+                duct_angles_deg: Vec::new(),
+                duct_spread_deg: 65.0,
+                duct_arcs_deg: Vec::new(),
+            }),
+        };
+        let with_cooling = SolverPipeline::new(
+            Some(traits),
+            EnvelopeKinematics::BeltCartesian,
+            210.0,
+            Polymer::Pla,
+        );
+        let plan = with_cooling
+            .plan_layer_cooling(&segs, 10.0, 0.2)
+            .expect("cooling trait enables layer balance");
+        assert!(plan.speed_scale < 1.0);
+        assert_eq!(plan.segment_pwm_pct[0], 100.0);
+    }
+
+    #[test]
+    fn cooling_only_traits_leave_non_overhang_speed_accel_and_fan_unchanged() {
+        let cooling_only = HardwareTraits {
+            hotend: None,
+            extruder: None,
+            motion: None,
+            cooling: Some(CoolingTrait {
+                blower_type: BlowerType::CpapEsc,
+                spinup_ms: 650,
+                spindown_ms: 900,
+                min_pwm_pct: 12.0,
+                max_cfm: 14.0,
+                duct_angles_deg: Vec::new(),
+                duct_spread_deg: 65.0,
+                duct_arcs_deg: vec![[280.0, 620.0]],
+            }),
+        };
+        let kin = EnvelopeKinematics::Delta {
+            bed_radius_mm: 130.0,
+            outer_zone_fraction: 0.20,
+            edge_accel_floor: 0.55,
+        };
+        let mut pipe = SolverPipeline::new(Some(cooling_only), kin, 210.0, Polymer::Pla);
+        let input = PathEvalInput {
+            centroid_xy: [120.0, 0.0],
+            length_mm: 20.0,
+            width_mm: 0.45,
+            layer_height_mm: 0.2,
+            requested_speed_mm_s: 65.0,
+            requested_accel_mm_s2: 4000.0,
+            is_outer_wall: true,
+            is_overhang_or_bridge: false,
+            overhang_normal_xy: [0.0, -1.0],
+        };
+        let first = pipe.evaluate_path(input);
+        let second = pipe.evaluate_path(input);
+        for out in [first, second] {
+            assert_eq!(out.speed_mm_s, 65.0);
+            assert_eq!(out.accel_mm_s2, 4000.0);
+            assert_eq!(out.fan_delta_pct, 0.0);
+            assert_eq!(out.flow_multiplier, 1.0);
+        }
     }
 }

@@ -89,7 +89,27 @@ impl ModWizardState {
         if self.seeded_machine == profile.machine.id {
             return;
         }
+        *self = Self::default();
         self.seeded_machine = profile.machine.id.clone();
+        self.topology = if profile.extruder.drive_type.eq_ignore_ascii_case("bowden") {
+            DriveTopology::Bowden
+        } else {
+            DriveTopology::DirectDrive
+        };
+        let cooling_lower = profile.cooling.cooling_type.to_ascii_lowercase();
+        let (blower_type, max_cfm) = if profile.cooling.cooling_type.eq_ignore_ascii_case("cpap") {
+            (BlowerType::CpapEsc, 14.0)
+        } else if cooling_lower.contains("axial") {
+            (BlowerType::Axial, 3.0)
+        } else if cooling_lower.contains("dual") {
+            (BlowerType::Dual5015, 8.5)
+        } else {
+            (BlowerType::Radial5015, 4.5)
+        };
+        self.blower_type = blower_type;
+        self.max_cfm = max_cfm;
+        self.spinup_ms = profile.cooling.fan_lead_time_ms.round().clamp(50.0, 2000.0) as u32;
+        self.min_pwm_pct = profile.cooling.min_spin_floor_pct.clamp(0.0, 50.0);
         if let Some(t) = &profile.traits {
             if let Some(h) = &t.hotend {
                 self.melt_zone_mm = h.melt_zone_mm;
@@ -192,6 +212,77 @@ impl ModWizardState {
         arcs
     }
 
+    fn upsert_cooling_traits(&self, text: &str) -> String {
+        let angles_toml = match self.duct_mode {
+            1 => format!("[{:.1}]", self.duct_angle_deg.rem_euclid(360.0)),
+            2 => format!(
+                "[{:.1}, {:.1}]",
+                self.duct_angle_deg.rem_euclid(360.0),
+                (self.duct_angle_deg + 180.0).rem_euclid(360.0)
+            ),
+            _ => "[]".to_string(),
+        };
+        let blower_str = match self.blower_type {
+            BlowerType::Axial => r#""axial""#,
+            BlowerType::Radial5015 => r#""radial5015""#,
+            BlowerType::Dual5015 => r#""dual5015""#,
+            BlowerType::CpapEsc => r#""cpap_esc""#,
+        };
+        let mut text = upsert_toml_key(text, "traits.cooling", "blower_type", blower_str);
+        text = upsert_toml_key(
+            &text,
+            "traits.cooling",
+            "max_cfm",
+            &format!("{:.1}", self.max_cfm),
+        );
+        text = upsert_toml_key(
+            &text,
+            "traits.cooling",
+            "spinup_ms",
+            &format!("{}", self.spinup_ms),
+        );
+        text = upsert_toml_key(
+            &text,
+            "traits.cooling",
+            "min_pwm_pct",
+            &format!("{:.1}", self.min_pwm_pct),
+        );
+        let arcs = self.sectors_to_arcs();
+        let arcs_toml = if arcs.is_empty() {
+            "[]".to_string()
+        } else {
+            let parts: Vec<String> = arcs
+                .iter()
+                .map(|&[a, b]| format!("[{:.1}, {:.1}]", a, b))
+                .collect();
+            format!("[{}]", parts.join(", "))
+        };
+        text = upsert_toml_key(&text, "traits.cooling", "duct_angles_deg", &angles_toml);
+        text = upsert_toml_key(
+            &text,
+            "traits.cooling",
+            "duct_spread_deg",
+            &format!("{:.1}", self.duct_spread_deg),
+        );
+        upsert_toml_key(&text, "traits.cooling", "duct_arcs_deg", &arcs_toml)
+    }
+
+    pub fn apply_cooling_to_toml(&mut self, toml_path: &Path) -> Result<(), String> {
+        let text = fs::read_to_string(toml_path)
+            .map_err(|e| format!("Failed to read {}: {e}", toml_path.display()))?;
+        let text = self.upsert_cooling_traits(&text);
+        let profile: MachineProfile = toml::from_str(&text)
+            .map_err(|e| format!("Updated profile would be invalid; nothing was written: {e}"))?;
+        profile
+            .validate()
+            .map_err(|e| format!("Updated profile would be invalid; nothing was written: {e}"))?;
+        write_with_backup(toml_path, &text)?;
+
+        self.error_msg = None;
+        self.status_msg = Some("Saved cooling & duct layout to profile".to_string());
+        Ok(())
+    }
+
     pub fn apply_to_toml(&mut self, toml_path: &Path) -> Result<(), String> {
         let hotend = HotendTrait {
             melt_zone_mm: self.melt_zone_mm,
@@ -244,52 +335,7 @@ impl ModWizardState {
             "max_accel_mm_s2",
             &format!("{:.1}", mot_lim.recommended_accel_mm_s2),
         );
-        let angles_toml = match self.duct_mode {
-            1 => format!("[{:.1}]", self.duct_angle_deg.rem_euclid(360.0)),
-            2 => format!(
-                "[{:.1}, {:.1}]",
-                self.duct_angle_deg.rem_euclid(360.0),
-                (self.duct_angle_deg + 180.0).rem_euclid(360.0)
-            ),
-            _ => "[]".to_string(),
-        };
-        let blower_str = match self.blower_type {
-            BlowerType::Axial => r#""axial""#,
-            BlowerType::Radial5015 => r#""radial5015""#,
-            BlowerType::Dual5015 => r#""dual5015""#,
-            BlowerType::CpapEsc => r#""cpap_esc""#,
-        };
-        text = upsert_toml_key(&text, "traits.cooling", "blower_type", blower_str);
-        text = upsert_toml_key(
-            &text,
-            "traits.cooling",
-            "max_cfm",
-            &format!("{:.1}", self.max_cfm),
-        );
-        text = upsert_toml_key(
-            &text,
-            "traits.cooling",
-            "spinup_ms",
-            &format!("{}", self.spinup_ms),
-        );
-        let arcs = self.sectors_to_arcs();
-        let arcs_toml = if arcs.is_empty() {
-            "[]".to_string()
-        } else {
-            let parts: Vec<String> = arcs
-                .iter()
-                .map(|&[a, b]| format!("[{:.1}, {:.1}]", a, b))
-                .collect();
-            format!("[{}]", parts.join(", "))
-        };
-        text = upsert_toml_key(&text, "traits.cooling", "duct_angles_deg", &angles_toml);
-        text = upsert_toml_key(
-            &text,
-            "traits.cooling",
-            "duct_spread_deg",
-            &format!("{:.1}", self.duct_spread_deg),
-        );
-        text = upsert_toml_key(&text, "traits.cooling", "duct_arcs_deg", &arcs_toml);
+        text = self.upsert_cooling_traits(&text);
         // Refuse to write a profile that would no longer load: the machine would vanish
         // from every picker with no message.
         let profile: MachineProfile = toml::from_str(&text)
@@ -714,12 +760,28 @@ impl ModWizardState {
         );
 
         ui.add_space(4.0);
-        if ui.button("Apply Physics Baselines to Profile").on_hover_text("Compute safe melt flow, motion, and cooling baselines from your hardware and write them to the printer profile.").clicked() {
-            match self.apply_to_toml(toml_path) {
-                Ok(()) => updated = true,
-                Err(e) => self.error_msg = Some(e),
+        ui.horizontal(|ui| {
+            if ui
+                .button("Save Duct & Cooling Only")
+                .on_hover_text("Save only [traits.cooling] (blower type, CFM, spin-up, min PWM, and duct arcs) without changing calibrated flow, retract, or acceleration limits.")
+                .clicked()
+            {
+                match self.apply_cooling_to_toml(toml_path) {
+                    Ok(()) => updated = true,
+                    Err(e) => self.error_msg = Some(e),
+                }
             }
-        }
+            if ui
+                .button("Apply Physics Baselines to Profile")
+                .on_hover_text("Compute safe melt flow, motion, and cooling baselines from your hardware and write them to the printer profile.")
+                .clicked()
+            {
+                match self.apply_to_toml(toml_path) {
+                    Ok(()) => updated = true,
+                    Err(e) => self.error_msg = Some(e),
+                }
+            }
+        });
 
         if let Some(msg) = &self.status_msg {
             ui.label(RichText::new(msg).color(Color32::from_rgb(100, 210, 120)));
@@ -729,5 +791,81 @@ impl ModWizardState {
         }
 
         updated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seeding_from_cpap_profile_without_traits_selects_cpap_esc_and_resets_across_machines() {
+        let mut cpap_profile: MachineProfile =
+            toml::from_str(include_str!("../../../../configs/bearpole.toml")).unwrap();
+        cpap_profile.traits = None;
+        let axial_profile: MachineProfile =
+            toml::from_str(include_str!("../../../../configs/3dls.toml")).unwrap();
+
+        let mut wizard = ModWizardState {
+            melt_zone_mm: 99.0,
+            moving_mass_g: 999.0,
+            ..Default::default()
+        };
+        wizard.seed_from_profile(&cpap_profile);
+        assert_eq!(wizard.blower_type, BlowerType::CpapEsc);
+        assert!((wizard.max_cfm - 14.0).abs() < 1e-6);
+        assert_eq!(wizard.spinup_ms, 650);
+        assert!((wizard.min_pwm_pct - 12.0).abs() < 1e-6);
+        assert!((wizard.melt_zone_mm - 15.0).abs() < 1e-6);
+
+        wizard.seed_from_profile(&axial_profile);
+        assert_eq!(wizard.blower_type, BlowerType::Axial);
+        assert!((wizard.max_cfm - 3.0).abs() < 1e-6);
+        assert_eq!(wizard.spinup_ms, 350);
+        assert!((wizard.min_pwm_pct - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn apply_cooling_to_toml_preserves_calibrated_extruder_and_motion_limits() {
+        let dir =
+            std::env::temp_dir().join(format!("slicebear-mod-wizard-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bearpole.toml");
+        let base_text = include_str!("../../../../configs/bearpole.toml");
+        fs::write(&path, base_text).unwrap();
+
+        let mut wizard = ModWizardState {
+            blower_type: BlowerType::CpapEsc,
+            max_cfm: 14.0,
+            spinup_ms: 650,
+            min_pwm_pct: 12.0,
+            duct_sectors: [true; 36],
+            ..Default::default()
+        };
+        wizard.duct_sectors[26] = false;
+        wizard.duct_sectors[27] = false;
+
+        let before = slicebear_core::config::load_machine(&path).unwrap();
+        wizard.apply_cooling_to_toml(&path).unwrap();
+        let after = slicebear_core::config::load_machine(&path).unwrap();
+
+        assert_eq!(after.motion.max_accel_mm_s2, before.motion.max_accel_mm_s2);
+        assert_eq!(
+            after.extruder.max_volumetric_flow_mm3_s,
+            before.extruder.max_volumetric_flow_mm3_s
+        );
+        assert_eq!(
+            after.extruder.base_retract_mm,
+            before.extruder.base_retract_mm
+        );
+        let cooling = after.traits.as_ref().unwrap().cooling.as_ref().unwrap();
+        assert_eq!(cooling.blower_type, BlowerType::CpapEsc);
+        assert!((cooling.max_cfm - 14.0).abs() < 1e-6);
+        assert_eq!(cooling.spinup_ms, 650);
+        assert!((cooling.min_pwm_pct - 12.0).abs() < 1e-6);
+        assert_eq!(cooling.duct_arcs_deg, vec![[280.0, 620.0]]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

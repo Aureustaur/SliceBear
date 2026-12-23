@@ -3196,6 +3196,7 @@ impl SliceBearApp {
                                             ("none", "none"),
                                             ("bltouch", "bltouch"),
                                             ("eddy", "eddy"),
+                                            ("load_cell", "load_cell"),
                                         ],
                                     );
                                 });

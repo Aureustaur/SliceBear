@@ -30,3 +30,14 @@ pub fn patch_config(config_dir: &Path, file: &str, from: &str, to: &str) {
     assert_ne!(patched, text, "the pattern {from:?} moved in {file}");
     std::fs::write(path, patched).unwrap();
 }
+
+/// Upsert a TOML key inside `section` of one file in a test config directory so tests
+/// remain valid whether or not the shipped profile already declares that key.
+pub fn upsert_config(config_dir: &Path, file: &str, section: &str, key: &str, value: &str) {
+    let path = config_dir.join(file);
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\r\n", "\n");
+    let patched = slicebear_core::config::upsert_toml_key(&text, section, key, value);
+    std::fs::write(path, patched).unwrap();
+}

@@ -26,12 +26,11 @@
 #
 # All units are millimetres, seconds and degrees Celsius unless a unit is in the key name.
 #
-# No [traits] table, by decision. The Stage 11-12 physics passes run only when a machine
-# sets one, and the values that drive them are not measured on this printer: reference/
-# printer_updated-v2.cfg gives an extruder max_temp of 270 C and nothing about the melt
-# zone, heater wattage, thermal mass, blower spin-up or moving mass. A guessed table would
-# change the G-code of every print. Use the Mod & Hardware Physics Wizard on the machine,
-# which measures these values and writes the [traits] block into this file.
+# [traits.cooling] is configured for Bearpole's CPAP blower and painted duct dead zone
+# (active arc 280..620 deg, leaving a 20 deg cutout at 260..280 deg). Hotend, extruder, and
+# motion traits remain unset until measured directly on this machine. Use "Save Duct &
+# Cooling Only" in the Mod Wizard to adjust the duct map without overwriting calibrated
+# flow, retraction, or acceleration limits.
 #
 # This is an example profile for one real machine. Replace its values with those of your
 # own printer; docs/PRINTERS.md documents the schema, and examples/ ships generic templates.
@@ -117,16 +116,24 @@ infill_mm_s = 150.0                      # infill_speed
 solid_infill_mm_s = 70.0                 # solid_infill_speed
 first_layer_mm_s = 25.0                  # first_layer_speed
 
+small_perimeter_radius_mm = 0.0
+small_perimeter_mm_s = 25.0
+overhang_slowdown_enabled = false
+overhang_10_pct_mm_s = 60.0
+overhang_25_pct_mm_s = 45.0
+overhang_50_pct_mm_s = 30.0
+overhang_75_pct_mm_s = 20.0
 [extruder]
 drive_type = "direct"
 model = "BIQU H2 V2S"
 max_volumetric_flow_mm3_s = 14.1         # [filament:Lion PLA Delta] / [filament:Lion PETG] filament_max_volumetric_speed
-# Klipper's [firmware_retraction] is the machine truth. PrusaSlicer's
-# [printer:FLSun Super Racer] still carries the older 1.0 mm / 30 mm/s and is not adopted.
-base_retract_mm = 1.2                    # [firmware_retraction] retract_length
+# BIQU H2 V2S direct-drive print tuning: 0.5 mm retracts keep seam starts full
+# without pulling molten PETG/PLA into the cold break, and uniform retractions prevent
+# blobs on non-crossing travels.
+base_retract_mm = 0.5
 retract_speed_mm_s = 35.0                # [firmware_retraction] retract_speed / unretract_speed
 retract_min_travel_mm = 2.0              # PrusaSlicer default; the bundle sets no retract_before_travel
-retract_on_crossing_only = true          # [print:FLSun Super Racer] only_retract_when_crossing_perimeters = 1
+retract_on_crossing_only = false
 
 [cooling]
 type = "cpap"
@@ -135,9 +142,11 @@ type = "cpap"
 # any non-zero command is mapped into the 21.6..72.0 deg band, so the turbine can never stall.
 min_spin_floor_pct = 12.0
 max_power_cap_pct = 40.0
-overhang_boost_pct = 100.0               # fan target on overhangs when enabled
-overhang_boost_enabled = false           # opt in with --overhang-cooling
+overhang_boost_pct = 60.0               # fan target on overhangs when enabled
+overhang_boost_enabled = false  # opt in with --overhang-cooling
 fan_lead_time_ms = 650.0                  # VESC CPAP turbine spin-up; boost is applied this early
+min_layer_time_s = 10.0                  # slow down small upper posts/collars so layers solidify
+min_print_speed_mm_s = 12.0
 
 [probe]
 # BTT Eddy V2/Duo eddy-current scanner on the toolhead. Klipper meshes only the printed
@@ -145,10 +154,18 @@ fan_lead_time_ms = 650.0                  # VESC CPAP turbine spin-up; boost is 
 type = "eddy"
 adaptive_mesh = true
 # SliceBear writes BED_MESH_CALIBRATE ADAPTIVE=1 after START_PRINT, so START_PRINT must
-# not mesh the bed itself. Remove its BED_MESH_CALIBRATE line, or set this to false.
+# not mesh the bed itself. NOTE: reference/printer_updated-v2.cfg currently still runs
+# BED_MESH_CALIBRATE METHOD=rapid_scan in START_PRINT — remove that line from Klipper
+# or set mesh_in_gcode = false below to avoid probing the bed twice per print.
 mesh_in_gcode = true
 adaptive_margin_mm = 5.0
 
+[seam]
+position = "aligned"
+
+enabled = false
+scarf_length_mm = 12.0
+scarf_steps = 14
 [print]
 # Defaults for PLA on this machine, from [print:FLSun Super Racer].
 # infill_density_pct / infill_pattern are optional here: setting them makes a machine-wide
@@ -156,7 +173,26 @@ adaptive_margin_mm = 5.0
 top_solid_layers = 4                     # top_solid_layers
 bottom_solid_layers = 3                  # bottom_solid_layers
 infill_overlap_pct = 25.0                # infill_overlap
-
+skirt_loops = 1
+skirt_distance_mm = 3.0
+ironing = false
+sequential = false
+adaptive_layer_height = false
+wall_ordering = "inner_outer"
+perimeter_engine = "classic"
+reverse_on_odd_overhangs = false
+tree_supports = false
+tree_branch_spacing_mm = 6.0
+tree_trunk_diameter_mm = 6.0
+tree_max_tip_drift_mm = 20.0
+tree_clearance_mm = 0.6
+tree_build_plate_only = false
+tree_min_overhang_area_mm2 = 0.0
+critical_overhang_deg = 45.0
+xy_hole_compensation_mm = 0.00
+xy_contour_compensation_mm = 0.00
+elephant_foot_compensation_mm = 0.00
+extra_perimeters_on_overhangs = false
 [print.presets.draft]
 # [print:FLSun Super Racer FAST]: three walls at 200 mm/s, 2.5% fill, 0.25 mm first layer.
 layer_height_mm = 0.2                    # layer_height
@@ -173,7 +209,7 @@ infill_mm_s = 250.0                      # infill_speed
 solid_infill_mm_s = 75.0                 # solid_infill_speed (top solid is 75 too)
 first_layer_mm_s = 25.0                  # first_layer_speed
 first_layer_extrusion_width_mm = 0.50   # first_layer_extrusion_width = 150%
-max_print_speed_mm_s = 80.0              # max_print_speed
+max_print_speed_mm_s = 250.0             # raised above 200/250 mm/s draft speeds (was capped at 80)
 travel_speed_mm_s = 200.0                # travel_speed
 
 [print.presets.strong]
@@ -198,8 +234,8 @@ travel_speed_mm_s = 200.0                # travel_speed
 # *and* the filament, so PETG and TPU each carry their own tuned values here.
 [print.materials.petg]
 # Tuned for Bearpole (BIQU H2 V2S, 14.1 mm3/s melt ceiling): 100 mm/s * 0.20 * 0.45 = 9.0 mm3/s
-# stays well inside the hotend flow limit while avoiding the slow 20 mm/s bottom-skin crawl
-# from the old [print:FLSun Super Racer PETG Speed] profile.
+# stays well inside the hotend flow limit while keeping a 0.20 mm Layer 0 squish for bed adhesion.
+first_layer_height_mm = 0.20
 top_solid_layers = 5
 bottom_solid_layers = 4
 perimeters = 3
@@ -213,6 +249,26 @@ first_layer_mm_s = 25.0                  # first_layer_speed
 infill_overlap_pct = 25.0                # infill_overlap
 max_print_speed_mm_s = 120.0
 travel_speed_mm_s = 200.0                # travel_speed
+retract_on_crossing_only = false
+
+[print.materials.asa]
+# Bearpole ASA (BIQU H2 V2S, 14.1 mm3/s melt ceiling): steady moderate speeds for layer
+# bonding and minimal warping on an open delta frame.
+first_layer_height_mm = 0.20
+top_solid_layers = 4
+bottom_solid_layers = 4
+perimeters = 3
+infill_density_pct = 20.0
+infill_pattern = "rectilinear"
+infill_overlap_pct = 25.0
+perimeter_mm_s = 80.0
+external_perimeter_mm_s = 50.0
+infill_mm_s = 100.0
+solid_infill_mm_s = 60.0
+first_layer_mm_s = 25.0
+max_print_speed_mm_s = 120.0
+travel_speed_mm_s = 220.0
+retract_on_crossing_only = false
 
 [print.materials.tpu]
 # [print:FLSun Super Racer TPU!!]: no infill at all, three walls, wide slow beads, 0.3 mm
@@ -261,3 +317,12 @@ G1 E-1 F1800
 G28
 AUTO_SHUTDOWN
 """
+
+[traits.cooling]
+blower_type = "cpap_esc"
+max_cfm = 14.0
+spinup_ms = 650
+min_pwm_pct = 12.0
+duct_angles_deg = []
+duct_spread_deg = 65.0
+duct_arcs_deg = [[280.0, 620.0]]

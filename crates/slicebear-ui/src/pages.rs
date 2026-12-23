@@ -1492,7 +1492,7 @@ pub fn save_printer_edits(
         &format!("{:.1}", edits.min_print_speed_mm_s.clamp(1.0, 100.0)),
     );
     let probe_type = match edits.probe_type.as_str() {
-        "bltouch" | "eddy" => edits.probe_type.as_str(),
+        "bltouch" | "eddy" | "load_cell" => edits.probe_type.as_str(),
         _ => "none",
     };
     let mesh_in_gcode = edits.mesh_in_gcode && probe_type != "none";

@@ -1438,7 +1438,7 @@ mod tests {
         assert_eq!(state.nozzle_temp_c, 210.0);
         assert_eq!(state.bed_temp_c, 65.0);
         assert_eq!(state.base.center_x, 0.0);
-        assert_eq!(state.base.fan_min_pct, 25.0);
+        assert_eq!(state.base.fan_min_pct, 4.0);
         assert_eq!(state.start, 220.0);
         assert_eq!(state.end, 190.0);
         assert_eq!(state.result, 210.0);
@@ -1450,7 +1450,7 @@ mod tests {
         assert_eq!(state.result, 14.1);
         let params = state.current_params();
         assert_eq!(params.center_x, 0.0);
-        assert_eq!(params.fan_max_pct, 75.0);
+        assert_eq!(params.fan_max_pct, 8.0);
     }
 
     #[test]

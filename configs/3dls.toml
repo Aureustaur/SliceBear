@@ -101,7 +101,7 @@ min_spin_floor_pct = 0.0
 max_power_cap_pct = 100.0
 overhang_boost_pct = 100.0               # fan target on overhangs when enabled
 overhang_boost_enabled = false           # opt in with --overhang-cooling
-fan_lead_time_ms = 350.0                 # dual 4010 radial fans spin up slowly; boost earlier
+fan_lead_time_ms = 350.0                 # 70 mm axial fan spin-up lead time
 
 [probe]
 # BLTouch on the stock 3DLS toolhead. Marlin meshes the whole bed, so no adaptive mesh.
@@ -131,7 +131,7 @@ external_perimeter_mm_s = 60.0           # external_perimeter_speed
 infill_mm_s = 100.0                      # infill_speed
 solid_infill_mm_s = 30.0                 # solid_infill_speed (top solid is 30 too)
 first_layer_mm_s = 25.0                  # first_layer_speed
-max_print_speed_mm_s = 80.0              # max_print_speed
+max_print_speed_mm_s = 100.0             # raised to match infill_mm_s = 100.0 (was clamped at 80)
 travel_speed_mm_s = 100.0                # travel_speed
 retract_on_crossing_only = true          # only_retract_when_crossing_perimeters = 1
 
@@ -149,9 +149,26 @@ external_perimeter_mm_s = 50.0           # external_perimeter_speed
 solid_infill_mm_s = 30.0                 # solid_infill_speed (top solid is 30 too)
 first_layer_mm_s = 25.0                  # first_layer_speed
 infill_overlap_pct = 10.0                # infill_overlap
-max_print_speed_mm_s = 80.0              # max_print_speed
+max_print_speed_mm_s = 100.0             # raised to match infill_mm_s = 100.0 (was clamped at 80)
 travel_speed_mm_s = 100.0                # travel_speed
 retract_on_crossing_only = true          # only_retract_when_crossing_perimeters = 1 (PLA runs 0)
+
+[print.materials.asa]
+first_layer_height_mm = 0.20
+top_solid_layers = 4
+bottom_solid_layers = 4
+perimeters = 3
+infill_density_pct = 20.0
+infill_pattern = "rectilinear"
+infill_overlap_pct = 10.0
+perimeter_mm_s = 50.0
+external_perimeter_mm_s = 35.0
+infill_mm_s = 70.0
+solid_infill_mm_s = 40.0
+first_layer_mm_s = 20.0
+max_print_speed_mm_s = 80.0
+travel_speed_mm_s = 150.0
+retract_on_crossing_only = false
 
 [network]
 # Dispatch runs only with `--dispatch`/`--upload`; slicing itself never opens a socket.

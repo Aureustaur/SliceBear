@@ -961,17 +961,19 @@ fn explicit_switches_beat_the_profile() {
     let dir = work_dir("switches-off");
     let configs = common::copy_configs(&dir.0);
     // The Bearpole profile with adaptive layers and the overhang boost on.
-    common::patch_config(
+    common::upsert_config(
         &configs,
         "bearpole.toml",
-        "[print]\n",
-        "[print]\nadaptive_layer_height = true\n",
+        "print",
+        "adaptive_layer_height",
+        "true",
     );
-    common::patch_config(
+    common::upsert_config(
         &configs,
         "bearpole.toml",
-        "overhang_boost_enabled = false",
-        "overhang_boost_enabled = true",
+        "cooling",
+        "overhang_boost_enabled",
+        "true",
     );
 
     let model = dir.join("stepped.stl");
@@ -1025,12 +1027,7 @@ fn an_explicit_no_supports_beats_the_profile() {
     let configs = common::copy_configs(&dir.0);
     // The Bearpole profile with tree supports on, the state the app's own profile
     // directory was in when the toggle could not turn them off.
-    common::patch_config(
-        &configs,
-        "bearpole.toml",
-        "[print]\n",
-        "[print]\ntree_supports = true\n",
-    );
+    common::upsert_config(&configs, "bearpole.toml", "print", "tree_supports", "true");
 
     let model = dir.join("stepped.stl");
     write_ascii_boxes(&model, &[(20.0, 20.0, 4.0, 0.0), (30.0, 30.0, 4.0, 4.0)]);
@@ -1510,7 +1507,12 @@ fn arachne_emits_toolpaths_for_a_sub_nozzle_thin_wall() {
     let mut profile = std::fs::read_to_string(source_configs.join("bearpole.toml")).unwrap();
     // A checkout with CRLF must still match the injected key.
     profile = profile.replace("\r\n", "\n");
-    profile = profile.replacen("[print]\n", "[print]\nperimeter_engine = \"arachne\"\n", 1);
+    profile = slicebear_core::config::upsert_toml_key(
+        &profile,
+        "print",
+        "perimeter_engine",
+        "\"arachne\"",
+    );
     std::fs::write(config_dir.join("bearpole.toml"), profile).unwrap();
     std::fs::copy(
         source_configs.join("materials.toml"),
@@ -1572,7 +1574,12 @@ fn arachne_emits_multiple_width_adjusted_beads_for_a_wider_thin_wall() {
     let mut profile = std::fs::read_to_string(source_configs.join("bearpole.toml")).unwrap();
     // A checkout with CRLF must still match the injected key.
     profile = profile.replace("\r\n", "\n");
-    profile = profile.replacen("[print]\n", "[print]\nperimeter_engine = \"arachne\"\n", 1);
+    profile = slicebear_core::config::upsert_toml_key(
+        &profile,
+        "print",
+        "perimeter_engine",
+        "\"arachne\"",
+    );
     std::fs::write(config_dir.join("bearpole.toml"), profile).unwrap();
     std::fs::copy(
         source_configs.join("materials.toml"),
@@ -1910,7 +1917,7 @@ fn an_overhang_gets_the_cpap_fan_boost() {
         "overhang paths did not raise the fan"
     );
     let gcode = std::fs::read_to_string(&output).unwrap();
-    assert!(gcode.contains("; cooling: cpap (overhang boost 100%, blower lead 650 ms)"));
+    assert!(gcode.contains("; cooling: cpap (overhang boost 60%, blower lead 650 ms)"));
 }
 
 #[test]
@@ -2074,12 +2081,12 @@ fn petg_wipes_the_nozzle_tip_after_each_retraction() {
         "wipe-petg",
     );
     assert!(
-        petg.contains("; wipe: 2.000 mm back along the last printed path"),
+        petg.contains("; wipe: 0.500 mm back along the last printed path"),
         "the header must state the wipe length"
     );
     assert!(
-        petg.contains("; fan: off for every layer"),
-        "a zero fan band is stated once"
+        petg.contains("; fan: min 0%, max 4%, bridge 10%"),
+        "Bearpole PETG keeps CPAP airflow gentler than PLA"
     );
     let lines: Vec<&str> = petg.lines().collect();
     let mut wipes = 0;
@@ -2525,14 +2532,15 @@ fn overhang_cooling_raises_the_fan_before_the_overhang_run() {
         report.stats.bridge_boosts > 0 && plain_report.stats.bridge_boosts > 0,
         "the cap prints bridges, so both slices must raise the fan for them"
     );
-    // The boost goes through the CPAP fan map, so it is still a legal ESC pulse.
+    // On layer 4 (the first cap layer), Bearpole PLA ramps at 6%, so a 60% overhang boost
+    // commands 62.4% (6 + (100 - 6) * 0.60 = 62.4 -> M106 S159, CPAP 53.0 deg).
     let boost = gcode
         .lines()
-        .find(|line| line.starts_with("M106 S255"))
-        .expect("a full-speed boost");
+        .find(|line| line.starts_with("M106 S159"))
+        .expect("a 60% overhang boost on layer 4 (62.4%, M106 S159)");
     assert!(
-        boost.contains("CPAP 72.0 deg"),
-        "the boost must use the CPAP top angle: {boost}"
+        boost.contains("CPAP 53.0 deg"),
+        "the boost must use the mapped CPAP angle: {boost}"
     );
     // The lead-time placement itself is unit-tested in plan_fan_commands, because the
     // first cap layer is overhang from its first path and has nothing to look ahead at.
@@ -2592,17 +2600,13 @@ fn a_bridge_prints_the_bridge_fan_value() {
             std::fs::copy(entry.path(), config_dir.join(entry.file_name())).unwrap();
         }
     }
-    let materials = config_dir.join("materials.toml");
-    let text = std::fs::read_to_string(&materials).unwrap();
-    assert!(
-        text.contains("bridge_fan_pct = 100"),
-        "the PLA bridge fan moved; update this test"
+    common::upsert_config(
+        &config_dir,
+        "materials.toml",
+        "materials.pla.overrides.bearpole",
+        "bridge_fan_pct",
+        "60",
     );
-    std::fs::write(
-        &materials,
-        text.replacen("bridge_fan_pct = 100", "bridge_fan_pct = 60", 1),
-    )
-    .unwrap();
 
     let output = dir.join("bridge.gcode");
     let report = slice(&SliceRequest {
@@ -2626,7 +2630,7 @@ fn a_bridge_prints_the_bridge_fan_value() {
     );
     let gcode = std::fs::read_to_string(output).unwrap();
 
-    // 60 % of the fan scale is M106 S153; the layer fan is 75 %, or M106 S191.
+    // 60 % of the fan scale is M106 S153; Bearpole's PLA layer fan is 8 %, or M106 S20.
     let mut fan = 0i32;
     let mut in_bridge = false;
     let mut sections = 0usize;
@@ -2663,8 +2667,8 @@ fn a_bridge_prints_the_bridge_fan_value() {
         "no run used the bridge fan, so the test proves nothing"
     );
     assert!(
-        gcode.contains("M106 S191"),
-        "the layer fan never ran at 75 %, so the bridge value is not distinct"
+        gcode.contains("M106 S20"),
+        "the layer fan never ran at 8 %, so the bridge value is not distinct"
     );
 }
 
@@ -2727,8 +2731,8 @@ fn bridge_fan_holds_across_neighbouring_spans() {
     .unwrap();
     let gcode = std::fs::read_to_string(output).unwrap();
     assert!(
-        gcode.contains("M106 S191"),
-        "the layer fan never ran at 75 %, so a toggle would not show"
+        gcode.contains("M106 S20"),
+        "the layer fan never ran at 8 %, so a toggle would not show"
     );
 
     let mut layers: Vec<Vec<&str>> = Vec::new();
@@ -2770,7 +2774,7 @@ fn bridge_fan_holds_across_neighbouring_spans() {
         if let Some(rest) = line.strip_prefix("M106 S") {
             let value: i32 = rest.split(';').next().unwrap().trim().parse().unwrap();
             assert_eq!(
-                value, 255,
+                value, 38,
                 "the fan dropped between neighbouring spans: {line}"
             );
         }
@@ -3326,4 +3330,47 @@ fn machine_builder_rejects_a_mismatched_kinematics_pair() {
     let mut profile = load_machine(&paths::config_file("3dls.toml")).unwrap();
     profile.machine.kinematics = slicebear_core::config::Kinematics::Delta;
     assert!(Machine::new(profile).is_err());
+}
+
+#[test]
+fn asa_slices_cleanly_on_bearpole_3dls_and_k1() {
+    let dir = work_dir("asa-fleet");
+    let model = dir.join("cube20.stl");
+    write_ascii_cube(&model, 20.0);
+
+    for machine_id in ["bearpole", "3dls", "k1"] {
+        let output = dir.join(&format!("{machine_id}-asa.gcode"));
+        let report = slice_file(
+            &model,
+            paths::config_dir(),
+            machine_id,
+            "asa",
+            Preset::Functional,
+            &output,
+        )
+        .unwrap_or_else(|error| panic!("{machine_id} ASA: {error}"));
+        assert!(report.layers > 0, "{machine_id} ASA produced no layers");
+        let gcode = std::fs::read_to_string(&output).unwrap();
+        assert_clean_gcode(&gcode);
+        assert!(
+            gcode.contains("; TYPE:brim"),
+            "{machine_id} ASA must emit auto-brim"
+        );
+        match machine_id {
+            "k1" => {
+                assert!(
+                    gcode.contains("START_PRINT EXTRUDER_TEMP=265 BED_TEMP=100"),
+                    "K1 ASA start macro mismatch"
+                );
+                assert!(gcode.contains("END_PRINT"), "K1 ASA end macro missing");
+            }
+            "bearpole" => {
+                assert!(
+                    gcode.contains("START_PRINT BED=100 EXTRUDER=265"),
+                    "Bearpole ASA start macro mismatch"
+                );
+            }
+            _ => {}
+        }
+    }
 }

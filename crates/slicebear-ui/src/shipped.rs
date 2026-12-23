@@ -11,6 +11,7 @@ pub fn profile(machine_id: &str) -> Option<&'static str> {
     match machine_id {
         "bearpole" => Some(include_str!("../../../configs/bearpole.toml")),
         "3dls" => Some(include_str!("../../../configs/3dls.toml")),
+        "k1" => Some(include_str!("../../../configs/k1.toml")),
         _ => None,
     }
 }
@@ -56,7 +57,7 @@ mod tests {
 
     #[test]
     fn shipped_profiles_parse() {
-        for id in ["bearpole", "3dls"] {
+        for id in ["bearpole", "3dls", "k1"] {
             let text = profile(id).expect("a shipped profile");
             let parsed: slicebear_core::config::MachineProfile =
                 toml::from_str(text).expect("the shipped profile parses");
