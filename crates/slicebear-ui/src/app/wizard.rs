@@ -28,6 +28,15 @@ pub(super) struct WizardState {
     pub arm_length_mm: f64,
     pub max_z_mm: f64,
     pub include_material_profiles: bool,
+    pub has_aux_fan: bool,
+    pub has_exhaust_fan: bool,
+    pub has_chamber_heater: bool,
+    pub probe_type: String,
+    pub mesh_in_gcode: bool,
+    pub firmware_url: String,
+    pub firmware_paste: String,
+    pub firmware_status: Option<String>,
+    pub imported_from_fw: Option<StarterProfileSpec>,
     pub error: Option<String>,
 }
 
@@ -48,6 +57,15 @@ impl Default for WizardState {
             arm_length_mm: 320.0,
             max_z_mm: 250.0,
             include_material_profiles: true,
+            has_aux_fan: false,
+            has_exhaust_fan: false,
+            has_chamber_heater: false,
+            probe_type: "none".to_string(),
+            mesh_in_gcode: false,
+            firmware_url: String::new(),
+            firmware_paste: String::new(),
+            firmware_status: None,
+            imported_from_fw: None,
             error: None,
         };
         s.apply_archetype(PrinterArchetype::BedSlinger);
@@ -97,12 +115,61 @@ impl WizardState {
         }
     }
 
+    fn apply_firmware_snapshot(
+        &mut self,
+        snap: &slicebear_core::introspect::FirmwareSnapshot,
+        moonraker_url: Option<&str>,
+    ) {
+        let spec = StarterProfileSpec::from_firmware_snapshot(
+            self.id.clone(),
+            self.name.clone(),
+            snap,
+            moonraker_url,
+        );
+        self.archetype = spec.archetype;
+        self.firmware = if spec.firmware == Firmware::Klipper {
+            "klipper".to_string()
+        } else {
+            "marlin".to_string()
+        };
+        self.drive = spec.drive;
+        self.cooling = spec.cooling;
+        self.nozzle_mm = spec.nozzle_mm;
+        self.bed_x_mm = spec.bed_x_mm;
+        self.bed_y_mm = spec.bed_y_mm;
+        self.bed_radius_mm = spec.bed_radius_mm;
+        self.delta_radius_mm = spec.delta_radius_mm;
+        self.arm_length_mm = spec.arm_length_mm;
+        self.max_z_mm = spec.max_z_mm;
+        self.has_aux_fan = spec.has_aux_fan;
+        self.has_exhaust_fan = spec.has_exhaust_fan;
+        self.has_chamber_heater = spec.has_chamber_heater;
+        self.probe_type = spec
+            .probe_type
+            .clone()
+            .unwrap_or_else(|| "none".to_string());
+        self.mesh_in_gcode = spec.mesh_in_gcode;
+        self.imported_from_fw = Some(spec);
+        self.error = None;
+        let accel_note = snap
+            .accelerometer
+            .as_deref()
+            .map(|a| format!(" · accel: {a}"))
+            .unwrap_or_default();
+        self.firmware_status = Some(format!(
+            "Imported {} {} settings{accel_note}",
+            snap.firmware,
+            self.archetype.short_label()
+        ));
+    }
+
     fn render_toml(&self, clean_id: &str) -> Result<String, String> {
         let firmware = if self.firmware == "klipper" {
             Firmware::Klipper
         } else {
             Firmware::Marlin
         };
+        let base_spec = self.imported_from_fw.clone().unwrap_or_default();
         let spec = StarterProfileSpec {
             id: clean_id.to_string(),
             name: self.name.clone(),
@@ -118,6 +185,12 @@ impl WizardState {
             arm_length_mm: self.arm_length_mm,
             max_z_mm: self.max_z_mm,
             include_material_profiles: self.include_material_profiles,
+            has_aux_fan: self.has_aux_fan,
+            has_exhaust_fan: self.has_exhaust_fan,
+            has_chamber_heater: self.has_chamber_heater,
+            probe_type: (self.probe_type != "none").then(|| self.probe_type.clone()),
+            mesh_in_gcode: self.mesh_in_gcode,
+            ..base_spec
         };
         render_starter_machine_toml(&spec)
     }
@@ -216,6 +289,52 @@ impl SliceBearApp {
                     }
                 });
                 ui.label(RichText::new(self.wizard.archetype.label()).small().color(palette.muted_text));
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new("Import from Firmware (Moonraker URL or paste printer.cfg / M503)")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Moonraker:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.wizard.firmware_url)
+                                    .hint_text("http://printer.local:7125")
+                                    .desired_width(220.0),
+                            );
+                            if ui.button("Query Moonraker").clicked() {
+                                let url = self.wizard.firmware_url.trim().to_string();
+                                if url.is_empty() {
+                                    self.wizard.error = Some("Enter a Moonraker URL first.".to_string());
+                                } else {
+                                    match slicebear_core::introspect::klipper::fetch_moonraker(&url, None) {
+                                        Ok(snap) => self.wizard.apply_firmware_snapshot(&snap, Some(&url)),
+                                        Err(e) => self.wizard.error = Some(e.to_string()),
+                                    }
+                                }
+                            }
+                        });
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.wizard.firmware_paste)
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Or paste Klipper printer.cfg / Marlin M503 output..."),
+                        );
+                        if ui.button("Import Pasted Config").clicked() {
+                            let text = self.wizard.firmware_paste.trim().to_string();
+                            if text.is_empty() {
+                                self.wizard.error = Some("Paste printer.cfg or M503 output first.".to_string());
+                            } else {
+                                let snap = if text.contains("[printer]") || text.contains("[extruder]") {
+                                    slicebear_core::introspect::klipper::parse_printer_cfg(&text)
+                                } else {
+                                    slicebear_core::introspect::marlin::parse_m503(&text)
+                                };
+                                self.wizard.apply_firmware_snapshot(&snap, None);
+                            }
+                        }
+                        if let Some(msg) = &self.wizard.firmware_status {
+                            ui.label(RichText::new(msg).small().color(Color32::from_rgb(100, 210, 120)));
+                        }
+                    });
                 ui.separator();
 
                 egui::ScrollArea::vertical()
@@ -284,6 +403,34 @@ impl SliceBearApp {
 
                                 ui.label("Max Z (mm):");
                                 ui.add(egui::DragValue::new(&mut self.wizard.max_z_mm).speed(1.0).range(50.0..=1000.0));
+                                ui.end_row();
+
+                                ui.label("Probe:");
+                                egui::ComboBox::from_id_salt("wizard_probe_type")
+                                    .selected_text(match self.wizard.probe_type.as_str() {
+                                        "eddy" => "Eddy scanner",
+                                        "bltouch" => "BLTouch / CR Touch",
+                                        "load_cell" => "Nozzle load cell",
+                                        _ => "None",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        for (k, lbl) in [
+                                            ("none", "None"),
+                                            ("eddy", "Eddy scanner"),
+                                            ("bltouch", "BLTouch / CR Touch"),
+                                            ("load_cell", "Nozzle load cell"),
+                                        ] {
+                                            ui.selectable_value(&mut self.wizard.probe_type, k.to_string(), lbl);
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label("Enclosure:");
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.checkbox(&mut self.wizard.has_aux_fan, "Aux side fan");
+                                    ui.checkbox(&mut self.wizard.has_exhaust_fan, "Exhaust fan");
+                                    ui.checkbox(&mut self.wizard.has_chamber_heater, "Chamber heater");
+                                });
                                 ui.end_row();
                             });
 

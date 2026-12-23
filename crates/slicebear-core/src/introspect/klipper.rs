@@ -68,9 +68,19 @@ pub fn parse_moonraker_configfile(json: &str) -> Result<FirmwareSnapshot> {
     if let Some(b) = settings.get("heater_bed") {
         snap.bed_max_temp_c = jf64(b, "max_temp");
     }
-    if let Some(sp) = settings.get("gcode_macro start_print") {
+    if let Some(sp) = settings
+        .get("gcode_macro start_print")
+        .or_else(|| settings.get("gcode_macro print_start"))
+    {
         if let Some(gcode) = jstr(sp, "gcode") {
-            snap.start_print_meshes_bed = gcode.to_ascii_lowercase().contains("bed_mesh_calibrate");
+            let lower = gcode.to_ascii_lowercase();
+            snap.start_print_meshes_bed = lower.contains("bed_mesh_calibrate");
+            let macro_name = if settings.get("gcode_macro start_print").is_some() {
+                "START_PRINT"
+            } else {
+                "PRINT_START"
+            };
+            snap.start_print_macro = Some(infer_start_macro(macro_name, &gcode));
         }
     }
     if let Some(r) = settings.get("firmware_retraction") {
@@ -83,6 +93,42 @@ pub fn parse_moonraker_configfile(json: &str) -> Result<FirmwareSnapshot> {
         snap.input_shaper_freq_x = jf64(s, "shaper_freq_x");
         snap.input_shaper_type_y = jstr(s, "shaper_type_y").or_else(|| jstr(s, "shaper_type"));
         snap.input_shaper_freq_y = jf64(s, "shaper_freq_y");
+    }
+    if let Some(sx) = settings.get("stepper_x") {
+        snap.bed_x_mm = jf64(sx, "position_max");
+    }
+    if let Some(sy) = settings.get("stepper_y") {
+        snap.bed_y_mm = jf64(sy, "position_max");
+    }
+    if let Some(sz) = settings.get("stepper_z") {
+        snap.max_z_mm = jf64(sz, "position_max");
+    }
+    if let (Some(sa), Some(sb), Some(sc)) = (
+        settings.get("stepper_a"),
+        settings.get("stepper_b"),
+        settings.get("stepper_c"),
+    ) {
+        snap.arm_length_mm = jf64(sa, "arm_length");
+        if let (Some(aa), Some(ab), Some(ac)) =
+            (jf64(sa, "angle"), jf64(sb, "angle"), jf64(sc, "angle"))
+        {
+            snap.tower_angles_deg = Some([aa, ab, ac]);
+        }
+        if let (Some(ea), Some(eb), Some(ec)) = (
+            jf64(sa, "position_endstop"),
+            jf64(sb, "position_endstop"),
+            jf64(sc, "position_endstop"),
+        ) {
+            snap.tower_endstops_mm = Some([ea, eb, ec]);
+            snap.max_z_mm = Some(ea.min(eb).min(ec));
+        }
+    }
+    if let Some(obj) = settings.as_object() {
+        snap.probe_type = detect_probe_type(obj.keys().map(String::as_str));
+        let (aux, exh, ch) = detect_enclosure_features(obj.keys().map(String::as_str));
+        snap.has_aux_fan = aux;
+        snap.has_exhaust_fan = exh;
+        snap.has_chamber_heater = ch;
     }
     snap.accelerometer = settings
         .get("resonance_tester")
@@ -134,13 +180,22 @@ pub fn parse_printer_cfg(cfg: &str) -> FirmwareSnapshot {
         if current.is_empty() {
             continue;
         }
-        if current == "gcode_macro start_print"
+        if (current == "gcode_macro start_print" || current == "gcode_macro print_start")
             && line.to_ascii_lowercase().contains("bed_mesh_calibrate")
         {
             sections
                 .entry(current.clone())
                 .or_default()
                 .insert("_meshes_bed".to_string(), "true".to_string());
+        }
+        if current == "gcode_macro start_print" || current == "gcode_macro print_start" {
+            let entry = sections
+                .entry(current.clone())
+                .or_default()
+                .entry("_raw_gcode".to_string())
+                .or_default();
+            entry.push_str(line);
+            entry.push('\n');
         }
         if let Some((k, v)) = line.split_once(':').or_else(|| line.split_once('=')) {
             sections
@@ -170,6 +225,37 @@ pub fn parse_printer_cfg(cfg: &str) -> FirmwareSnapshot {
         })
     });
 
+    let probe_type = detect_probe_type(sections.keys().map(String::as_str));
+    let (has_aux_fan, has_exhaust_fan, has_chamber_heater) =
+        detect_enclosure_features(sections.keys().map(String::as_str));
+    let tower_angles_deg = match (
+        get_f64("stepper_a", "angle"),
+        get_f64("stepper_b", "angle"),
+        get_f64("stepper_c", "angle"),
+    ) {
+        (Some(a), Some(b), Some(c)) => Some([a, b, c]),
+        _ => None,
+    };
+    let tower_endstops_mm = match (
+        get_f64("stepper_a", "position_endstop"),
+        get_f64("stepper_b", "position_endstop"),
+        get_f64("stepper_c", "position_endstop"),
+    ) {
+        (Some(a), Some(b), Some(c)) => Some([a, b, c]),
+        _ => None,
+    };
+    let max_z_mm = tower_endstops_mm
+        .map(|[a, b, c]| a.min(b).min(c))
+        .or_else(|| get_f64("stepper_z", "position_max"));
+    let start_print_macro = get_str("gcode_macro start_print", "_raw_gcode")
+        .map(|g| infer_start_macro("START_PRINT", &g))
+        .or_else(|| {
+            get_str("gcode_macro print_start", "_raw_gcode")
+                .map(|g| infer_start_macro("PRINT_START", &g))
+        });
+    let start_print_meshes_bed = get_str("gcode_macro start_print", "_meshes_bed").is_some()
+        || get_str("gcode_macro print_start", "_meshes_bed").is_some();
+
     FirmwareSnapshot {
         firmware: "klipper".into(),
         kinematics: get_str("printer", "kinematics"),
@@ -195,8 +281,67 @@ pub fn parse_printer_cfg(cfg: &str) -> FirmwareSnapshot {
         accelerometer,
         extruder_max_temp_c: get_f64("extruder", "max_temp"),
         bed_max_temp_c: get_f64("heater_bed", "max_temp"),
-        start_print_meshes_bed: get_str("gcode_macro start_print", "_meshes_bed").is_some(),
+        start_print_meshes_bed,
+        bed_x_mm: get_f64("stepper_x", "position_max"),
+        bed_y_mm: get_f64("stepper_y", "position_max"),
+        max_z_mm,
+        arm_length_mm: get_f64("stepper_a", "arm_length"),
+        tower_angles_deg,
+        tower_endstops_mm,
+        probe_type,
+        has_aux_fan,
+        has_exhaust_fan,
+        has_chamber_heater,
+        start_print_macro,
     }
+}
+
+fn detect_probe_type<'a>(keys: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut found = None;
+    for k in keys {
+        let lower = k.to_ascii_lowercase();
+        if lower.starts_with("probe_eddy_current") {
+            return Some("eddy".to_string());
+        }
+        if lower == "bltouch" || lower.starts_with("bltouch ") {
+            found = Some("bltouch".to_string());
+        } else if lower.contains("prtouch_v2") || lower.contains("load_cell") {
+            found = Some("load_cell".to_string());
+        }
+    }
+    found
+}
+
+fn detect_enclosure_features<'a>(keys: impl Iterator<Item = &'a str>) -> (bool, bool, bool) {
+    let (mut aux, mut exh, mut ch) = (false, false, false);
+    for k in keys {
+        let lower = k.to_ascii_lowercase();
+        if lower.starts_with("fan_generic aux") || lower == "output_pin fan2" {
+            aux = true;
+        }
+        if lower.starts_with("fan_generic exhaust") || lower == "output_pin fan3" {
+            exh = true;
+        }
+        if lower.starts_with("heater_generic chamber") {
+            ch = true;
+        }
+    }
+    (aux, exh, ch)
+}
+
+fn infer_start_macro(macro_name: &str, gcode: &str) -> String {
+    let upper = gcode.to_ascii_uppercase();
+    let bed_arg = if upper.contains("PARAMS.BED_TEMP") {
+        "BED_TEMP={bed_temp}"
+    } else {
+        "BED={bed_temp}"
+    };
+    let ext_arg = if upper.contains("PARAMS.EXTRUDER_TEMP") {
+        "EXTRUDER_TEMP={nozzle_temp}"
+    } else {
+        "EXTRUDER={nozzle_temp}"
+    };
+    format!("{macro_name} {bed_arg} {ext_arg}")
 }
 
 fn jstr(obj: &Value, key: &str) -> Option<String> {
@@ -350,5 +495,62 @@ accel_chip: lis2dw
         assert_eq!(bp.input_shaper_freq_x, Some(39.6));
         assert_eq!(bp.input_shaper_type_y.as_deref(), Some("2hump_ei"));
         assert_eq!(bp.input_shaper_freq_y, Some(39.2));
+        assert_eq!(bp.probe_type.as_deref(), Some("eddy"));
+        assert!(bp.tower_angles_deg.is_some());
+        assert!(bp.tower_endstops_mm.is_some());
+        assert!(bp.arm_length_mm.is_some());
+        assert_eq!(
+            bp.start_print_macro.as_deref(),
+            Some("START_PRINT BED={bed_temp} EXTRUDER={nozzle_temp}")
+        );
+    }
+
+    #[test]
+    fn parses_enclosed_corexy_hardware_discovery() {
+        let cfg = r#"
+[printer]
+kinematics: corexy
+max_velocity: 600
+max_accel: 12000
+
+[stepper_x]
+position_max: 250
+
+[stepper_y]
+position_max: 250
+
+[stepper_z]
+position_max: 250
+
+[bltouch]
+sensor_pin: ^PB1
+
+[fan_generic aux_fan]
+pin: PA2
+
+[fan_generic exhaust_fan]
+pin: PA3
+
+[heater_generic chamber]
+heater_pin: PB5
+
+[gcode_macro PRINT_START]
+gcode:
+    {% set BED = params.BED_TEMP|default(60)|float %}
+    {% set EXT = params.EXTRUDER_TEMP|default(200)|float %}
+    G28
+"#;
+        let snap = parse_printer_cfg(cfg);
+        assert_eq!(snap.bed_x_mm, Some(250.0));
+        assert_eq!(snap.bed_y_mm, Some(250.0));
+        assert_eq!(snap.max_z_mm, Some(250.0));
+        assert_eq!(snap.probe_type.as_deref(), Some("bltouch"));
+        assert!(snap.has_aux_fan);
+        assert!(snap.has_exhaust_fan);
+        assert!(snap.has_chamber_heater);
+        assert_eq!(
+            snap.start_print_macro.as_deref(),
+            Some("PRINT_START BED_TEMP={bed_temp} EXTRUDER_TEMP={nozzle_temp}")
+        );
     }
 }

@@ -822,6 +822,149 @@ pub struct StarterProfileSpec {
     pub arm_length_mm: f64,
     pub max_z_mm: f64,
     pub include_material_profiles: bool,
+    pub has_aux_fan: bool,
+    pub has_exhaust_fan: bool,
+    pub has_chamber_heater: bool,
+    pub probe_type: Option<String>,
+    pub mesh_in_gcode: bool,
+    pub max_velocity_mm_s: Option<f64>,
+    pub max_accel_mm_s2: Option<f64>,
+    pub retract_mm: Option<f64>,
+    pub retract_speed_mm_s: Option<f64>,
+    pub start_gcode_override: Option<String>,
+    pub moonraker_host: Option<String>,
+    pub tower_angles_deg: Option<[f64; 3]>,
+    pub tower_endstops_mm: Option<[f64; 3]>,
+    pub shaper_type_x: Option<String>,
+    pub shaper_type_y: Option<String>,
+    pub shaper_freq_x_hz: Option<f64>,
+    pub shaper_freq_y_hz: Option<f64>,
+}
+
+impl Default for StarterProfileSpec {
+    fn default() -> Self {
+        Self {
+            id: "my_printer".to_string(),
+            name: "My Printer".to_string(),
+            archetype: PrinterArchetype::CoreXy,
+            firmware: Firmware::Klipper,
+            drive: DriveKind::Direct,
+            cooling: CoolingKind::Single5015,
+            nozzle_mm: 0.4,
+            bed_x_mm: 250.0,
+            bed_y_mm: 250.0,
+            bed_radius_mm: 130.0,
+            delta_radius_mm: 150.0,
+            arm_length_mm: 320.0,
+            max_z_mm: 250.0,
+            include_material_profiles: true,
+            has_aux_fan: false,
+            has_exhaust_fan: false,
+            has_chamber_heater: false,
+            probe_type: None,
+            mesh_in_gcode: false,
+            max_velocity_mm_s: None,
+            max_accel_mm_s2: None,
+            retract_mm: None,
+            retract_speed_mm_s: None,
+            start_gcode_override: None,
+            moonraker_host: None,
+            tower_angles_deg: None,
+            tower_endstops_mm: None,
+            shaper_type_x: None,
+            shaper_type_y: None,
+            shaper_freq_x_hz: None,
+            shaper_freq_y_hz: None,
+        }
+    }
+}
+
+impl StarterProfileSpec {
+    /// Bootstrap a starter profile directly from a live Moonraker or parsed firmware dump.
+    pub fn from_firmware_snapshot(
+        id: String,
+        name: String,
+        snap: &crate::introspect::FirmwareSnapshot,
+        moonraker_url: Option<&str>,
+    ) -> Self {
+        let lower_kin = snap
+            .kinematics
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let archetype = if lower_kin.contains("delta") || snap.delta_radius_mm.is_some() {
+            PrinterArchetype::Delta
+        } else if lower_kin.contains("corexy")
+            || lower_kin.contains("corexz")
+            || snap.max_accel_mm_s2.unwrap_or(0.0) >= 3500.0
+        {
+            PrinterArchetype::CoreXy
+        } else {
+            PrinterArchetype::BedSlinger
+        };
+        let firmware = if snap.firmware.eq_ignore_ascii_case("marlin") {
+            Firmware::Marlin
+        } else {
+            Firmware::Klipper
+        };
+        let max_z = snap
+            .tower_endstops_mm
+            .map(|[a, b, c]| a.min(b).min(c))
+            .or(snap.max_z_mm)
+            .unwrap_or(if archetype == PrinterArchetype::Delta {
+                300.0
+            } else {
+                250.0
+            });
+        let delta_r = snap.delta_radius_mm.unwrap_or(150.0);
+        let bed_r = snap.print_radius_mm.unwrap_or(130.0).min(delta_r);
+        let arm_len = snap.arm_length_mm.unwrap_or(320.0).max(delta_r + 10.0);
+        let clean_host = moonraker_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Self {
+            id,
+            name,
+            archetype,
+            firmware,
+            drive: if snap.retract_length_mm.unwrap_or(0.8) > 2.5 {
+                DriveKind::Bowden
+            } else {
+                DriveKind::Direct
+            },
+            cooling: if archetype == PrinterArchetype::CoreXy {
+                CoolingKind::Dual5015
+            } else {
+                CoolingKind::Single5015
+            },
+            nozzle_mm: snap.nozzle_diameter_mm.unwrap_or(0.4).clamp(0.2, 1.2),
+            bed_x_mm: snap.bed_x_mm.unwrap_or(235.0),
+            bed_y_mm: snap.bed_y_mm.unwrap_or(235.0),
+            bed_radius_mm: bed_r,
+            delta_radius_mm: delta_r,
+            arm_length_mm: arm_len,
+            max_z_mm: max_z,
+            include_material_profiles: true,
+            has_aux_fan: snap.has_aux_fan,
+            has_exhaust_fan: snap.has_exhaust_fan,
+            has_chamber_heater: snap.has_chamber_heater,
+            probe_type: snap.probe_type.clone(),
+            mesh_in_gcode: snap.probe_type.is_some() && !snap.start_print_meshes_bed,
+            max_velocity_mm_s: snap.max_velocity_mm_s,
+            max_accel_mm_s2: snap.max_accel_mm_s2,
+            retract_mm: snap.retract_length_mm,
+            retract_speed_mm_s: snap.retract_speed_mm_s,
+            start_gcode_override: snap.start_print_macro.clone(),
+            moonraker_host: clean_host,
+            tower_angles_deg: snap.tower_angles_deg,
+            tower_endstops_mm: snap.tower_endstops_mm,
+            shaper_type_x: snap.input_shaper_type_x.clone(),
+            shaper_type_y: snap.input_shaper_type_y.clone(),
+            shaper_freq_x_hz: snap.input_shaper_freq_x,
+            shaper_freq_y_hz: snap.input_shaper_freq_y,
+        }
+    }
 }
 
 /// Render a validated starter machine TOML populated with the best-practices baseline.
@@ -851,30 +994,41 @@ pub fn render_starter_machine_toml(spec: &StarterProfileSpec) -> Result<String, 
             let cone_start = spec.max_z_mm
                 + (spec.arm_length_mm.powi(2) - spec.delta_radius_mm.powi(2)).sqrt()
                 - spec.arm_length_mm;
+            let [a_ang, b_ang, c_ang] = spec.tower_angles_deg.unwrap_or([210.0, 330.0, 90.0]);
+            let [a_end, b_end, c_end] =
+                spec.tower_endstops_mm
+                    .unwrap_or([spec.max_z_mm, spec.max_z_mm, spec.max_z_mm]);
             (
                 "delta",
                 format!(
-                    "[bounds]\nshape = \"delta_cone\"\nbed_radius_mm = {:.1}\nmax_z_mm = {:.1}\ndelta_radius_mm = {:.1}\narm_length_mm = {:.1}\ncone_start_z_mm = {:.6}\ncone_top_radius_mm = 0.0\n\n[bounds.towers]\na_angle_deg = 210.0\nb_angle_deg = 330.0\nc_angle_deg = 90.0\na_position_endstop_mm = {:.1}\nb_position_endstop_mm = {:.1}\nc_position_endstop_mm = {:.1}\n",
+                    "[bounds]\nshape = \"delta_cone\"\nbed_radius_mm = {:.1}\nmax_z_mm = {:.3}\ndelta_radius_mm = {:.6}\narm_length_mm = {:.1}\ncone_start_z_mm = {:.3}\ncone_top_radius_mm = 0.0\n\n[bounds.towers]\na_angle_deg = {:.6}\nb_angle_deg = {:.6}\nc_angle_deg = {:.6}\na_position_endstop_mm = {:.3}\nb_position_endstop_mm = {:.3}\nc_position_endstop_mm = {:.3}\n",
                     spec.bed_radius_mm,
                     spec.max_z_mm,
                     spec.delta_radius_mm,
                     spec.arm_length_mm,
                     cone_start,
-                    spec.max_z_mm,
-                    spec.max_z_mm,
-                    spec.max_z_mm,
+                    a_ang,
+                    b_ang,
+                    c_ang,
+                    a_end,
+                    b_end,
+                    c_end,
                 ),
             )
         }
     };
 
+    let max_speed_xy = spec.max_velocity_mm_s.unwrap_or(base.max_speed_xy_mm_s);
+    let max_accel = spec.max_accel_mm_s2.unwrap_or(base.max_accel_mm_s2);
+    let retract_mm = spec.retract_mm.unwrap_or(base.base_retract_mm);
+    let retract_speed = spec.retract_speed_mm_s.unwrap_or(base.retract_speed_mm_s);
     let mut motion_block = format!(
         "[motion]\nmax_speed_xy_mm_s = {:.1}\nmax_speed_z_mm_s = {:.1}\nmax_print_speed_mm_s = {:.1}\ntravel_speed_mm_s = {:.1}\nmax_accel_mm_s2 = {:.1}\ngantry_clearance_mm = 0.0\nallow_z_hop = false\nz_hop_mm = 0.0\n\n[motion.arc_fitting]\nenabled = {arc_enabled}\nchordal_tolerance_mm = 0.025\n\n[motion.zhop]\ntype = \"{}\"\nheight_mm = {:.1}\n",
-        base.max_speed_xy_mm_s,
+        max_speed_xy,
         base.max_speed_z_mm_s,
         base.max_print_speed_mm_s,
         base.travel_speed_mm_s,
-        base.max_accel_mm_s2,
+        max_accel,
         base.zhop_type,
         base.zhop_height_mm,
     );
@@ -929,8 +1083,14 @@ pub fn render_starter_machine_toml(spec: &StarterProfileSpec) -> Result<String, 
         }
     }
 
-    let gcode_block = if spec.archetype == PrinterArchetype::Delta {
+    let gcode_block = if let Some(start_macro) = &spec.start_gcode_override {
+        format!(
+            "[gcode]\nstart = \"{}\"\nend = \"\"\"\nM104 S0\nM140 S0\nG1 E-1 F1800\nG28\nM84\n\"\"\"\n",
+            start_macro.replace('"', "\\\"")
+        )
+    } else if spec.archetype == PrinterArchetype::Delta {
         "[gcode]\nstart = \"\"\"\nG28\nM140 S{bed_temp}\nM104 S{nozzle_temp}\nM190 S{bed_temp}\nM109 S{nozzle_temp}\nG92 E0\nG1 Z5 F6000\nG1 X0 Y0 F3000\nG92 E0\nG1 E2 F300\nG92 E0\n\"\"\"\nend = \"\"\"\nM104 S0\nM140 S0\nG1 E-1 F1800\nG28\nM84\n\"\"\"\n"
+            .to_string()
     } else {
         let z_f = (base.max_speed_z_mm_s.min(20.0) * 60.0).round();
         let park_f = if spec.archetype == PrinterArchetype::CoreXy {
@@ -938,13 +1098,58 @@ pub fn render_starter_machine_toml(spec: &StarterProfileSpec) -> Result<String, 
         } else {
             3000
         };
-        &format!(
+        format!(
             "[gcode]\nstart = \"\"\"\nG21\nG90\nM107\nM140 S{{bed_temp}}\nM104 S{{nozzle_temp}}\nM190 S{{bed_temp}}\nM109 S{{nozzle_temp}}\nG28\nG92 E0\nG1 Z2 F{z_f:.0}\nG1 X5 Y5 F{park_f}\nG92 E0\nG1 E2 F300\nG92 E0\n\"\"\"\nend = \"\"\"\nM104 S0\nM140 S0\nG91\nG1 E-1 F300\nG90\nG1 Z{{safe_z}} F{z_f:.0}\nG28 X0 Y0\nM84\n\"\"\"\n"
         )
     };
 
+    let mut extras = String::new();
+    if let Some(pt) = spec
+        .probe_type
+        .as_deref()
+        .filter(|p| !p.is_empty() && *p != "none")
+    {
+        extras.push_str(&format!(
+            "\n[probe]\ntype = \"{pt}\"\nadaptive_mesh = true\nmesh_in_gcode = {}\nadaptive_margin_mm = 5.0\n",
+            spec.mesh_in_gcode
+        ));
+    }
+    if let Some(host_raw) = &spec.moonraker_host {
+        let trimmed = host_raw.trim().trim_end_matches('/');
+        let (host, port) = if let Some((h, p)) = trimmed.rsplit_once(':') {
+            if let Ok(port_num) = p.parse::<u16>() {
+                (h, Some(port_num))
+            } else {
+                (trimmed, Some(7125))
+            }
+        } else {
+            (trimmed, Some(7125))
+        };
+        extras.push_str(&format!(
+            "\n[network]\nprotocol = \"moonraker\"\nhost = \"{host}\"\n"
+        ));
+        if let Some(p) = port {
+            extras.push_str(&format!("port = {p}\n"));
+        }
+    }
+    if spec.shaper_freq_x_hz.is_some() || spec.shaper_freq_y_hz.is_some() {
+        extras.push_str("\n[traits.motion]\nmoving_mass_g = 250.0\n");
+        if let Some(tx) = &spec.shaper_type_x {
+            extras.push_str(&format!("shaper_type_x = \"{tx}\"\n"));
+        }
+        if let Some(fx) = spec.shaper_freq_x_hz {
+            extras.push_str(&format!("shaper_freq_x_hz = {fx:.1}\n"));
+        }
+        if let Some(ty) = &spec.shaper_type_y {
+            extras.push_str(&format!("shaper_type_y = \"{ty}\"\n"));
+        }
+        if let Some(fy) = spec.shaper_freq_y_hz {
+            extras.push_str(&format!("shaper_freq_y_hz = {fy:.1}\n"));
+        }
+    }
+
     Ok(format!(
-        "[machine]\nid = \"{}\"\nname = \"{}\"\nkinematics = \"{kinematics}\"\nfirmware = \"{firmware_str}\"\nnozzle_diameter_mm = {:.2}\nfilament_diameter_mm = 1.75\nextrusion_width_mm = {:.2}\nfirst_layer_extrusion_width_mm = {:.2}\nfirst_layer_height_mm = {:.2}\nmin_layer_height_mm = {:.2}\nmax_layer_height_mm = {:.2}\n\n{bounds_block}\n{motion_block}\n{speeds_block}\n[extruder]\ndrive_type = \"{}\"\nmodel = \"Generic {} drive\"\nmax_volumetric_flow_mm3_s = {:.1}\nbase_retract_mm = {:.1}\nretract_speed_mm_s = {:.1}\nretract_min_travel_mm = {:.1}\nretract_on_crossing_only = false\n\n[cooling]\ntype = \"{}\"\nmin_spin_floor_pct = {:.1}\nmax_power_cap_pct = {:.1}\noverhang_boost_pct = 100.0\noverhang_boost_enabled = false\nfan_lead_time_ms = {:.1}\n\n[print]\ntop_solid_layers = {}\nbottom_solid_layers = {}\ninfill_overlap_pct = {:.1}\nskirt_loops = {}\nskirt_distance_mm = {:.1}\ntree_branch_spacing_mm = {:.1}\ntree_trunk_diameter_mm = {:.1}\ntree_max_tip_drift_mm = {:.1}\ntree_clearance_mm = {:.1}\n{material_blocks}\n{gcode_block}",
+        "[machine]\nid = \"{}\"\nname = \"{}\"\nkinematics = \"{kinematics}\"\nfirmware = \"{firmware_str}\"\nnozzle_diameter_mm = {:.2}\nfilament_diameter_mm = 1.75\nextrusion_width_mm = {:.2}\nfirst_layer_extrusion_width_mm = {:.2}\nfirst_layer_height_mm = {:.2}\nmin_layer_height_mm = {:.2}\nmax_layer_height_mm = {:.2}\n\n{bounds_block}\n{motion_block}\n{speeds_block}\n[extruder]\ndrive_type = \"{}\"\nmodel = \"Generic {} drive\"\nmax_volumetric_flow_mm3_s = {:.1}\nbase_retract_mm = {:.1}\nretract_speed_mm_s = {:.1}\nretract_min_travel_mm = {:.1}\nretract_on_crossing_only = false\n\n[cooling]\ntype = \"{}\"\nmin_spin_floor_pct = {:.1}\nmax_power_cap_pct = {:.1}\noverhang_boost_pct = 100.0\noverhang_boost_enabled = false\nfan_lead_time_ms = {:.1}\nhas_aux_fan = {}\nhas_exhaust_fan = {}\nhas_chamber_heater = {}\n\n[print]\ntop_solid_layers = {}\nbottom_solid_layers = {}\ninfill_overlap_pct = {:.1}\nskirt_loops = {}\nskirt_distance_mm = {:.1}\ntree_branch_spacing_mm = {:.1}\ntree_trunk_diameter_mm = {:.1}\ntree_max_tip_drift_mm = {:.1}\ntree_clearance_mm = {:.1}\n{material_blocks}\n{gcode_block}{extras}",
         spec.id,
         spec.name.trim(),
         spec.nozzle_mm,
@@ -956,13 +1161,16 @@ pub fn render_starter_machine_toml(spec: &StarterProfileSpec) -> Result<String, 
         spec.drive.as_str(),
         spec.drive.as_str(),
         base.max_volumetric_flow_mm3_s,
-        base.base_retract_mm,
-        base.retract_speed_mm_s,
+        retract_mm,
+        retract_speed,
         base.retract_min_travel_mm,
         base.cooling_type,
         base.min_spin_floor_pct,
         base.max_power_cap_pct,
         base.fan_lead_time_ms,
+        spec.has_aux_fan,
+        spec.has_exhaust_fan,
+        spec.has_chamber_heater,
         base.top_solid_layers,
         base.bottom_solid_layers,
         base.infill_overlap_pct,
@@ -1004,6 +1212,7 @@ mod tests {
                                 arm_length_mm: 320.0,
                                 max_z_mm: 250.0,
                                 include_material_profiles: true,
+                                ..StarterProfileSpec::default()
                             };
                             let toml_text = render_starter_machine_toml(&spec)
                                 .expect("starter TOML renders cleanly");
@@ -1072,5 +1281,74 @@ mod tests {
         assert_eq!(MaterialKind::from_id("PETG"), Some(MaterialKind::Petg));
         assert_eq!(MaterialKind::from_id("ABS"), Some(MaterialKind::Asa));
         assert_eq!(MaterialKind::from_id("tpu"), Some(MaterialKind::Tpu));
+    }
+
+    #[test]
+    fn from_firmware_snapshot_builds_valid_delta_and_enclosed_corexy_profiles() {
+        let bearpole_cfg = include_str!("../../../reference/printer_updated-v2.cfg");
+        let bp_snap = crate::introspect::klipper::parse_printer_cfg(bearpole_cfg);
+        let bp_spec = StarterProfileSpec::from_firmware_snapshot(
+            "bp_imported".to_string(),
+            "Bearpole Imported".to_string(),
+            &bp_snap,
+            Some("http://bearpole.local:7125"),
+        );
+        let bp_toml = render_starter_machine_toml(&bp_spec).expect("delta TOML renders");
+        let bp_profile: MachineProfile = toml::from_str(&bp_toml).expect("delta TOML parses");
+        bp_profile.validate().expect("delta profile validates");
+        Machine::new(bp_profile.clone()).expect("delta Machine builds");
+        assert_eq!(bp_profile.probe.probe_type, "eddy");
+        assert_eq!(
+            bp_profile.traits.unwrap().motion.unwrap().shaper_freq_x_hz,
+            Some(39.6)
+        );
+
+        let corexy_cfg = r#"
+[printer]
+kinematics: corexy
+max_velocity: 600
+max_accel: 12000
+
+[stepper_x]
+position_max: 250
+
+[stepper_y]
+position_max: 250
+
+[stepper_z]
+position_max: 250
+
+[extruder]
+nozzle_diameter: 0.4
+
+[fan_generic aux_fan]
+pin: PA2
+
+[fan_generic exhaust_fan]
+pin: PA3
+
+[heater_generic chamber]
+heater_pin: PB5
+
+[input_shaper]
+shaper_type_x: mzv
+shaper_freq_x: 52.0
+shaper_type_y: mzv
+shaper_freq_y: 48.0
+"#;
+        let cx_snap = crate::introspect::klipper::parse_printer_cfg(corexy_cfg);
+        let cx_spec = StarterProfileSpec::from_firmware_snapshot(
+            "cx_imported".to_string(),
+            "CoreXY Imported".to_string(),
+            &cx_snap,
+            Some("http://corexy.local:7125"),
+        );
+        let cx_toml = render_starter_machine_toml(&cx_spec).expect("corexy TOML renders");
+        let cx_profile: MachineProfile = toml::from_str(&cx_toml).expect("corexy TOML parses");
+        cx_profile.validate().expect("corexy profile validates");
+        Machine::new(cx_profile.clone()).expect("corexy Machine builds");
+        assert!(cx_profile.cooling.has_aux_fan);
+        assert!(cx_profile.cooling.has_exhaust_fan);
+        assert!(cx_profile.cooling.has_chamber_heater);
     }
 }
