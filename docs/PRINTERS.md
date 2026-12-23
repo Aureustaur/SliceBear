@@ -274,6 +274,11 @@ and the header prints the ceiling and the machine and material values behind it.
 | `overhang_boost_pct` | `0 .. 100`; fan target on marked overhang paths |
 | `overhang_boost_enabled` | bool, default `false`; opt in to the boost (or pass `--overhang-cooling`) |
 | `fan_lead_time_ms` | `0 .. 2000`, default `0`; time the blower needs to reach a new speed |
+| `has_aux_fan` | bool, default `false`; enables enclosed side/auxiliary fan control (`M106 P<aux_fan_index>`) |
+| `aux_fan_index` | `u8`, default `2`; Klipper/Marlin fan index for the auxiliary fan |
+| `has_exhaust_fan` | bool, default `false`; enables chamber exhaust fan control (`M106 P<exhaust_fan_index>`) |
+| `exhaust_fan_index` | `u8`, default `3`; fan index for the chamber exhaust fan |
+| `has_chamber_heater` | bool, default `false`; emits `M141`/`M191` when `chamber_temp_c > 0` (otherwise writes a passive-enclosure comment) |
 
 For a CPAP blower, a slicer fan command of `p` % becomes
 `floor + p/100 * (cap - floor)` ESC percent; zero still stops the blower. The
@@ -311,7 +316,7 @@ probe keeps the mesh in its start macro.
 
 | Key | Rule |
 | :--- | :--- |
-| `type` | `"none"`, `"bltouch"` or `"eddy"`; default `"none"`. `eddy` is the BTT Eddy V2/Duo scanner |
+| `type` | `"none"`, `"bltouch"`, `"eddy"` or `"load_cell"`; default `"none"`. `eddy` is the BTT Eddy V2/Duo scanner; `load_cell` covers Creality K1-style nozzle load-cell probing |
 | `adaptive_mesh` | bool, default `false`; probe only the area of the defined objects |
 | `mesh_in_gcode` | bool, default `false`; needs `type` other than `none` |
 | `adaptive_margin_mm` | `0 .. 50`, default `5.0`; margin around the objects |
@@ -349,6 +354,19 @@ The tree shape is set by six more `[print]` keys:
 | `tree_clearance_mm` | `0 .. 4`, default `0.6`; gap kept between a support disc and the model |
 | `tree_build_plate_only` | bool, default `false`; keep only trees that reach the build plate. A tree that would rest on the part is dropped |
 | `tree_min_overhang_area_mm2` | `0 .. 500`, default `0.0`; skip overhang islands smaller than this area. `0` keeps every island |
+| `support_style` | `"tree"` (default) or `"snug"`; selects organic tree branches or straight-down snug support columns |
+
+Additional optional `[print]` keys for adhesion, enclosure windbreaks, and per-role widths (all default off/`None`):
+
+| Key | Rule |
+| :--- | :--- |
+| `brim_type` | `"full"` (default) or `"mouse_ears"` (circular tabs at sharp convex outer corners) |
+| `mouse_ear_radius_mm` | `2 .. 25`, default `8.0`; tab radius when `brim_type = "mouse_ears"` |
+| `draft_shield` | bool, default `false`; prints a single-wall windbreak around the full height of the part |
+| `outer_wall_width_mm` | optional, `0.5x .. 2.5x` nozzle; Layer 1+ outer perimeter line width (`0` in UI = auto) |
+| `inner_wall_width_mm` | optional, `0.5x .. 2.5x` nozzle; Layer 1+ inner perimeter line width |
+| `infill_width_mm` | optional, `0.5x .. 2.5x` nozzle; Layer 1+ sparse infill line width |
+| `top_surface_width_mm` | optional, `0.5x .. 2.5x` nozzle; Layer 1+ exposed top solid-infill line width |
 
 A value outside its range stops the profile load with an error. A painted support
 mark ignores `tree_min_overhang_area_mm2` and keeps its tree.
@@ -528,7 +546,11 @@ Each material needs `name`, `nozzle_temp_c` and `first_layer_nozzle_temp_c`
 `preferred_infill` (a known pattern name; used by `--infill-pattern auto`),
 `support_z_gap_mm` (`0 .. 1`), `support_interface_layers` (`1 .. 20`),
 `support_interface_spacing_mm` (`0.1 .. 5.0`), `auto_brim_mm` (`0 .. 20`) and
-`first_layer_z_offset_mm` (`-0.2 .. 0.2`). The support values apply when tree
+`first_layer_z_offset_mm` (`-0.2 .. 0.2`). Optional enclosure and shrinkage keys (all default `0.0`):
+`aux_fan_pct` (`0 .. 100`), `exhaust_fan_pct` (`0 .. 100`),
+`end_exhaust_fan_pct` (`0 .. 100`, end-of-print fume purge),
+`chamber_temp_c` (`0 .. 100`), `heat_soak_min` (`0 .. 120`, pre-print `G4` bed soak),
+and `shrinkage_xy_pct` (`0 .. 5`, linear XY cooling shrinkage compensation such as `0.6` for ASA). The support values apply when tree
 supports are enabled. `auto_brim_mm` adds concentric brim loops on the first
 layer, clipped to the plate; `first_layer_z_offset_mm` shifts the first layer's
 Z, so a negative value squishes it into the bed and the next layer covers the

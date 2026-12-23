@@ -10,6 +10,7 @@ Updated: **2026-12-16** (current release `v1.24.0` includes native 3D mesh diagn
 - **Shipped through `v1.22.0`:** Deterministic delta/Cartesian & Klipper/Marlin slicing, adaptive layers, organic tree supports & support painting, `auto` per-island infill, slicer profile importer, Printer Setup Wizard + Printer × Material starting baselines (`docs/BEST_PRACTICES.md`), GPU 3D viewport with overhang heatmap (`H`), circular 6-axis orientation gizmo, right-click part menu, streamlined **Slice → Save to Drive / Send to Printer** footer, and per-machine filament spool calibration (`[spools.machines.<machine_id>]`) synced two-way with BenchBear (`v1.9.0+`).
 - **Shipped in `v1.23.0`:** Native Rust 3D mesh diagnostics and automatic repair ([`crates/slicebear-core/src/mesh_repair.rs`](crates/slicebear-core/src/mesh_repair.rs)), CLI `--no-repair`, UI health badges (`OK` / `Repaired` / `! Mesh` + `Repair mesh`), and **Auto-repair meshes** toggles.
 - **In `v1.24.0`:** Roadmap item 1.2 (**Split to objects**) splits multi-shell meshes into independent plate parts with paint kept and one-step Undo and Redo (`7f6461c`, `86b92db`). Item 1.3 adds **Mirror X / Y / Z** and per-axis scale. Item 1.4 adds XY hole, XY contour and elephant-foot compensation. Item 1.5 exports repaired and split meshes as binary STL. Items 2.1–2.4 add layer pause and filament-change markers, the interactive move scrubber with role time and mass breakdown, height-range and per-object modifiers, and overlapping-shell union with polymer and temperature guards. Item 3.1 (**Planar cut**) splits manifold parts along a Z or arbitrary plane into two watertight halves seated at `z = 0`, with optional dowel sockets, Undo and Redo. Item 3.2 adds **Seam enforcer** / **Seam blocker** paint brushes and seam markers in Layers view. Item 3.3 adds 3MF project workspace save and load. Item 3.4 adds the viewport measurement caliper (`T`). Item 3.5 adds fuzzy skin, gradual infill, bridge flow ratio and verified overhang controls. The Printers page now edits build volume, filament diameter and custom start/end/pause/filament-change G-code. Items 4.1–4.2 add opt-in BenchBear print-job logging on send, spool stock preflight warnings, and optional completion sync that marks logged BenchBear jobs done when Moonraker or OctoPrint reports completion.
+- **Shipped in `v1.25.0`:** Added Creality K1 machine profile (`configs/k1.toml`), ASA material profiles across Bearpole/3DLS/K1, `load_cell` probe type support, Mod Wizard cooling-only save & safe seeding, and CPAP/solver/fan-PWM bug fixes.
 
 ---
 
@@ -166,6 +167,27 @@ Updated: **2026-12-16** (current release `v1.24.0` includes native 3D mesh diagn
 - **Tests added.** UI: `stock_warning_reports_a_short_selected_spool`; core dispatch: `waiting_for_a_moonraker_print_finishes_on_complete`, `waiting_for_a_queued_moonraker_print_needs_a_start_first`, `a_stale_complete_state_does_not_finish_a_job`, `waiting_for_an_octoprint_print_finishes_at_full_progress`, `an_octoprint_cancelled_print_stops_when_progress_resets`, `an_octoprint_error_stops_the_watch`, `a_completed_print_with_another_name_is_ignored`, `a_cancelled_print_stops_the_watch_without_completing`; core BenchBear: `completion_sync_posts_done_and_reads_the_updated_job`, `completion_sync_reports_http_errors_with_detail`; prefs: `a_theme_only_file_keeps_the_other_defaults` and `session_prefs_round_trip_through_toml` (opt-in default and persisted toggle).
 - **Docs.** README, `docs/SPEC.md`, `docs/PRINTERS.md` and this roadmap entry.
 - **Checks.** fmt, clippy with `-D warnings`, and workspace tests passed locally. The new desktop warning and completion-sync controls were not visually checked.
+
+---
+
+## Milestone 5 (`v1.26.0` in progress on `main`) — Enclosure Control, Slicing Speed & Support Polish
+
+- **Safety, Preflight & Profile Hygiene *(Done on `main`, `065c8c2`)*:**
+  - Material-scoped print profile saves (`[print.materials.<id>]`) with atomic write and validation without clobbering machine base `[print]`/`[speeds]`.
+  - Klipper firmware preflight warnings comparing `extruder`/`bed` `max_temp` margin, double `BED_MESH_CALIBRATE`, and Critical/Warning drift.
+  - Directional airflow path evaluation (`evaluate_path_with_points`) in `gcode.rs`.
+  - Hardened `slicebear-import` ZIP reader entry-count, total-byte, and overflow guards.
+- **Enclosed / ASA Printing & Creality K1 Multi-Fan *(Done on `main`, `2906cf5`)*:**
+  - `[cooling]` supports `has_aux_fan`, `aux_fan_index`, `has_exhaust_fan`, `exhaust_fan_index`, and `has_chamber_heater`.
+  - `materials.toml` supports `aux_fan_pct`, `exhaust_fan_pct`, `end_exhaust_fan_pct`, `chamber_temp_c`, `heat_soak_min`, and `shrinkage_xy_pct` (`M141`/`M191` for active heaters, passive comment otherwise, `G4` heat-soak dwell, `M106 P{aux|exhaust}` lifecycle).
+  - `[print]` adds `brim_type` (`"full"` | `"mouse_ears"`), `mouse_ear_radius_mm`, and `draft_shield` (full-height single-wall windbreak), wired through CLI, core, and UI.
+- **Engine Speed & Toolpath Polish *(Done on `main`, `ace0c23`)*:**
+  - Z-interval triangle bucketing in `slicer.rs` (`partition_point` on sorted `planes`, deterministic triangle order).
+  - Sharp-corner seam hiding in `planner.rs` for `aligned` and `nearest` seams (strong concave-corner bonus, mild convex-corner bonus; paint rank stays strictly higher priority; `rear` stays pure `-y`).
+  - Per-role extrusion widths on Layer 1+: `outer_wall_width_mm`, `inner_wall_width_mm`, `infill_width_mm`, and `top_surface_width_mm` (0 / `None` = machine default).
+  - Snug column support style (`support_style = "snug"`) projecting overhangs straight down with interface layers and `build_plate_only` filtering, plus Plater quick inline **`Tree` / `Snug`** toggle and **`Plate only`** checkbox beside **Supports**.
+- **UI Modularization *(Done on `main`)*:**
+  - Split `crates/slicebear-ui/src/app.rs` (11,791 → 8,665 lines) into cohesive submodules `app/{camera,gizmo,spools,printer_io}.rs` with zero behavioral changes.
 
 ---
 
