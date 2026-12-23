@@ -1,6 +1,6 @@
 # SliceBear Roadmap
 
-Updated: **2026-12-16** (current release `v1.24.0` includes native 3D mesh diagnostics & auto-repair plus items 1.2–1.5, 2.1–2.4, 3.1–3.5, 4.1–4.2 and common printer settings).
+Updated: **2026-12-23** (current release `v1.26.0` includes enclosure/ASA controls, K1 multi-fan support, Klipper preflight checks, Z-bucket slicing, sharp-corner seams, per-role widths, snug supports, and UI modularization).
 `state.md` tracks shipped release history and local build state; this file tracks upcoming goals, implementation plans, and acceptance criteria.
 
 ---
@@ -170,23 +170,23 @@ Updated: **2026-12-16** (current release `v1.24.0` includes native 3D mesh diagn
 
 ---
 
-## Milestone 5 (`v1.26.0` in progress on `main`) — Enclosure Control, Slicing Speed & Support Polish
+## Milestone 5 (`v1.26.0`) — Enclosure Control, Slicing Speed & Support Polish
 
-- **Safety, Preflight & Profile Hygiene *(Done on `main`, `065c8c2`)*:**
+- **Safety, Preflight & Profile Hygiene *(Done in `v1.26.0`, `065c8c2`)*:**
   - Material-scoped print profile saves (`[print.materials.<id>]`) with atomic write and validation without clobbering machine base `[print]`/`[speeds]`.
   - Klipper firmware preflight warnings comparing `extruder`/`bed` `max_temp` margin, double `BED_MESH_CALIBRATE`, and Critical/Warning drift.
   - Directional airflow path evaluation (`evaluate_path_with_points`) in `gcode.rs`.
   - Hardened `slicebear-import` ZIP reader entry-count, total-byte, and overflow guards.
-- **Enclosed / ASA Printing & Creality K1 Multi-Fan *(Done on `main`, `2906cf5`)*:**
+- **Enclosed / ASA Printing & Creality K1 Multi-Fan *(Done in `v1.26.0`, `2906cf5`)*:**
   - `[cooling]` supports `has_aux_fan`, `aux_fan_index`, `has_exhaust_fan`, `exhaust_fan_index`, and `has_chamber_heater`.
   - `materials.toml` supports `aux_fan_pct`, `exhaust_fan_pct`, `end_exhaust_fan_pct`, `chamber_temp_c`, `heat_soak_min`, and `shrinkage_xy_pct` (`M141`/`M191` for active heaters, passive comment otherwise, `G4` heat-soak dwell, `M106 P{aux|exhaust}` lifecycle).
   - `[print]` adds `brim_type` (`"full"` | `"mouse_ears"`), `mouse_ear_radius_mm`, and `draft_shield` (full-height single-wall windbreak), wired through CLI, core, and UI.
-- **Engine Speed & Toolpath Polish *(Done on `main`, `ace0c23`)*:**
+- **Engine Speed & Toolpath Polish *(Done in `v1.26.0`, `ace0c23`)*:**
   - Z-interval triangle bucketing in `slicer.rs` (`partition_point` on sorted `planes`, deterministic triangle order).
   - Sharp-corner seam hiding in `planner.rs` for `aligned` and `nearest` seams (strong concave-corner bonus, mild convex-corner bonus; paint rank stays strictly higher priority; `rear` stays pure `-y`).
   - Per-role extrusion widths on Layer 1+: `outer_wall_width_mm`, `inner_wall_width_mm`, `infill_width_mm`, and `top_surface_width_mm` (0 / `None` = machine default).
   - Snug column support style (`support_style = "snug"`) projecting overhangs straight down with interface layers and `build_plate_only` filtering, plus Plater quick inline **`Tree` / `Snug`** toggle and **`Plate only`** checkbox beside **Supports**.
-- **UI Modularization *(Done on `main`)*:**
+- **UI Modularization *(Done in `v1.26.0`, `39e0427`)*:**
   - Split `crates/slicebear-ui/src/app.rs` (11,791 → 8,665 lines) into cohesive submodules `app/{camera,gizmo,spools,printer_io}.rs` with zero behavioral changes.
 
 ---

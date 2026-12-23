@@ -4,6 +4,30 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## v1.26.0 — 2026-12-23
+
+Adds enclosed/ASA printing controls and Creality K1 multi-fan support, Klipper firmware preflight checks, material-scoped print profile saves, Z-interval slicing speedup, sharp-corner seam hiding, per-role extrusion widths, snug column supports with Plater quick toggles, hardened 3MF/ZIP import guards, and UI modularization.
+
+### Profiles, Enclosure & Adhesion
+
+- **Creality K1 multi-fan & chamber control.** Adds `[cooling]` fields `has_aux_fan`, `aux_fan_index`, `has_exhaust_fan`, `exhaust_fan_index`, and `has_chamber_heater` plus `materials.toml` fields `aux_fan_pct`, `exhaust_fan_pct`, `end_exhaust_fan_pct`, `chamber_temp_c`, `heat_soak_min`, and `shrinkage_xy_pct`. Emits `M141`/`M191` for active heaters (passive-enclosure comment otherwise), `G4` bed heat-soak dwell, `M106 P{aux|exhaust}` lifecycle commands, and enables K1 aux/exhaust/chamber defaults in `configs/k1.toml` and `configs/materials.toml`.
+- **Mouse-ear brims & draft shield.** Adds `brim_type` (`"full"` | `"mouse_ears"`), `mouse_ear_radius_mm`, and `draft_shield` to `[print]`, CLI flags (`--brim-type`, `--mouse-ear-radius`, `--draft-shield`, `--heat-soak-min`, `--shrinkage-xy`), and Print Settings UI.
+- **Material-scoped print saves.** Adds atomic, validated saving into `[print.materials.<id>]` without overwriting machine base `[print]` or `[speeds]`.
+
+### Slicer Engine & Supports
+
+- **Z-interval triangle bucketing.** Pre-buckets triangles per plane via `partition_point` on sorted `planes` in `slicer.rs` while preserving deterministic mesh triangle order.
+- **Sharp-corner seam hiding.** Biases `aligned` and `nearest` outer-wall seam selection into concave inside corners (`-8.0`) and sharp convex corners (`-3.0`) while keeping painted seam preferences/blockers strictly higher priority and leaving `rear` pure `-y`.
+- **Per-role extrusion widths.** Adds optional `outer_wall_width_mm`, `inner_wall_width_mm`, `infill_width_mm`, and `top_surface_width_mm` for Layer 1+ (keeping Layer 0 on `first_layer_width_mm`), validated within `0.5× ..= 2.5×` nozzle diameter.
+- **Snug column supports.** Adds `support_style = "tree" | "snug"` (`--support-style`, `--support-build-plate-only`), projecting overhang footprints straight down with interface layers and `build_plate_only` filtering. Adds compact inline **`Tree` / `Snug`** and **`Plate only`** controls beside **Supports** in Plater Quick Settings.
+- **Directional airflow & ZIP hardening.** Switches `gcode.rs` to `evaluate_path_with_points` for curved toolpath airflow evaluation and hardens `slicebear-import/src/zip_read.rs` with entry-count, total-byte, and overflow guards.
+
+### Firmware Preflight & Desktop App
+
+- **Klipper preflight warnings.** Extends `FirmwareSnapshot` with `extruder_max_temp_c`, `bed_max_temp_c`, and `start_print_meshes_bed` to flag tight `<10 °C` nozzle / `<5 °C` bed `max_temp` margin, double `BED_MESH_CALIBRATE`, and Critical/Warning drift in Firmware Sync.
+- **UI modularization.** Splits `crates/slicebear-ui/src/app.rs` (11,791 → 8,665 lines) into `app/camera.rs`, `app/gizmo.rs`, `app/spools.rs`, and `app/printer_io.rs` with zero behavioral changes.
+- **CLI & docs.** Boxes `SliceArgs` and `CalibrateArgs` enum variants in `slicebear-cli` to satisfy strict clippy and documents all new keys in `ROADMAP.md` and `docs/PRINTERS.md`.
+
 ## v1.25.0 — 2026-12-23
 
 Adds a **Creality K1** profile with `load_cell` probe support, fleet-wide **ASA** profiles across Bearpole, 3DLS, and K1, reconciled Bearpole and 3DLS profiles, safer Mod Wizard cooling/duct saving, and core fan/solver bug fixes.
