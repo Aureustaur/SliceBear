@@ -17,6 +17,7 @@ pub mod geom;
 pub mod infill;
 pub mod introspect;
 pub mod machine;
+pub mod master_cal;
 pub mod mesh;
 pub mod mesh_repair;
 pub mod objects;

@@ -579,6 +579,11 @@ impl SliceBearApp {
 
         let tests = [
             (
+                CalibrationUiKind::MasterPlate,
+                "0. 1-Print Master Calibration Plate",
+                "Compact plate combining First-Layer, Flow Ratio, Dimensional, PA & Retract/Wipe (or staged Temp tower in Cold-Start mode).",
+            ),
+            (
                 CalibrationUiKind::Fingerprint,
                 "1. Hardware fingerprint",
                 "One tower for flow, acceleration, and fan spin-up. Run it once per printer.",
@@ -735,7 +740,8 @@ impl SliceBearApp {
                     );
                     ui.end_row();
                 }
-                CalibrationUiKind::FlowRatio
+                CalibrationUiKind::MasterPlate
+                | CalibrationUiKind::FlowRatio
                 | CalibrationUiKind::Dimensional
                 | CalibrationUiKind::FirstLayer
                 | CalibrationUiKind::VfaSweep => {
@@ -765,7 +771,8 @@ impl SliceBearApp {
                 CalibrationUiKind::Flow => {
                     self.write_setup_result(kind, self.setup.flow_result, None)
                 }
-                CalibrationUiKind::FlowRatio
+                CalibrationUiKind::MasterPlate
+                | CalibrationUiKind::FlowRatio
                 | CalibrationUiKind::Dimensional
                 | CalibrationUiKind::FirstLayer
                 | CalibrationUiKind::VfaSweep => {

@@ -43,12 +43,13 @@ struct RepairArgs {
     output: PathBuf,
 }
 
-#[derive(Copy, Clone, Debug, ValueEnum)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum CalibrateMode {
     Temp,
     Pa,
     Flow,
     Fingerprint,
+    Master,
 }
 
 #[derive(Args)]
@@ -115,6 +116,12 @@ struct CalibrateArgs {
     /// Fingerprint: cleanest fan-lead band index (0-based).
     #[arg(long)]
     best_fan_band: Option<usize>,
+    /// Master plate mode: new-spool (locked temp) or cold-start (temp tower above 4 mm).
+    #[arg(long, default_value = "new-spool")]
+    master_mode: String,
+    /// Master plate optional back-right fin: none, max-flow, or vfa.
+    #[arg(long, default_value = "none")]
+    master_fin: String,
 }
 
 #[derive(Args)]
@@ -764,10 +771,12 @@ fn run_calibrate(args: CalibrateArgs) -> Result<()> {
             let plan = fingerprint_plan.as_ref().unwrap();
             (plan.flow_start_mm3_s, plan.flow_end_mm3_s, 5.0)
         }
+        CalibrateMode::Master => (0.0, 0.0, 0.0),
     };
     let start = args.start.unwrap_or(suggested_start);
     let end = args.end.unwrap_or(suggested_end);
     let step = args.step.unwrap_or(suggested_step);
+    let mut master_summary: Option<String> = None;
     let kind = match args.mode {
         CalibrateMode::Temp => CalibrationKind::TempTower {
             start_c: start,
@@ -791,6 +800,32 @@ fn run_calibrate(args: CalibrateArgs) -> Result<()> {
         CalibrateMode::Fingerprint => CalibrationKind::HardwareFingerprint {
             plan: fingerprint_plan.clone().unwrap(),
         },
+        CalibrateMode::Master => {
+            use slicebear_core::master_cal::{MasterCalConfig, MasterOptionalFin};
+            let mut cfg = match args.master_mode.to_ascii_lowercase().as_str() {
+                "new-spool" | "new_spool" => MasterCalConfig::new_spool(&params),
+                "cold-start" | "cold_start" => MasterCalConfig::cold_start(&params),
+                other => {
+                    anyhow::bail!("--master-mode must be new-spool or cold-start (got '{other}')")
+                }
+            };
+            cfg.optional_fin = match args.master_fin.to_ascii_lowercase().as_str() {
+                "none" | "off" => MasterOptionalFin::None,
+                "max-flow" | "max_flow" => MasterOptionalFin::MaxFlow,
+                "vfa" | "vfa-sweep" | "vfa_sweep" => MasterOptionalFin::VfaSweep,
+                other => {
+                    anyhow::bail!("--master-fin must be none, max-flow, or vfa (got '{other}')")
+                }
+            };
+            master_summary = Some(format!(
+                "mode={} fin={}",
+                cfg.mode.slug(),
+                cfg.optional_fin.label()
+            ));
+            CalibrationKind::MasterPlate {
+                config: Box::new(cfg),
+            }
+        }
     };
 
     let out = calibration::generate(&kind, &params);
@@ -835,6 +870,9 @@ fn run_calibrate(args: CalibrateArgs) -> Result<()> {
         );
     }
 
+    if let Some(summary) = &master_summary {
+        println!("master     {summary}");
+    }
     if let Some(plan) = &fingerprint_plan {
         println!(
             "fingerprint flow {:.1}..{:.1} mm3/s | accel {:.0}..{:.0} mm/s2 | fan_lead {:?} ms",
@@ -863,6 +901,12 @@ fn run_calibrate(args: CalibrateArgs) -> Result<()> {
                     write.section
                 );
             }
+        }
+    } else if matches!(args.mode, CalibrateMode::Master) {
+        if args.result.is_some() {
+            println!(
+                "note       --result is ignored for master plate; enter individual measurements in the desktop Calibrate tab"
+            );
         }
     } else if let Some(value) = args.result {
         let write = calibration::write_result(
@@ -1195,5 +1239,28 @@ first_layer_z_offset_mm = 0.0
         .to_string();
         assert!(error.contains("--seam-position"), "{error}");
         assert!(error.contains("nearest, aligned, rear"), "{error}");
+    }
+
+    #[test]
+    fn master_calibrate_cli_parses_mode_and_fin_flags() {
+        let cli = Cli::try_parse_from([
+            "slicebear",
+            "calibrate",
+            "master",
+            "--master-mode",
+            "cold-start",
+            "--master-fin",
+            "max-flow",
+            "-o",
+            "out.gcode",
+        ])
+        .unwrap();
+        let Command::Calibrate(args) = cli.command else {
+            panic!("expected calibrate command");
+        };
+        assert_eq!(args.mode, CalibrateMode::Master);
+        assert_eq!(args.master_mode, "cold-start");
+        assert_eq!(args.master_fin, "max-flow");
+        assert_eq!(args.output, PathBuf::from("out.gcode"));
     }
 }

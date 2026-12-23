@@ -71,6 +71,9 @@ pub enum CalibrationKind {
         step_mm_s: f64,
         band_height_mm: f64,
     },
+    MasterPlate {
+        config: Box<crate::master_cal::MasterCalConfig>,
+    },
 }
 
 /// The value a tower measures. This picks the profile key that
@@ -88,6 +91,7 @@ pub enum CalibrationResultKind {
     FirstLayerZOffset,
     Dimensional,
     VfaBand,
+    MasterPlate,
 }
 
 impl CalibrationKind {
@@ -105,6 +109,7 @@ impl CalibrationKind {
             CalibrationKind::DimensionalCoupon { .. } => CalibrationResultKind::Dimensional,
             CalibrationKind::FirstLayerPatch { .. } => CalibrationResultKind::FirstLayerFlowRatio,
             CalibrationKind::VfaSpeedSweep { .. } => CalibrationResultKind::VfaBand,
+            CalibrationKind::MasterPlate { .. } => CalibrationResultKind::MasterPlate,
         }
     }
 }
@@ -473,6 +478,9 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
                 *band_height_mm,
             )
         }
+        CalibrationKind::MasterPlate { config } => {
+            return crate::master_cal::generate_master_plate(params, config)
+        }
         _ => {}
     }
     let lh = params.layer_height_mm.clamp(0.05, 0.6);
@@ -561,7 +569,8 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
         | CalibrationKind::FlowRatioTiles { .. }
         | CalibrationKind::DimensionalCoupon { .. }
         | CalibrationKind::FirstLayerPatch { .. }
-        | CalibrationKind::VfaSpeedSweep { .. } => {
+        | CalibrationKind::VfaSpeedSweep { .. }
+        | CalibrationKind::MasterPlate { .. } => {
             unreachable!()
         }
     };
@@ -863,7 +872,8 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
                 | CalibrationKind::FlowRatioTiles { .. }
                 | CalibrationKind::DimensionalCoupon { .. }
                 | CalibrationKind::FirstLayerPatch { .. }
-                | CalibrationKind::VfaSpeedSweep { .. } => {
+                | CalibrationKind::VfaSpeedSweep { .. }
+                | CalibrationKind::MasterPlate { .. } => {
                     unreachable!("handled by early return")
                 }
             }
@@ -1044,7 +1054,12 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
     }
 }
 
-fn pa_command(out: &mut String, firmware: Firmware, pa: f64, smooth_time_s: Option<f64>) {
+pub(crate) fn pa_command(
+    out: &mut String,
+    firmware: Firmware,
+    pa: f64,
+    smooth_time_s: Option<f64>,
+) {
     let pa = pa.clamp(0.0, 2.0);
     match firmware {
         Firmware::Klipper => match smooth_time_s {
@@ -1202,6 +1217,11 @@ pub fn write_result(
                 "use write_fingerprint_result() for HardwareFingerprint calibration",
             ));
         }
+        CalibrationResultKind::MasterPlate => {
+            return Err(Error::config(
+                "use master_cal::write_master_results() for MasterPlate calibration",
+            ));
+        }
         CalibrationResultKind::PressureAdvance => match machine.machine.firmware {
             Firmware::Klipper => (
                 config::machine_path(config_dir, &machine.machine.id)?,
@@ -1319,7 +1339,7 @@ pub(crate) fn emit_enclosure_end(out: &mut String, params: &CalibrationParams) {
     }
 }
 
-fn cal_preamble(out: &mut String, title: &str, params: &CalibrationParams) {
+pub(crate) fn cal_preamble(out: &mut String, title: &str, params: &CalibrationParams) {
     let _ = writeln!(out, "; SliceBear {title}");
     let _ = writeln!(
         out,
@@ -1355,7 +1375,7 @@ fn cal_preamble(out: &mut String, title: &str, params: &CalibrationParams) {
     emit_enclosure_start(out, params);
 }
 
-fn cal_postamble(out: &mut String, params: &CalibrationParams, total_h: f64) {
+pub(crate) fn cal_postamble(out: &mut String, params: &CalibrationParams, total_h: f64) {
     let _ = writeln!(out, "M107");
     emit_enclosure_end(out, params);
     let tpl = [
@@ -1377,7 +1397,7 @@ fn cal_postamble(out: &mut String, params: &CalibrationParams, total_h: f64) {
     }
 }
 
-fn emit_cal_layer_state(
+pub(crate) fn emit_cal_layer_state(
     out: &mut String,
     params: &CalibrationParams,
     layer: usize,
@@ -1411,7 +1431,7 @@ fn emit_cal_layer_state(
     }
 }
 
-fn emit_cal_travel(out: &mut String, params: &CalibrationParams, x: f64, y: f64) {
+pub(crate) fn emit_cal_travel(out: &mut String, params: &CalibrationParams, x: f64, y: f64) {
     let ret = params.retract_mm.clamp(0.0, 10.0);
     let ret_f = params.retract_speed_mm_s.max(5.0) * 60.0;
     let travel_f = params.travel_speed_mm_s * 60.0;
@@ -1425,7 +1445,7 @@ fn emit_cal_travel(out: &mut String, params: &CalibrationParams, x: f64, y: f64)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_closed_rect_perimeter(
+pub(crate) fn emit_closed_rect_perimeter(
     out: &mut String,
     params: &CalibrationParams,
     x0: f64,
@@ -1450,7 +1470,7 @@ fn emit_closed_rect_perimeter(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_filled_rect(
+pub(crate) fn emit_filled_rect(
     out: &mut String,
     params: &CalibrationParams,
     x0: f64,
@@ -1508,7 +1528,7 @@ fn emit_filled_rect(
     }
 }
 
-fn clip_scanline_excluding_circles(
+pub(crate) fn clip_scanline_excluding_circles(
     x0: f64,
     x1: f64,
     y: f64,

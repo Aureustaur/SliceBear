@@ -10,9 +10,13 @@ use slicebear_core::best_practices::{
 };
 use slicebear_core::calibration::{self, CalibrationKind, CalibrationParams};
 use slicebear_core::config::Firmware;
+use slicebear_core::master_cal::{
+    MasterCalConfig, MasterCalMode, MasterCalResults, MasterOptionalFin,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CalibrationUiKind {
+    MasterPlate,
     Temp,
     Pa,
     Flow,
@@ -28,6 +32,7 @@ pub(super) enum CalibrationUiKind {
 impl CalibrationUiKind {
     pub(super) fn label(self) -> &'static str {
         match self {
+            Self::MasterPlate => "Master calibration plate",
             Self::Temp => "Temperature",
             Self::Pa => "Pressure advance",
             Self::Flow => "Max flow",
@@ -43,6 +48,7 @@ impl CalibrationUiKind {
 
     fn slug(self) -> &'static str {
         match self {
+            Self::MasterPlate => "master-plate",
             Self::Temp => "temp",
             Self::Pa => "pa",
             Self::Flow => "flow",
@@ -58,6 +64,7 @@ impl CalibrationUiKind {
 
     fn hover_help(self) -> &'static str {
         match self {
+            Self::MasterPlate => "1-Print Master Calibration Plate (<= 104x80 mm).\nCombines First-Layer, Flow Ratio, Dimensional & Holes, PA Chevron, and Retract/Wipe posts (+ optional Max Flow / VFA fin) in New Spool mode, or stages a 5-zone Temp & Bridge tower above 4 mm in Cold-Start mode. Every zone gets isolated G-code parameters and one unified Save button.",
             Self::Fingerprint => "Step 1 (run once per printer or after hardware mods).
 Combines Max Flow, Max Accel/Ringing, and Fan Lead Time in a single 20 mm test tower and writes the limits to your printer TOML.",
             Self::Temp => "Step 2 (run once per new filament brand or polymer).
@@ -103,6 +110,28 @@ pub(super) struct CalibrationState {
     first_layer_z_offset_mm: f64,
     vfa_band_lo: f64,
     vfa_band_hi: f64,
+    master_cfg: MasterCalConfig,
+    master_save_first_layer: bool,
+    master_first_layer_flow: f64,
+    master_first_layer_z_offset: f64,
+    master_save_flow_ratio: bool,
+    master_flow_ratio: f64,
+    master_save_dimensional: bool,
+    master_dim_x: f64,
+    master_dim_y: f64,
+    master_dim_hole: f64,
+    master_dim_lip: f64,
+    master_save_pa: bool,
+    master_pa: f64,
+    master_save_retract: bool,
+    master_retract_zone: usize,
+    master_save_max_flow: bool,
+    master_max_flow: f64,
+    master_save_vfa: bool,
+    master_vfa_lo: f64,
+    master_vfa_hi: f64,
+    master_save_temp: bool,
+    master_temp_zone: usize,
     archetype: PrinterArchetype,
     drive: DriveKind,
     output_path: String,
@@ -144,6 +173,28 @@ impl Default for CalibrationState {
             first_layer_z_offset_mm: 0.0,
             vfa_band_lo: 70.0,
             vfa_band_hi: 90.0,
+            master_cfg: MasterCalConfig::new_spool(&CalibrationParams::default()),
+            master_save_first_layer: true,
+            master_first_layer_flow: 1.05,
+            master_first_layer_z_offset: 0.0,
+            master_save_flow_ratio: true,
+            master_flow_ratio: 1.0,
+            master_save_dimensional: true,
+            master_dim_x: 40.0,
+            master_dim_y: 20.0,
+            master_dim_hole: 10.0,
+            master_dim_lip: 0.0,
+            master_save_pa: true,
+            master_pa: 0.04,
+            master_save_retract: true,
+            master_retract_zone: 2,
+            master_save_max_flow: false,
+            master_max_flow: 15.0,
+            master_save_vfa: false,
+            master_vfa_lo: 70.0,
+            master_vfa_hi: 90.0,
+            master_save_temp: false,
+            master_temp_zone: 2,
             archetype: PrinterArchetype::BedSlinger,
             drive: DriveKind::Direct,
             output_path: format!("{home}/slicebear-calibration.gcode"),
@@ -184,8 +235,56 @@ impl CalibrationState {
             .len()
             .min(2)
             .saturating_sub(1);
+        self.seed_master_defaults();
         self.apply_kind_defaults();
         self.status = None;
+    }
+
+    fn seed_master_defaults(&mut self) {
+        let practice = MaterialKind::from_id(&self.base.material_id)
+            .or_else(|| MaterialKind::from_id(&self.base.material_name))
+            .map(|mat| material_practice(self.archetype, self.drive, mat));
+        let mut cfg = MasterCalConfig::new_spool(&self.base);
+        if let Some(p) = practice {
+            cfg.retract_start_mm = p.tuning.quick_retract_start_mm;
+            cfg.retract_step_mm = p.tuning.quick_retract_step_mm;
+            cfg.wipe_start_mm = p.tuning.quick_wipe_start_mm;
+            cfg.wipe_step_mm = p.tuning.quick_wipe_step_mm;
+        }
+        self.master_cfg = cfg;
+        self.master_first_layer_flow = self.base.first_layer_flow_ratio;
+        self.master_first_layer_z_offset = 0.0;
+        self.master_flow_ratio = self.base.flow_ratio;
+        self.master_dim_x = 40.0;
+        self.master_dim_y = 20.0;
+        self.master_dim_hole = 10.0;
+        self.master_dim_lip = 0.0;
+        self.master_pa = self.base.pressure_advance.unwrap_or(0.04);
+        self.master_retract_zone = 2;
+        self.master_max_flow = self.base.flow_limit_mm3_s;
+        self.master_vfa_lo = 70.0;
+        self.master_vfa_hi = 90.0;
+        self.master_temp_zone = 2;
+        self.sync_master_save_flags();
+    }
+
+    fn sync_master_save_flags(&mut self) {
+        let is_new_spool = self.master_cfg.mode == MasterCalMode::NewSpool;
+        self.master_save_first_layer = self.master_cfg.include_first_layer;
+        self.master_save_flow_ratio = self.master_cfg.include_flow_ratio;
+        self.master_save_dimensional = self.master_cfg.include_dimensional;
+        self.master_save_pa = is_new_spool && self.master_cfg.include_pa;
+        self.master_save_retract = is_new_spool && self.master_cfg.include_retract;
+        self.master_save_max_flow =
+            is_new_spool && self.master_cfg.optional_fin == MasterOptionalFin::MaxFlow;
+        self.master_save_vfa =
+            is_new_spool && self.master_cfg.optional_fin == MasterOptionalFin::VfaSweep;
+        self.master_save_temp = !is_new_spool;
+    }
+
+    fn apply_master_preset(&mut self, cfg: MasterCalConfig) {
+        self.master_cfg = cfg;
+        self.sync_master_save_flags();
     }
 
     fn apply_kind_defaults(&mut self) {
@@ -193,6 +292,7 @@ impl CalibrationState {
             .or_else(|| MaterialKind::from_id(&self.base.material_name))
             .map(|mat| material_practice(self.archetype, self.drive, mat));
         let (start, end, step) = match self.kind {
+            CalibrationUiKind::MasterPlate => (0.0, 0.0, 0.0),
             CalibrationUiKind::Temp => self.base.suggested_temp_range(),
             CalibrationUiKind::Pa => self.base.suggested_pa_range(),
             CalibrationUiKind::Flow => self.base.suggested_flow_range(),
@@ -239,7 +339,9 @@ impl CalibrationState {
             CalibrationUiKind::QuickRetract => (start + step * 2.0).min(5.0),
             CalibrationUiKind::FlowRatio => self.base.flow_ratio,
             CalibrationUiKind::FirstLayer => self.base.first_layer_flow_ratio,
-            CalibrationUiKind::Dimensional | CalibrationUiKind::VfaSweep => 0.0,
+            CalibrationUiKind::MasterPlate
+            | CalibrationUiKind::Dimensional
+            | CalibrationUiKind::VfaSweep => 0.0,
         };
     }
 
@@ -283,6 +385,9 @@ impl CalibrationState {
 
     fn current_kind(&self) -> CalibrationKind {
         match self.kind {
+            CalibrationUiKind::MasterPlate => CalibrationKind::MasterPlate {
+                config: Box::new(self.master_cfg.clone()),
+            },
             CalibrationUiKind::Temp => CalibrationKind::TempTower {
                 start_c: self.start,
                 end_c: self.end,
@@ -553,6 +658,15 @@ impl SliceBearApp {
                         );
                         ui.add_space(3.0);
                         ui.label(
+                            RichText::new("Fastest path: Master Calibration Plate (1-Print) combines First-Layer, Flow Ratio, Dimensional, PA, and Retract/Wipe on one compact plate (or swaps PA/Retract for a staged Temp tower in Cold-Start mode).")
+                                .size(13.5)
+                                .strong(),
+                        );
+                        ui.label(
+                            RichText::new("Or run individual towers:")
+                                .size(13.0),
+                        );
+                        ui.label(
                             RichText::new("1. Hardware Fingerprint (Combo) -- Run ONCE per printer or after hotend/extruder/blower mods. Measures max flow, max accel, and fan spin-up lead in one print.")
                                 .size(13.5),
                         );
@@ -754,6 +868,7 @@ impl SliceBearApp {
                     // Tower type selector with hover descriptions
                     ui.horizontal_wrapped(|ui| {
                         let kinds = [
+                            (CalibrationUiKind::MasterPlate, "Master Calibration Plate (1-Print)"),
                             (CalibrationUiKind::Fingerprint, "1. Hardware Fingerprint (Combo)"),
                             (CalibrationUiKind::Temp, "2. Temperature Tower"),
                             (CalibrationUiKind::Pa, "3. Pressure Advance"),
@@ -806,6 +921,88 @@ impl SliceBearApp {
                         );
                         ui.add_space(3.0);
                         match self.calibration.kind {
+                            CalibrationUiKind::MasterPlate => {
+                                let cfg = &self.calibration.master_cfg;
+                                let is_new = cfg.mode == MasterCalMode::NewSpool;
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Compact <= 104x80 mm plate centered on bed ({}).",
+                                        cfg.mode.label()
+                                    ))
+                                    .size(13.5),
+                                );
+                                if cfg.include_first_layer {
+                                    let vals: Vec<String> = cfg
+                                        .first_layer_ratios(self.calibration.base.first_layer_flow_ratio)
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, r)| format!("#{}: {r:.3}x", i + 1))
+                                        .collect();
+                                    ui.label(RichText::new(format!("- Front (First-Layer Squish, L0): {}", vals.join("  "))).small());
+                                }
+                                if cfg.include_flow_ratio {
+                                    let vals: Vec<String> = cfg
+                                        .flow_ratios(self.calibration.base.flow_ratio)
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, r)| format!("#{}: {r:.3}x", i + 1))
+                                        .collect();
+                                    ui.label(RichText::new(format!("- Mid-Left (Flow Ratio Tiles, 5 layers): {}", vals.join("  "))).small());
+                                }
+                                if cfg.include_dimensional {
+                                    ui.label(RichText::new("- Mid-Right (Dimensional Coupon, 4 mm): 40x20 mm outer, 5 & 10 mm bores.").small());
+                                }
+                                if is_new {
+                                    if cfg.include_pa {
+                                        let vals: Vec<String> = cfg
+                                            .pa_values()
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, v)| format!("B{}: {v:.3}", i + 1))
+                                            .collect();
+                                        ui.label(RichText::new(format!("- Back-Left (PA L-Chevron, scoped & restored): {}", vals.join("  "))).small());
+                                    }
+                                    if cfg.include_retract {
+                                        let vals: Vec<String> = cfg
+                                            .retract_wipe_zones()
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, (r, w))| format!("Z{}: {r:.2}/{w:.1}mm", i + 1))
+                                            .collect();
+                                        ui.label(RichText::new(format!("- Back-Center (Retract/Wipe, 1-5 ribs): {}", vals.join("  "))).small());
+                                    }
+                                    match cfg.optional_fin {
+                                        MasterOptionalFin::None => {}
+                                        MasterOptionalFin::MaxFlow => {
+                                            let vals: Vec<String> = cfg
+                                                .max_flow_values()
+                                                .iter()
+                                                .enumerate()
+                                                .map(|(i, f)| format!("B{}: {f:.1}", i + 1))
+                                                .collect();
+                                            ui.label(RichText::new(format!("- Back-Right (Max Flow mm3/s): {}", vals.join("  "))).small());
+                                        }
+                                        MasterOptionalFin::VfaSweep => {
+                                            let max_v = self.calibration.base.max_speed_mm_s.min(self.calibration.base.max_print_speed_mm_s);
+                                            let vals: Vec<String> = cfg
+                                                .vfa_speeds(max_v)
+                                                .iter()
+                                                .enumerate()
+                                                .map(|(i, s)| format!("B{}: {s:.0}", i + 1))
+                                                .collect();
+                                            ui.label(RichText::new(format!("- Back-Right (VFA Sweep mm/s): {}", vals.join("  "))).small());
+                                        }
+                                    }
+                                } else {
+                                    let vals: Vec<String> = cfg
+                                        .temp_zones()
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, t)| format!("Z{}: {t:.0}C", i + 1))
+                                        .collect();
+                                    ui.label(RichText::new(format!("- Back (Temp & Bridge above 4 mm, 1-5 ribs): {}", vals.join("  "))).small());
+                                }
+                            }
                             CalibrationUiKind::Fingerprint => {
                                 let count = self.calibration.fp_plan.fan_lead_bands_ms.len().max(4);
                                 let band_h = (self.calibration.fp_plan.flow_tower_height_mm
@@ -935,7 +1132,134 @@ impl SliceBearApp {
                         ui.label(RichText::new("1. Generate Tower").size(15.0).strong());
                         ui.add_space(4.0);
 
-                        if self.calibration.kind == CalibrationUiKind::Dimensional {
+                        if self.calibration.kind == CalibrationUiKind::MasterPlate {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Presets:").strong());
+                                if ui.button("New Spool (Locked Temp)").clicked() {
+                                    let mut cfg = MasterCalConfig::new_spool(&self.calibration.base);
+                                    if let Some(p) = MaterialKind::from_id(&self.calibration.base.material_id)
+                                        .map(|mat| material_practice(self.calibration.archetype, self.calibration.drive, mat))
+                                    {
+                                        cfg.retract_start_mm = p.tuning.quick_retract_start_mm;
+                                        cfg.retract_step_mm = p.tuning.quick_retract_step_mm;
+                                        cfg.wipe_start_mm = p.tuning.quick_wipe_start_mm;
+                                        cfg.wipe_step_mm = p.tuning.quick_wipe_step_mm;
+                                    }
+                                    self.calibration.apply_master_preset(cfg);
+                                }
+                                if ui.button("Full Machine + Material").clicked() {
+                                    let mut cfg = MasterCalConfig::full_machine_material(&self.calibration.base);
+                                    if let Some(p) = MaterialKind::from_id(&self.calibration.base.material_id)
+                                        .map(|mat| material_practice(self.calibration.archetype, self.calibration.drive, mat))
+                                    {
+                                        cfg.retract_start_mm = p.tuning.quick_retract_start_mm;
+                                        cfg.retract_step_mm = p.tuning.quick_retract_step_mm;
+                                        cfg.wipe_start_mm = p.tuning.quick_wipe_start_mm;
+                                        cfg.wipe_step_mm = p.tuning.quick_wipe_step_mm;
+                                    }
+                                    self.calibration.apply_master_preset(cfg);
+                                }
+                                if ui.button("Cold-Start (With Temp)").clicked() {
+                                    self.calibration.apply_master_preset(
+                                        MasterCalConfig::cold_start(&self.calibration.base),
+                                    );
+                                }
+                            });
+                            let mut mode_changed = false;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Mode:").strong());
+                                mode_changed |= ui
+                                    .radio_value(
+                                        &mut self.calibration.master_cfg.mode,
+                                        MasterCalMode::NewSpool,
+                                        MasterCalMode::NewSpool.label(),
+                                    )
+                                    .changed();
+                                mode_changed |= ui
+                                    .radio_value(
+                                        &mut self.calibration.master_cfg.mode,
+                                        MasterCalMode::ColdStart,
+                                        MasterCalMode::ColdStart.label(),
+                                    )
+                                    .changed();
+                            });
+                            let mut toggles_changed = mode_changed;
+                            ui.horizontal_wrapped(|ui| {
+                                toggles_changed |= ui.checkbox(&mut self.calibration.master_cfg.include_first_layer, "First-Layer Squish").changed();
+                                toggles_changed |= ui.checkbox(&mut self.calibration.master_cfg.include_flow_ratio, "Flow Ratio Tiles").changed();
+                                toggles_changed |= ui.checkbox(&mut self.calibration.master_cfg.include_dimensional, "Dimensional & Holes").changed();
+                            });
+                            if self.calibration.master_cfg.mode == MasterCalMode::NewSpool {
+                                ui.horizontal_wrapped(|ui| {
+                                    toggles_changed |= ui.checkbox(&mut self.calibration.master_cfg.include_pa, "PA Chevron").changed();
+                                    toggles_changed |= ui.checkbox(&mut self.calibration.master_cfg.include_retract, "Retract & Wipe Posts").changed();
+                                    ui.label("Optional fin:");
+                                    egui::ComboBox::from_id_salt("master-optional-fin")
+                                        .selected_text(self.calibration.master_cfg.optional_fin.label())
+                                        .show_ui(ui, |ui| {
+                                            for opt in [
+                                                MasterOptionalFin::None,
+                                                MasterOptionalFin::MaxFlow,
+                                                MasterOptionalFin::VfaSweep,
+                                            ] {
+                                                toggles_changed |= ui
+                                                    .selectable_value(
+                                                        &mut self.calibration.master_cfg.optional_fin,
+                                                        opt,
+                                                        opt.label(),
+                                                    )
+                                                    .changed();
+                                            }
+                                        });
+                                });
+                            } else {
+                                ui.label(
+                                    RichText::new("Cold-Start stages a 5-zone Temp & Bridge tower above 4.0 mm; PA, Retract, Max Flow, and VFA are locked out so they do not fight temperature changes.")
+                                        .small()
+                                        .color(Color32::from_rgb(235, 185, 80)),
+                                );
+                            }
+                            if toggles_changed {
+                                self.calibration.sync_master_save_flags();
+                            }
+                            egui::CollapsingHeader::new("Fine-tune module ranges")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(egui::DragValue::new(&mut self.calibration.master_cfg.first_layer_step_pct).speed(0.2).range(0.5..=5.0).prefix("L0 step: ").suffix("%"));
+                                        ui.add(egui::DragValue::new(&mut self.calibration.master_cfg.flow_ratio_step_pct).speed(0.2).range(0.5..=5.0).prefix("Flow step: ").suffix("%"));
+                                    });
+                                    if self.calibration.master_cfg.mode == MasterCalMode::NewSpool {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add(egui::DragValue::new(&mut self.calibration.master_cfg.pa_start).speed(0.002).range(0.0..=1.0).prefix("PA: "));
+                                            ui.add(egui::DragValue::new(&mut self.calibration.master_cfg.pa_end).speed(0.002).range(0.0..=1.0).prefix("to "));
+                                            ui.add(egui::DragValue::new(&mut self.calibration.master_cfg.pa_bands).range(4..=12).prefix("bands: "));
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add(egui::DragValue::new(&mut self.calibration.master_cfg.retract_start_mm).speed(0.05).range(0.0..=5.0).prefix("Retract: ").suffix(" mm"));
+                                            ui.add(egui::DragValue::new(&mut self.calibration.master_cfg.retract_step_mm).speed(0.05).range(0.05..=1.5).prefix("step ").suffix(" mm"));
+                                            ui.add(egui::DragValue::new(&mut self.calibration.master_cfg.wipe_start_mm).speed(0.1).range(0.0..=5.0).prefix("Wipe: ").suffix(" mm"));
+                                            ui.add(egui::DragValue::new(&mut self.calibration.master_cfg.wipe_step_mm).speed(0.1).range(0.0..=2.0).prefix("step ").suffix(" mm"));
+                                        });
+                                        if self.calibration.master_cfg.optional_fin == MasterOptionalFin::MaxFlow {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.add(egui::DragValue::new(&mut self.calibration.master_cfg.max_flow_start_mm3_s).speed(0.5).range(1.0..=50.0).prefix("MaxFlow: ").suffix(" mm3/s"));
+                                                ui.add(egui::DragValue::new(&mut self.calibration.master_cfg.max_flow_end_mm3_s).speed(0.5).range(2.0..=60.0).prefix("to ").suffix(" mm3/s"));
+                                            });
+                                        } else if self.calibration.master_cfg.optional_fin == MasterOptionalFin::VfaSweep {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.add(egui::DragValue::new(&mut self.calibration.master_cfg.vfa_start_mm_s).speed(2.0).range(15.0..=250.0).prefix("VFA: ").suffix(" mm/s"));
+                                                ui.add(egui::DragValue::new(&mut self.calibration.master_cfg.vfa_end_mm_s).speed(2.0).range(30.0..=350.0).prefix("to ").suffix(" mm/s"));
+                                            });
+                                        }
+                                    } else {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add(egui::DragValue::new(&mut self.calibration.master_cfg.temp_start_c).speed(1.0).range(150.0..=280.0).prefix("Temp start: ").suffix(" C"));
+                                            ui.add(egui::DragValue::new(&mut self.calibration.master_cfg.temp_step_c).speed(1.0).range(1.0..=15.0).prefix("step: ").suffix(" C"));
+                                        });
+                                    }
+                                });
+                        } else if self.calibration.kind == CalibrationUiKind::Dimensional {
                             ui.label(
                                 RichText::new(
                                     "Target coupon: 40.0 x 20.0 x 4.0 mm with 5.0 mm and 10.0 mm reference bores (solid floor/top + connecting infill).",
@@ -976,6 +1300,7 @@ impl SliceBearApp {
                                 CalibrationUiKind::QuickRetract => (" mm", 0.0..=5.0, 0.1..=1.5, 2),
                                 CalibrationUiKind::VfaSweep => (" mm/s", 20.0..=300.0, 5.0..=50.0, 0),
                                 CalibrationUiKind::Flow
+                                | CalibrationUiKind::MasterPlate
                                 | CalibrationUiKind::Fingerprint
                                 | CalibrationUiKind::FlowRatio
                                 | CalibrationUiKind::FirstLayer
@@ -1147,7 +1472,128 @@ impl SliceBearApp {
                         );
                         ui.add_space(4.0);
 
-                        if self.calibration.kind == CalibrationUiKind::QuickTemp {
+                        if self.calibration.kind == CalibrationUiKind::MasterPlate {
+                            let cfg = &self.calibration.master_cfg;
+                            let is_new = cfg.mode == MasterCalMode::NewSpool;
+                            if cfg.include_first_layer {
+                                let ratios = cfg.first_layer_ratios(self.calibration.base.first_layer_flow_ratio);
+                                ui.checkbox(&mut self.calibration.master_save_first_layer, RichText::new("First-Layer Squish").strong());
+                                ui.add_enabled_ui(self.calibration.master_save_first_layer, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (idx, r) in ratios.iter().enumerate() {
+                                            if ui.selectable_label((self.calibration.master_first_layer_flow - r).abs() < 0.001, format!("#{} ({r:.3}x)", idx + 1)).clicked() {
+                                                self.calibration.master_first_layer_flow = *r;
+                                            }
+                                        }
+                                        ui.add(egui::DragValue::new(&mut self.calibration.master_first_layer_flow).speed(0.005).range(0.7..=1.5).fixed_decimals(3).suffix("x"));
+                                        ui.add(egui::DragValue::new(&mut self.calibration.master_first_layer_z_offset).speed(0.005).range(-0.2..=0.2).prefix("Z: ").suffix(" mm"));
+                                    });
+                                });
+                            }
+                            if cfg.include_flow_ratio {
+                                let ratios = cfg.flow_ratios(self.calibration.base.flow_ratio);
+                                ui.checkbox(&mut self.calibration.master_save_flow_ratio, RichText::new("Flow Ratio").strong());
+                                ui.add_enabled_ui(self.calibration.master_save_flow_ratio, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (idx, r) in ratios.iter().enumerate() {
+                                            if ui.selectable_label((self.calibration.master_flow_ratio - r).abs() < 0.001, format!("#{} ({r:.3}x)", idx + 1)).clicked() {
+                                                self.calibration.master_flow_ratio = *r;
+                                            }
+                                        }
+                                        ui.add(egui::DragValue::new(&mut self.calibration.master_flow_ratio).speed(0.005).range(0.7..=1.3).fixed_decimals(3).suffix("x"));
+                                    });
+                                });
+                            }
+                            if cfg.include_dimensional {
+                                ui.checkbox(&mut self.calibration.master_save_dimensional, RichText::new("Dimensional & Holes").strong());
+                                ui.add_enabled_ui(self.calibration.master_save_dimensional, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(egui::DragValue::new(&mut self.calibration.master_dim_x).speed(0.02).range(20.0..=60.0).prefix("X: ").suffix(" mm"));
+                                        ui.add(egui::DragValue::new(&mut self.calibration.master_dim_y).speed(0.02).range(10.0..=40.0).prefix("Y: ").suffix(" mm"));
+                                        ui.add(egui::DragValue::new(&mut self.calibration.master_dim_hole).speed(0.02).range(5.0..=15.0).prefix("10mm bore: ").suffix(" mm"));
+                                        ui.add(egui::DragValue::new(&mut self.calibration.master_dim_lip).speed(0.02).range(0.0..=2.0).prefix("Lip: ").suffix(" mm"));
+                                    });
+                                    let preview = calibration::compute_dimensional_calibration(
+                                        40.0,
+                                        self.calibration.master_dim_x,
+                                        20.0,
+                                        self.calibration.master_dim_y,
+                                        10.0,
+                                        self.calibration.master_dim_hole,
+                                        self.calibration.master_dim_lip,
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Computed → shrink: {:.2}% · hole: {:.3} mm · elephant foot: {:.3} mm",
+                                            preview.shrinkage_xy_pct,
+                                            preview.xy_hole_compensation_mm,
+                                            preview.elephant_foot_compensation_mm
+                                        ))
+                                        .small()
+                                        .color(Color32::from_rgb(120, 215, 255)),
+                                    );
+                                });
+                            }
+                            if is_new && cfg.include_pa {
+                                let vals = cfg.pa_values();
+                                ui.checkbox(&mut self.calibration.master_save_pa, RichText::new("Pressure / Linear Advance").strong());
+                                ui.add_enabled_ui(self.calibration.master_save_pa, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (idx, v) in vals.iter().enumerate() {
+                                            if ui.selectable_label((self.calibration.master_pa - v).abs() < 0.0005, format!("B{} ({v:.3})", idx + 1)).clicked() {
+                                                self.calibration.master_pa = *v;
+                                            }
+                                        }
+                                        ui.add(egui::DragValue::new(&mut self.calibration.master_pa).speed(0.001).range(0.0..=2.0).fixed_decimals(4));
+                                    });
+                                });
+                            }
+                            if is_new && cfg.include_retract {
+                                let zones = cfg.retract_wipe_zones();
+                                ui.checkbox(&mut self.calibration.master_save_retract, RichText::new("Retract & Wipe (1-5 spine ribs)").strong());
+                                ui.add_enabled_ui(self.calibration.master_save_retract, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (z, (r, w)) in zones.iter().enumerate() {
+                                            ui.radio_value(&mut self.calibration.master_retract_zone, z, format!("Z{}: {r:.2}/{w:.1}mm", z + 1));
+                                        }
+                                    });
+                                });
+                            }
+                            if is_new && cfg.optional_fin == MasterOptionalFin::MaxFlow {
+                                let vals = cfg.max_flow_values();
+                                ui.checkbox(&mut self.calibration.master_save_max_flow, RichText::new("Max Volumetric Flow").strong());
+                                ui.add_enabled_ui(self.calibration.master_save_max_flow, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (idx, v) in vals.iter().enumerate() {
+                                            if ui.selectable_label((self.calibration.master_max_flow - v).abs() < 0.05, format!("B{} ({v:.1})", idx + 1)).clicked() {
+                                                self.calibration.master_max_flow = *v;
+                                            }
+                                        }
+                                        ui.add(egui::DragValue::new(&mut self.calibration.master_max_flow).speed(0.1).range(0.1..=60.0).fixed_decimals(1).suffix(" mm3/s"));
+                                    });
+                                });
+                            }
+                            if is_new && cfg.optional_fin == MasterOptionalFin::VfaSweep {
+                                ui.checkbox(&mut self.calibration.master_save_vfa, RichText::new("VFA Avoid Band").strong());
+                                ui.add_enabled_ui(self.calibration.master_save_vfa, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::DragValue::new(&mut self.calibration.master_vfa_lo).speed(1.0).range(10.0..=350.0).prefix("Avoid lo: ").suffix(" mm/s"));
+                                        ui.add(egui::DragValue::new(&mut self.calibration.master_vfa_hi).speed(1.0).range(15.0..=400.0).prefix("hi: ").suffix(" mm/s"));
+                                    });
+                                });
+                            }
+                            if !is_new {
+                                let temps = cfg.temp_zones();
+                                ui.checkbox(&mut self.calibration.master_save_temp, RichText::new("Winning Nozzle Temp (1-5 spine ribs)").strong());
+                                ui.add_enabled_ui(self.calibration.master_save_temp, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (z, t) in temps.iter().enumerate() {
+                                            ui.radio_value(&mut self.calibration.master_temp_zone, z, format!("Z{}: {t:.0} C", z + 1));
+                                        }
+                                    });
+                                });
+                            }
+                        } else if self.calibration.kind == CalibrationUiKind::QuickTemp {
                             ui.label("Pick the zone (count the 1-5 ribs on the left spine) with the cleanest bridge and surface finish:");
                             for z in 0..5 {
                                 let temp = (self.calibration.start + self.calibration.step * z as f64).clamp(150.0, 300.0);
@@ -1289,6 +1735,7 @@ impl SliceBearApp {
                                     CalibrationUiKind::FlowRatio => (0.7..=1.3, 3, "x"),
                                     CalibrationUiKind::FirstLayer => (0.7..=1.5, 3, "x"),
                                     CalibrationUiKind::Flow
+                                    | CalibrationUiKind::MasterPlate
                                     | CalibrationUiKind::Fingerprint
                                     | CalibrationUiKind::QuickTemp
                                     | CalibrationUiKind::QuickRetract
@@ -1399,6 +1846,114 @@ impl SliceBearApp {
             self.calibration.status = Some("No machine profile is selected".to_string());
             return;
         };
+        if self.calibration.kind == CalibrationUiKind::MasterPlate {
+            let cfg = &self.calibration.master_cfg;
+            let is_new = cfg.mode == MasterCalMode::NewSpool;
+            let mut results = MasterCalResults::default();
+            if cfg.include_first_layer && self.calibration.master_save_first_layer {
+                results.first_layer_flow_ratio = Some(self.calibration.master_first_layer_flow);
+                if self.calibration.master_first_layer_z_offset.abs() > 1e-4 {
+                    results.first_layer_z_offset_mm =
+                        Some(self.calibration.master_first_layer_z_offset);
+                }
+            }
+            if cfg.include_flow_ratio && self.calibration.master_save_flow_ratio {
+                results.flow_ratio = Some(self.calibration.master_flow_ratio);
+            }
+            if cfg.include_dimensional && self.calibration.master_save_dimensional {
+                results.dimensional = Some(calibration::compute_dimensional_calibration(
+                    40.0,
+                    self.calibration.master_dim_x,
+                    20.0,
+                    self.calibration.master_dim_y,
+                    10.0,
+                    self.calibration.master_dim_hole,
+                    self.calibration.master_dim_lip,
+                ));
+            }
+            if is_new && cfg.include_pa && self.calibration.master_save_pa {
+                results.pressure_advance = Some(self.calibration.master_pa);
+            }
+            if is_new && cfg.include_retract && self.calibration.master_save_retract {
+                let zones = cfg.retract_wipe_zones();
+                let (r, w) = zones[self.calibration.master_retract_zone.min(4)];
+                results.retract_override_mm = Some(r);
+                results.wipe_mm = Some(w);
+            }
+            if is_new
+                && cfg.optional_fin == MasterOptionalFin::MaxFlow
+                && self.calibration.master_save_max_flow
+            {
+                results.max_volumetric_flow_mm3_s = Some(self.calibration.master_max_flow);
+            }
+            if is_new
+                && cfg.optional_fin == MasterOptionalFin::VfaSweep
+                && self.calibration.master_save_vfa
+            {
+                results.vfa_band = Some((
+                    self.calibration.master_vfa_lo,
+                    self.calibration.master_vfa_hi,
+                ));
+            }
+            if !is_new && self.calibration.master_save_temp {
+                let temps = cfg.temp_zones();
+                results.nozzle_temp_c = Some(temps[self.calibration.master_temp_zone.min(4)]);
+            }
+            match slicebear_core::master_cal::write_master_results(
+                &self.config_dir,
+                &profile,
+                &self.material_id,
+                &results,
+            ) {
+                Ok(report) => {
+                    self.reload_catalog();
+                    self.sync_edits_from_catalog();
+                    self.mark_settings_stale();
+                    self.load_calibration_profile();
+                    let spool_note = self
+                        .apply_calibration_to_active_spool(|spool| {
+                            if let Some(v) = results.nozzle_temp_c {
+                                spool.nozzle_temp_c = Some(v);
+                            }
+                            if let Some(v) = results.flow_ratio {
+                                spool.flow_ratio = Some(v);
+                            }
+                            if let Some(v) = results.pressure_advance {
+                                spool.pressure_advance = Some(v);
+                            }
+                            if let Some(v) = results.retract_override_mm {
+                                spool.retract_mm = Some(v);
+                            }
+                            if let Some(v) = results.wipe_mm {
+                                spool.wipe_mm = Some(v);
+                            }
+                            if let Some(v) = results.max_volumetric_flow_mm3_s {
+                                spool.max_volumetric_flow_mm3_s = Some(v);
+                            }
+                        })
+                        .map(|name| format!(" + spool '{name}'"))
+                        .unwrap_or_default();
+                    let keys: Vec<String> = report.writes.iter().map(|w| w.key.clone()).collect();
+                    let vfa_note = report
+                        .vfa_band_saved
+                        .map(|(lo, hi)| format!(" + VFA [{lo:.0}, {hi:.0}]"))
+                        .unwrap_or_default();
+                    let msg = format!(
+                        "Saved Master Plate ({}): {}{vfa_note}{spool_note}",
+                        report.writes.len(),
+                        keys.join(", ")
+                    );
+                    self.calibration.status = Some(msg.clone());
+                    self.set_notice(Notice::Info(msg));
+                }
+                Err(error) => {
+                    let msg = format!("Write failed: {error}");
+                    self.calibration.status = Some(msg.clone());
+                    self.set_notice(Notice::Error(msg));
+                }
+            }
+            return;
+        }
         if self.calibration.kind == CalibrationUiKind::QuickTemp {
             let temp = (self.calibration.start
                 + self.calibration.step * self.calibration.quick_zone as f64)
@@ -1636,7 +2191,8 @@ impl SliceBearApp {
                         | calibration::CalibrationResultKind::FirstLayerZOffset
                         | calibration::CalibrationResultKind::Dimensional
                         | calibration::CalibrationResultKind::VfaBand
-                        | calibration::CalibrationResultKind::HardwareFingerprint => {}
+                        | calibration::CalibrationResultKind::HardwareFingerprint
+                        | calibration::CalibrationResultKind::MasterPlate => {}
                     })
                     .map(|name| format!(" + spool '{name}'"))
                     .unwrap_or_default();
@@ -1679,6 +2235,14 @@ impl SliceBearApp {
         ))
         .default_open(false)
         .show(ui, |ui| {
+            if ui
+                .button("Launch 1-Print Master Plate")
+                .on_hover_text("Tune multiple remaining defaults on one compact calibration plate.")
+                .clicked()
+            {
+                launch_kind = Some(CalibrationUiKind::MasterPlate);
+            }
+            ui.add_space(4.0);
             egui::Grid::new("tuning-scorecard-grid")
                 .striped(true)
                 .num_columns(4)
@@ -1829,5 +2393,31 @@ mod tests {
         assert_eq!(state.end, 4.5);
         assert!(state.start >= 0.1, "the flow slider starts at 0.1");
         assert_eq!(state.result, material.max_volumetric_flow_mm3_s);
+    }
+
+    #[test]
+    fn master_plate_presets_seed_bearpole_defaults() {
+        let configs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+        let profile = slicebear_core::config::load_machine(&configs.join("bearpole.toml")).unwrap();
+        let resolved =
+            slicebear_core::config::resolve_for_print(&profile, "functional", "pla").unwrap();
+        let library =
+            slicebear_core::config::load_materials(&configs.join("materials.toml")).unwrap();
+        let material = library.materials.get("pla").unwrap().resolved("bearpole");
+        let mut state = super::CalibrationState {
+            kind: super::CalibrationUiKind::MasterPlate,
+            ..Default::default()
+        };
+        state.load_from_profiles(&resolved, &material, "functional");
+        assert_eq!(state.master_cfg.mode, super::MasterCalMode::NewSpool);
+        assert!(
+            state.master_save_first_layer && state.master_save_flow_ratio && state.master_save_pa
+        );
+        assert!(!state.master_save_temp);
+
+        state.apply_master_preset(super::MasterCalConfig::cold_start(&state.base));
+        assert_eq!(state.master_cfg.mode, super::MasterCalMode::ColdStart);
+        assert!(state.master_save_temp);
+        assert!(!state.master_save_pa && !state.master_save_retract && !state.master_save_max_flow);
     }
 }

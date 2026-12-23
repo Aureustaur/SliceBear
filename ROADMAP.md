@@ -209,6 +209,8 @@ Updated: **2026-12-23** (current release `v2.0.0` completes the universal modded
 - **Effective Tuning Inspector & Tuning Scorecard *(Done in `v2.0.0`, `98f9b64`, `6820a29`)*:**
   - Collapsible provenance inspector on **Print Settings** and **Filaments** showing every resolved value, source layer, and an unsaved-edits amber notice.
   - Per-`(machine × material)` **Tuning Scorecard** on **Calibration** and **Setup & Tune** with one-click launch buttons.
+- **1-Print Master Calibration Plate *(Done in `v2.0.0`)*:**
+  - Compact `<= 104×80 mm` multi-zone procedural calibration plate with **New Spool** (locked temp: First-Layer, Flow Ratio, Dimensional, scoped PA/LA, Retract/Wipe + optional Max Flow/VFA fin) and **Cold-Start** (staged 5-zone Temp & Bridge tower above `4.0 mm`) modes, toggleable modules, one-click presets, unified multi-result write-back with spool sync, and `slicebear calibrate master`.
 
 ---
 
