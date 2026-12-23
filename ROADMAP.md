@@ -1,6 +1,6 @@
 # SliceBear Roadmap
 
-Updated: **2026-12-23** (current release `v1.26.0` includes enclosure/ASA controls, K1 multi-fan support, Klipper preflight checks, Z-bucket slicing, sharp-corner seams, per-role widths, snug supports, and UI modularization).
+Updated: **2026-12-23** (current release `v2.0.0` completes the universal modded-printer platform: Klipper `#*# SAVE_CONFIG` & accelerometer sync, shaper-type physics & VFA dodge, Mod Hardware Catalog, firmware-first onboarding, 4 hardened calibrations with enclosure-aware headers, Effective Tuning Inspector, and Tuning Scorecard).
 `state.md` tracks shipped release history and local build state; this file tracks upcoming goals, implementation plans, and acceptance criteria.
 
 ---
@@ -191,23 +191,23 @@ Updated: **2026-12-23** (current release `v1.26.0` includes enclosure/ASA contro
 
 ---
 
-## Milestone 6 (`v2.0.0` in progress on `main`) — Universal Modded Printer Platform
+## Milestone 6 (`v2.0.0`) — Universal Modded Printer Platform
 
-- **Universal Klipper Accelerometer & Input-Shaper Sync *(Done on `main`, `6068ae7`)*:**
+- **Universal Klipper Accelerometer & Input-Shaper Sync *(Done in `v2.0.0`, `6068ae7`)*:**
   - `parse_printer_cfg` strips `#*#` `SAVE_CONFIG` prefixes; detects `lis2dw`, `adxl345`, and `mpu9250` accelerometers from Moonraker or pasted configs.
   - One-click **Firmware Sync** imports `shaper_type_x/y` and `shaper_freq_x/y_hz` into `[traits.motion]`.
   - Bearpole populated with its EBB36 V2 `lis2dw` calibration (`2hump_ei` @ `39.6 / 39.2 Hz`).
-- **Shaper-Type Physics, VFA Dodge & Mod Hardware Catalog *(Done on `main`, `2cedb50`)*:**
+- **Shaper-Type Physics, VFA Dodge & Mod Hardware Catalog *(Done in `v2.0.0`, `2cedb50`, `6820a29`)*:**
   - Weights curvature/cornering and motion-model acceleration ceilings by Klipper shaper type (`zv`, `mzv`, `ei`, `2hump_ei`, `3hump_ei`).
   - Wires `avoid_speed_bands` VFA dodging into `SolverPipeline`.
   - Adds built-in hotend/extruder preset catalog (`crates/slicebear-core/src/physics/catalog.rs`), editable VFA bands, and **Save Hotend & Extruder Only**.
-- **Firmware-First Printer Onboarding *(Done on `main`, `11bf2bf`)*:**
+- **Firmware-First Printer Onboarding *(Done in `v2.0.0`, `11bf2bf`, `6820a29`)*:**
   - Deep hardware discovery from Moonraker / `printer.cfg` / `M503` (box/delta bounds & tower endstops, probe type, enclosure aux/exhaust/chamber heater, `START_PRINT`/`PRINT_START` macro signature) wired into **New Printer Wizard**.
-- **Missing Calibrations & Enclosure-Aware Headers *(Done on `main`)*:**
-  - Adds **Flow Ratio Tiles**, **Dimensional & Holes Coupon** (caliper → `shrinkage_xy_pct`, `xy_hole_compensation_mm`, `elephant_foot_compensation_mm`), **First-Layer Squish Patches**, and **VFA Speed Sweep** (`avoid_speed_bands`).
+- **Missing Calibrations & Enclosure-Aware Headers *(Done in `v2.0.0`, `c771134`, `6820a29`)*:**
+  - Adds **Flow Ratio Tiles**, **Dimensional & Holes Coupon** (caliper → `shrinkage_xy_pct`, `xy_hole_compensation_mm`, `elephant_foot_compensation_mm`), **First-Layer Squish Patches**, and **VFA Speed Sweep** (`avoid_speed_bands`), hardened with proper shells, solid floor/top, connecting infill, retracts, layer cooling, and live caliper preview.
   - Calibration and Quick Tune prints emit chamber temp, heat-soak dwell, and aux/exhaust fan lifecycle commands.
-- **Effective Tuning Inspector & Tuning Scorecard *(Done on `main`)*:**
-  - Collapsible provenance inspector on **Print Settings** and **Filaments** showing every resolved value and source layer.
+- **Effective Tuning Inspector & Tuning Scorecard *(Done in `v2.0.0`, `98f9b64`, `6820a29`)*:**
+  - Collapsible provenance inspector on **Print Settings** and **Filaments** showing every resolved value, source layer, and an unsaved-edits amber notice.
   - Per-`(machine × material)` **Tuning Scorecard** on **Calibration** and **Setup & Tune** with one-click launch buttons.
 
 ---

@@ -4,6 +4,29 @@ All notable changes to SliceBear are recorded here. Releases are tagged from
 `main`; the GitHub release page carries the same entries with download links and
 checksums.
 
+## v2.0.0 — 2026-12-23
+
+Turns SliceBear into a universal modded-printer platform: deep Klipper/Moonraker/Marlin hardware and `#*# SAVE_CONFIG` accelerometer/input-shaper discovery, shaper-type physics and VFA dodging, a built-in Mod Hardware Catalog with partial saves, firmware-first New Printer onboarding, four new hardened calibration generators with enclosure-aware headers, an Effective Tuning Inspector, and a per-`(machine × material)` Tuning Scorecard.
+
+### Firmware Sync, Accelerometers & Hardware Discovery
+
+- **Universal Klipper `#*# SAVE_CONFIG` & accelerometer sync (`6068ae7`).** `parse_printer_cfg` strips `#*#` prefixes and detects `lis2dw`, `adxl345`, and `mpu9250` accelerometers from Moonraker or pasted configs. Adds `shaper_type_x`/`shaper_type_y` and `moving_mass_g = 250.0` default on `MotionTrait`, one-click Firmware Sync import into `[traits.motion]`, separate X/Y shaper controls with **Save Motion & Shaper Only**, and populates Bearpole's measured EBB36 V2 `lis2dw` traits (`moving_mass_g = 340.0`, `2hump_ei` @ `39.6 / 39.2 Hz`).
+- **Firmware-first New Printer onboarding (`11bf2bf`).** Discovers bed bounds / delta geometry / tower endstops, probe type, aux/exhaust fans, chamber heater, and `START_PRINT`/`PRINT_START` macro signatures from Moonraker, `printer.cfg`, or `M503`. Adds `StarterProfileSpec::from_firmware_snapshot`, **Import from Firmware** plus Enclosure & Probe controls in the New Printer Wizard, and clears stale imported/enclosure/probe state when switching archetypes (`6820a29`).
+
+### Physics, Mod Catalog & VFA Dodging
+
+- **Shaper-type physics & VFA dodging (`2cedb50`).** Weights curvature/cornering and motion-model acceleration ceilings by Klipper shaper type (`zv`, `mzv`, `ei`, `2hump_ei`, `3hump_ei`) via `shaper_accel_factor`, `solve_curvature_caps_typed`, and weighted `estimate_motion_limits`. Wires `avoid_speed_bands` VFA dodging into `SolverPipeline`.
+- **Mod Hardware Catalog & partial saves (`2cedb50`, `6820a29`).** Adds `HOTEND_PRESETS` and `EXTRUDER_PRESETS` (`crates/slicebear-core/src/physics/catalog.rs`), editable `avoid_speed_bands`, and **Save Hotend & Extruder Only**. Fixes `ModWizardState` to track selected hotend/extruder presets, preserve `avoid_speed_bands`, and persist motion traits inside `apply_to_toml`.
+
+### Calibrations, Enclosure Headers & Toolpath Hardening
+
+- **Four new calibration tools & enclosure-aware headers (`c771134`, `6820a29`).** Adds **Flow Ratio Tiles** (with active spool `flow_ratio` sync and quick-pick buttons), **Dimensional & Holes Coupon** (live caliper preview → `shrinkage_xy_pct`, `xy_hole_compensation_mm`, `elephant_foot_compensation_mm`), **First-Layer Squish Patches** (with optional `first_layer_z_offset_mm` write-back), and **VFA Speed Sweep** (`avoid_speed_bands`). Reuses `emit_enclosure_start`/`emit_enclosure_end` across calibration and Quick Tune headers for chamber temp, heat-soak dwell, and aux/exhaust fans.
+- **Hardened calibration G-code & UI (`6820a29`).** Adds per-layer accel caps / steady `M104` / cooling (`emit_cal_layer_state`), retract/unretract travel (`emit_cal_travel`), bordered alternating fills, circle-excluded scanlines with 2 outer shells, 2 bore shells, 3-layer solid floor/top, and connecting infill for the dimensional coupon, plus a 2-loop Layer 0 brim on the VFA speed sweep. Hides unused `Start`/`End`/`Step` controls per calibration mode.
+
+### Effective Tuning Inspector & Tuning Scorecard
+
+- **Provenance inspector & scorecard (`98f9b64`, `6820a29`).** Adds `crates/slicebear-core/src/tuning.rs`, a collapsible **Effective Tuning Inspector (Why these values?)** in **Print Settings** and **Filaments** (with an amber warning when unsaved edits exist), and a per-`(machine × material)` **Tuning Scorecard** with one-click launch buttons on **Calibration** and **Setup & Tune**.
+
 ## v1.26.0 — 2026-12-23
 
 Adds enclosed/ASA printing controls and Creality K1 multi-fan support, Klipper firmware preflight checks, material-scoped print profile saves, Z-interval slicing speedup, sharp-corner seam hiding, per-role extrusion widths, snug column supports with Plater quick toggles, hardened 3MF/ZIP import guards, and UI modularization.
