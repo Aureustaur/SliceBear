@@ -733,6 +733,13 @@ impl SliceBearApp {
                     );
                     ui.end_row();
                 }
+                CalibrationUiKind::FlowRatio
+                | CalibrationUiKind::Dimensional
+                | CalibrationUiKind::FirstLayer
+                | CalibrationUiKind::VfaSweep => {
+                    ui.label("Use the Calibration tab to enter readings for this test.");
+                    ui.end_row();
+                }
             });
         ui.add_space(6.0);
         if setup_primary(ui, &palette, "Write result").clicked() {
@@ -755,6 +762,12 @@ impl SliceBearApp {
                 CalibrationUiKind::Pa => self.write_setup_result(kind, self.setup.pa_result, None),
                 CalibrationUiKind::Flow => {
                     self.write_setup_result(kind, self.setup.flow_result, None)
+                }
+                CalibrationUiKind::FlowRatio
+                | CalibrationUiKind::Dimensional
+                | CalibrationUiKind::FirstLayer
+                | CalibrationUiKind::VfaSweep => {
+                    "Open the Calibration tab to save this test's results.".to_string()
                 }
             };
             self.setup.status = Some(message);

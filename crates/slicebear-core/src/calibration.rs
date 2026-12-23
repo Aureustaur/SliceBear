@@ -51,6 +51,26 @@ pub enum CalibrationKind {
         start_wipe_mm: f64,
         step_wipe_mm: f64,
     },
+    FlowRatioTiles {
+        base_flow_ratio: f64,
+        step_pct: f64,
+    },
+    DimensionalCoupon {
+        outer_x_mm: f64,
+        outer_y_mm: f64,
+        hole_small_mm: f64,
+        hole_large_mm: f64,
+    },
+    FirstLayerPatch {
+        base_flow_ratio: f64,
+        step_pct: f64,
+    },
+    VfaSpeedSweep {
+        start_mm_s: f64,
+        end_mm_s: f64,
+        step_mm_s: f64,
+        band_height_mm: f64,
+    },
 }
 
 /// The value a tower measures. This picks the profile key that
@@ -63,6 +83,11 @@ pub enum CalibrationResultKind {
     HardwareFingerprint,
     RetractOverride,
     WipeMm,
+    FlowRatio,
+    FirstLayerFlowRatio,
+    FirstLayerZOffset,
+    Dimensional,
+    VfaBand,
 }
 
 impl CalibrationKind {
@@ -76,6 +101,10 @@ impl CalibrationKind {
             }
             CalibrationKind::QuickTuneTemp { .. } => CalibrationResultKind::NozzleTemp,
             CalibrationKind::QuickTuneRetract { .. } => CalibrationResultKind::RetractOverride,
+            CalibrationKind::FlowRatioTiles { .. } => CalibrationResultKind::FlowRatio,
+            CalibrationKind::DimensionalCoupon { .. } => CalibrationResultKind::Dimensional,
+            CalibrationKind::FirstLayerPatch { .. } => CalibrationResultKind::FirstLayerFlowRatio,
+            CalibrationKind::VfaSpeedSweep { .. } => CalibrationResultKind::VfaBand,
         }
     }
 }
@@ -127,6 +156,16 @@ pub struct CalibrationParams {
     pub bridge_fan_pct: f64,
     pub is_bowden: bool,
     pub material_id: String,
+    pub has_aux_fan: bool,
+    pub aux_fan_index: u8,
+    pub has_exhaust_fan: bool,
+    pub exhaust_fan_index: u8,
+    pub has_chamber_heater: bool,
+    pub aux_fan_pct: f64,
+    pub exhaust_fan_pct: f64,
+    pub end_exhaust_fan_pct: f64,
+    pub chamber_temp_c: f64,
+    pub heat_soak_min: f64,
 }
 
 impl Default for CalibrationParams {
@@ -175,6 +214,16 @@ impl Default for CalibrationParams {
             bridge_fan_pct: 100.0,
             is_bowden: false,
             material_id: "pla".to_string(),
+            has_aux_fan: false,
+            aux_fan_index: 2,
+            has_exhaust_fan: false,
+            exhaust_fan_index: 3,
+            has_chamber_heater: false,
+            aux_fan_pct: 0.0,
+            exhaust_fan_pct: 0.0,
+            end_exhaust_fan_pct: 0.0,
+            chamber_temp_c: 0.0,
+            heat_soak_min: 0.0,
         }
     }
 }
@@ -245,6 +294,16 @@ impl CalibrationParams {
             bridge_fan_pct: material.bridge_fan_pct,
             is_bowden: profile.extruder.drive_type.eq_ignore_ascii_case("bowden"),
             material_id: normalize_material_id(&material.name),
+            has_aux_fan: profile.cooling.has_aux_fan,
+            aux_fan_index: profile.cooling.aux_fan_index,
+            has_exhaust_fan: profile.cooling.has_exhaust_fan,
+            exhaust_fan_index: profile.cooling.exhaust_fan_index,
+            has_chamber_heater: profile.cooling.has_chamber_heater,
+            aux_fan_pct: material.aux_fan_pct,
+            exhaust_fan_pct: material.exhaust_fan_pct,
+            end_exhaust_fan_pct: material.end_exhaust_fan_pct,
+            chamber_temp_c: material.chamber_temp_c,
+            heat_soak_min: material.heat_soak_min,
         }
     }
 
@@ -377,6 +436,45 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
             *step_wipe_mm,
         );
     }
+    match kind {
+        CalibrationKind::FlowRatioTiles {
+            base_flow_ratio,
+            step_pct,
+        } => return generate_flow_ratio_tiles(params, *base_flow_ratio, *step_pct),
+        CalibrationKind::DimensionalCoupon {
+            outer_x_mm,
+            outer_y_mm,
+            hole_small_mm,
+            hole_large_mm,
+        } => {
+            return generate_dimensional_coupon(
+                params,
+                *outer_x_mm,
+                *outer_y_mm,
+                *hole_small_mm,
+                *hole_large_mm,
+            )
+        }
+        CalibrationKind::FirstLayerPatch {
+            base_flow_ratio,
+            step_pct,
+        } => return generate_first_layer_patch(params, *base_flow_ratio, *step_pct),
+        CalibrationKind::VfaSpeedSweep {
+            start_mm_s,
+            end_mm_s,
+            step_mm_s,
+            band_height_mm,
+        } => {
+            return generate_vfa_speed_sweep(
+                params,
+                *start_mm_s,
+                *end_mm_s,
+                *step_mm_s,
+                *band_height_mm,
+            )
+        }
+        _ => {}
+    }
     let lh = params.layer_height_mm.clamp(0.05, 0.6);
     let first_h = params.first_layer_height_mm.clamp(0.05, 0.6);
     let lw = params.line_width_mm.clamp(0.2, 1.2);
@@ -458,7 +556,12 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
                 .collect();
             (vals, step_h, 60.0, 25.0, "Hardware Fingerprint Tower")
         }
-        CalibrationKind::QuickTuneTemp { .. } | CalibrationKind::QuickTuneRetract { .. } => {
+        CalibrationKind::QuickTuneTemp { .. }
+        | CalibrationKind::QuickTuneRetract { .. }
+        | CalibrationKind::FlowRatioTiles { .. }
+        | CalibrationKind::DimensionalCoupon { .. }
+        | CalibrationKind::FirstLayerPatch { .. }
+        | CalibrationKind::VfaSpeedSweep { .. } => {
             unreachable!()
         }
     };
@@ -641,6 +744,7 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
     let _ = writeln!(out, "M83 ; relative extrusion for the tower");
     let _ = writeln!(out, "M190 S{:.0} ; wait for bed", params.bed_temp_c);
     let _ = writeln!(out, "M109 S{:.0} ; wait for nozzle", initial_temp);
+    emit_enclosure_start(&mut out, params);
 
     if !matches!(kind, CalibrationKind::PressureAdvanceTower { .. }) {
         if let Some(pa) = params.pressure_advance {
@@ -755,8 +859,12 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
                     }
                 }
                 CalibrationKind::QuickTuneTemp { .. }
-                | CalibrationKind::QuickTuneRetract { .. } => {
-                    unreachable!("handled by quick_tune early return")
+                | CalibrationKind::QuickTuneRetract { .. }
+                | CalibrationKind::FlowRatioTiles { .. }
+                | CalibrationKind::DimensionalCoupon { .. }
+                | CalibrationKind::FirstLayerPatch { .. }
+                | CalibrationKind::VfaSpeedSweep { .. } => {
+                    unreachable!("handled by early return")
                 }
             }
         }
@@ -918,6 +1026,7 @@ pub fn generate(kind: &CalibrationKind, params: &CalibrationParams) -> Calibrati
     }
 
     let _ = writeln!(out, "M107 ; fan off");
+    emit_enclosure_end(&mut out, params);
     let end = render_template(&params.end_gcode, &values);
     if end.trim().is_empty() {
         let _ = writeln!(out, "M104 S0 ; hotend off");
@@ -1054,6 +1163,40 @@ pub fn write_result(
             format!("{value:.2}"),
             true,
         ),
+        CalibrationResultKind::FlowRatio => (
+            material_path,
+            override_section,
+            "flow_ratio".to_string(),
+            0.7..=1.3,
+            format!("{value:.4}"),
+            true,
+        ),
+        CalibrationResultKind::FirstLayerFlowRatio => (
+            material_path,
+            override_section,
+            "first_layer_flow_ratio".to_string(),
+            0.7..=1.5,
+            format!("{value:.4}"),
+            true,
+        ),
+        CalibrationResultKind::FirstLayerZOffset => (
+            material_path,
+            override_section,
+            "first_layer_z_offset_mm".to_string(),
+            -0.2..=0.2,
+            format!("{value:.3}"),
+            true,
+        ),
+        CalibrationResultKind::Dimensional => {
+            return Err(Error::config(
+                "use write_dimensional_results() for Dimensional calibration",
+            ));
+        }
+        CalibrationResultKind::VfaBand => {
+            return Err(Error::config(
+                "use append_vfa_band() for VfaBand calibration",
+            ));
+        }
         CalibrationResultKind::HardwareFingerprint => {
             return Err(Error::config(
                 "use write_fingerprint_result() for HardwareFingerprint calibration",
@@ -1131,6 +1274,541 @@ pub fn write_fingerprint_result(
     validate_machine_toml(&path, &updated)?;
     atomic_write(&path, &updated)?;
     Ok(writes)
+}
+
+/// Emit chamber temperature, heat-soak dwell, and aux/exhaust fan start commands.
+pub(crate) fn emit_enclosure_start(out: &mut String, params: &CalibrationParams) {
+    if params.chamber_temp_c > 0.0 {
+        if params.has_chamber_heater {
+            let _ = writeln!(out, "M141 S{:.0}", params.chamber_temp_c);
+            let _ = writeln!(out, "M191 S{:.0}", params.chamber_temp_c);
+        } else {
+            let _ = writeln!(
+                out,
+                "; chamber target: {:.0} C (passive enclosure)",
+                params.chamber_temp_c
+            );
+        }
+    }
+    if params.heat_soak_min > 0.0 {
+        let ms = (params.heat_soak_min * 60_000.0).round() as u64;
+        let _ = writeln!(
+            out,
+            "G4 P{ms} ; bed heat soak ({:.1} min)",
+            params.heat_soak_min
+        );
+    }
+    if params.has_aux_fan {
+        let pwm = ((params.aux_fan_pct.clamp(0.0, 100.0) / 100.0) * 255.0).round() as u8;
+        let _ = writeln!(out, "M106 P{} S{pwm}", params.aux_fan_index);
+    }
+    if params.has_exhaust_fan {
+        let pwm = ((params.exhaust_fan_pct.clamp(0.0, 100.0) / 100.0) * 255.0).round() as u8;
+        let _ = writeln!(out, "M106 P{} S{pwm}", params.exhaust_fan_index);
+    }
+}
+
+/// Emit aux fan shutoff and chamber exhaust fume purge commands at print end.
+pub(crate) fn emit_enclosure_end(out: &mut String, params: &CalibrationParams) {
+    if params.has_aux_fan {
+        let _ = writeln!(out, "M106 P{} S0", params.aux_fan_index);
+    }
+    if params.has_exhaust_fan {
+        let pwm = ((params.end_exhaust_fan_pct.clamp(0.0, 100.0) / 100.0) * 255.0).round() as u8;
+        let _ = writeln!(out, "M106 P{} S{pwm}", params.exhaust_fan_index);
+    }
+}
+
+fn cal_preamble(out: &mut String, title: &str, params: &CalibrationParams) {
+    let _ = writeln!(out, "; SliceBear {title}");
+    let _ = writeln!(
+        out,
+        "; machine={} material={}",
+        params.machine_name, params.material_name
+    );
+    let _ = writeln!(
+        out,
+        "G21 ; mm\nG90 ; absolute positioning\nM83 ; relative extrusion"
+    );
+    let tpl = [
+        ("bed_temp", format!("{:.0}", params.bed_temp_c)),
+        (
+            "nozzle_temp",
+            format!("{:.0}", params.first_layer_nozzle_temp_c),
+        ),
+        ("safe_z", format!("{:.3}", 15.0_f64.min(params.max_z_mm))),
+        ("machine", params.machine_name.clone()),
+        ("material", params.material_name.clone()),
+    ];
+    let start = render_template(&params.start_gcode, &tpl);
+    if start.trim().is_empty() {
+        let _ = writeln!(out, "M140 S{:.0}", params.bed_temp_c);
+        let _ = writeln!(out, "M104 S{:.0}", params.first_layer_nozzle_temp_c);
+        let _ = writeln!(out, "G28");
+    } else {
+        out.push_str(start.trim_end());
+        out.push('\n');
+    }
+    let _ = writeln!(out, "M83");
+    let _ = writeln!(out, "M190 S{:.0}", params.bed_temp_c);
+    let _ = writeln!(out, "M109 S{:.0}", params.first_layer_nozzle_temp_c);
+    emit_enclosure_start(out, params);
+}
+
+fn cal_postamble(out: &mut String, params: &CalibrationParams, total_h: f64) {
+    let _ = writeln!(out, "M107");
+    emit_enclosure_end(out, params);
+    let tpl = [
+        ("bed_temp", format!("{:.0}", params.bed_temp_c)),
+        ("nozzle_temp", format!("{:.0}", params.nozzle_temp_c)),
+        (
+            "safe_z",
+            format!("{:.3}", (total_h + 10.0).min(params.max_z_mm)),
+        ),
+        ("machine", params.machine_name.clone()),
+        ("material", params.material_name.clone()),
+    ];
+    let end = render_template(&params.end_gcode, &tpl);
+    if end.trim().is_empty() {
+        let _ = writeln!(out, "M104 S0\nM140 S0");
+    } else {
+        out.push_str(end.trim_end());
+        out.push('\n');
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_filled_rect(
+    out: &mut String,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    width: f64,
+    e_per_mm: f64,
+    print_f: f64,
+    travel_f: f64,
+) {
+    let mut y = y0;
+    let mut rev = false;
+    while y <= y1 + 1e-6 {
+        let (a, b) = if rev { (x1, x0) } else { (x0, x1) };
+        let _ = writeln!(out, "G0 X{a:.3} Y{y:.3} F{travel_f:.0}");
+        let e = (b - a).abs() * e_per_mm;
+        let _ = writeln!(out, "G1 X{b:.3} Y{y:.3} E{e:.5} F{print_f:.0}");
+        y += width;
+        rev = !rev;
+    }
+}
+
+fn generate_flow_ratio_tiles(
+    params: &CalibrationParams,
+    base_flow_ratio: f64,
+    step_pct: f64,
+) -> CalibrationOutput {
+    let lh = params.layer_height_mm.clamp(0.05, 0.6);
+    let lw = params.line_width_mm.clamp(0.2, 1.2);
+    let fil_area = std::f64::consts::PI * (params.filament_diameter_mm * 0.5).powi(2);
+    let step = (step_pct.abs() / 100.0).clamp(0.01, 0.1);
+    let layers = 4usize;
+    let mut out = String::with_capacity(32 * 1024);
+    cal_preamble(&mut out, "Flow Ratio Tiles", params);
+    let ratios: Vec<f64> = (-2..=2)
+        .map(|i| (base_flow_ratio * (1.0 + i as f64 * step)).clamp(0.7, 1.3))
+        .collect();
+    for (i, r) in ratios.iter().enumerate() {
+        let _ = writeln!(out, "; TILE {}: flow_ratio={r:.4}", i + 1);
+    }
+    let tile_w = 18.0;
+    let gap = 4.0;
+    let start_x = params.center_x - ((tile_w * 5.0 + gap * 4.0) * 0.5);
+    let travel_f = params.travel_speed_mm_s * 60.0;
+    for layer in 0..layers {
+        let z = params.first_layer_height_mm + layer as f64 * lh;
+        let speed = if layer == 0 {
+            params.first_layer_speed_mm_s
+        } else {
+            params.base_speed_mm_s.min(60.0)
+        };
+        let _ = writeln!(
+            out,
+            "; LAYER:{layer} Z={z:.3}\nG0 Z{z:.3} F{:.0}",
+            params.max_z_speed_mm_s.min(20.0) * 60.0
+        );
+        for (i, r) in ratios.iter().enumerate() {
+            let x0 = start_x + i as f64 * (tile_w + gap);
+            let e_per_mm = ((lh * lw) / fil_area) * r;
+            emit_filled_rect(
+                &mut out,
+                x0,
+                params.center_y - 9.0,
+                x0 + tile_w,
+                params.center_y + 9.0,
+                lw,
+                e_per_mm,
+                speed * 60.0,
+                travel_f,
+            );
+        }
+    }
+    let total_h = params.first_layer_height_mm + (layers - 1) as f64 * lh;
+    cal_postamble(&mut out, params, total_h);
+    CalibrationOutput {
+        gcode: out,
+        layers,
+        total_height_mm: total_h,
+        steps: ratios.len(),
+    }
+}
+
+fn generate_first_layer_patch(
+    params: &CalibrationParams,
+    base_flow_ratio: f64,
+    step_pct: f64,
+) -> CalibrationOutput {
+    let lh = params.first_layer_height_mm.clamp(0.05, 0.6);
+    let lw = params.first_layer_line_width_mm.clamp(0.2, 1.2);
+    let fil_area = std::f64::consts::PI * (params.filament_diameter_mm * 0.5).powi(2);
+    let step = (step_pct.abs() / 100.0).clamp(0.01, 0.1);
+    let mut out = String::with_capacity(16 * 1024);
+    cal_preamble(&mut out, "First Layer Squish Patches", params);
+    let ratios: Vec<f64> = (-2..=2)
+        .map(|i| (base_flow_ratio * (1.0 + i as f64 * step)).clamp(0.7, 1.5))
+        .collect();
+    let _ = writeln!(
+        out,
+        "; LAYER:0 Z={lh:.3}\nG0 Z{lh:.3} F{:.0}",
+        params.max_z_speed_mm_s.min(20.0) * 60.0
+    );
+    let patch_w = 20.0;
+    let gap = 4.0;
+    let start_x = params.center_x - ((patch_w * 5.0 + gap * 4.0) * 0.5);
+    for (i, r) in ratios.iter().enumerate() {
+        let _ = writeln!(out, "; PATCH {}: first_layer_flow_ratio={r:.4}", i + 1);
+        let x0 = start_x + i as f64 * (patch_w + gap);
+        let e_per_mm = ((lh * lw) / fil_area) * r;
+        emit_filled_rect(
+            &mut out,
+            x0,
+            params.center_y - 10.0,
+            x0 + patch_w,
+            params.center_y + 10.0,
+            lw,
+            e_per_mm,
+            params.first_layer_speed_mm_s * 60.0,
+            params.travel_speed_mm_s * 60.0,
+        );
+    }
+    cal_postamble(&mut out, params, lh);
+    CalibrationOutput {
+        gcode: out,
+        layers: 1,
+        total_height_mm: lh,
+        steps: ratios.len(),
+    }
+}
+
+fn generate_dimensional_coupon(
+    params: &CalibrationParams,
+    outer_x_mm: f64,
+    outer_y_mm: f64,
+    hole_small_mm: f64,
+    hole_large_mm: f64,
+) -> CalibrationOutput {
+    let lh = params.layer_height_mm.clamp(0.05, 0.6);
+    let lw = params.line_width_mm.clamp(0.2, 1.2);
+    let fil_area = std::f64::consts::PI * (params.filament_diameter_mm * 0.5).powi(2);
+    let layers = (4.0 / lh).round().max(4.0) as usize;
+    let ox = outer_x_mm.clamp(20.0, 100.0);
+    let oy = outer_y_mm.clamp(12.0, 60.0);
+    let mut out = String::with_capacity(32 * 1024);
+    cal_preamble(&mut out, "Dimensional Accuracy Coupon", params);
+    let _ = writeln!(
+        out,
+        "; target: outer={ox:.2}x{oy:.2} mm holes={hole_small_mm:.2}mm,{hole_large_mm:.2}mm"
+    );
+    let travel_f = params.travel_speed_mm_s * 60.0;
+    for layer in 0..layers {
+        let z = params.first_layer_height_mm + layer as f64 * lh;
+        let speed = if layer == 0 {
+            params.first_layer_speed_mm_s
+        } else {
+            params.external_perimeter_speed_mm_s.min(60.0)
+        };
+        let e_per_mm = ((lh * lw) / fil_area) * params.flow_ratio;
+        let _ = writeln!(
+            out,
+            "; LAYER:{layer} Z={z:.3}\nG0 Z{z:.3} F{:.0}",
+            params.max_z_speed_mm_s.min(20.0) * 60.0
+        );
+        let hx = ox * 0.5;
+        let hy = oy * 0.5;
+        let corners = [
+            [params.center_x - hx, params.center_y - hy],
+            [params.center_x + hx, params.center_y - hy],
+            [params.center_x + hx, params.center_y + hy],
+            [params.center_x - hx, params.center_y + hy],
+            [params.center_x - hx, params.center_y - hy],
+        ];
+        let _ = writeln!(
+            out,
+            "G0 X{:.3} Y{:.3} F{travel_f:.0}",
+            corners[0][0], corners[0][1]
+        );
+        for seg in corners.windows(2) {
+            let d = (seg[1][0] - seg[0][0]).hypot(seg[1][1] - seg[0][1]);
+            let _ = writeln!(
+                out,
+                "G1 X{:.3} Y{:.3} E{:.5} F{:.0}",
+                seg[1][0],
+                seg[1][1],
+                d * e_per_mm,
+                speed * 60.0
+            );
+        }
+        // Two reference bores inside the coupon
+        for (cx, diam) in [
+            (
+                params.center_x - ox * 0.22,
+                hole_small_mm.clamp(2.0, oy * 0.7),
+            ),
+            (
+                params.center_x + ox * 0.20,
+                hole_large_mm.clamp(3.0, oy * 0.75),
+            ),
+        ] {
+            let r = diam * 0.5 + lw * 0.5;
+            let segs = 24usize;
+            for k in 0..=segs {
+                let a = (k as f64 / segs as f64) * std::f64::consts::TAU;
+                let px = cx + r * a.cos();
+                let py = params.center_y + r * a.sin();
+                if k == 0 {
+                    let _ = writeln!(out, "G0 X{px:.3} Y{py:.3} F{travel_f:.0}");
+                } else {
+                    let step_len = std::f64::consts::TAU * r / segs as f64;
+                    let _ = writeln!(
+                        out,
+                        "G1 X{px:.3} Y{py:.3} E{:.5} F{:.0}",
+                        step_len * e_per_mm,
+                        speed * 60.0
+                    );
+                }
+            }
+        }
+    }
+    let total_h = params.first_layer_height_mm + (layers - 1) as f64 * lh;
+    cal_postamble(&mut out, params, total_h);
+    CalibrationOutput {
+        gcode: out,
+        layers,
+        total_height_mm: total_h,
+        steps: 1,
+    }
+}
+
+fn generate_vfa_speed_sweep(
+    params: &CalibrationParams,
+    start_mm_s: f64,
+    end_mm_s: f64,
+    step_mm_s: f64,
+    band_height_mm: f64,
+) -> CalibrationOutput {
+    let lh = params.layer_height_mm.clamp(0.05, 0.6);
+    let lw = params.line_width_mm.clamp(0.2, 1.2);
+    let fil_area = std::f64::consts::PI * (params.filament_diameter_mm * 0.5).powi(2);
+    let lo = start_mm_s.min(end_mm_s).clamp(15.0, 350.0);
+    let hi = end_mm_s.max(start_mm_s).clamp(lo, 400.0);
+    let step = step_mm_s.abs().max(5.0);
+    let mut speeds = Vec::new();
+    let mut v = lo;
+    while v <= hi + 1e-6 {
+        speeds.push(v);
+        v += step;
+    }
+    let per_band = (band_height_mm.max(lh * 5.0) / lh).round().max(5.0) as usize;
+    let total_layers = speeds.len() * per_band;
+    let mut out = String::with_capacity(64 * 1024);
+    cal_preamble(&mut out, "VFA Speed Sweep", params);
+    let travel_f = params.travel_speed_mm_s * 60.0;
+    for layer in 0..total_layers {
+        let band_idx = (layer / per_band).min(speeds.len() - 1);
+        let speed = speeds[band_idx].min(params.max_speed_mm_s);
+        let z = params.first_layer_height_mm + layer as f64 * lh;
+        let _ = writeln!(
+            out,
+            "; LAYER:{layer} Z={z:.3} BAND={band_idx} SPEED={speed:.1}\nG0 Z{z:.3} F{:.0}",
+            params.max_z_speed_mm_s.min(20.0) * 60.0
+        );
+        let e_per_mm = ((lh * lw) / fil_area) * params.flow_ratio;
+        let x0 = params.center_x - 30.0;
+        let x1 = params.center_x + 30.0;
+        let y0 = params.center_y - 10.0;
+        let y1 = params.center_y + 10.0;
+        let pts = [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]];
+        let _ = writeln!(out, "G0 X{:.3} Y{:.3} F{travel_f:.0}", pts[0][0], pts[0][1]);
+        for seg in pts.windows(2) {
+            let d = (seg[1][0] - seg[0][0]).hypot(seg[1][1] - seg[0][1]);
+            let _ = writeln!(
+                out,
+                "G1 X{:.3} Y{:.3} E{:.5} F{:.0}",
+                seg[1][0],
+                seg[1][1],
+                d * e_per_mm,
+                speed * 60.0
+            );
+        }
+    }
+    let total_h = params.first_layer_height_mm + (total_layers.saturating_sub(1)) as f64 * lh;
+    cal_postamble(&mut out, params, total_h);
+    CalibrationOutput {
+        gcode: out,
+        layers: total_layers,
+        total_height_mm: total_h,
+        steps: speeds.len(),
+    }
+}
+
+/// Caliper-derived dimensional calibration results.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DimensionalCalibration {
+    pub shrinkage_xy_pct: f64,
+    pub xy_hole_compensation_mm: f64,
+    pub elephant_foot_compensation_mm: f64,
+}
+
+/// Compute XY shrinkage %, hole compensation, and elephant-foot inset from caliper readings.
+pub fn compute_dimensional_calibration(
+    target_outer_x_mm: f64,
+    measured_outer_x_mm: f64,
+    target_outer_y_mm: f64,
+    measured_outer_y_mm: f64,
+    target_hole_mm: f64,
+    measured_hole_mm: f64,
+    base_lip_extra_mm: f64,
+) -> DimensionalCalibration {
+    let rx = if target_outer_x_mm > 0.0 && measured_outer_x_mm > 0.0 {
+        1.0 - (measured_outer_x_mm / target_outer_x_mm)
+    } else {
+        0.0
+    };
+    let ry = if target_outer_y_mm > 0.0 && measured_outer_y_mm > 0.0 {
+        1.0 - (measured_outer_y_mm / target_outer_y_mm)
+    } else {
+        0.0
+    };
+    let avg_shrink = ((rx + ry) * 0.5 * 100.0).clamp(0.0, 5.0);
+    // Positive hole compensation enlarges undersized bores (radius offset).
+    let hole_err = if target_hole_mm > 0.0 && measured_hole_mm > 0.0 {
+        (target_hole_mm - measured_hole_mm) * 0.5
+    } else {
+        0.0
+    };
+    DimensionalCalibration {
+        shrinkage_xy_pct: (avg_shrink * 100.0).round() / 100.0,
+        xy_hole_compensation_mm: (hole_err.clamp(-1.0, 1.0) * 1000.0).round() / 1000.0,
+        elephant_foot_compensation_mm: ((base_lip_extra_mm.max(0.0) * 0.5).clamp(0.0, 1.0)
+            * 1000.0)
+            .round()
+            / 1000.0,
+    }
+}
+
+/// Write caliper-derived shrinkage (material override) and hole/elephant-foot offsets (`[print]`).
+pub fn write_dimensional_results(
+    config_dir: &Path,
+    machine: &MachineProfile,
+    material_id: &str,
+    cal: DimensionalCalibration,
+) -> Result<Vec<ProfileWrite>> {
+    let material_id = normalize_material_id(material_id);
+    let mat_path = config_dir.join("materials.toml");
+    let mat_section = format!("materials.{material_id}.overrides.{}", machine.machine.id);
+    let mat_orig =
+        std::fs::read_to_string(&mat_path).map_err(|e| Error::io(mat_path.display(), e))?;
+    let mat_upd = upsert_toml_key(
+        &mat_orig,
+        &mat_section,
+        "shrinkage_xy_pct",
+        &format!("{:.2}", cal.shrinkage_xy_pct),
+    );
+    validate_materials_toml(&mat_path, &mat_upd)?;
+    atomic_write(&mat_path, &mat_upd)?;
+
+    let mach_path = config::machine_path(config_dir, &machine.machine.id)?;
+    let mach_orig =
+        std::fs::read_to_string(&mach_path).map_err(|e| Error::io(mach_path.display(), e))?;
+    let mut mach_upd = upsert_toml_key(
+        &mach_orig,
+        "print",
+        "xy_hole_compensation_mm",
+        &format!("{:.3}", cal.xy_hole_compensation_mm),
+    );
+    mach_upd = upsert_toml_key(
+        &mach_upd,
+        "print",
+        "elephant_foot_compensation_mm",
+        &format!("{:.3}", cal.elephant_foot_compensation_mm),
+    );
+    validate_machine_toml(&mach_path, &mach_upd)?;
+    atomic_write(&mach_path, &mach_upd)?;
+
+    Ok(vec![
+        ProfileWrite {
+            path: mat_path,
+            section: mat_section,
+            key: "shrinkage_xy_pct".to_string(),
+            value: cal.shrinkage_xy_pct,
+        },
+        ProfileWrite {
+            path: mach_path.clone(),
+            section: "print".to_string(),
+            key: "xy_hole_compensation_mm".to_string(),
+            value: cal.xy_hole_compensation_mm,
+        },
+        ProfileWrite {
+            path: mach_path,
+            section: "print".to_string(),
+            key: "elephant_foot_compensation_mm".to_string(),
+            value: cal.elephant_foot_compensation_mm,
+        },
+    ])
+}
+
+/// Append a `[low_mm_s, high_mm_s]` VFA dodge band into `[traits.motion].avoid_speed_bands`.
+pub fn append_vfa_band(
+    config_dir: &Path,
+    machine: &MachineProfile,
+    low_mm_s: f64,
+    high_mm_s: f64,
+) -> Result<PathBuf> {
+    if !low_mm_s.is_finite() || !high_mm_s.is_finite() || high_mm_s <= low_mm_s || low_mm_s <= 0.0 {
+        return Err(Error::config(
+            "VFA speed band must have 0 < low < high mm/s",
+        ));
+    }
+    let path = config::machine_path(config_dir, &machine.machine.id)?;
+    let original = std::fs::read_to_string(&path).map_err(|e| Error::io(path.display(), e))?;
+    let mut bands = machine
+        .traits
+        .as_ref()
+        .and_then(|t| t.motion.as_ref())
+        .map(|m| m.avoid_speed_bands.clone())
+        .unwrap_or_default();
+    bands.push([low_mm_s, high_mm_s]);
+    let encoded: Vec<String> = bands
+        .iter()
+        .map(|[a, b]| format!("[{a:.1}, {b:.1}]"))
+        .collect();
+    let updated = upsert_toml_key(
+        &original,
+        "traits.motion",
+        "avoid_speed_bands",
+        &format!("[{}]", encoded.join(", ")),
+    );
+    validate_machine_toml(&path, &updated)?;
+    atomic_write(&path, &updated)?;
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -1653,5 +2331,83 @@ mod tests {
             ..CalibrationParams::default()
         };
         assert_eq!(bowden.suggested_pa_range(), (0.20, 0.80, 0.10));
+    }
+
+    #[test]
+    fn enclosure_headers_and_four_new_calibrations_work() {
+        let mut params = bear_params();
+        params.has_aux_fan = true;
+        params.aux_fan_index = 2;
+        params.aux_fan_pct = 50.0;
+        params.has_exhaust_fan = true;
+        params.exhaust_fan_index = 3;
+        params.end_exhaust_fan_pct = 80.0;
+        params.chamber_temp_c = 50.0;
+        params.heat_soak_min = 2.0;
+
+        let flow_tiles = generate(
+            &CalibrationKind::FlowRatioTiles {
+                base_flow_ratio: 1.0,
+                step_pct: 2.0,
+            },
+            &params,
+        );
+        assert_eq!(flow_tiles.steps, 5);
+        assert!(flow_tiles.gcode.contains("G4 P120000"));
+        assert!(flow_tiles.gcode.contains("M106 P2 S128"));
+        assert!(flow_tiles.gcode.contains("M106 P3 S204"));
+        assert!(flow_tiles.gcode.contains("passive enclosure"));
+
+        let fl = generate(
+            &CalibrationKind::FirstLayerPatch {
+                base_flow_ratio: 1.05,
+                step_pct: 2.0,
+            },
+            &params,
+        );
+        assert_eq!(fl.layers, 1);
+        assert_eq!(fl.steps, 5);
+
+        let dim = generate(
+            &CalibrationKind::DimensionalCoupon {
+                outer_x_mm: 40.0,
+                outer_y_mm: 20.0,
+                hole_small_mm: 5.0,
+                hole_large_mm: 10.0,
+            },
+            &params,
+        );
+        assert!(dim.gcode.contains("target: outer=40.00x20.00"));
+
+        let vfa = generate(
+            &CalibrationKind::VfaSpeedSweep {
+                start_mm_s: 40.0,
+                end_mm_s: 120.0,
+                step_mm_s: 20.0,
+                band_height_mm: 2.0,
+            },
+            &params,
+        );
+        assert_eq!(vfa.steps, 5);
+
+        let cal = compute_dimensional_calibration(40.0, 39.76, 20.0, 19.88, 10.0, 9.7, 0.2);
+        assert!((cal.shrinkage_xy_pct - 0.6).abs() < 0.02);
+        assert!((cal.xy_hole_compensation_mm - 0.15).abs() < 0.01);
+        assert!((cal.elephant_foot_compensation_mm - 0.10).abs() < 0.01);
+
+        let dir = test_config_dir("dim-vfa-write");
+        let machine = load_machine(&dir.join("bearpole.toml")).unwrap();
+        let writes = write_dimensional_results(&dir.0, &machine, "asa", cal).unwrap();
+        assert_eq!(writes.len(), 3);
+        let mats = load_materials(&dir.join("materials.toml")).unwrap();
+        let asa = mats.get("asa").unwrap().resolved("bearpole");
+        assert!((asa.shrinkage_xy_pct - cal.shrinkage_xy_pct).abs() < 1e-6);
+
+        append_vfa_band(&dir.0, &machine, 70.0, 90.0).unwrap();
+        let reloaded = load_machine(&dir.join("bearpole.toml")).unwrap();
+        assert_eq!(
+            reloaded.traits.unwrap().motion.unwrap().avoid_speed_bands,
+            vec![[70.0, 90.0]]
+        );
     }
 }

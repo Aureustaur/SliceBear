@@ -446,9 +446,11 @@ fn write_header(
     let _ = writeln!(out, "M83");
     let _ = writeln!(out, "M190 S{:.0}", params.bed_temp_c);
     let _ = writeln!(out, "M109 S{:.0}", initial_temp);
+    crate::calibration::emit_enclosure_start(out, params);
 }
 
 fn write_footer(out: &mut String, params: &CalibrationParams, total_height_mm: f64) {
+    crate::calibration::emit_enclosure_end(out, params);
     let safe_z = (total_height_mm + 10.0).min(params.max_z_mm);
     let tpl = [
         ("bed_temp", format!("{:.0}", params.bed_temp_c)),

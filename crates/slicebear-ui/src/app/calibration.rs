@@ -19,6 +19,10 @@ pub(super) enum CalibrationUiKind {
     Fingerprint,
     QuickTemp,
     QuickRetract,
+    FlowRatio,
+    Dimensional,
+    FirstLayer,
+    VfaSweep,
 }
 
 impl CalibrationUiKind {
@@ -30,6 +34,10 @@ impl CalibrationUiKind {
             Self::Fingerprint => "Hardware fingerprint",
             Self::QuickTemp => "Quick tune 1: Temp",
             Self::QuickRetract => "Quick tune 2: Retract",
+            Self::FlowRatio => "Flow ratio",
+            Self::Dimensional => "Dimensional & holes",
+            Self::FirstLayer => "First-layer patch",
+            Self::VfaSweep => "VFA speed sweep",
         }
     }
 
@@ -41,6 +49,10 @@ impl CalibrationUiKind {
             Self::Fingerprint => "fingerprint",
             Self::QuickTemp => "quick-temp",
             Self::QuickRetract => "quick-retract",
+            Self::FlowRatio => "flow-ratio",
+            Self::Dimensional => "dimensional",
+            Self::FirstLayer => "first-layer",
+            Self::VfaSweep => "vfa-sweep",
         }
     }
 
@@ -56,6 +68,10 @@ Sweeps Pressure Advance (Klipper) or Linear Advance (Marlin) to eliminate bulged
 Ramps volumetric melt rate to find the highest mm3/s before matte walls or under-extrusion.",
             Self::QuickTemp => "Fast 10-minute (~4 g) 5-zone temp & bridge test with 1-5 tactile spine ribs. Pick the cleanest zone to lock in nozzle_temp_c.",
             Self::QuickRetract => "Fast 6-minute (~2 g) 5-zone stringing comb locked to Pass 1 temp with 1-5 tactile spine ribs. Pick the cleanest zone to save retract_override_mm and wipe_mm.",
+            Self::FlowRatio => "5 top-surface tiles at -4%, -2%, 0%, +2%, +4% flow. Pick the smoothest top surface to write flow_ratio.",
+            Self::Dimensional => "40x20x4 mm block with 5 mm and 10 mm bores. Enter caliper readings to compute shrinkage_xy_pct, xy_hole_compensation_mm, and elephant_foot_compensation_mm.",
+            Self::FirstLayer => "5 single-layer squish patches stepping first_layer_flow_ratio to dial bed adhesion.",
+            Self::VfaSweep => "Single-wall speed-banded tower (40-200 mm/s). Mark noisy/ringing bands into [traits.motion].avoid_speed_bands.",
         }
     }
 }
@@ -80,6 +96,12 @@ pub(super) struct CalibrationState {
     quick_zone: usize,
     quick_wipe_start: f64,
     quick_wipe_step: f64,
+    dim_meas_x: f64,
+    dim_meas_y: f64,
+    dim_meas_hole: f64,
+    dim_base_lip: f64,
+    vfa_band_lo: f64,
+    vfa_band_hi: f64,
     archetype: PrinterArchetype,
     drive: DriveKind,
     output_path: String,
@@ -114,6 +136,12 @@ impl Default for CalibrationState {
             quick_zone: 2,
             quick_wipe_start: 0.0,
             quick_wipe_step: 1.0,
+            dim_meas_x: 40.0,
+            dim_meas_y: 20.0,
+            dim_meas_hole: 10.0,
+            dim_base_lip: 0.0,
+            vfa_band_lo: 70.0,
+            vfa_band_hi: 90.0,
             archetype: PrinterArchetype::BedSlinger,
             drive: DriveKind::Direct,
             output_path: format!("{home}/slicebear-calibration.gcode"),
@@ -192,6 +220,10 @@ impl CalibrationState {
                     (0.4, 1.6, 0.3)
                 }
             }
+            CalibrationUiKind::FlowRatio => (0.96, 1.04, 2.0),
+            CalibrationUiKind::Dimensional => (40.0, 20.0, 1.0),
+            CalibrationUiKind::FirstLayer => (1.01, 1.09, 2.0),
+            CalibrationUiKind::VfaSweep => (40.0, 200.0, 20.0),
         };
         self.start = start;
         self.end = end;
@@ -203,6 +235,9 @@ impl CalibrationState {
             CalibrationUiKind::Fingerprint => self.fp_flow_z,
             CalibrationUiKind::QuickTemp => self.nozzle_temp_c,
             CalibrationUiKind::QuickRetract => (start + step * 2.0).min(5.0),
+            CalibrationUiKind::FlowRatio => self.base.flow_ratio,
+            CalibrationUiKind::FirstLayer => self.base.first_layer_flow_ratio,
+            CalibrationUiKind::Dimensional | CalibrationUiKind::VfaSweep => 0.0,
         };
     }
 
@@ -281,6 +316,26 @@ impl CalibrationState {
                 retract_speed_mm_s: self.base.retract_speed_mm_s,
                 start_wipe_mm: self.quick_wipe_start,
                 step_wipe_mm: self.quick_wipe_step,
+            },
+            CalibrationUiKind::FlowRatio => CalibrationKind::FlowRatioTiles {
+                base_flow_ratio: self.base.flow_ratio,
+                step_pct: self.step,
+            },
+            CalibrationUiKind::Dimensional => CalibrationKind::DimensionalCoupon {
+                outer_x_mm: 40.0,
+                outer_y_mm: 20.0,
+                hole_small_mm: 5.0,
+                hole_large_mm: 10.0,
+            },
+            CalibrationUiKind::FirstLayer => CalibrationKind::FirstLayerPatch {
+                base_flow_ratio: self.base.first_layer_flow_ratio,
+                step_pct: self.step,
+            },
+            CalibrationUiKind::VfaSweep => CalibrationKind::VfaSpeedSweep {
+                start_mm_s: self.start,
+                end_mm_s: self.end,
+                step_mm_s: self.step,
+                band_height_mm: self.step_height_mm,
             },
         }
     }
@@ -703,6 +758,10 @@ impl SliceBearApp {
                             (CalibrationUiKind::Flow, "Optional: Max Volumetric Flow"),
                             (CalibrationUiKind::QuickTemp, "Quick Tune 1: Temp & Bridge"),
                             (CalibrationUiKind::QuickRetract, "Quick Tune 2: Retract & Wipe"),
+                            (CalibrationUiKind::FlowRatio, "Flow Ratio Tiles"),
+                            (CalibrationUiKind::Dimensional, "Dimensional & Holes"),
+                            (CalibrationUiKind::FirstLayer, "First-Layer Squish"),
+                            (CalibrationUiKind::VfaSweep, "VFA Speed Sweep"),
                         ];
                         let cal_palette = UiPalette::from_visuals(ui.visuals());
                         for (kind, label) in kinds {
@@ -828,6 +887,18 @@ impl SliceBearApp {
                             CalibrationUiKind::QuickRetract => {
                                 ui.label("Fast 5-zone retraction & wipe comb (~6 min, ~2 g) locked to your Pass 1 temperature. Count 1-5 raised ribs on the left spine to match each zone.");
                             }
+                            CalibrationUiKind::FlowRatio => {
+                                ui.label("Prints 5 flat top-surface tiles stepping flow_ratio around your current value. Pick the smoothest, gap-free top surface.");
+                            }
+                            CalibrationUiKind::Dimensional => {
+                                ui.label("Prints a 40x20x4 mm coupon with 5 mm and 10 mm reference bores. Measure with calipers to compute exact XY shrinkage, hole, and elephant-foot compensation.");
+                            }
+                            CalibrationUiKind::FirstLayer => {
+                                ui.label("Prints 5 single-layer squish patches stepping first_layer_flow_ratio to dial bed adhesion and line welding.");
+                            }
+                            CalibrationUiKind::VfaSweep => {
+                                ui.label("Prints a single-wall tower stepping speed from bottom to top. Record any noisy/ringing speed range into [traits.motion].avoid_speed_bands.");
+                            }
                             CalibrationUiKind::Flow => {
                                 ui.label(
                                     RichText::new(format!(
@@ -864,7 +935,13 @@ impl SliceBearApp {
                                 CalibrationUiKind::Pa => ("", 0.0..=0.25, 0.002..=0.05, 3),
                                 CalibrationUiKind::QuickTemp => (" C", 150.0..=280.0, 1.0..=15.0, 0),
                                 CalibrationUiKind::QuickRetract => (" mm", 0.0..=5.0, 0.1..=1.5, 2),
-                                CalibrationUiKind::Flow | CalibrationUiKind::Fingerprint => {
+                                CalibrationUiKind::FlowRatio | CalibrationUiKind::FirstLayer => {
+                                    ("%", 0.5..=10.0, 0.5..=5.0, 1)
+                                }
+                                CalibrationUiKind::VfaSweep => (" mm/s", 20.0..=300.0, 5.0..=50.0, 0),
+                                CalibrationUiKind::Flow
+                                | CalibrationUiKind::Fingerprint
+                                | CalibrationUiKind::Dimensional => {
                                     (" mm3/s", 0.1..=60.0, 0.5..=10.0, 1)
                                 }
                             };
@@ -1098,12 +1175,29 @@ impl SliceBearApp {
                                     .text(format!("Best Fan-Lead Band ({selected_ms} ms)")),
                             )
                             .on_hover_text("Zero-based band index (0 = bottom band, 3 = top band) with the cleanest cooling response. Writes blower spinup_ms to your printer profile.");
+                        } else if self.calibration.kind == CalibrationUiKind::Dimensional {
+                            ui.add(egui::DragValue::new(&mut self.calibration.dim_meas_x).speed(0.02).range(20.0..=60.0).prefix("Measured X: ").suffix(" mm"));
+                            ui.add(egui::DragValue::new(&mut self.calibration.dim_meas_y).speed(0.02).range(10.0..=40.0).prefix("Measured Y: ").suffix(" mm"));
+                            ui.add(egui::DragValue::new(&mut self.calibration.dim_meas_hole).speed(0.02).range(5.0..=15.0).prefix("10 mm Bore: ").suffix(" mm"));
+                            ui.add(egui::DragValue::new(&mut self.calibration.dim_base_lip).speed(0.02).range(0.0..=2.0).prefix("Base lip flare: ").suffix(" mm"));
+                        } else if self.calibration.kind == CalibrationUiKind::VfaSweep {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::DragValue::new(&mut self.calibration.vfa_band_lo).speed(1.0).range(10.0..=350.0).prefix("Avoid lo: ").suffix(" mm/s"));
+                                ui.add(egui::DragValue::new(&mut self.calibration.vfa_band_hi).speed(1.0).range(15.0..=400.0).prefix("hi: ").suffix(" mm/s"));
+                            });
                         } else {
                             let (result_range, result_decimals, result_suffix) =
                                 match self.calibration.kind {
                                     CalibrationUiKind::Temp => (150.0..=300.0, 0, " C"),
                                     CalibrationUiKind::Pa => (0.0..=0.2, 3, ""),
-                                    CalibrationUiKind::Flow | CalibrationUiKind::Fingerprint | CalibrationUiKind::QuickTemp | CalibrationUiKind::QuickRetract => {
+                                    CalibrationUiKind::FlowRatio => (0.7..=1.3, 3, "x"),
+                                    CalibrationUiKind::FirstLayer => (0.7..=1.5, 3, "x"),
+                                    CalibrationUiKind::Flow
+                                    | CalibrationUiKind::Fingerprint
+                                    | CalibrationUiKind::QuickTemp
+                                    | CalibrationUiKind::QuickRetract
+                                    | CalibrationUiKind::Dimensional
+                                    | CalibrationUiKind::VfaSweep => {
                                         (0.1..=60.0, 1, " mm3/s")
                                     }
                                 };
@@ -1303,6 +1397,67 @@ impl SliceBearApp {
             }
             return;
         }
+        if self.calibration.kind == CalibrationUiKind::Dimensional {
+            let cal = calibration::compute_dimensional_calibration(
+                40.0,
+                self.calibration.dim_meas_x,
+                20.0,
+                self.calibration.dim_meas_y,
+                10.0,
+                self.calibration.dim_meas_hole,
+                self.calibration.dim_base_lip,
+            );
+            match calibration::write_dimensional_results(
+                &self.config_dir,
+                &profile,
+                &self.material_id,
+                cal,
+            ) {
+                Ok(_) => {
+                    self.reload_catalog();
+                    self.sync_edits_from_catalog();
+                    self.mark_settings_stale();
+                    let msg = format!(
+                        "Saved shrinkage {:.2}%, hole comp {:.3} mm, elephant foot {:.3} mm",
+                        cal.shrinkage_xy_pct,
+                        cal.xy_hole_compensation_mm,
+                        cal.elephant_foot_compensation_mm
+                    );
+                    self.calibration.status = Some(msg.clone());
+                    self.set_notice(Notice::Info(msg));
+                }
+                Err(error) => {
+                    self.calibration.status = Some(format!("Write failed: {error}"));
+                }
+            }
+            return;
+        }
+        if self.calibration.kind == CalibrationUiKind::VfaSweep {
+            match calibration::append_vfa_band(
+                &self.config_dir,
+                &profile,
+                self.calibration.vfa_band_lo,
+                self.calibration.vfa_band_hi,
+            ) {
+                Ok(_) => {
+                    self.reload_catalog();
+                    self.sync_edits_from_catalog();
+                    self.mark_settings_stale();
+                    let msg = format!(
+                        "Added VFA dodge band [{:.1}, {:.1}] mm/s to {}.toml",
+                        self.calibration.vfa_band_lo,
+                        self.calibration.vfa_band_hi,
+                        profile.machine.id
+                    );
+                    self.calibration.status = Some(msg.clone());
+                    self.set_notice(Notice::Info(msg));
+                }
+                Err(error) => {
+                    self.calibration.status = Some(format!("Write failed: {error}"));
+                }
+            }
+            return;
+        }
         if self.calibration.kind == CalibrationUiKind::Fingerprint {
             let meas = slicebear_core::solver::fingerprint::FingerprintMeasurement {
                 clean_flow_z_mm: self.calibration.fp_flow_z,
@@ -1364,7 +1519,14 @@ impl SliceBearApp {
                         calibration::CalibrationResultKind::WipeMm => {
                             spool.wipe_mm = Some(write.value);
                         }
-                        calibration::CalibrationResultKind::HardwareFingerprint => {}
+                        calibration::CalibrationResultKind::FlowRatio => {
+                            spool.flow_ratio = Some(write.value);
+                        }
+                        calibration::CalibrationResultKind::FirstLayerFlowRatio
+                        | calibration::CalibrationResultKind::FirstLayerZOffset
+                        | calibration::CalibrationResultKind::Dimensional
+                        | calibration::CalibrationResultKind::VfaBand
+                        | calibration::CalibrationResultKind::HardwareFingerprint => {}
                     })
                     .map(|name| format!(" + spool '{name}'"))
                     .unwrap_or_default();
