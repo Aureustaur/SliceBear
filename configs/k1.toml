@@ -78,6 +78,11 @@ overhang_boost_enabled = false
 fan_lead_time_ms = 300.0
 min_layer_time_s = 8.0
 min_print_speed_mm_s = 15.0
+has_aux_fan = true
+aux_fan_index = 2
+has_exhaust_fan = true
+exhaust_fan_index = 3
+has_chamber_heater = false
 
 [probe]
 # Rooted K1 START_PRINT typically runs KAMP BED_MESH_CALIBRATE itself.

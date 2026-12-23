@@ -334,10 +334,39 @@ pub struct Cooling {
     /// Speed floor when slowing a layer down to meet `min_layer_time_s`, in mm/s.
     #[serde(default = "default_min_print_speed_mm_s")]
     pub min_print_speed_mm_s: f64,
+    /// Enclosed CoreXY auxiliary side fan (e.g., Creality K1 `M106 P2`).
+    #[serde(default)]
+    pub has_aux_fan: bool,
+    #[serde(default = "default_aux_fan_index")]
+    pub aux_fan_index: u8,
+    /// Chamber exhaust fan (e.g., Creality K1 `M106 P3`).
+    #[serde(default)]
+    pub has_exhaust_fan: bool,
+    #[serde(default = "default_exhaust_fan_index")]
+    pub exhaust_fan_index: u8,
+    /// Active chamber heater controlled via `M141` / `M191`.
+    #[serde(default)]
+    pub has_chamber_heater: bool,
 }
 
 fn default_min_print_speed_mm_s() -> f64 {
     15.0
+}
+
+fn default_aux_fan_index() -> u8 {
+    2
+}
+
+fn default_exhaust_fan_index() -> u8 {
+    3
+}
+
+fn default_brim_type() -> String {
+    "full".to_string()
+}
+
+fn default_mouse_ear_radius_mm() -> f64 {
+    8.0
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -418,6 +447,16 @@ pub struct PrintConfig {
     /// Extrusion multiplier for bridge paths (solid infill over open air).
     #[serde(default = "default_bridge_flow_ratio")]
     pub bridge_flow_ratio: f64,
+    /// Brim style: `"full"` wraps the entire footprint; `"mouse_ears"` places circular
+    /// tabs only at sharp convex outer corners.
+    #[serde(default = "default_brim_type")]
+    pub brim_type: String,
+    /// Radius of each mouse-ear corner tab in millimetres when `brim_type = "mouse_ears"`.
+    #[serde(default = "default_mouse_ear_radius_mm")]
+    pub mouse_ear_radius_mm: f64,
+    /// Print a single-wall draft shield around the part's full-height footprint.
+    #[serde(default)]
+    pub draft_shield: bool,
     /// Generate organic (tree) supports under unsupported overhangs. Off by default so
     /// fixed slices keep their existing toolpaths; enable it here or with `--supports`.
     #[serde(default)]
@@ -961,6 +1000,24 @@ pub struct Material {
     pub support_interface_spacing_mm: f64,
     pub auto_brim_mm: f64,
     pub first_layer_z_offset_mm: f64,
+    /// Auxiliary side-fan speed percentage (0..=100) for printers with `has_aux_fan = true`.
+    #[serde(default)]
+    pub aux_fan_pct: f64,
+    /// Chamber exhaust fan speed percentage (0..=100) during printing.
+    #[serde(default)]
+    pub exhaust_fan_pct: f64,
+    /// Chamber exhaust fan speed percentage (0..=100) at print end for fume purge.
+    #[serde(default)]
+    pub end_exhaust_fan_pct: f64,
+    /// Target chamber temperature in °C (0 disables). Active heaters emit `M141`/`M191`.
+    #[serde(default)]
+    pub chamber_temp_c: f64,
+    /// Bed heat-soak dwell before printing, in minutes (0 disables).
+    #[serde(default)]
+    pub heat_soak_min: f64,
+    /// Linear XY cooling shrinkage compensation percentage (0..=5%, e.g. 0.6 for ASA).
+    #[serde(default)]
+    pub shrinkage_xy_pct: f64,
     /// Extrusion multiplier applied to all layers (1.0 = 100%).
     #[serde(default = "default_flow_ratio")]
     pub flow_ratio: f64,
@@ -1031,6 +1088,18 @@ pub struct MaterialOverride {
     pub flow_ratio: Option<f64>,
     #[serde(default)]
     pub first_layer_flow_ratio: Option<f64>,
+    #[serde(default)]
+    pub aux_fan_pct: Option<f64>,
+    #[serde(default)]
+    pub exhaust_fan_pct: Option<f64>,
+    #[serde(default)]
+    pub end_exhaust_fan_pct: Option<f64>,
+    #[serde(default)]
+    pub chamber_temp_c: Option<f64>,
+    #[serde(default)]
+    pub heat_soak_min: Option<f64>,
+    #[serde(default)]
+    pub shrinkage_xy_pct: Option<f64>,
 }
 
 fn require(condition: bool, message: impl Into<String>) -> Result<()> {
@@ -1860,6 +1929,16 @@ impl PrintConfig {
             "print.gradual_infill_step_height_mm",
         )?;
         in_range(self.bridge_flow_ratio, 0.5, 1.5, "print.bridge_flow_ratio")?;
+        require(
+            matches!(self.brim_type.as_str(), "full" | "mouse_ears"),
+            "print.brim_type must be 'full' or 'mouse_ears'",
+        )?;
+        in_range(
+            self.mouse_ear_radius_mm,
+            2.0,
+            25.0,
+            "print.mouse_ear_radius_mm",
+        )?;
         in_range(
             self.tree_min_overhang_area_mm2,
             0.0,
@@ -2222,6 +2301,12 @@ impl Material {
             "support_interface_spacing_mm",
         )?;
         in_range(self.auto_brim_mm, 0.0, 20.0, "auto_brim_mm")?;
+        in_range(self.aux_fan_pct, 0.0, 100.0, "aux_fan_pct")?;
+        in_range(self.exhaust_fan_pct, 0.0, 100.0, "exhaust_fan_pct")?;
+        in_range(self.end_exhaust_fan_pct, 0.0, 100.0, "end_exhaust_fan_pct")?;
+        in_range(self.chamber_temp_c, 0.0, 90.0, "chamber_temp_c")?;
+        in_range(self.heat_soak_min, 0.0, 60.0, "heat_soak_min")?;
+        in_range(self.shrinkage_xy_pct, 0.0, 5.0, "shrinkage_xy_pct")?;
         in_range(
             self.first_layer_z_offset_mm,
             -0.2,
@@ -2310,6 +2395,24 @@ impl Material {
             if let Some(value) = over.first_layer_flow_ratio {
                 in_range(value, 0.5, 1.5, "override first_layer_flow_ratio")?;
             }
+            if let Some(value) = over.aux_fan_pct {
+                in_range(value, 0.0, 100.0, "override aux_fan_pct")?;
+            }
+            if let Some(value) = over.exhaust_fan_pct {
+                in_range(value, 0.0, 100.0, "override exhaust_fan_pct")?;
+            }
+            if let Some(value) = over.end_exhaust_fan_pct {
+                in_range(value, 0.0, 100.0, "override end_exhaust_fan_pct")?;
+            }
+            if let Some(value) = over.chamber_temp_c {
+                in_range(value, 0.0, 90.0, "override chamber_temp_c")?;
+            }
+            if let Some(value) = over.heat_soak_min {
+                in_range(value, 0.0, 60.0, "override heat_soak_min")?;
+            }
+            if let Some(value) = over.shrinkage_xy_pct {
+                in_range(value, 0.0, 5.0, "override shrinkage_xy_pct")?;
+            }
         }
         Ok(())
     }
@@ -2386,6 +2489,24 @@ impl Material {
             }
             if let Some(v) = over.first_layer_flow_ratio {
                 material.first_layer_flow_ratio = v;
+            }
+            if let Some(v) = over.aux_fan_pct {
+                material.aux_fan_pct = v;
+            }
+            if let Some(v) = over.exhaust_fan_pct {
+                material.exhaust_fan_pct = v;
+            }
+            if let Some(v) = over.end_exhaust_fan_pct {
+                material.end_exhaust_fan_pct = v;
+            }
+            if let Some(v) = over.chamber_temp_c {
+                material.chamber_temp_c = v;
+            }
+            if let Some(v) = over.heat_soak_min {
+                material.heat_soak_min = v;
+            }
+            if let Some(v) = over.shrinkage_xy_pct {
+                material.shrinkage_xy_pct = v;
             }
         }
         material.overrides.clear();

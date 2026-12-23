@@ -143,6 +143,11 @@ pub struct Overrides {
     /// explicit choice wins in both directions.
     pub supports: Option<bool>,
     pub brim_width_mm: Option<f64>,
+    pub brim_type: Option<String>,
+    pub mouse_ear_radius_mm: Option<f64>,
+    pub draft_shield: Option<bool>,
+    pub heat_soak_min: Option<f64>,
+    pub shrinkage_xy_pct: Option<f64>,
     pub skirt_loops: Option<u32>,
     /// Optional runtime override for XY hole compensation in millimetres.
     pub xy_hole_compensation_mm: Option<f64>,
@@ -444,6 +449,12 @@ fn slice_impl(
             material.linear_advance_k = Some(pa.clamp(0.0, 2.0));
         }
     }
+    if let Some(heat_soak) = request.overrides.heat_soak_min {
+        material.heat_soak_min = heat_soak;
+    }
+    if let Some(shrink) = request.overrides.shrinkage_xy_pct {
+        material.shrinkage_xy_pct = shrink;
+    }
     material.validate()?;
     let warnings = material.temperature_warnings();
     // A [print.materials.*] block that names no material would be dead weight and, worse,
@@ -685,6 +696,25 @@ fn slice_impl(
             .brim_width_mm
             .unwrap_or(material.auto_brim_mm)
             .clamp(0.0, 20.0),
+        brim_type: match request
+            .overrides
+            .brim_type
+            .as_deref()
+            .unwrap_or(&machine.profile.print.brim_type)
+        {
+            "mouse_ears" => planner::BrimType::MouseEars,
+            _ => planner::BrimType::Full,
+        },
+        mouse_ear_radius_mm: request
+            .overrides
+            .mouse_ear_radius_mm
+            .unwrap_or(machine.profile.print.mouse_ear_radius_mm)
+            .clamp(2.0, 25.0),
+        draft_shield: request
+            .overrides
+            .draft_shield
+            .unwrap_or(machine.profile.print.draft_shield),
+        shrinkage_xy_pct: material.shrinkage_xy_pct.clamp(0.0, 5.0),
         skirt_loops: request
             .overrides
             .skirt_loops

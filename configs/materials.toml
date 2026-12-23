@@ -107,6 +107,9 @@ fan_max_pct = 100
 bridge_fan_pct = 100
 disable_fan_first_layers = 2
 full_fan_speed_layer = 4
+aux_fan_pct = 70.0
+exhaust_fan_pct = 30.0
+end_exhaust_fan_pct = 0.0
 
 [materials.pla_plus]
 name = "PLA+"
@@ -195,6 +198,9 @@ max_volumetric_flow_mm3_s = 16.0
 fan_min_pct = 15
 fan_max_pct = 35
 bridge_fan_pct = 50
+aux_fan_pct = 0.0
+exhaust_fan_pct = 0.0
+end_exhaust_fan_pct = 0.0
 
 [materials.asa]
 name = "ASA"
@@ -217,6 +223,7 @@ support_z_gap_mm = 0.22
 support_interface_layers = 3
 support_interface_spacing_mm = 0.50
 auto_brim_mm = 5.0
+shrinkage_xy_pct = 0.6           # typical ASA cooling shrinkage (~0.6%)
 first_layer_flow_ratio = 1.05
 first_layer_z_offset_mm = 0.0
 density_g_cm3 = 1.07
@@ -242,6 +249,10 @@ bridge_fan_pct = 25
 disable_fan_first_layers = 4
 full_fan_speed_layer = 6
 auto_brim_mm = 5.0
+aux_fan_pct = 0.0
+exhaust_fan_pct = 0.0
+end_exhaust_fan_pct = 80.0
+chamber_temp_c = 50.0
 
 [materials.asa.overrides.3dls]
 bed_temp_c = 100

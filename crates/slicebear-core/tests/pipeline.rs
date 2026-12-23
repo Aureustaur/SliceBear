@@ -3363,6 +3363,22 @@ fn asa_slices_cleanly_on_bearpole_3dls_and_k1() {
                     "K1 ASA start macro mismatch"
                 );
                 assert!(gcode.contains("END_PRINT"), "K1 ASA end macro missing");
+                assert!(
+                    gcode.contains("M106 P2 S0 ; aux fan off for first layers"),
+                    "K1 ASA must disable aux fan"
+                );
+                assert!(
+                    gcode.contains("M106 P3 S0 ; chamber exhaust fan"),
+                    "K1 ASA must hold exhaust fan off during print"
+                );
+                assert!(
+                    gcode.contains("M106 P3 S204 ; post-print fume exhaust"),
+                    "K1 ASA must vent fumes at print end"
+                );
+                assert!(
+                    gcode.contains("; chamber target: 50 C (passive enclosure)"),
+                    "K1 ASA must note passive chamber target"
+                );
             }
             "bearpole" => {
                 assert!(
@@ -3373,4 +3389,57 @@ fn asa_slices_cleanly_on_bearpole_3dls_and_k1() {
             _ => {}
         }
     }
+}
+
+#[test]
+fn mouse_ear_brim_draft_shield_heat_soak_and_xy_shrinkage_work() {
+    let dir = work_dir("asa-features");
+    let model = dir.join("box100.stl");
+    write_ascii_box(&model, 100.0, 100.0, 1.0);
+    let output = dir.join("out.gcode");
+    let report = slice(&SliceRequest {
+        model,
+        config_dir: paths::config_dir(),
+        machine_id: "k1".to_string(),
+        material_id: "asa".to_string(),
+        preset: Preset::Functional,
+        output: output.clone(),
+        overrides: Overrides {
+            brim_type: Some("mouse_ears".to_string()),
+            mouse_ear_radius_mm: Some(8.0),
+            draft_shield: Some(true),
+            heat_soak_min: Some(1.0),
+            shrinkage_xy_pct: Some(0.6),
+            ..Overrides::default()
+        },
+        dispatch: false,
+    })
+    .unwrap();
+    assert!(report.layers > 1);
+    let gcode = std::fs::read_to_string(&output).unwrap();
+    assert_clean_gcode(&gcode);
+    assert!(
+        gcode.contains("G4 P60000 ; bed heat soak (1.0 min)"),
+        "heat soak dwell missing"
+    );
+    assert!(gcode.contains("; TYPE:brim"), "mouse-ear brim missing");
+    // Draft shield emits a skirt loop on every layer, not only Layer 0.
+    let skirt_sections = gcode.lines().filter(|l| l.trim() == "; TYPE:skirt").count();
+    assert_eq!(
+        skirt_sections, report.layers,
+        "draft shield must emit skirt on every layer"
+    );
+    // 100 mm scaled by 1 / (1 - 0.006) ≈ 100.604 mm (+/- 50.302 mm around center 110).
+    let max_x = gcode
+        .lines()
+        .filter(|l| l.starts_with("G1 X") && l.contains(" E"))
+        .filter_map(|l| {
+            l.split_whitespace()
+                .find_map(|w| w.strip_prefix('X').and_then(|v| v.parse::<f64>().ok()))
+        })
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        max_x > 160.0,
+        "expected XY shrinkage scaling to push outer wall beyond 160 mm, got {max_x}"
+    );
 }

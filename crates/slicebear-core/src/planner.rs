@@ -103,6 +103,14 @@ pub struct PlanSettings {
     pub support_interface_spacing_mm: f64,
     /// Brim width in millimetres. Zero disables the brim.
     pub auto_brim_mm: f64,
+    /// Full contour brim or sharp-corner mouse-ear tabs.
+    pub brim_type: BrimType,
+    /// Radius of each mouse-ear tab (mm).
+    pub mouse_ear_radius_mm: f64,
+    /// Single-wall full-height draft shield skirt.
+    pub draft_shield: bool,
+    /// Linear XY cooling shrinkage compensation percentage (0..=5%).
+    pub shrinkage_xy_pct: f64,
     /// Number of priming skirt loops printed on Layer 0 when brim is disabled.
     pub skirt_loops: u32,
     /// Distance between the part outline and the first skirt loop (mm).
@@ -138,6 +146,13 @@ impl WallOrdering {
             WallOrdering::InnerOuterInner => "inner-outer-inner",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrimType {
+    #[default]
+    Full,
+    MouseEars,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,12 +337,60 @@ fn plan_core(
         indexed_shapes: geom::IndexedShapes,
     }
 
+    let shrinkage_layers: Vec<Shapes> = if settings.shrinkage_xy_pct > 0.0 {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for layer in layers {
+            for shape in &layer.shapes {
+                for ring in shape {
+                    for p in ring {
+                        min_x = min_x.min(p[0]);
+                        min_y = min_y.min(p[1]);
+                        max_x = max_x.max(p[0]);
+                        max_y = max_y.max(p[1]);
+                    }
+                }
+            }
+        }
+        if min_x.is_finite() {
+            let cx = (min_x + max_x) * 0.5;
+            let cy = (min_y + max_y) * 0.5;
+            let scale = 1.0 / (1.0 - settings.shrinkage_xy_pct.clamp(0.0, 5.0) / 100.0);
+            layers
+                .iter()
+                .map(|layer| {
+                    layer
+                        .shapes
+                        .iter()
+                        .map(|shape| {
+                            shape
+                                .iter()
+                                .map(|ring| {
+                                    ring.iter()
+                                        .map(|p| {
+                                            [cx + (p[0] - cx) * scale, cy + (p[1] - cy) * scale]
+                                        })
+                                        .collect()
+                                })
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect()
+        } else {
+            layers.iter().map(|layer| layer.shapes.clone()).collect()
+        }
+    } else {
+        layers.iter().map(|layer| layer.shapes.clone()).collect()
+    };
+
     let contour_comp = settings.xy_contour_compensation_mm.clamp(-1.0, 1.0);
     let hole_comp = settings.xy_hole_compensation_mm.clamp(-1.0, 1.0);
-    let xy_compensated: Vec<Shapes> = layers
-        .iter()
-        .map(|layer| geom::offset_outer_and_holes(&layer.shapes, contour_comp, hole_comp))
-        .collect();
+    let xy_compensated: Vec<Shapes> = geom::par_map(&shrinkage_layers, |_, shapes| {
+        geom::offset_outer_and_holes(shapes, contour_comp, hole_comp)
+    });
     let compensated_layers: Vec<Shapes> = xy_compensated
         .iter()
         .enumerate()
@@ -344,6 +407,41 @@ fn plan_core(
             }
         })
         .collect();
+
+    let draft_shield_loops: Vec<Vec<Point>> = if settings.draft_shield {
+        let mut combined: Shapes = Vec::new();
+        for shapes in &compensated_layers {
+            if !shapes.is_empty() {
+                if combined.is_empty() {
+                    combined = shapes.clone();
+                } else {
+                    combined = union(&combined, shapes);
+                }
+            }
+        }
+        if combined.is_empty() {
+            Vec::new()
+        } else {
+            let shield_dist = settings.skirt_distance_mm + settings.width_mm * 0.5;
+            let mut expanded = outset(&combined, shield_dist);
+            if let Some(plate) = settings.plate {
+                let plate_safe = inset(&[plate.shape()], settings.width_mm * 0.5);
+                if !plate_safe.is_empty() {
+                    expanded = intersection(&expanded, &plate_safe);
+                }
+            }
+            expanded
+                .into_iter()
+                .filter_map(|shape| {
+                    let outer = shape.first()?;
+                    let pts = geom::clean_contour(outer);
+                    (pts.len() >= 3 && geom::signed_area(&pts).abs() >= 1e-4).then_some(pts)
+                })
+                .collect()
+        }
+    } else {
+        Vec::new()
+    };
 
     // Phase A (parallel across CPU cores, deterministic): perform all per-layer
     // polygon offsets, boolean differences, infill generation, and overhang/bridge
@@ -387,7 +485,25 @@ fn plan_core(
 
         let compensated = compensated_layers[index].as_slice();
         let mut skirt_paths: Vec<PlannedPath> = Vec::new();
-        if is_first
+        if settings.draft_shield && !draft_shield_loops.is_empty() {
+            for points in &draft_shield_loops {
+                skirt_paths.push(PlannedPath {
+                    role: Role::Skirt,
+                    points: points.clone(),
+                    closed: true,
+                    width_mm: width,
+                    crosses_boundary: false,
+                    overhang: false,
+                    bridge: false,
+                    scarf_seam: false,
+                    object: None,
+                    overhang_ratio: 0.0,
+                    point_overhang: Vec::new(),
+                    point_widths_mm: Vec::new(),
+                    point_z_mm: Vec::new(),
+                });
+            }
+        } else if is_first
             && settings.skirt_loops > 0
             && settings.auto_brim_mm <= 0.0
             && !compensated.is_empty()
@@ -431,38 +547,76 @@ fn plan_core(
 
         let mut brim_paths: Vec<PlannedPath> = Vec::new();
         if is_first && settings.auto_brim_mm > 0.0 {
-            let mut distance = width * 0.5;
-            let mut loops = 0;
-            while distance <= settings.auto_brim_mm + 1e-9 && loops < 24 {
-                let mut expanded = outset(compensated, distance);
-                if let Some(plate) = settings.plate {
-                    expanded = intersection(&expanded, &[plate.shape()]);
-                }
-                for shape in expanded {
-                    for contour in shape {
-                        let points = geom::clean_contour(&contour);
-                        if points.len() < 3 || geom::signed_area(&points).abs() < 1e-4 {
-                            continue;
-                        }
-                        brim_paths.push(PlannedPath {
-                            role: Role::Brim,
-                            points,
-                            closed: true,
-                            width_mm: width,
-                            crosses_boundary: false,
-                            overhang: false,
-                            bridge: false,
-                            scarf_seam: false,
-                            object: None,
-                            overhang_ratio: 0.0,
-                            point_overhang: Vec::new(),
-                            point_widths_mm: Vec::new(),
-                            point_z_mm: Vec::new(),
-                        });
+            if settings.brim_type == BrimType::MouseEars {
+                let ear_shapes =
+                    build_mouse_ear_brim(compensated, settings.mouse_ear_radius_mm, settings.plate);
+                let mut offset = width * 0.5;
+                let mut loops = 0;
+                while loops < 24 {
+                    let ring_shapes = inset(&ear_shapes, offset);
+                    if ring_shapes.is_empty() {
+                        break;
                     }
+                    for shape in ring_shapes {
+                        for contour in shape {
+                            let points = geom::clean_contour(&contour);
+                            if points.len() < 3 || geom::signed_area(&points).abs() < 1e-4 {
+                                continue;
+                            }
+                            brim_paths.push(PlannedPath {
+                                role: Role::Brim,
+                                points,
+                                closed: true,
+                                width_mm: width,
+                                crosses_boundary: false,
+                                overhang: false,
+                                bridge: false,
+                                scarf_seam: false,
+                                object: None,
+                                overhang_ratio: 0.0,
+                                point_overhang: Vec::new(),
+                                point_widths_mm: Vec::new(),
+                                point_z_mm: Vec::new(),
+                            });
+                        }
+                    }
+                    offset += bead_spacing;
+                    loops += 1;
                 }
-                distance += bead_spacing;
-                loops += 1;
+            } else {
+                let mut distance = width * 0.5;
+                let mut loops = 0;
+                while distance <= settings.auto_brim_mm + 1e-9 && loops < 24 {
+                    let mut expanded = outset(compensated, distance);
+                    if let Some(plate) = settings.plate {
+                        expanded = intersection(&expanded, &[plate.shape()]);
+                    }
+                    for shape in expanded {
+                        for contour in shape {
+                            let points = geom::clean_contour(&contour);
+                            if points.len() < 3 || geom::signed_area(&points).abs() < 1e-4 {
+                                continue;
+                            }
+                            brim_paths.push(PlannedPath {
+                                role: Role::Brim,
+                                points,
+                                closed: true,
+                                width_mm: width,
+                                crosses_boundary: false,
+                                overhang: false,
+                                bridge: false,
+                                scarf_seam: false,
+                                object: None,
+                                overhang_ratio: 0.0,
+                                point_overhang: Vec::new(),
+                                point_widths_mm: Vec::new(),
+                                point_z_mm: Vec::new(),
+                            });
+                        }
+                    }
+                    distance += bead_spacing;
+                    loops += 1;
+                }
             }
         }
 
@@ -2364,6 +2518,90 @@ fn plan_auto_infill(
     (out, summary)
 }
 
+/// Build circular mouse-ear tab regions centered at sharp convex outer corners,
+/// unioned together, subtracted by the part footprint, and clipped to the build plate.
+fn build_mouse_ear_brim(
+    shapes: &[geom::Shape],
+    radius_mm: f64,
+    plate: Option<PlateBoundary>,
+) -> Shapes {
+    let radius = radius_mm.clamp(2.0, 25.0);
+    let min_sep_sq = (radius * 1.2).powi(2);
+    let mut centers: Vec<Point> = Vec::new();
+    for shape in shapes {
+        let Some(outer) = shape.first() else {
+            continue;
+        };
+        let n = outer.len();
+        if n < 3 {
+            continue;
+        }
+        let area_sign = if geom::signed_area(outer) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        for i in 0..n {
+            let prev = outer[(i + n - 1) % n];
+            let curr = outer[i];
+            let next = outer[(i + 1) % n];
+            let v1 = [curr[0] - prev[0], curr[1] - prev[1]];
+            let v2 = [next[0] - curr[0], next[1] - curr[1]];
+            let len1 = (v1[0] * v1[0] + v1[1] * v1[1]).sqrt();
+            let len2 = (v2[0] * v2[0] + v2[1] * v2[1]).sqrt();
+            if len1 < 1e-6 || len2 < 1e-6 {
+                continue;
+            }
+            let d1 = [v1[0] / len1, v1[1] / len1];
+            let d2 = [v2[0] / len2, v2[1] / len2];
+            let cross = d1[0] * d2[1] - d1[1] * d2[0];
+            let dot = (d1[0] * d2[0] + d1[1] * d2[1]).clamp(-1.0, 1.0);
+            let turn_deg = dot.acos().to_degrees();
+            // Convex corner on outer contour turns in the same sense as winding (area_sign).
+            // Interior angle < 135 deg corresponds to exterior turn_deg > 45 deg.
+            if cross * area_sign > 0.0 && turn_deg > 45.0 {
+                let too_close = centers.iter().any(|c| {
+                    let dx = curr[0] - c[0];
+                    let dy = curr[1] - c[1];
+                    dx * dx + dy * dy < min_sep_sq
+                });
+                if !too_close {
+                    centers.push(curr);
+                }
+            }
+        }
+    }
+    if centers.is_empty() {
+        return Vec::new();
+    }
+    let mut tabs: Shapes = Vec::new();
+    let segs = 24usize;
+    for center in centers {
+        let disc: Vec<Point> = (0..segs)
+            .map(|k| {
+                let angle = (k as f64 / segs as f64) * std::f64::consts::TAU;
+                [
+                    center[0] + radius * angle.cos(),
+                    center[1] + radius * angle.sin(),
+                ]
+            })
+            .collect();
+        let normalized = geom::normalize(&[disc]);
+        if !normalized.is_empty() {
+            if tabs.is_empty() {
+                tabs = normalized;
+            } else {
+                tabs = union(&tabs, &normalized);
+            }
+        }
+    }
+    let mut trimmed = difference(&tabs, shapes);
+    if let Some(plate) = plate {
+        trimmed = intersection(&trimmed, &[plate.shape()]);
+    }
+    trimmed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2459,6 +2697,10 @@ mod tests {
             scarf_z_ramp_start_ratio: 0.5,
             support_interface_spacing_mm: 0.45,
             auto_brim_mm: 0.0,
+            brim_type: BrimType::Full,
+            mouse_ear_radius_mm: 8.0,
+            draft_shield: false,
+            shrinkage_xy_pct: 0.0,
             skirt_loops: 0,
             skirt_distance_mm: 3.0,
             first_layer_z_offset_mm: 0.0,

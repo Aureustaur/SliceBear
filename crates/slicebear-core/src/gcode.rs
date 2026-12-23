@@ -682,6 +682,42 @@ impl<'a> Emitter<'a> {
         let end = self.render(&self.input.machine.profile.gcode.end);
         self.out.push_str(&start);
         self.out.push('\n');
+        let cooling = &self.input.machine.profile.cooling;
+        let material = self.input.material;
+        if material.chamber_temp_c > 0.5 {
+            if cooling.has_chamber_heater {
+                self.line(format!("M141 S{:.0}", material.chamber_temp_c));
+                self.line(format!(
+                    "M191 S{:.0} ; wait for chamber",
+                    material.chamber_temp_c
+                ));
+            } else {
+                self.comment(format!(
+                    "chamber target: {:.0} C (passive enclosure)",
+                    material.chamber_temp_c
+                ));
+            }
+        }
+        if material.heat_soak_min > 0.01 {
+            let soak_ms = (material.heat_soak_min * 60_000.0).round() as u64;
+            self.line(format!(
+                "G4 P{soak_ms} ; bed heat soak ({:.1} min)",
+                material.heat_soak_min
+            ));
+        }
+        if cooling.has_aux_fan {
+            self.line(format!(
+                "M106 P{} S0 ; aux fan off for first layers",
+                cooling.aux_fan_index
+            ));
+        }
+        if cooling.has_exhaust_fan {
+            let pwm = fan_pwm(material.exhaust_fan_pct);
+            self.line(format!(
+                "M106 P{} S{pwm} ; chamber exhaust fan",
+                cooling.exhaust_fan_index
+            ));
+        }
         // The start macro homes and heats, so the mesh runs after it. The macro must not
         // mesh too, or the bed is probed twice.
         if self.input.machine.profile.probe.mesh_in_gcode {
@@ -748,6 +784,14 @@ impl<'a> Emitter<'a> {
             self.set_layer(layer_z)?;
             let base_fan = self.fan_pct(print_index);
             self.set_fan(base_fan)?;
+            if self.input.machine.profile.cooling.has_aux_fan
+                && print_index == self.input.material.disable_fan_first_layers as usize
+                && self.input.material.aux_fan_pct > 0.5
+            {
+                let aux_idx = self.input.machine.profile.cooling.aux_fan_index;
+                let aux_pwm = fan_pwm(self.input.material.aux_fan_pct);
+                self.line(format!("M106 P{aux_idx} S{aux_pwm} ; aux fan"));
+            }
             let bridge_fan = self.input.material.bridge_fan_pct.clamp(0.0, 100.0);
             let boost_pct = self.input.machine.profile.cooling.overhang_boost_pct;
             let lead_s = self.input.machine.profile.cooling.fan_lead_time_ms.max(0.0) / 1000.0;
@@ -1055,6 +1099,19 @@ impl<'a> Emitter<'a> {
             && self.input.machine.profile.machine.firmware == Firmware::Marlin
         {
             self.line("M486 S-1 ; no object is printing");
+        }
+        if self.input.machine.profile.cooling.has_aux_fan {
+            self.line(format!(
+                "M106 P{} S0 ; aux fan off",
+                self.input.machine.profile.cooling.aux_fan_index
+            ));
+        }
+        if self.input.machine.profile.cooling.has_exhaust_fan {
+            let end_pwm = fan_pwm(self.input.material.end_exhaust_fan_pct);
+            self.line(format!(
+                "M106 P{} S{end_pwm} ; post-print fume exhaust",
+                self.input.machine.profile.cooling.exhaust_fan_index
+            ));
         }
         self.out.push_str(&end);
         self.out.push('\n');
@@ -3666,6 +3723,10 @@ mod tests {
             scarf_z_ramp_start_ratio: 0.5,
             support_interface_spacing_mm: 0.45,
             auto_brim_mm: 0.0,
+            brim_type: crate::planner::BrimType::Full,
+            mouse_ear_radius_mm: 8.0,
+            draft_shield: false,
+            shrinkage_xy_pct: 0.0,
             skirt_loops: 0,
             skirt_distance_mm: 3.0,
             first_layer_z_offset_mm: 0.0,
@@ -3769,6 +3830,10 @@ mod tests {
             scarf_z_ramp_start_ratio: 0.5,
             support_interface_spacing_mm: 0.45,
             auto_brim_mm: 0.0,
+            brim_type: crate::planner::BrimType::Full,
+            mouse_ear_radius_mm: 8.0,
+            draft_shield: false,
+            shrinkage_xy_pct: 0.0,
             skirt_loops: 0,
             skirt_distance_mm: 3.0,
             first_layer_z_offset_mm: 0.0,
@@ -4145,6 +4210,10 @@ mod tests {
             scarf_z_ramp_start_ratio: 0.5,
             support_interface_spacing_mm: 0.45,
             auto_brim_mm: 0.0,
+            brim_type: crate::planner::BrimType::Full,
+            mouse_ear_radius_mm: 8.0,
+            draft_shield: false,
+            shrinkage_xy_pct: 0.0,
             skirt_loops: 0,
             skirt_distance_mm: 3.0,
             first_layer_z_offset_mm: 0.0,

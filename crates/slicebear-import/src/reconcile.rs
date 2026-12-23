@@ -720,6 +720,9 @@ fn build_machine_profile(
         gradual_infill_steps: 0,
         gradual_infill_step_height_mm: 1.0,
         bridge_flow_ratio: 1.0,
+        brim_type: "full".to_string(),
+        mouse_ear_radius_mm: 8.0,
+        draft_shield: false,
         layer_height_mm: None,
         perimeters: None,
         presets: preset_prints,
@@ -903,6 +906,11 @@ fn cooling_config(cooling_type: &str, min_spin_floor_pct: f64, max_power_cap_pct
         fan_lead_time_ms: 0.0,
         min_layer_time_s: 0.0,
         min_print_speed_mm_s: 15.0,
+        has_aux_fan: false,
+        aux_fan_index: 2,
+        has_exhaust_fan: false,
+        exhaust_fan_index: 3,
+        has_chamber_heater: false,
     }
 }
 
@@ -1169,6 +1177,12 @@ fn reconcile_materials(
                 .first_layer_z_offset_mm
                 .unwrap_or(0.0)
                 .clamp(-0.2, 0.2),
+            aux_fan_pct: 0.0,
+            exhaust_fan_pct: 0.0,
+            end_exhaust_fan_pct: 0.0,
+            chamber_temp_c: 0.0,
+            heat_soak_min: 0.0,
+            shrinkage_xy_pct: 0.0,
             flow_ratio: 1.0,
             first_layer_flow_ratio: 1.05,
             // A vendor bundle gives no filament price or density; 1.24 g/cm3 is the

@@ -27,9 +27,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Slice an STL, OBJ or 3MF mesh into machine-specific G-code.
-    Slice(SliceArgs),
+    Slice(Box<SliceArgs>),
     /// Generate a standalone calibration tower (temp, pa, or flow).
-    Calibrate(CalibrateArgs),
+    Calibrate(Box<CalibrateArgs>),
     /// Repair an STL, OBJ or 3MF mesh and write a binary STL.
     Repair(RepairArgs),
 }
@@ -196,6 +196,26 @@ struct SliceArgs {
     #[arg(long, value_name = "COUNT")]
     skirt_loops: Option<u32>,
 
+    /// Brim style: full or mouse_ears.
+    #[arg(long, value_name = "TYPE")]
+    brim_type: Option<String>,
+
+    /// Mouse-ear tab radius in millimetres when --brim-type mouse_ears is set.
+    #[arg(long, value_name = "MM")]
+    mouse_ear_radius: Option<f64>,
+
+    /// Print a single-wall draft shield around the full height of the part.
+    #[arg(long)]
+    draft_shield: bool,
+
+    /// Bed heat-soak dwell before printing, in minutes.
+    #[arg(long, value_name = "MIN")]
+    heat_soak_min: Option<f64>,
+
+    /// Linear XY cooling shrinkage compensation percentage (e.g. 0.6 for ASA).
+    #[arg(long, value_name = "PCT")]
+    shrinkage_xy: Option<f64>,
+
     /// Run a low-flow ironing pass over exposed top solid surfaces.
     #[arg(long)]
     ironing: bool,
@@ -280,8 +300,8 @@ struct SliceArgs {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Slice(args) => run(args),
-        Command::Calibrate(args) => run_calibrate(args),
+        Command::Slice(args) => run(*args),
+        Command::Calibrate(args) => run_calibrate(*args),
         Command::Repair(args) => run_repair(args),
     }
 }
@@ -450,6 +470,11 @@ fn run(args: SliceArgs) -> Result<()> {
         output: args.output,
         overrides: Overrides {
             brim_width_mm: None,
+            brim_type: args.brim_type,
+            mouse_ear_radius_mm: args.mouse_ear_radius,
+            draft_shield: args.draft_shield.then_some(true),
+            heat_soak_min: args.heat_soak_min,
+            shrinkage_xy_pct: args.shrinkage_xy,
             skirt_loops: args.skirt_loops,
             xy_hole_compensation_mm: args.xy_hole_compensation,
             xy_contour_compensation_mm: args.xy_contour_compensation,

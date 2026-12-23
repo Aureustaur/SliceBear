@@ -1261,6 +1261,39 @@ impl SliceBearApp {
                                 );
                                 changed |= row!(
                                     search,
+                                    "Brim style",
+                                    choice(
+                                        ui,
+                                        "ps-brim-type",
+                                        &mut self.print_edits.brim_type,
+                                        &[("full", "Full brim"), ("mouse_ears", "Mouse ears")]
+                                    )
+                                );
+                                if self.print_edits.brim_type == "mouse_ears" {
+                                    changed |= row!(
+                                        search,
+                                        "Mouse ear radius",
+                                        num(
+                                            ui,
+                                            "Mouse ear radius",
+                                            &mut self.print_edits.mouse_ear_radius_mm,
+                                            2.0..=25.0,
+                                            1,
+                                            " mm"
+                                        )
+                                    );
+                                }
+                                changed |= row!(
+                                    search,
+                                    "Draft shield",
+                                    check(
+                                        ui,
+                                        "Draft shield (full-height windbreak wall)",
+                                        &mut self.print_edits.draft_shield
+                                    )
+                                );
+                                changed |= row!(
+                                    search,
                                     "Iron top surfaces",
                                     check(
                                         ui,
@@ -1356,6 +1389,9 @@ impl SliceBearApp {
                             self.print_edits.infill_overlap_pct = base.infill_overlap_pct;
                             self.print_edits.skirt_loops = base.skirt_loops;
                             self.print_edits.skirt_distance_mm = base.skirt_distance_mm;
+                            self.print_edits.brim_type = base.brim_type.clone();
+                            self.print_edits.mouse_ear_radius_mm = base.mouse_ear_radius_mm;
+                            self.print_edits.draft_shield = base.draft_shield;
                             self.print_edits.ironing = base.ironing;
                             self.print_edits.fuzzy_skin_thickness_mm = base.fuzzy_skin_thickness_mm;
                             self.print_edits.fuzzy_skin_point_dist_mm =
@@ -2214,6 +2250,78 @@ impl SliceBearApp {
                             );
                             changed |= row!(
                                 search,
+                                "XY shrinkage compensation",
+                                num(
+                                    ui,
+                                    "XY shrinkage compensation",
+                                    &mut self.filament_edits.shrinkage_xy_pct,
+                                    0.0..=5.0,
+                                    2,
+                                    "%"
+                                )
+                            );
+                            changed |= row!(
+                                search,
+                                "Chamber target temp",
+                                num(
+                                    ui,
+                                    "Chamber target temp",
+                                    &mut self.filament_edits.chamber_temp_c,
+                                    0.0..=90.0,
+                                    0,
+                                    "°C"
+                                )
+                            );
+                            changed |= row!(
+                                search,
+                                "Bed heat-soak dwell",
+                                num(
+                                    ui,
+                                    "Bed heat-soak dwell",
+                                    &mut self.filament_edits.heat_soak_min,
+                                    0.0..=60.0,
+                                    1,
+                                    "min"
+                                )
+                            );
+                            changed |= row!(
+                                search,
+                                "Aux fan speed",
+                                num(
+                                    ui,
+                                    "Aux fan speed",
+                                    &mut self.filament_edits.aux_fan_pct,
+                                    0.0..=100.0,
+                                    0,
+                                    "%"
+                                )
+                            );
+                            changed |= row!(
+                                search,
+                                "Exhaust fan speed",
+                                num(
+                                    ui,
+                                    "Exhaust fan speed",
+                                    &mut self.filament_edits.exhaust_fan_pct,
+                                    0.0..=100.0,
+                                    0,
+                                    "%"
+                                )
+                            );
+                            changed |= row!(
+                                search,
+                                "Post-print fume exhaust",
+                                num(
+                                    ui,
+                                    "Post-print fume exhaust",
+                                    &mut self.filament_edits.end_exhaust_fan_pct,
+                                    0.0..=100.0,
+                                    0,
+                                    "%"
+                                )
+                            );
+                            changed |= row!(
+                                search,
                                 "Retraction multiplier",
                                 num(
                                     ui,
@@ -2338,6 +2446,12 @@ impl SliceBearApp {
                             self.filament_edits.flow_ratio = base.flow_ratio;
                             self.filament_edits.first_layer_flow_ratio =
                                 base.first_layer_flow_ratio;
+                            self.filament_edits.shrinkage_xy_pct = base.shrinkage_xy_pct;
+                            self.filament_edits.chamber_temp_c = base.chamber_temp_c;
+                            self.filament_edits.heat_soak_min = base.heat_soak_min;
+                            self.filament_edits.aux_fan_pct = base.aux_fan_pct;
+                            self.filament_edits.exhaust_fan_pct = base.exhaust_fan_pct;
+                            self.filament_edits.end_exhaust_fan_pct = base.end_exhaust_fan_pct;
                             self.filament_edits.first_layer_z_offset_mm =
                                 base.first_layer_z_offset_mm;
                             self.filament_edits.use_retract_override = base.use_retract_override;

@@ -5451,6 +5451,20 @@ impl SliceBearApp {
                 overhang_cooling: Some(self.print_edits.overhang_cooling),
                 supports: Some(self.supports),
                 brim_width_mm: Some(if self.brim { self.brim_width_mm } else { 0.0 }),
+                brim_type: self
+                    .print_edits
+                    .differs
+                    .then(|| self.print_edits.brim_type.clone()),
+                mouse_ear_radius_mm: self
+                    .print_edits
+                    .differs
+                    .then_some(self.print_edits.mouse_ear_radius_mm),
+                draft_shield: self
+                    .print_edits
+                    .differs
+                    .then_some(self.print_edits.draft_shield),
+                heat_soak_min: None,
+                shrinkage_xy_pct: None,
                 skirt_loops: self
                     .print_edits
                     .differs

@@ -87,6 +87,9 @@ pub struct PrintEdits {
     pub infill_overlap_pct: f64,
     pub skirt_loops: u32,
     pub skirt_distance_mm: f64,
+    pub brim_type: String,
+    pub mouse_ear_radius_mm: f64,
+    pub draft_shield: bool,
     pub overhang_cooling: bool,
     pub support_branch_spacing_mm: f64,
     pub support_trunk_diameter_mm: f64,
@@ -142,6 +145,9 @@ impl Default for PrintEdits {
             infill_overlap_pct: 25.0,
             skirt_loops: 1,
             skirt_distance_mm: 3.0,
+            brim_type: "full".to_string(),
+            mouse_ear_radius_mm: 8.0,
+            draft_shield: false,
             overhang_cooling: false,
             support_branch_spacing_mm: 6.0,
             support_trunk_diameter_mm: 6.0,
@@ -215,6 +221,9 @@ impl PrintEdits {
             infill_overlap_pct: resolved.print.infill_overlap_pct,
             skirt_loops: resolved.print.skirt_loops,
             skirt_distance_mm: resolved.print.skirt_distance_mm,
+            brim_type: resolved.print.brim_type.clone(),
+            mouse_ear_radius_mm: resolved.print.mouse_ear_radius_mm,
+            draft_shield: resolved.print.draft_shield,
             overhang_cooling: resolved.cooling.overhang_boost_enabled,
             support_branch_spacing_mm: resolved.print.tree_branch_spacing_mm,
             support_trunk_diameter_mm: resolved.print.tree_trunk_diameter_mm,
@@ -298,6 +307,12 @@ pub struct FilamentEdits {
     pub support_z_gap_mm: f64,
     pub support_interface_layers: u32,
     pub support_interface_spacing_mm: f64,
+    pub aux_fan_pct: f64,
+    pub exhaust_fan_pct: f64,
+    pub end_exhaust_fan_pct: f64,
+    pub chamber_temp_c: f64,
+    pub heat_soak_min: f64,
+    pub shrinkage_xy_pct: f64,
     pub dirty: bool,
 }
 
@@ -328,6 +343,12 @@ impl Default for FilamentEdits {
             support_z_gap_mm: 0.2,
             support_interface_layers: 3,
             support_interface_spacing_mm: 0.45,
+            aux_fan_pct: 0.0,
+            exhaust_fan_pct: 0.0,
+            end_exhaust_fan_pct: 0.0,
+            chamber_temp_c: 0.0,
+            heat_soak_min: 0.0,
+            shrinkage_xy_pct: 0.0,
             dirty: false,
         }
     }
@@ -361,6 +382,12 @@ impl FilamentEdits {
             support_z_gap_mm: r.support_z_gap_mm,
             support_interface_layers: r.support_interface_layers,
             support_interface_spacing_mm: r.support_interface_spacing_mm,
+            aux_fan_pct: r.aux_fan_pct,
+            exhaust_fan_pct: r.exhaust_fan_pct,
+            end_exhaust_fan_pct: r.end_exhaust_fan_pct,
+            chamber_temp_c: r.chamber_temp_c,
+            heat_soak_min: r.heat_soak_min,
+            shrinkage_xy_pct: r.shrinkage_xy_pct,
             dirty: false,
         }
     }
@@ -763,6 +790,31 @@ pub fn save_print_edits_to_machine(
         "print",
         "skirt_distance_mm",
         &format!("{:.1}", edits.skirt_distance_mm),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "brim_type",
+        &format!(
+            "\"{}\"",
+            if edits.brim_type == "mouse_ears" {
+                "mouse_ears"
+            } else {
+                "full"
+            }
+        ),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "mouse_ear_radius_mm",
+        &format!("{:.1}", edits.mouse_ear_radius_mm.clamp(2.0, 25.0)),
+    );
+    text = upsert_toml_key(
+        &text,
+        "print",
+        "draft_shield",
+        if edits.draft_shield { "true" } else { "false" },
     );
     text = upsert_toml_key(
         &text,
@@ -1313,6 +1365,42 @@ pub fn save_filament_edits(
         &section,
         "support_interface_spacing_mm",
         &format!("{:.2}", edits.support_interface_spacing_mm),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "aux_fan_pct",
+        &format!("{:.1}", edits.aux_fan_pct.clamp(0.0, 100.0)),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "exhaust_fan_pct",
+        &format!("{:.1}", edits.exhaust_fan_pct.clamp(0.0, 100.0)),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "end_exhaust_fan_pct",
+        &format!("{:.1}", edits.end_exhaust_fan_pct.clamp(0.0, 100.0)),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "chamber_temp_c",
+        &format!("{:.1}", edits.chamber_temp_c.clamp(0.0, 90.0)),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "heat_soak_min",
+        &format!("{:.1}", edits.heat_soak_min.clamp(0.0, 60.0)),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "shrinkage_xy_pct",
+        &format!("{:.2}", edits.shrinkage_xy_pct.clamp(0.0, 5.0)),
     );
 
     std::fs::write(&path, text).map_err(|e| format!("Cannot write {}: {e}", path.display()))
