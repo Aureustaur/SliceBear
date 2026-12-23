@@ -63,6 +63,15 @@ pub fn parse_moonraker_configfile(json: &str) -> Result<FirmwareSnapshot> {
         snap.nozzle_diameter_mm = jf64(e, "nozzle_diameter");
         snap.filament_diameter_mm = jf64(e, "filament_diameter");
         snap.pressure_advance = jf64(e, "pressure_advance");
+        snap.extruder_max_temp_c = jf64(e, "max_temp");
+    }
+    if let Some(b) = settings.get("heater_bed") {
+        snap.bed_max_temp_c = jf64(b, "max_temp");
+    }
+    if let Some(sp) = settings.get("gcode_macro start_print") {
+        if let Some(gcode) = jstr(sp, "gcode") {
+            snap.start_print_meshes_bed = gcode.to_ascii_lowercase().contains("bed_mesh_calibrate");
+        }
     }
     if let Some(r) = settings.get("firmware_retraction") {
         snap.retract_length_mm = jf64(r, "retract_length");
@@ -102,6 +111,14 @@ pub fn parse_printer_cfg(cfg: &str) -> FirmwareSnapshot {
         if current.is_empty() {
             continue;
         }
+        if current == "gcode_macro start_print"
+            && line.to_ascii_lowercase().contains("bed_mesh_calibrate")
+        {
+            sections
+                .entry(current.clone())
+                .or_default()
+                .insert("_meshes_bed".to_string(), "true".to_string());
+        }
         if let Some((k, v)) = line.split_once(':').or_else(|| line.split_once('=')) {
             sections
                 .entry(current.clone())
@@ -136,6 +153,9 @@ pub fn parse_printer_cfg(cfg: &str) -> FirmwareSnapshot {
         input_shaper_type_y: get_str("input_shaper", "shaper_type_y")
             .or_else(|| get_str("input_shaper", "shaper_type")),
         input_shaper_freq_y: get_f64("input_shaper", "shaper_freq_y"),
+        extruder_max_temp_c: get_f64("extruder", "max_temp"),
+        bed_max_temp_c: get_f64("heater_bed", "max_temp"),
+        start_print_meshes_bed: get_str("gcode_macro start_print", "_meshes_bed").is_some(),
     }
 }
 
@@ -218,5 +238,45 @@ retract_speed: 35
         assert_eq!(snap.max_accel_mm_s2, Some(4000.0));
         assert_eq!(snap.nozzle_diameter_mm, Some(0.4));
         assert_eq!(snap.retract_length_mm, Some(1.2));
+    }
+
+    #[test]
+    fn extracts_temp_limits_and_start_print_bed_mesh() {
+        let json = r#"{
+            "result": {
+                "status": {
+                    "configfile": {
+                        "settings": {
+                            "extruder": { "max_temp": 270.0 },
+                            "heater_bed": { "max_temp": 130.0 },
+                            "gcode_macro start_print": {
+                                "gcode": "G28\nBED_MESH_CALIBRATE METHOD=rapid_scan\n"
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let snap = parse_moonraker_configfile(json).unwrap();
+        assert_eq!(snap.extruder_max_temp_c, Some(270.0));
+        assert_eq!(snap.bed_max_temp_c, Some(130.0));
+        assert!(snap.start_print_meshes_bed);
+
+        let cfg = r#"
+[gcode_macro START_PRINT]
+gcode:
+    G28
+    BED_MESH_CALIBRATE METHOD=rapid_scan
+
+[extruder]
+max_temp: 270
+
+[heater_bed]
+max_temp: 130
+"#;
+        let snap_cfg = parse_printer_cfg(cfg);
+        assert_eq!(snap_cfg.extruder_max_temp_c, Some(270.0));
+        assert_eq!(snap_cfg.bed_max_temp_c, Some(130.0));
+        assert!(snap_cfg.start_print_meshes_bed);
     }
 }

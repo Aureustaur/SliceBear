@@ -1,7 +1,7 @@
 //! Section 9.3: Bidirectional profile drift diff engine.
 
 use super::FirmwareSnapshot;
-use crate::config::MachineProfile;
+use crate::config::{MachineProfile, Material};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriftSeverity {
@@ -126,6 +126,55 @@ pub fn diff_profile(profile: &MachineProfile, snap: &FirmwareSnapshot) -> Vec<Dr
     items
 }
 
+/// Live pre-flight safety warnings comparing the active machine/material against Klipper settings.
+pub fn preflight_warnings(
+    profile: &MachineProfile,
+    material: &Material,
+    snap: &FirmwareSnapshot,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let peak_nozzle = material
+        .nozzle_temp_c
+        .max(material.first_layer_nozzle_temp_c);
+    if let Some(max_temp) = snap.extruder_max_temp_c {
+        if peak_nozzle >= max_temp {
+            warnings.push(format!(
+                "Nozzle target ({peak_nozzle:.0} °C) meets or exceeds firmware max_temp ({max_temp:.0} °C); Klipper will shut down."
+            ));
+        } else if max_temp - peak_nozzle < 10.0 {
+            warnings.push(format!(
+                "Nozzle target ({peak_nozzle:.0} °C) leaves only {:.0} °C margin below firmware max_temp ({max_temp:.0} °C).",
+                max_temp - peak_nozzle
+            ));
+        }
+    }
+    let peak_bed = material.bed_temp_c.max(material.first_layer_bed_temp_c);
+    if let Some(max_bed) = snap.bed_max_temp_c {
+        if peak_bed >= max_bed {
+            warnings.push(format!(
+                "Bed target ({peak_bed:.0} °C) meets or exceeds firmware max_temp ({max_bed:.0} °C); Klipper will shut down."
+            ));
+        } else if max_bed - peak_bed < 5.0 {
+            warnings.push(format!(
+                "Bed target ({peak_bed:.0} °C) leaves only {:.0} °C margin below firmware max_temp ({max_bed:.0} °C).",
+                max_bed - peak_bed
+            ));
+        }
+    }
+    if profile.probe.mesh_in_gcode && snap.start_print_meshes_bed {
+        warnings.push(
+            "Double bed-mesh conflict: profile sets probe.mesh_in_gcode = true, and START_PRINT also runs BED_MESH_CALIBRATE."
+                .to_string(),
+        );
+    }
+    for d in diff_profile(profile, snap) {
+        if matches!(d.severity, DriftSeverity::Critical | DriftSeverity::Warning) {
+            warnings.push(d.message);
+        }
+    }
+    warnings
+}
+
 /// Convert selected drift items into `(section, key, toml_value)` tuples for profile updates.
 pub fn toml_updates_from_drift(items: &[DriftItem]) -> Vec<(String, String, String)> {
     items
@@ -200,5 +249,39 @@ mod tests {
             updates[0],
             ("machine".into(), "nozzle_diameter_mm".into(), "0.6".into())
         );
+    }
+
+    #[test]
+    fn preflight_flags_tight_max_temp_and_double_bed_mesh() {
+        let cfg_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+        let profile = crate::config::load_machine(&cfg_dir.join("bearpole.toml")).unwrap();
+        let mats = crate::config::load_materials(&cfg_dir.join("materials.toml")).unwrap();
+        let asa = mats.get("asa").unwrap().resolved("bearpole");
+
+        let tight = FirmwareSnapshot {
+            firmware: "klipper".into(),
+            extruder_max_temp_c: Some(270.0),
+            bed_max_temp_c: Some(130.0),
+            start_print_meshes_bed: true,
+            ..Default::default()
+        };
+        let warns = preflight_warnings(&profile, &asa, &tight);
+        assert!(
+            warns.iter().any(|w| w.contains("only 5 °C margin")),
+            "{warns:?}"
+        );
+        assert!(
+            warns.iter().any(|w| w.contains("Double bed-mesh conflict")),
+            "{warns:?}"
+        );
+
+        let clean = FirmwareSnapshot {
+            firmware: "klipper".into(),
+            extruder_max_temp_c: Some(300.0),
+            bed_max_temp_c: Some(130.0),
+            start_print_meshes_bed: false,
+            ..Default::default()
+        };
+        assert!(preflight_warnings(&profile, &asa, &clean).is_empty());
     }
 }

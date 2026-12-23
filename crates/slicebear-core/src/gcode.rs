@@ -974,17 +974,21 @@ impl<'a> Emitter<'a> {
                     let req_accel =
                         target_accel.unwrap_or(self.input.machine.profile.motion.max_accel_mm_s2);
                     let eval = self.solver.as_mut().map(|s| {
-                        s.evaluate_path(crate::solver::pipeline::PathEvalInput {
-                            centroid_xy: [cx, cy],
-                            length_mm,
-                            width_mm: run.width_mm,
-                            layer_height_mm: layer.thickness_mm,
-                            requested_speed_mm_s: req_speed,
-                            requested_accel_mm_s2: req_accel,
-                            is_outer_wall: matches!(run.role, Role::OuterPerimeter),
-                            is_overhang_or_bridge: run.overhang || run.bridge,
-                            overhang_normal_xy,
-                        })
+                        s.evaluate_path_with_points(
+                            crate::solver::pipeline::PathEvalInput {
+                                centroid_xy: [cx, cy],
+                                length_mm,
+                                width_mm: run.width_mm,
+                                layer_height_mm: layer.thickness_mm,
+                                requested_speed_mm_s: req_speed,
+                                requested_accel_mm_s2: req_accel,
+                                is_outer_wall: matches!(run.role, Role::OuterPerimeter),
+                                is_overhang_or_bridge: run.overhang || run.bridge,
+                                overhang_normal_xy,
+                            },
+                            &run.points,
+                            run.closed,
+                        )
                     });
                     if let Some(out) = eval {
                         if out.speed_mm_s < req_speed - 0.1 {

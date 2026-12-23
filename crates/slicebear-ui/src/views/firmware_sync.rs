@@ -6,7 +6,7 @@ use std::path::Path;
 use eframe::egui::{self, Color32, RichText};
 use slicebear_core::config::{upsert_toml_key, MachineProfile};
 use slicebear_core::introspect::{
-    diff::{diff_profile, toml_updates_from_drift, DriftItem, DriftSeverity},
+    diff::{diff_profile, preflight_warnings, toml_updates_from_drift, DriftItem, DriftSeverity},
     klipper, marlin, FirmwareSnapshot,
 };
 
@@ -16,6 +16,7 @@ pub struct FirmwareSyncState {
     pub paste_input: String,
     pub snapshot: Option<FirmwareSnapshot>,
     pub drifts: Vec<DriftItem>,
+    pub preflight: Vec<String>,
     pub status_msg: Option<String>,
     pub error_msg: Option<String>,
 }
@@ -128,7 +129,13 @@ impl FirmwareSyncState {
     }
 
     /// Renders the Firmware Sync & Drift Guard panel. Returns `true` if the profile TOML was updated.
-    pub fn show(&mut self, ui: &mut egui::Ui, profile: &MachineProfile, toml_path: &Path) -> bool {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        profile: &MachineProfile,
+        material: Option<&slicebear_core::config::Material>,
+        toml_path: &Path,
+    ) -> bool {
         self.seed_url_from_profile(profile);
         let mut profile_updated = false;
 
@@ -162,6 +169,26 @@ impl FirmwareSyncState {
         }
         if let Some(err) = &self.error_msg {
             ui.label(RichText::new(err).color(Color32::from_rgb(235, 95, 95)));
+        }
+
+        if let Some(snap) = &self.snapshot {
+            self.preflight = material
+                .map(|m| preflight_warnings(profile, m, snap))
+                .unwrap_or_default();
+        } else {
+            self.preflight.clear();
+        }
+
+        if !self.preflight.is_empty() {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Pre-flight safety warnings:")
+                    .strong()
+                    .color(Color32::from_rgb(235, 185, 70)),
+            );
+            for w in &self.preflight {
+                ui.label(RichText::new(format!("• {w}")).color(Color32::from_rgb(245, 200, 110)));
+            }
         }
 
         if !self.drifts.is_empty() {

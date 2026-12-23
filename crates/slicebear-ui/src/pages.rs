@@ -1056,6 +1056,109 @@ pub fn save_print_edits_to_machine(
     std::fs::write(&path, text).map_err(|e| format!("Cannot write {}: {e}", path.display()))
 }
 
+/// Save material-scoped print settings into `[print.materials.<material_id>]` without
+/// modifying the printer's global `[print]` or `[speeds]` tables.
+pub fn save_print_edits_to_material(
+    config_dir: &Path,
+    machine_id: &str,
+    material_id: &str,
+    edits: &PrintEdits,
+) -> Result<(), String> {
+    let path = config_dir.join(format!("{machine_id}.toml"));
+    let mut text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let section = format!("print.materials.{material_id}");
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "layer_height_mm",
+        &format!("{:.3}", edits.layer_height_mm),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "top_solid_layers",
+        &edits.top_solid_layers.to_string(),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "bottom_solid_layers",
+        &edits.bottom_solid_layers.to_string(),
+    );
+    text = upsert_toml_key(&text, &section, "perimeters", &edits.perimeters.to_string());
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "infill_density_pct",
+        &format!("{:.1}", edits.infill_density_pct.clamp(0.0, 100.0)),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "infill_pattern",
+        &format!("\"{}\"", infill_pattern_key(edits.infill_pattern)),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "infill_overlap_pct",
+        &format!("{:.1}", edits.infill_overlap_pct.clamp(0.0, 90.0)),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "perimeter_mm_s",
+        &format!("{:.1}", edits.perimeter_mm_s),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "external_perimeter_mm_s",
+        &format!(
+            "{:.1}",
+            edits.external_perimeter_mm_s.min(edits.perimeter_mm_s)
+        ),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "infill_mm_s",
+        &format!("{:.1}", edits.infill_mm_s),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "solid_infill_mm_s",
+        &format!("{:.1}", edits.solid_infill_mm_s),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "first_layer_mm_s",
+        &format!("{:.1}", edits.first_layer_mm_s),
+    );
+    text = upsert_toml_key(
+        &text,
+        &section,
+        "retract_on_crossing_only",
+        if edits.retract_on_crossing_only {
+            "true"
+        } else {
+            "false"
+        },
+    );
+    let profile: MachineProfile =
+        toml::from_str(&text).map_err(|e| format!("Invalid machine profile: {e}"))?;
+    slicebear_core::Machine::new(profile).map_err(|e| format!("Invalid machine profile: {e}"))?;
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, &text).map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Cannot write {}: {e}", path.display())
+    })
+}
+
 pub fn save_filament_edits(
     config_dir: &Path,
     material_id: &str,
@@ -2092,6 +2195,52 @@ nozzle_temp_c = 245
         let error = save_printer_edits(&dir, "3dls", "3dls", &bad).unwrap_err();
         assert!(error.contains("unknown placeholder"), "{error}");
         assert_eq!(std::fs::read_to_string(&dst).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_print_edits_to_material_updates_override_without_clobbering_base_speeds() {
+        let dir = std::env::temp_dir().join(format!(
+            "slicebear-material-save-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = slicebear_core::paths::config_file("bearpole.toml");
+        let dst = dir.join("bearpole.toml");
+        std::fs::copy(&src, &dst).unwrap();
+
+        let before = slicebear_core::config::load_machine(&dst).unwrap();
+        let edits = PrintEdits {
+            perimeters: 4,
+            perimeter_mm_s: 72.0,
+            external_perimeter_mm_s: 40.0,
+            infill_mm_s: 95.0,
+            solid_infill_mm_s: 55.0,
+            first_layer_mm_s: 22.0,
+            infill_density_pct: 30.0,
+            infill_pattern: InfillPattern::Gyroid,
+            top_solid_layers: 6,
+            bottom_solid_layers: 5,
+            retract_on_crossing_only: true,
+            ..Default::default()
+        };
+        save_print_edits_to_material(&dir, "bearpole", "petg", &edits).unwrap();
+        let after = slicebear_core::config::load_machine(&dst).unwrap();
+
+        // Global base tables stay untouched.
+        assert_eq!(after.speeds.perimeter_mm_s, before.speeds.perimeter_mm_s);
+        assert_eq!(after.print.top_solid_layers, before.print.top_solid_layers);
+        assert_eq!(after.print.tree_supports, before.print.tree_supports);
+
+        // Material override reflects the saved values.
+        let petg = after.for_material("petg");
+        assert_eq!(petg.print.perimeters, Some(4));
+        assert_eq!(petg.print.top_solid_layers, 6);
+        assert_eq!(petg.print.infill_density_pct, Some(30.0));
+        assert_eq!(petg.print.infill_pattern.as_deref(), Some("gyroid"));
+        assert!((petg.speeds.perimeter_mm_s - 72.0).abs() < 1e-6);
+        assert!(petg.extruder.retract_on_crossing_only);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

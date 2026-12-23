@@ -26,4 +26,7 @@ pub struct FirmwareSnapshot {
     pub input_shaper_freq_x: Option<f64>,
     pub input_shaper_type_y: Option<String>,
     pub input_shaper_freq_y: Option<f64>,
+    pub extruder_max_temp_c: Option<f64>,
+    pub bed_max_temp_c: Option<f64>,
+    pub start_print_meshes_bed: bool,
 }

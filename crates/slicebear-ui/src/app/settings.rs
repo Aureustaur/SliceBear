@@ -7,7 +7,8 @@
 use super::*;
 use crate::pages::{
     infill_pattern_label, sanitize_profile_id, save_filament_edits, save_print_edits_to_machine,
-    save_printer_edits, section_card, settings_card, SettingsSearch, Stage5Settings,
+    save_print_edits_to_material, save_printer_edits, section_card, settings_card, SettingsSearch,
+    Stage5Settings,
 };
 
 /// Draw one settings row only when the search filter matches its label and the row belongs
@@ -885,7 +886,84 @@ impl SliceBearApp {
                         self.mark_settings_stale();
                         self.set_notice(Notice::Info("Reverted print settings".to_string()));
                     }
-                    if ui
+                    let has_material_override = self
+                        .catalog
+                        .as_ref()
+                        .and_then(|c| c.machine(&self.machine_id))
+                        .is_some_and(|m| m.profile.print.materials.contains_key(&self.material_id));
+                    if has_material_override {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!(
+                                        "Save to {} override",
+                                        self.material_id.to_uppercase()
+                                    ))
+                                    .strong()
+                                    .color(Color32::WHITE),
+                                )
+                                .fill(palette.primary_fill),
+                            )
+                            .on_hover_text(format!(
+                                "Save these settings only to [print.materials.{}] in {}.toml without altering base PLA defaults.",
+                                self.material_id, self.machine_id
+                            ))
+                            .clicked()
+                        {
+                            match save_print_edits_to_material(
+                                &self.config_dir,
+                                &self.machine_id,
+                                &self.material_id,
+                                &self.print_edits,
+                            ) {
+                                Ok(()) => {
+                                    self.reload_catalog();
+                                    self.sync_edits_from_catalog();
+                                    self.set_notice(Notice::Info(format!(
+                                        "Saved {} override to {}.toml",
+                                        self.material_id.to_uppercase(),
+                                        self.machine_id
+                                    )));
+                                }
+                                Err(error) => self.set_notice(Notice::Error(error)),
+                            }
+                        }
+                        if ui
+                            .button("Save to machine base")
+                            .on_hover_text(format!(
+                                "Overwrite global [print] and [speeds] (PLA/default base) in {}.toml.",
+                                self.machine_id
+                            ))
+                            .clicked()
+                        {
+                            match save_print_edits_to_machine(
+                                &self.config_dir,
+                                &self.machine_id,
+                                &self.print_edits,
+                                self.adaptive,
+                                self.supports,
+                                &Stage5Settings {
+                                    wall_ordering: &self.wall_ordering,
+                                    perimeter_engine: &self.perimeter_engine,
+                                    reverse_on_odd_overhangs: self.reverse_on_odd_overhangs,
+                                    scarf_seams: self.scarf_seams,
+                                    seam_position: &self.seam_position,
+                                    scarf_length_mm: self.scarf_length_mm,
+                                    scarf_steps: self.scarf_steps,
+                                },
+                            ) {
+                                Ok(()) => {
+                                    self.reload_catalog();
+                                    self.sync_edits_from_catalog();
+                                    self.set_notice(Notice::Info(format!(
+                                        "Saved base print settings to {}.toml",
+                                        self.machine_id
+                                    )));
+                                }
+                                Err(error) => self.set_notice(Notice::Error(error)),
+                            }
+                        }
+                    } else if ui
                         .add(
                             egui::Button::new(
                                 RichText::new("Save to profile")
@@ -3354,8 +3432,18 @@ impl SliceBearApp {
                             let toml_path =
                                 self.config_dir.join(format!("{}.toml", self.machine_id));
                             let profile = machine.profile.clone();
+                            let active_material = self
+                                .catalog
+                                .as_ref()
+                                .and_then(|c| c.material(&self.material_id))
+                                .map(|m| m.resolved(&self.machine_id));
                             section_card(ui, palette, "Firmware Sync & Drift Guard", |ui| {
-                                fw_updated = self.firmware_sync.show(ui, &profile, &toml_path);
+                                fw_updated = self.firmware_sync.show(
+                                    ui,
+                                    &profile,
+                                    active_material.as_ref(),
+                                    &toml_path,
+                                );
                             });
                             section_card(ui, palette, "Mod & Hardware Physics Wizard", |ui| {
                                 fw_updated |= self.mod_wizard.show(ui, &profile, &toml_path);
