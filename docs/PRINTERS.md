@@ -784,6 +784,15 @@ temperature. A max-flow result does not raise the machine's
 
 In the desktop app's **Calibrate** tab (including Quick Tune passes), when an active filament spool matching the selected material is chosen, the *"Also save calibrated value to active spool (<name>) for <machine>"* checkbox is enabled by default. Leaving it checked also writes the measured result (such as `nozzle_temp_c`, `retract_mm`, or `wipe_mm`) into that spool's `[spools.machines.<machine_id>]` table in `filament.toml`, so per-spool tuning stays separate per printer without altering other spools or printers.
 
+Four additional calibration tools are built into the **Calibrate** tab (and honor enclosure chamber target, `G4` heat-soak dwell, and aux/exhaust fan settings):
+
+- **Flow Ratio Tiles:** 5 flat top-surface tiles stepping `flow_ratio` around the current value. Writes `flow_ratio` to the machine material override (and active spool if checked).
+- **Dimensional & Holes Coupon:** `40×20×4 mm` block with `5 mm` and `10 mm` reference bores. Enter caliper measurements to compute and save `shrinkage_xy_pct` (material override), `xy_hole_compensation_mm` (`[print]`), and `elephant_foot_compensation_mm` (`[print]`).
+- **First-Layer Squish Patches:** 5 single-layer patches stepping `first_layer_flow_ratio`.
+- **VFA Speed Sweep:** Single-wall speed-banded tower (`40..=200 mm/s`). Records resonance bands directly into `[traits.motion].avoid_speed_bands`, which `SolverPipeline` automatically dodges.
+
+Use **Effective Tuning Inspector** (on **Print Settings** and **Filaments**) to see which override layer supplied each resolved value, and the **Tuning Scorecard** (on **Calibration** and **Setup & Tune**) to jump straight to any remaining default parameter. The **New Printer Wizard** can also bootstrap a full profile directly from a live Moonraker URL or pasted Klipper `printer.cfg` / Marlin `M503` dump, and the **Mod Wizard** includes preset dropdowns for common aftermarket hotends and extruders.
+
 ## Filament spools and per-printer calibration (`filament.toml`)
 
 Filament inventory and spool-specific tuning live in `$XDG_CONFIG_HOME/slicebear/filament.toml` (default `~/.config/slicebear/filament.toml`), alongside `ui.toml`. Each spool can store optional spool-wide default overrides directly under `[[spools]]` as well as printer-specific overrides under `[spools.machines.<machine_id>]`.

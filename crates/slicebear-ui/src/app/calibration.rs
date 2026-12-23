@@ -788,6 +788,10 @@ impl SliceBearApp {
                         }
                     });
 
+                    ui.add_space(6.0);
+                    let score_pal = UiPalette::from_visuals(ui.visuals());
+                    self.draw_tuning_scorecard(ui, score_pal);
+
                     ui.add_space(8.0);
 
                     // Context-aware reading guide for the currently selected tower
@@ -1541,6 +1545,93 @@ impl SliceBearApp {
             Err(error) => {
                 self.calibration.status = Some(format!("Write failed: {error}"));
             }
+        }
+    }
+
+    pub(super) fn draw_tuning_scorecard(&mut self, ui: &mut egui::Ui, palette: UiPalette) {
+        let Some(catalog) = &self.catalog else {
+            return;
+        };
+        let Some(machine) = catalog.machine(&self.machine_id) else {
+            return;
+        };
+        let Some(raw_mat) = catalog.material(&self.material_id) else {
+            return;
+        };
+        let items =
+            slicebear_core::tuning::tuning_scorecard(&machine.profile, raw_mat, &self.material_id);
+        let tuned_count = items
+            .iter()
+            .filter(|i| i.status == slicebear_core::tuning::TuningCheckStatus::Calibrated)
+            .count();
+        let total = items.len();
+        let mut launch_kind: Option<CalibrationUiKind> = None;
+        let mut open_printers = false;
+        egui::CollapsingHeader::new(format!(
+            "Tuning Scorecard ({tuned_count}/{total} tuned for {} × {})",
+            machine.profile.machine.name, raw_mat.name
+        ))
+        .default_open(false)
+        .show(ui, |ui| {
+            egui::Grid::new("tuning-scorecard-grid")
+                .striped(true)
+                .num_columns(4)
+                .spacing([12.0, 4.0])
+                .show(ui, |ui| {
+                    for item in items {
+                        let (badge, color) = match item.status {
+                            slicebear_core::tuning::TuningCheckStatus::Calibrated => {
+                                ("✓ Tuned", Color32::from_rgb(110, 215, 130))
+                            }
+                            slicebear_core::tuning::TuningCheckStatus::Default => {
+                                ("○ Default", Color32::from_rgb(235, 185, 80))
+                            }
+                        };
+                        ui.label(RichText::new(badge).small().strong().color(color));
+                        ui.label(RichText::new(item.label).small().strong());
+                        ui.label(RichText::new(item.detail).small().color(palette.muted_text));
+                        if ui.small_button("Tune").clicked() {
+                            match item.action {
+                                slicebear_core::tuning::TuningAction::FirmwareSync => {
+                                    open_printers = true;
+                                }
+                                slicebear_core::tuning::TuningAction::Temp => {
+                                    launch_kind = Some(CalibrationUiKind::Temp);
+                                }
+                                slicebear_core::tuning::TuningAction::MaxFlow => {
+                                    launch_kind = Some(CalibrationUiKind::Flow);
+                                }
+                                slicebear_core::tuning::TuningAction::FlowRatio => {
+                                    launch_kind = Some(CalibrationUiKind::FlowRatio);
+                                }
+                                slicebear_core::tuning::TuningAction::PressureAdvance => {
+                                    launch_kind = Some(CalibrationUiKind::Pa);
+                                }
+                                slicebear_core::tuning::TuningAction::Retract => {
+                                    launch_kind = Some(CalibrationUiKind::QuickRetract);
+                                }
+                                slicebear_core::tuning::TuningAction::Dimensional => {
+                                    launch_kind = Some(CalibrationUiKind::Dimensional);
+                                }
+                                slicebear_core::tuning::TuningAction::FirstLayer => {
+                                    launch_kind = Some(CalibrationUiKind::FirstLayer);
+                                }
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+        if open_printers {
+            self.active_tab = WorkspaceTab::Printers;
+            self.setup_open = false;
+        } else if let Some(kind) = launch_kind {
+            self.calibration.kind = kind;
+            self.calibration.apply_kind_defaults();
+            self.calibration
+                .suggest_output_path(&self.machine_id, &self.material_id);
+            self.active_tab = WorkspaceTab::Calibrate;
+            self.setup_open = false;
         }
     }
 

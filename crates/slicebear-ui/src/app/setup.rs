@@ -200,6 +200,8 @@ impl SliceBearApp {
         ui.label("2. Check the filament profile.");
         ui.label("3. Print the tests: hardware fingerprint, temperature, pressure advance, and max flow.");
         ui.label("4. Enter the results.");
+        ui.add_space(6.0);
+        self.draw_tuning_scorecard(ui, palette);
         ui.add_space(8.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(

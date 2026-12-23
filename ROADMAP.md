@@ -191,6 +191,27 @@ Updated: **2026-12-23** (current release `v1.26.0` includes enclosure/ASA contro
 
 ---
 
+## Milestone 6 (`v2.0.0` in progress on `main`) — Universal Modded Printer Platform
+
+- **Universal Klipper Accelerometer & Input-Shaper Sync *(Done on `main`, `6068ae7`)*:**
+  - `parse_printer_cfg` strips `#*#` `SAVE_CONFIG` prefixes; detects `lis2dw`, `adxl345`, and `mpu9250` accelerometers from Moonraker or pasted configs.
+  - One-click **Firmware Sync** imports `shaper_type_x/y` and `shaper_freq_x/y_hz` into `[traits.motion]`.
+  - Bearpole populated with its EBB36 V2 `lis2dw` calibration (`2hump_ei` @ `39.6 / 39.2 Hz`).
+- **Shaper-Type Physics, VFA Dodge & Mod Hardware Catalog *(Done on `main`, `2cedb50`)*:**
+  - Weights curvature/cornering and motion-model acceleration ceilings by Klipper shaper type (`zv`, `mzv`, `ei`, `2hump_ei`, `3hump_ei`).
+  - Wires `avoid_speed_bands` VFA dodging into `SolverPipeline`.
+  - Adds built-in hotend/extruder preset catalog (`crates/slicebear-core/src/physics/catalog.rs`), editable VFA bands, and **Save Hotend & Extruder Only**.
+- **Firmware-First Printer Onboarding *(Done on `main`, `11bf2bf`)*:**
+  - Deep hardware discovery from Moonraker / `printer.cfg` / `M503` (box/delta bounds & tower endstops, probe type, enclosure aux/exhaust/chamber heater, `START_PRINT`/`PRINT_START` macro signature) wired into **New Printer Wizard**.
+- **Missing Calibrations & Enclosure-Aware Headers *(Done on `main`)*:**
+  - Adds **Flow Ratio Tiles**, **Dimensional & Holes Coupon** (caliper → `shrinkage_xy_pct`, `xy_hole_compensation_mm`, `elephant_foot_compensation_mm`), **First-Layer Squish Patches**, and **VFA Speed Sweep** (`avoid_speed_bands`).
+  - Calibration and Quick Tune prints emit chamber temp, heat-soak dwell, and aux/exhaust fan lifecycle commands.
+- **Effective Tuning Inspector & Tuning Scorecard *(Done on `main`)*:**
+  - Collapsible provenance inspector on **Print Settings** and **Filaments** showing every resolved value and source layer.
+  - Per-`(machine × material)` **Tuning Scorecard** on **Calibration** and **Setup & Tune** with one-click launch buttons.
+
+---
+
 ## Hardware Validation Backlog
 
 Physical test prints and hardware measurements to run and record in machine/material docs:

@@ -1975,6 +1975,8 @@ impl SliceBearApp {
                         }
                         changed = true;
                     }
+                    ui.add_space(6.0);
+                    self.draw_effective_tuning_inspector(ui, palette);
                 });
             if changed {
                 self.print_edits.dirty = true;
@@ -2529,11 +2531,81 @@ impl SliceBearApp {
                         }
                         changed = true;
                     }
+                    ui.add_space(6.0);
+                    self.draw_effective_tuning_inspector(ui, palette);
                 });
             if changed {
                 self.filament_edits.dirty = true;
             }
         });
+    }
+
+    pub(super) fn draw_effective_tuning_inspector(&self, ui: &mut egui::Ui, palette: UiPalette) {
+        let Some(catalog) = &self.catalog else {
+            return;
+        };
+        let Some(machine) = catalog.machine(&self.machine_id) else {
+            return;
+        };
+        let Some(raw_mat) = catalog.material(&self.material_id) else {
+            return;
+        };
+        let spool_cal = self
+            .inventory
+            .selected()
+            .filter(|s| s.material.eq_ignore_ascii_case(&self.material_id))
+            .map(|s| {
+                let cal = s.resolved_calibration(&self.machine_id);
+                slicebear_core::tuning::SpoolTuningOverride {
+                    spool_name: s.name.clone(),
+                    nozzle_temp_c: cal.nozzle_temp_c,
+                    bed_temp_c: cal.bed_temp_c,
+                    flow_ratio: cal.flow_ratio,
+                    max_volumetric_flow_mm3_s: cal.max_volumetric_flow_mm3_s,
+                    pressure_advance: cal.pressure_advance,
+                    retract_mm: cal.retract_mm,
+                    wipe_mm: cal.wipe_mm,
+                }
+            });
+        let rows = slicebear_core::tuning::effective_tuning_report(
+            &machine.profile,
+            self.preset.label(),
+            raw_mat,
+            &self.material_id,
+            spool_cal.as_ref(),
+        );
+        egui::CollapsingHeader::new("Effective Tuning Inspector (Why these values?)")
+            .default_open(false)
+            .show(ui, |ui| {
+                egui::Grid::new("effective-tuning-grid")
+                    .striped(true)
+                    .num_columns(3)
+                    .spacing([14.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Parameter").small().strong());
+                        ui.label(RichText::new("Effective value").small().strong());
+                        ui.label(RichText::new("Source").small().strong());
+                        ui.end_row();
+                        for row in rows {
+                            let src_color = match row.source {
+                                slicebear_core::tuning::TuningSource::ActiveSpool(_) => {
+                                    Color32::from_rgb(120, 215, 255)
+                                }
+                                slicebear_core::tuning::TuningSource::MaterialMachineOverride(
+                                    ..,
+                                ) => Color32::from_rgb(120, 215, 140),
+                                slicebear_core::tuning::TuningSource::HardwareTraits => {
+                                    Color32::from_rgb(190, 165, 255)
+                                }
+                                _ => palette.muted_text,
+                            };
+                            ui.label(RichText::new(row.label).small());
+                            ui.label(RichText::new(row.value).small().strong());
+                            ui.label(RichText::new(row.source.label()).small().color(src_color));
+                            ui.end_row();
+                        }
+                    });
+            });
     }
 
     pub(super) fn printers_page(&mut self, ctx: &egui::Context) {

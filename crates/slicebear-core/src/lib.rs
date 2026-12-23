@@ -33,6 +33,7 @@ pub mod solver;
 pub mod support;
 pub mod thermal;
 pub mod thumbnail;
+pub mod tuning;
 pub mod updater;
 
 pub use benchbear::{LoggedPrintJob, PrintJobLog};
