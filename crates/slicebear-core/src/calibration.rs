@@ -1377,9 +1377,82 @@ fn cal_postamble(out: &mut String, params: &CalibrationParams, total_h: f64) {
     }
 }
 
+fn emit_cal_layer_state(
+    out: &mut String,
+    params: &CalibrationParams,
+    layer: usize,
+    last_fan: &mut Option<u8>,
+) {
+    let accel = if layer == 0 {
+        params.first_layer_accel_mm_s2
+    } else {
+        params.max_accel_mm_s2
+    };
+    match params.firmware {
+        Firmware::Klipper => {
+            let _ = writeln!(out, "SET_VELOCITY_LIMIT ACCEL={accel:.0}");
+        }
+        Firmware::Marlin => {
+            let _ = writeln!(out, "M204 P{accel:.0}");
+        }
+    }
+    if layer == 1 && (params.nozzle_temp_c - params.first_layer_nozzle_temp_c).abs() > 0.5 {
+        let _ = writeln!(out, "M104 S{:.0}", params.nozzle_temp_c);
+    }
+    let fan_pct = params.fan_pct(layer).clamp(0.0, 100.0);
+    let pwm = ((fan_pct / 100.0) * 255.0).round() as u8;
+    if *last_fan != Some(pwm) {
+        if pwm == 0 {
+            let _ = writeln!(out, "M107");
+        } else {
+            let _ = writeln!(out, "M106 S{pwm}");
+        }
+        *last_fan = Some(pwm);
+    }
+}
+
+fn emit_cal_travel(out: &mut String, params: &CalibrationParams, x: f64, y: f64) {
+    let ret = params.retract_mm.clamp(0.0, 10.0);
+    let ret_f = params.retract_speed_mm_s.max(5.0) * 60.0;
+    let travel_f = params.travel_speed_mm_s * 60.0;
+    if ret > 0.01 {
+        let _ = writeln!(out, "G1 E-{ret:.4} F{ret_f:.0}");
+    }
+    let _ = writeln!(out, "G0 X{x:.3} Y{y:.3} F{travel_f:.0}");
+    if ret > 0.01 {
+        let _ = writeln!(out, "G1 E{ret:.4} F{ret_f:.0}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_closed_rect_perimeter(
+    out: &mut String,
+    params: &CalibrationParams,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    e_per_mm: f64,
+    print_f: f64,
+) {
+    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]];
+    emit_cal_travel(out, params, corners[0][0], corners[0][1]);
+    for seg in corners.windows(2) {
+        let d = (seg[1][0] - seg[0][0]).hypot(seg[1][1] - seg[0][1]);
+        let _ = writeln!(
+            out,
+            "G1 X{:.3} Y{:.3} E{:.5} F{print_f:.0}",
+            seg[1][0],
+            seg[1][1],
+            d * e_per_mm
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_filled_rect(
     out: &mut String,
+    params: &CalibrationParams,
     x0: f64,
     y0: f64,
     x1: f64,
@@ -1387,18 +1460,85 @@ fn emit_filled_rect(
     width: f64,
     e_per_mm: f64,
     print_f: f64,
-    travel_f: f64,
+    vertical: bool,
 ) {
-    let mut y = y0;
-    let mut rev = false;
-    while y <= y1 + 1e-6 {
-        let (a, b) = if rev { (x1, x0) } else { (x0, x1) };
-        let _ = writeln!(out, "G0 X{a:.3} Y{y:.3} F{travel_f:.0}");
-        let e = (b - a).abs() * e_per_mm;
-        let _ = writeln!(out, "G1 X{b:.3} Y{y:.3} E{e:.5} F{print_f:.0}");
-        y += width;
-        rev = !rev;
+    // Anchor scanlines inside a closed border perimeter.
+    emit_closed_rect_perimeter(out, params, x0, y0, x1, y1, e_per_mm, print_f);
+    let travel_f = params.travel_speed_mm_s * 60.0;
+    let ix0 = x0 + width * 0.75;
+    let iy0 = y0 + width * 0.75;
+    let ix1 = x1 - width * 0.75;
+    let iy1 = y1 - width * 0.75;
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return;
     }
+    let mut rev = false;
+    if vertical {
+        let mut x = ix0;
+        let mut first = true;
+        while x <= ix1 + 1e-6 {
+            let (a, b) = if rev { (iy1, iy0) } else { (iy0, iy1) };
+            if first {
+                emit_cal_travel(out, params, x, a);
+                first = false;
+            } else {
+                let _ = writeln!(out, "G0 X{x:.3} Y{a:.3} F{travel_f:.0}");
+            }
+            let e = (b - a).abs() * e_per_mm;
+            let _ = writeln!(out, "G1 X{x:.3} Y{b:.3} E{e:.5} F{print_f:.0}");
+            x += width;
+            rev = !rev;
+        }
+    } else {
+        let mut y = iy0;
+        let mut first = true;
+        while y <= iy1 + 1e-6 {
+            let (a, b) = if rev { (ix1, ix0) } else { (ix0, ix1) };
+            if first {
+                emit_cal_travel(out, params, a, y);
+                first = false;
+            } else {
+                let _ = writeln!(out, "G0 X{a:.3} Y{y:.3} F{travel_f:.0}");
+            }
+            let e = (b - a).abs() * e_per_mm;
+            let _ = writeln!(out, "G1 X{b:.3} Y{y:.3} E{e:.5} F{print_f:.0}");
+            y += width;
+            rev = !rev;
+        }
+    }
+}
+
+fn clip_scanline_excluding_circles(
+    x0: f64,
+    x1: f64,
+    y: f64,
+    circles: &[(f64, f64, f64)],
+) -> Vec<(f64, f64)> {
+    let mut intervals = vec![(x0, x1)];
+    for &(cx, cy, r) in circles {
+        let dy = y - cy;
+        if dy.abs() >= r {
+            continue;
+        }
+        let dx = (r * r - dy * dy).sqrt();
+        let cut_lo = cx - dx;
+        let cut_hi = cx + dx;
+        let mut next = Vec::with_capacity(intervals.len() + 1);
+        for (a, b) in intervals {
+            if cut_hi <= a || cut_lo >= b {
+                next.push((a, b));
+            } else {
+                if cut_lo > a + 0.5 {
+                    next.push((a, cut_lo));
+                }
+                if cut_hi < b - 0.5 {
+                    next.push((cut_hi, b));
+                }
+            }
+        }
+        intervals = next;
+    }
+    intervals.into_iter().filter(|(a, b)| b - a > 0.5).collect()
 }
 
 fn generate_flow_ratio_tiles(
@@ -1409,9 +1549,9 @@ fn generate_flow_ratio_tiles(
     let lh = params.layer_height_mm.clamp(0.05, 0.6);
     let lw = params.line_width_mm.clamp(0.2, 1.2);
     let fil_area = std::f64::consts::PI * (params.filament_diameter_mm * 0.5).powi(2);
-    let step = (step_pct.abs() / 100.0).clamp(0.01, 0.1);
+    let step = (step_pct.abs() / 100.0).clamp(0.005, 0.1);
     let layers = 4usize;
-    let mut out = String::with_capacity(32 * 1024);
+    let mut out = String::with_capacity(48 * 1024);
     cal_preamble(&mut out, "Flow Ratio Tiles", params);
     let ratios: Vec<f64> = (-2..=2)
         .map(|i| (base_flow_ratio * (1.0 + i as f64 * step)).clamp(0.7, 1.3))
@@ -1422,7 +1562,7 @@ fn generate_flow_ratio_tiles(
     let tile_w = 18.0;
     let gap = 4.0;
     let start_x = params.center_x - ((tile_w * 5.0 + gap * 4.0) * 0.5);
-    let travel_f = params.travel_speed_mm_s * 60.0;
+    let mut last_fan = None;
     for layer in 0..layers {
         let z = params.first_layer_height_mm + layer as f64 * lh;
         let speed = if layer == 0 {
@@ -1435,11 +1575,18 @@ fn generate_flow_ratio_tiles(
             "; LAYER:{layer} Z={z:.3}\nG0 Z{z:.3} F{:.0}",
             params.max_z_speed_mm_s.min(20.0) * 60.0
         );
+        emit_cal_layer_state(&mut out, params, layer, &mut last_fan);
+        let layer_h = if layer == 0 {
+            params.first_layer_height_mm
+        } else {
+            lh
+        };
         for (i, r) in ratios.iter().enumerate() {
             let x0 = start_x + i as f64 * (tile_w + gap);
-            let e_per_mm = ((lh * lw) / fil_area) * r;
+            let e_per_mm = ((layer_h * lw) / fil_area) * r;
             emit_filled_rect(
                 &mut out,
+                params,
                 x0,
                 params.center_y - 9.0,
                 x0 + tile_w,
@@ -1447,7 +1594,7 @@ fn generate_flow_ratio_tiles(
                 lw,
                 e_per_mm,
                 speed * 60.0,
-                travel_f,
+                layer % 2 == 1,
             );
         }
     }
@@ -1469,8 +1616,8 @@ fn generate_first_layer_patch(
     let lh = params.first_layer_height_mm.clamp(0.05, 0.6);
     let lw = params.first_layer_line_width_mm.clamp(0.2, 1.2);
     let fil_area = std::f64::consts::PI * (params.filament_diameter_mm * 0.5).powi(2);
-    let step = (step_pct.abs() / 100.0).clamp(0.01, 0.1);
-    let mut out = String::with_capacity(16 * 1024);
+    let step = (step_pct.abs() / 100.0).clamp(0.005, 0.1);
+    let mut out = String::with_capacity(24 * 1024);
     cal_preamble(&mut out, "First Layer Squish Patches", params);
     let ratios: Vec<f64> = (-2..=2)
         .map(|i| (base_flow_ratio * (1.0 + i as f64 * step)).clamp(0.7, 1.5))
@@ -1480,6 +1627,8 @@ fn generate_first_layer_patch(
         "; LAYER:0 Z={lh:.3}\nG0 Z{lh:.3} F{:.0}",
         params.max_z_speed_mm_s.min(20.0) * 60.0
     );
+    let mut last_fan = None;
+    emit_cal_layer_state(&mut out, params, 0, &mut last_fan);
     let patch_w = 20.0;
     let gap = 4.0;
     let start_x = params.center_x - ((patch_w * 5.0 + gap * 4.0) * 0.5);
@@ -1489,6 +1638,7 @@ fn generate_first_layer_patch(
         let e_per_mm = ((lh * lw) / fil_area) * r;
         emit_filled_rect(
             &mut out,
+            params,
             x0,
             params.center_y - 10.0,
             x0 + patch_w,
@@ -1496,7 +1646,7 @@ fn generate_first_layer_patch(
             lw,
             e_per_mm,
             params.first_layer_speed_mm_s * 60.0,
-            params.travel_speed_mm_s * 60.0,
+            false,
         );
     }
     cal_postamble(&mut out, params, lh);
@@ -1518,83 +1668,119 @@ fn generate_dimensional_coupon(
     let lh = params.layer_height_mm.clamp(0.05, 0.6);
     let lw = params.line_width_mm.clamp(0.2, 1.2);
     let fil_area = std::f64::consts::PI * (params.filament_diameter_mm * 0.5).powi(2);
-    let layers = (4.0 / lh).round().max(4.0) as usize;
+    let layers = (4.0 / lh).round().max(6.0) as usize;
     let ox = outer_x_mm.clamp(20.0, 100.0);
     let oy = outer_y_mm.clamp(12.0, 60.0);
-    let mut out = String::with_capacity(32 * 1024);
+    let mut out = String::with_capacity(96 * 1024);
     cal_preamble(&mut out, "Dimensional Accuracy Coupon", params);
     let _ = writeln!(
         out,
         "; target: outer={ox:.2}x{oy:.2} mm holes={hole_small_mm:.2}mm,{hole_large_mm:.2}mm"
     );
-    let travel_f = params.travel_speed_mm_s * 60.0;
+    let bores = [
+        (
+            params.center_x - ox * 0.22,
+            params.center_y,
+            hole_small_mm.clamp(2.0, oy * 0.7) * 0.5 + lw * 0.5,
+        ),
+        (
+            params.center_x + ox * 0.20,
+            params.center_y,
+            hole_large_mm.clamp(3.0, oy * 0.75) * 0.5 + lw * 0.5,
+        ),
+    ];
+    let keepouts: Vec<(f64, f64, f64)> = bores
+        .iter()
+        .map(|&(cx, cy, r)| (cx, cy, r + lw * 1.5))
+        .collect();
+    let mut last_fan = None;
     for layer in 0..layers {
         let z = params.first_layer_height_mm + layer as f64 * lh;
+        let layer_h = if layer == 0 {
+            params.first_layer_height_mm
+        } else {
+            lh
+        };
         let speed = if layer == 0 {
             params.first_layer_speed_mm_s
         } else {
             params.external_perimeter_speed_mm_s.min(60.0)
         };
-        let e_per_mm = ((lh * lw) / fil_area) * params.flow_ratio;
+        let flow = if layer == 0 {
+            params.first_layer_flow_ratio
+        } else {
+            params.flow_ratio
+        };
+        let e_per_mm = ((layer_h * lw) / fil_area) * flow;
+        let print_f = speed * 60.0;
         let _ = writeln!(
             out,
             "; LAYER:{layer} Z={z:.3}\nG0 Z{z:.3} F{:.0}",
             params.max_z_speed_mm_s.min(20.0) * 60.0
         );
+        emit_cal_layer_state(&mut out, params, layer, &mut last_fan);
+
         let hx = ox * 0.5;
         let hy = oy * 0.5;
-        let corners = [
-            [params.center_x - hx, params.center_y - hy],
-            [params.center_x + hx, params.center_y - hy],
-            [params.center_x + hx, params.center_y + hy],
-            [params.center_x - hx, params.center_y + hy],
-            [params.center_x - hx, params.center_y - hy],
-        ];
-        let _ = writeln!(
-            out,
-            "G0 X{:.3} Y{:.3} F{travel_f:.0}",
-            corners[0][0], corners[0][1]
-        );
-        for seg in corners.windows(2) {
-            let d = (seg[1][0] - seg[0][0]).hypot(seg[1][1] - seg[0][1]);
-            let _ = writeln!(
-                out,
-                "G1 X{:.3} Y{:.3} E{:.5} F{:.0}",
-                seg[1][0],
-                seg[1][1],
-                d * e_per_mm,
-                speed * 60.0
+        // Two outer perimeter shells
+        for ring in 0..2 {
+            let inset = lw * 0.5 + ring as f64 * lw;
+            emit_closed_rect_perimeter(
+                &mut out,
+                params,
+                params.center_x - hx + inset,
+                params.center_y - hy + inset,
+                params.center_x + hx - inset,
+                params.center_y + hy - inset,
+                e_per_mm,
+                print_f,
             );
         }
-        // Two reference bores inside the coupon
-        for (cx, diam) in [
-            (
-                params.center_x - ox * 0.22,
-                hole_small_mm.clamp(2.0, oy * 0.7),
-            ),
-            (
-                params.center_x + ox * 0.20,
-                hole_large_mm.clamp(3.0, oy * 0.75),
-            ),
-        ] {
-            let r = diam * 0.5 + lw * 0.5;
-            let segs = 24usize;
-            for k in 0..=segs {
-                let a = (k as f64 / segs as f64) * std::f64::consts::TAU;
-                let px = cx + r * a.cos();
-                let py = params.center_y + r * a.sin();
-                if k == 0 {
-                    let _ = writeln!(out, "G0 X{px:.3} Y{py:.3} F{travel_f:.0}");
-                } else {
-                    let step_len = std::f64::consts::TAU * r / segs as f64;
-                    let _ = writeln!(
-                        out,
-                        "G1 X{px:.3} Y{py:.3} E{:.5} F{:.0}",
-                        step_len * e_per_mm,
-                        speed * 60.0
-                    );
+        // Two shells around each reference bore
+        let segs = 24usize;
+        for &(cx, cy, r_base) in &bores {
+            for ring in 0..2 {
+                let r = r_base + ring as f64 * lw;
+                for k in 0..=segs {
+                    let a = (k as f64 / segs as f64) * std::f64::consts::TAU;
+                    let px = cx + r * a.cos();
+                    let py = cy + r * a.sin();
+                    if k == 0 {
+                        emit_cal_travel(&mut out, params, px, py);
+                    } else {
+                        let step_len = std::f64::consts::TAU * r / segs as f64;
+                        let _ = writeln!(
+                            out,
+                            "G1 X{px:.3} Y{py:.3} E{:.5} F{print_f:.0}",
+                            step_len * e_per_mm
+                        );
+                    }
                 }
             }
+        }
+        // Solid floor/top (3 layers each) or sparse connecting infill clipped around bores.
+        let is_solid = layer < 3 || layer + 3 >= layers;
+        let fill_spacing = if is_solid { lw } else { 2.0 };
+        let fill_x0 = params.center_x - hx + lw * 2.0;
+        let fill_x1 = params.center_x + hx - lw * 2.0;
+        let fill_y0 = params.center_y - hy + lw * 2.0;
+        let fill_y1 = params.center_y + hy - lw * 2.0;
+        let mut y = fill_y0;
+        let fill_speed_f = if layer == 0 {
+            print_f
+        } else {
+            params.base_speed_mm_s.min(80.0) * 60.0
+        };
+        while y <= fill_y1 + 1e-6 {
+            for (a, b) in clip_scanline_excluding_circles(fill_x0, fill_x1, y, &keepouts) {
+                emit_cal_travel(&mut out, params, a, y);
+                let _ = writeln!(
+                    out,
+                    "G1 X{b:.3} Y{y:.3} E{:.5} F{fill_speed_f:.0}",
+                    (b - a) * e_per_mm
+                );
+            }
+            y += fill_spacing;
         }
     }
     let total_h = params.first_layer_height_mm + (layers - 1) as f64 * lh;
@@ -1630,34 +1816,52 @@ fn generate_vfa_speed_sweep(
     let total_layers = speeds.len() * per_band;
     let mut out = String::with_capacity(64 * 1024);
     cal_preamble(&mut out, "VFA Speed Sweep", params);
-    let travel_f = params.travel_speed_mm_s * 60.0;
+    let mut last_fan = None;
     for layer in 0..total_layers {
         let band_idx = (layer / per_band).min(speeds.len() - 1);
-        let speed = speeds[band_idx].min(params.max_speed_mm_s);
+        let speed = if layer == 0 {
+            params.first_layer_speed_mm_s
+        } else {
+            speeds[band_idx].min(params.max_speed_mm_s)
+        };
         let z = params.first_layer_height_mm + layer as f64 * lh;
         let _ = writeln!(
             out,
             "; LAYER:{layer} Z={z:.3} BAND={band_idx} SPEED={speed:.1}\nG0 Z{z:.3} F{:.0}",
             params.max_z_speed_mm_s.min(20.0) * 60.0
         );
-        let e_per_mm = ((lh * lw) / fil_area) * params.flow_ratio;
+        emit_cal_layer_state(&mut out, params, layer, &mut last_fan);
+        let layer_h = if layer == 0 {
+            params.first_layer_height_mm
+        } else {
+            lh
+        };
+        let flow = if layer == 0 {
+            params.first_layer_flow_ratio
+        } else {
+            params.flow_ratio
+        };
+        let e_per_mm = ((layer_h * lw) / fil_area) * flow;
         let x0 = params.center_x - 30.0;
         let x1 = params.center_x + 30.0;
         let y0 = params.center_y - 10.0;
         let y1 = params.center_y + 10.0;
-        let pts = [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]];
-        let _ = writeln!(out, "G0 X{:.3} Y{:.3} F{travel_f:.0}", pts[0][0], pts[0][1]);
-        for seg in pts.windows(2) {
-            let d = (seg[1][0] - seg[0][0]).hypot(seg[1][1] - seg[0][1]);
-            let _ = writeln!(
-                out,
-                "G1 X{:.3} Y{:.3} E{:.5} F{:.0}",
-                seg[1][0],
-                seg[1][1],
-                d * e_per_mm,
-                speed * 60.0
-            );
+        if layer == 0 && params.brim_width_mm > 0.0 {
+            for b in 1..=2 {
+                let pad = b as f64 * lw;
+                emit_closed_rect_perimeter(
+                    &mut out,
+                    params,
+                    x0 - pad,
+                    y0 - pad,
+                    x1 + pad,
+                    y1 + pad,
+                    e_per_mm,
+                    params.first_layer_speed_mm_s * 60.0,
+                );
+            }
         }
+        emit_closed_rect_perimeter(&mut out, params, x0, y0, x1, y1, e_per_mm, speed * 60.0);
     }
     let total_h = params.first_layer_height_mm + (total_layers.saturating_sub(1)) as f64 * lh;
     cal_postamble(&mut out, params, total_h);
@@ -2378,6 +2582,16 @@ mod tests {
             &params,
         );
         assert!(dim.gcode.contains("target: outer=40.00x20.00"));
+        let l0_end = dim.gcode.find("; LAYER:1 ").unwrap();
+        assert!(dim.gcode[..l0_end].contains("SET_VELOCITY_LIMIT ACCEL=500"));
+        assert!(dim.gcode[l0_end..].contains("SET_VELOCITY_LIMIT ACCEL=4000"));
+        assert!(dim.gcode.contains("G1 E-"), "expected travel retractions");
+        // Verify circle clipping excludes bore interiors while leaving solid fill segments.
+        let clipped = clip_scanline_excluding_circles(-19.0, 19.0, 0.0, &[(-8.8, 0.0, 3.6)]);
+        assert_eq!(clipped.len(), 2);
+        assert!((clipped[0].1 - (-12.4)).abs() < 1e-6 && (clipped[1].0 - (-5.2)).abs() < 1e-6);
+        // Flow tiles must emit part cooling updates on upper layers.
+        assert!(flow_tiles.gcode.contains("M106 S") || flow_tiles.gcode.contains("M107"));
 
         let vfa = generate(
             &CalibrationKind::VfaSpeedSweep {

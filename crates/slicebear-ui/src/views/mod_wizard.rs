@@ -18,6 +18,8 @@ use slicebear_core::physics::{
 
 pub struct ModWizardState {
     pub seeded_machine: String,
+    pub selected_hotend_preset: String,
+    pub selected_extruder_preset: String,
     pub melt_zone_mm: f64,
     pub heater_watts: f64,
     pub nozzle_material: NozzleMaterial,
@@ -48,6 +50,8 @@ impl Default for ModWizardState {
     fn default() -> Self {
         Self {
             seeded_machine: String::new(),
+            selected_hotend_preset: "Custom".to_string(),
+            selected_extruder_preset: "Custom".to_string(),
             melt_zone_mm: 15.0,
             heater_watts: 50.0,
             nozzle_material: NozzleMaterial::Brass,
@@ -454,7 +458,7 @@ impl ModWizardState {
             shaper_type_y: self.shaper_type_y.clone(),
             shaper_freq_x_hz: (self.shaper_freq_x_hz > 0.0).then_some(self.shaper_freq_x_hz),
             shaper_freq_y_hz: (self.shaper_freq_y_hz > 0.0).then_some(self.shaper_freq_y_hz),
-            avoid_speed_bands: Vec::new(),
+            avoid_speed_bands: self.avoid_speed_bands.clone(),
         };
 
         let melt = estimate_melt_capacity(&hotend, &PolymerThermalProps::pla(210.0));
@@ -488,6 +492,7 @@ impl ModWizardState {
             &format!("{:.1}", mot_lim.recommended_accel_mm_s2),
         );
         text = self.upsert_cooling_traits(&text);
+        text = self.upsert_motion_traits(text);
         // Refuse to write a profile that would no longer load: the machine would vanish
         // from every picker with no message.
         let profile: MachineProfile = toml::from_str(&text)
@@ -515,10 +520,17 @@ impl ModWizardState {
             .show(ui, |ui| {
                 ui.label("Hotend preset:");
                 egui::ComboBox::from_id_salt("mod_wizard_hotend_preset")
-                    .selected_text("Select to prefill...")
+                    .selected_text(&self.selected_hotend_preset)
                     .show_ui(ui, |ui| {
                         for preset in HOTEND_PRESETS {
-                            if ui.selectable_label(false, preset.label).clicked() {
+                            if ui
+                                .selectable_label(
+                                    self.selected_hotend_preset == preset.label,
+                                    preset.label,
+                                )
+                                .clicked()
+                            {
+                                self.selected_hotend_preset = preset.label.to_string();
                                 self.melt_zone_mm = preset.melt_zone_mm;
                                 self.heater_watts = preset.heater_watts;
                                 self.nozzle_material = preset.nozzle_material.clone();
@@ -529,10 +541,17 @@ impl ModWizardState {
 
                 ui.label("Extruder preset:");
                 egui::ComboBox::from_id_salt("mod_wizard_extruder_preset")
-                    .selected_text("Select to prefill...")
+                    .selected_text(&self.selected_extruder_preset)
                     .show_ui(ui, |ui| {
                         for preset in EXTRUDER_PRESETS {
-                            if ui.selectable_label(false, preset.label).clicked() {
+                            if ui
+                                .selectable_label(
+                                    self.selected_extruder_preset == preset.label,
+                                    preset.label,
+                                )
+                                .clicked()
+                            {
+                                self.selected_extruder_preset = preset.label.to_string();
                                 self.topology = preset.topology.clone();
                                 self.gear_ratio = preset.gear_ratio;
                                 self.filament_path_mm = preset.filament_path_mm;
@@ -947,7 +966,7 @@ impl ModWizardState {
             shaper_type_y: self.shaper_type_y.clone(),
             shaper_freq_x_hz: (self.shaper_freq_x_hz > 0.0).then_some(self.shaper_freq_x_hz),
             shaper_freq_y_hz: (self.shaper_freq_y_hz > 0.0).then_some(self.shaper_freq_y_hz),
-            avoid_speed_bands: Vec::new(),
+            avoid_speed_bands: self.avoid_speed_bands.clone(),
         };
         let cooling = CoolingTrait {
             blower_type: self.blower_type.clone(),
@@ -1196,6 +1215,36 @@ mod tests {
         assert_eq!(hotend.nozzle_material, NozzleMaterial::Copper);
         let motion = after.traits.as_ref().unwrap().motion.as_ref().unwrap();
         assert_eq!(motion.avoid_speed_bands, vec![[65.0, 85.0]]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_to_toml_preserves_vfa_bands_and_shaper_types() {
+        let dir = std::env::temp_dir().join(format!(
+            "slicebear-mod-wizard-apply-all-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bearpole.toml");
+        fs::write(&path, include_str!("../../../../configs/bearpole.toml")).unwrap();
+
+        let mut wizard = ModWizardState {
+            moving_mass_g: 340.0,
+            shaper_type_x: Some("2hump_ei".to_string()),
+            shaper_type_y: Some("2hump_ei".to_string()),
+            shaper_freq_x_hz: 39.6,
+            shaper_freq_y_hz: 39.2,
+            avoid_speed_bands: vec![[70.0, 88.0]],
+            ..Default::default()
+        };
+        wizard.apply_to_toml(&path).unwrap();
+        let after = slicebear_core::config::load_machine(&path).unwrap();
+        let motion = after.traits.as_ref().unwrap().motion.as_ref().unwrap();
+        assert_eq!(motion.shaper_type_x.as_deref(), Some("2hump_ei"));
+        assert_eq!(motion.shaper_type_y.as_deref(), Some("2hump_ei"));
+        assert_eq!(motion.avoid_speed_bands, vec![[70.0, 88.0]]);
 
         let _ = fs::remove_dir_all(&dir);
     }

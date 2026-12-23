@@ -2577,6 +2577,16 @@ impl SliceBearApp {
         egui::CollapsingHeader::new("Effective Tuning Inspector (Why these values?)")
             .default_open(false)
             .show(ui, |ui| {
+                if self.print_edits.dirty || self.filament_edits.dirty {
+                    ui.label(
+                        RichText::new(
+                            "Showing saved profile values — save edits above to refresh.",
+                        )
+                        .small()
+                        .color(palette.warn_text),
+                    );
+                    ui.add_space(4.0);
+                }
                 egui::Grid::new("effective-tuning-grid")
                     .striped(true)
                     .num_columns(3)

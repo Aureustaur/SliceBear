@@ -100,6 +100,7 @@ pub(super) struct CalibrationState {
     dim_meas_y: f64,
     dim_meas_hole: f64,
     dim_base_lip: f64,
+    first_layer_z_offset_mm: f64,
     vfa_band_lo: f64,
     vfa_band_hi: f64,
     archetype: PrinterArchetype,
@@ -140,6 +141,7 @@ impl Default for CalibrationState {
             dim_meas_y: 20.0,
             dim_meas_hole: 10.0,
             dim_base_lip: 0.0,
+            first_layer_z_offset_mm: 0.0,
             vfa_band_lo: 70.0,
             vfa_band_hi: 90.0,
             archetype: PrinterArchetype::BedSlinger,
@@ -933,18 +935,50 @@ impl SliceBearApp {
                         ui.label(RichText::new("1. Generate Tower").size(15.0).strong());
                         ui.add_space(4.0);
 
-                        if self.calibration.kind != CalibrationUiKind::Fingerprint {
+                        if self.calibration.kind == CalibrationUiKind::Dimensional {
+                            ui.label(
+                                RichText::new(
+                                    "Target coupon: 40.0 x 20.0 x 4.0 mm with 5.0 mm and 10.0 mm reference bores (solid floor/top + connecting infill).",
+                                )
+                                .size(13.5),
+                            );
+                        } else if matches!(
+                            self.calibration.kind,
+                            CalibrationUiKind::FlowRatio | CalibrationUiKind::FirstLayer
+                        ) {
+                            let base_ratio = if self.calibration.kind == CalibrationUiKind::FlowRatio
+                            {
+                                self.calibration.base.flow_ratio
+                            } else {
+                                self.calibration.base.first_layer_flow_ratio
+                            };
+                            ui.add(
+                                egui::Slider::new(&mut self.calibration.step, 0.5..=5.0)
+                                    .fixed_decimals(1)
+                                    .suffix("%")
+                                    .text("Step between tiles/patches"),
+                            )
+                            .on_hover_text("Percentage step between the 5 printed tiles (-2x, -1x, 0, +1x, +2x).");
+                            let step = (self.calibration.step.abs() / 100.0).clamp(0.005, 0.1);
+                            let summary: Vec<String> = (-2..=2)
+                                .enumerate()
+                                .map(|(idx, i)| {
+                                    let r = (base_ratio * (1.0 + i as f64 * step)).clamp(0.7, 1.5);
+                                    format!("#{}: {r:.3}x", idx + 1)
+                                })
+                                .collect();
+                            ui.label(RichText::new(summary.join("   ")).small());
+                        } else if self.calibration.kind != CalibrationUiKind::Fingerprint {
                             let (unit, range, step_range, decimals) = match self.calibration.kind {
                                 CalibrationUiKind::Temp => (" C", 160.0..=300.0, 1.0..=20.0, 0),
                                 CalibrationUiKind::Pa => ("", 0.0..=0.25, 0.002..=0.05, 3),
                                 CalibrationUiKind::QuickTemp => (" C", 150.0..=280.0, 1.0..=15.0, 0),
                                 CalibrationUiKind::QuickRetract => (" mm", 0.0..=5.0, 0.1..=1.5, 2),
-                                CalibrationUiKind::FlowRatio | CalibrationUiKind::FirstLayer => {
-                                    ("%", 0.5..=10.0, 0.5..=5.0, 1)
-                                }
                                 CalibrationUiKind::VfaSweep => (" mm/s", 20.0..=300.0, 5.0..=50.0, 0),
                                 CalibrationUiKind::Flow
                                 | CalibrationUiKind::Fingerprint
+                                | CalibrationUiKind::FlowRatio
+                                | CalibrationUiKind::FirstLayer
                                 | CalibrationUiKind::Dimensional => {
                                     (" mm3/s", 0.1..=60.0, 0.5..=10.0, 1)
                                 }
@@ -1184,6 +1218,64 @@ impl SliceBearApp {
                             ui.add(egui::DragValue::new(&mut self.calibration.dim_meas_y).speed(0.02).range(10.0..=40.0).prefix("Measured Y: ").suffix(" mm"));
                             ui.add(egui::DragValue::new(&mut self.calibration.dim_meas_hole).speed(0.02).range(5.0..=15.0).prefix("10 mm Bore: ").suffix(" mm"));
                             ui.add(egui::DragValue::new(&mut self.calibration.dim_base_lip).speed(0.02).range(0.0..=2.0).prefix("Base lip flare: ").suffix(" mm"));
+                            let preview = calibration::compute_dimensional_calibration(
+                                40.0,
+                                self.calibration.dim_meas_x,
+                                20.0,
+                                self.calibration.dim_meas_y,
+                                10.0,
+                                self.calibration.dim_meas_hole,
+                                self.calibration.dim_base_lip,
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Computed → shrinkage: {:.2}% · hole comp: {:.3} mm · elephant foot: {:.3} mm",
+                                    preview.shrinkage_xy_pct,
+                                    preview.xy_hole_compensation_mm,
+                                    preview.elephant_foot_compensation_mm
+                                ))
+                                .small()
+                                .color(Color32::from_rgb(120, 215, 255)),
+                            );
+                        } else if self.calibration.kind == CalibrationUiKind::FlowRatio {
+                            let step = (self.calibration.step.abs() / 100.0).clamp(0.005, 0.1);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Quick pick:");
+                                for (idx, i) in (-2..=2).enumerate() {
+                                    let r = (self.calibration.base.flow_ratio
+                                        * (1.0 + i as f64 * step))
+                                        .clamp(0.7, 1.3);
+                                    if ui
+                                        .selectable_label(
+                                            (self.calibration.result - r).abs() < 0.001,
+                                            format!("#{} ({r:.3}x)", idx + 1),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.calibration.result = r;
+                                    }
+                                }
+                            });
+                            ui.add(
+                                egui::Slider::new(&mut self.calibration.result, 0.7..=1.3)
+                                    .fixed_decimals(3)
+                                    .suffix("x")
+                                    .text("Measured best flow ratio"),
+                            );
+                        } else if self.calibration.kind == CalibrationUiKind::FirstLayer {
+                            ui.add(
+                                egui::Slider::new(&mut self.calibration.result, 0.7..=1.5)
+                                    .fixed_decimals(3)
+                                    .suffix("x")
+                                    .text("First-layer flow ratio"),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut self.calibration.first_layer_z_offset_mm)
+                                    .speed(0.005)
+                                    .range(-0.2..=0.2)
+                                    .prefix("Optional Z offset: ")
+                                    .suffix(" mm"),
+                            );
                         } else if self.calibration.kind == CalibrationUiKind::VfaSweep {
                             ui.horizontal(|ui| {
                                 ui.add(egui::DragValue::new(&mut self.calibration.vfa_band_lo).speed(1.0).range(10.0..=350.0).prefix("Avoid lo: ").suffix(" mm/s"));
@@ -1501,6 +1593,20 @@ impl SliceBearApp {
             value,
         ) {
             Ok(write) => {
+                let mut z_note = String::new();
+                if self.calibration.kind == CalibrationUiKind::FirstLayer
+                    && self.calibration.first_layer_z_offset_mm.abs() > 1e-4
+                {
+                    if let Ok(zw) = calibration::write_result(
+                        &self.config_dir,
+                        &profile,
+                        &self.material_id,
+                        calibration::CalibrationResultKind::FirstLayerZOffset,
+                        self.calibration.first_layer_z_offset_mm,
+                    ) {
+                        z_note = format!(" + z_offset={:.3} mm", zw.value);
+                    }
+                }
                 self.reload_catalog();
                 self.sync_edits_from_catalog();
                 self.mark_settings_stale();
@@ -1535,7 +1641,7 @@ impl SliceBearApp {
                     .map(|name| format!(" + spool '{name}'"))
                     .unwrap_or_default();
                 self.calibration.status = Some(format!(
-                    "Wrote {} = {:.4} to {} [{}]{spool_note}",
+                    "Wrote {} = {:.4} to {} [{}]{z_note}{spool_note}",
                     write.key,
                     write.value,
                     write.path.display(),

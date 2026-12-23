@@ -76,6 +76,13 @@ impl Default for WizardState {
 impl WizardState {
     pub fn apply_archetype(&mut self, archetype: PrinterArchetype) {
         self.archetype = archetype;
+        self.imported_from_fw = None;
+        self.firmware_status = None;
+        self.has_aux_fan = false;
+        self.has_exhaust_fan = false;
+        self.has_chamber_heater = false;
+        self.probe_type = "none".to_string();
+        self.mesh_in_gcode = false;
         self.error = None;
         match archetype {
             PrinterArchetype::BedSlinger => {
@@ -634,5 +641,27 @@ mod tests {
             "the existing profile must not change"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_archetype_clears_imported_firmware_state() {
+        let mut wizard = WizardState {
+            imported_from_fw: Some(StarterProfileSpec {
+                max_accel_mm_s2: Some(12000.0),
+                has_aux_fan: true,
+                probe_type: Some("load_cell".to_string()),
+                ..StarterProfileSpec::default()
+            }),
+            has_aux_fan: true,
+            probe_type: "load_cell".to_string(),
+            mesh_in_gcode: true,
+            ..Default::default()
+        };
+
+        wizard.apply_archetype(PrinterArchetype::Delta);
+        assert!(wizard.imported_from_fw.is_none());
+        assert!(!wizard.has_aux_fan);
+        assert_eq!(wizard.probe_type, "none");
+        assert!(!wizard.mesh_in_gcode);
     }
 }
