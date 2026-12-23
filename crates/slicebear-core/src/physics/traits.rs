@@ -89,11 +89,18 @@ fn default_push_force() -> f64 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MotionTrait {
-    /// Moving effector / toolhead mass in grams.
+    /// Moving effector / toolhead mass in grams. Defaults to 250 g when omitted so
+    /// firmware-synced input-shaper tables load cleanly before weighing the toolhead.
+    #[serde(default = "default_moving_mass_g")]
     pub moving_mass_g: f64,
     /// Optional leadscrew pitch in mm/rev for leadscrew-driven axes (e.g. 3DLS).
     #[serde(default)]
     pub leadscrew_pitch_mm: Option<f64>,
+    /// Measured input shaper types (e.g. `"mzv"`, `"ei"`, `"2hump_ei"`).
+    #[serde(default)]
+    pub shaper_type_x: Option<String>,
+    #[serde(default)]
+    pub shaper_type_y: Option<String>,
     /// Measured input shaper resonance frequencies (Hz).
     #[serde(default)]
     pub shaper_freq_x_hz: Option<f64>,
@@ -102,6 +109,10 @@ pub struct MotionTrait {
     /// Speed ranges (mm/s) that excite VFAs or frame resonance, e.g. [[65.0, 85.0]].
     #[serde(default)]
     pub avoid_speed_bands: Vec<[f64; 2]>,
+}
+
+fn default_moving_mass_g() -> f64 {
+    250.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

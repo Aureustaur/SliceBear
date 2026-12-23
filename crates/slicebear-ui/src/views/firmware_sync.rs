@@ -111,6 +111,26 @@ impl FirmwareSyncState {
         for (section, key, val) in &updates {
             text = upsert_toml_key(&text, section, key, val);
         }
+        if updates.iter().any(|(s, _, _)| s == "traits.motion") {
+            if let Some(snap) = &self.snapshot {
+                if let Some(tx) = &snap.input_shaper_type_x {
+                    text = upsert_toml_key(
+                        &text,
+                        "traits.motion",
+                        "shaper_type_x",
+                        &format!("\"{tx}\""),
+                    );
+                }
+                if let Some(ty) = &snap.input_shaper_type_y {
+                    text = upsert_toml_key(
+                        &text,
+                        "traits.motion",
+                        "shaper_type_y",
+                        &format!("\"{ty}\""),
+                    );
+                }
+            }
+        }
         // Refuse to write a profile that would no longer load: the machine would vanish
         // from every picker with no message.
         let profile: MachineProfile = toml::from_str(&text)
@@ -172,6 +192,38 @@ impl FirmwareSyncState {
         }
 
         if let Some(snap) = &self.snapshot {
+            let mut meta_parts = Vec::new();
+            if let Some(accel) = &snap.accelerometer {
+                meta_parts.push(format!("Accelerometer: {accel}"));
+            }
+            let mut shaper_parts = Vec::new();
+            if let Some(fx) = snap.input_shaper_freq_x {
+                let label = snap
+                    .input_shaper_type_x
+                    .as_deref()
+                    .map(|t| format!("X {t} @ {fx:.1} Hz"))
+                    .unwrap_or_else(|| format!("X {fx:.1} Hz"));
+                shaper_parts.push(label);
+            }
+            if let Some(fy) = snap.input_shaper_freq_y {
+                let label = snap
+                    .input_shaper_type_y
+                    .as_deref()
+                    .map(|t| format!("Y {t} @ {fy:.1} Hz"))
+                    .unwrap_or_else(|| format!("Y {fy:.1} Hz"));
+                shaper_parts.push(label);
+            }
+            if !shaper_parts.is_empty() {
+                meta_parts.push(format!("Input shaper: {}", shaper_parts.join(", ")));
+            }
+            if !meta_parts.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(meta_parts.join(" · "))
+                        .small()
+                        .color(Color32::from_rgb(160, 195, 225)),
+                );
+            }
             self.preflight = material
                 .map(|m| preflight_warnings(profile, m, snap))
                 .unwrap_or_default();

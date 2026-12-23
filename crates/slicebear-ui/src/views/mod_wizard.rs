@@ -25,7 +25,10 @@ pub struct ModWizardState {
     pub filament_path_mm: f64,
     pub moving_mass_g: f64,
     pub leadscrew_pitch_mm: f64,
-    pub shaper_freq_hz: f64,
+    pub shaper_type_x: Option<String>,
+    pub shaper_type_y: Option<String>,
+    pub shaper_freq_x_hz: f64,
+    pub shaper_freq_y_hz: f64,
     pub blower_type: BlowerType,
     pub spinup_ms: u32,
     pub min_pwm_pct: f64,
@@ -51,7 +54,10 @@ impl Default for ModWizardState {
             filament_path_mm: 40.0,
             moving_mass_g: 250.0,
             leadscrew_pitch_mm: 0.0,
-            shaper_freq_hz: 45.0,
+            shaper_type_x: None,
+            shaper_type_y: None,
+            shaper_freq_x_hz: 45.0,
+            shaper_freq_y_hz: 45.0,
             blower_type: BlowerType::Radial5015,
             spinup_ms: 350,
             min_pwm_pct: 15.0,
@@ -124,7 +130,10 @@ impl ModWizardState {
             if let Some(m) = &t.motion {
                 self.moving_mass_g = m.moving_mass_g;
                 self.leadscrew_pitch_mm = m.leadscrew_pitch_mm.unwrap_or(0.0);
-                self.shaper_freq_hz = m.shaper_freq_x_hz.or(m.shaper_freq_y_hz).unwrap_or(45.0);
+                self.shaper_type_x = m.shaper_type_x.clone();
+                self.shaper_type_y = m.shaper_type_y.clone();
+                self.shaper_freq_x_hz = m.shaper_freq_x_hz.unwrap_or(0.0);
+                self.shaper_freq_y_hz = m.shaper_freq_y_hz.unwrap_or(0.0);
             }
             if let Some(c) = &t.cooling {
                 self.blower_type = c.blower_type.clone();
@@ -283,6 +292,72 @@ impl ModWizardState {
         Ok(())
     }
 
+    fn upsert_motion_traits(&self, mut text: String) -> String {
+        text = upsert_toml_key(
+            &text,
+            "traits.motion",
+            "moving_mass_g",
+            &format!("{:.1}", self.moving_mass_g),
+        );
+        if self.leadscrew_pitch_mm > 0.0 {
+            text = upsert_toml_key(
+                &text,
+                "traits.motion",
+                "leadscrew_pitch_mm",
+                &format!("{:.2}", self.leadscrew_pitch_mm),
+            );
+        }
+        if let Some(tx) = &self.shaper_type_x {
+            text = upsert_toml_key(
+                &text,
+                "traits.motion",
+                "shaper_type_x",
+                &format!("\"{tx}\""),
+            );
+        }
+        if let Some(ty) = &self.shaper_type_y {
+            text = upsert_toml_key(
+                &text,
+                "traits.motion",
+                "shaper_type_y",
+                &format!("\"{ty}\""),
+            );
+        }
+        if self.shaper_freq_x_hz > 0.0 {
+            text = upsert_toml_key(
+                &text,
+                "traits.motion",
+                "shaper_freq_x_hz",
+                &format!("{:.1}", self.shaper_freq_x_hz),
+            );
+        }
+        if self.shaper_freq_y_hz > 0.0 {
+            text = upsert_toml_key(
+                &text,
+                "traits.motion",
+                "shaper_freq_y_hz",
+                &format!("{:.1}", self.shaper_freq_y_hz),
+            );
+        }
+        text
+    }
+
+    pub fn apply_motion_to_toml(&mut self, toml_path: &Path) -> Result<(), String> {
+        let text = fs::read_to_string(toml_path)
+            .map_err(|e| format!("Failed to read {}: {e}", toml_path.display()))?;
+        let text = self.upsert_motion_traits(text);
+        let profile: MachineProfile = toml::from_str(&text)
+            .map_err(|e| format!("Updated profile would be invalid; nothing was written: {e}"))?;
+        profile
+            .validate()
+            .map_err(|e| format!("Updated profile would be invalid; nothing was written: {e}"))?;
+        write_with_backup(toml_path, &text)?;
+
+        self.error_msg = None;
+        self.status_msg = Some("Saved motion & shaper traits to profile".to_string());
+        Ok(())
+    }
+
     pub fn apply_to_toml(&mut self, toml_path: &Path) -> Result<(), String> {
         let hotend = HotendTrait {
             melt_zone_mm: self.melt_zone_mm,
@@ -300,8 +375,10 @@ impl ModWizardState {
         let motion = MotionTrait {
             moving_mass_g: self.moving_mass_g,
             leadscrew_pitch_mm: (self.leadscrew_pitch_mm > 0.0).then_some(self.leadscrew_pitch_mm),
-            shaper_freq_x_hz: (self.shaper_freq_hz > 0.0).then_some(self.shaper_freq_hz),
-            shaper_freq_y_hz: (self.shaper_freq_hz > 0.0).then_some(self.shaper_freq_hz),
+            shaper_type_x: self.shaper_type_x.clone(),
+            shaper_type_y: self.shaper_type_y.clone(),
+            shaper_freq_x_hz: (self.shaper_freq_x_hz > 0.0).then_some(self.shaper_freq_x_hz),
+            shaper_freq_y_hz: (self.shaper_freq_y_hz > 0.0).then_some(self.shaper_freq_y_hz),
             avoid_speed_bands: Vec::new(),
         };
 
@@ -393,12 +470,23 @@ impl ModWizardState {
                 ).on_hover_text("Total moving toolhead/effector mass in grams. Lighter toolheads sustain higher acceleration without ringing.");
                 ui.end_row();
 
-                ui.label("Shaper freq (Hz):");
-                ui.add(
-                    egui::DragValue::new(&mut self.shaper_freq_hz)
-                        .speed(0.5)
-                        .range(0.0..=120.0),
-                ).on_hover_text("Measured Klipper Input Shaper resonance frequency in Hz (0 if unmeasured). Higher frequency allows cleaner high accel.");
+                ui.label("Shaper freq X / Y (Hz):");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.shaper_freq_x_hz)
+                            .speed(0.5)
+                            .range(0.0..=120.0)
+                            .prefix("X "),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.shaper_freq_y_hz)
+                            .speed(0.5)
+                            .range(0.0..=120.0)
+                            .prefix("Y "),
+                    );
+                })
+                .response
+                .on_hover_text("Measured Klipper Input Shaper resonance frequencies in Hz (0 if unmeasured). Higher frequency allows cleaner high accel.");
                 ui.end_row();
 
                 ui.label("Blower type:");
@@ -721,8 +809,10 @@ impl ModWizardState {
         let motion = MotionTrait {
             moving_mass_g: self.moving_mass_g,
             leadscrew_pitch_mm: (self.leadscrew_pitch_mm > 0.0).then_some(self.leadscrew_pitch_mm),
-            shaper_freq_x_hz: (self.shaper_freq_hz > 0.0).then_some(self.shaper_freq_hz),
-            shaper_freq_y_hz: (self.shaper_freq_hz > 0.0).then_some(self.shaper_freq_hz),
+            shaper_type_x: self.shaper_type_x.clone(),
+            shaper_type_y: self.shaper_type_y.clone(),
+            shaper_freq_x_hz: (self.shaper_freq_x_hz > 0.0).then_some(self.shaper_freq_x_hz),
+            shaper_freq_y_hz: (self.shaper_freq_y_hz > 0.0).then_some(self.shaper_freq_y_hz),
             avoid_speed_bands: Vec::new(),
         };
         let cooling = CoolingTrait {
@@ -767,6 +857,16 @@ impl ModWizardState {
                 .clicked()
             {
                 match self.apply_cooling_to_toml(toml_path) {
+                    Ok(()) => updated = true,
+                    Err(e) => self.error_msg = Some(e),
+                }
+            }
+            if ui
+                .button("Save Motion & Shaper Only")
+                .on_hover_text("Save only [traits.motion] (moving mass, leadscrew pitch, and input-shaper frequencies/types) without changing calibrated flow, retract, or cooling limits.")
+                .clicked()
+            {
+                match self.apply_motion_to_toml(toml_path) {
                     Ok(()) => updated = true,
                     Err(e) => self.error_msg = Some(e),
                 }
@@ -865,6 +965,50 @@ mod tests {
         assert_eq!(cooling.spinup_ms, 650);
         assert!((cooling.min_pwm_pct - 12.0).abs() < 1e-6);
         assert_eq!(cooling.duct_arcs_deg, vec![[280.0, 620.0]]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_motion_to_toml_preserves_calibrated_cooling_and_extruder() {
+        let dir = std::env::temp_dir().join(format!(
+            "slicebear-mod-wizard-motion-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bearpole.toml");
+        fs::write(&path, include_str!("../../../../configs/bearpole.toml")).unwrap();
+
+        let before = slicebear_core::config::load_machine(&path).unwrap();
+        let mut wizard = ModWizardState {
+            moving_mass_g: 340.0,
+            shaper_type_x: Some("2hump_ei".to_string()),
+            shaper_type_y: Some("2hump_ei".to_string()),
+            shaper_freq_x_hz: 39.6,
+            shaper_freq_y_hz: 39.2,
+            ..Default::default()
+        };
+        wizard.apply_motion_to_toml(&path).unwrap();
+        let after = slicebear_core::config::load_machine(&path).unwrap();
+
+        assert_eq!(
+            after.extruder.max_volumetric_flow_mm3_s,
+            before.extruder.max_volumetric_flow_mm3_s
+        );
+        assert_eq!(
+            after.extruder.base_retract_mm,
+            before.extruder.base_retract_mm
+        );
+        assert_eq!(
+            after.traits.as_ref().unwrap().cooling,
+            before.traits.as_ref().unwrap().cooling
+        );
+        let motion = after.traits.as_ref().unwrap().motion.as_ref().unwrap();
+        assert!((motion.moving_mass_g - 340.0).abs() < 1e-6);
+        assert_eq!(motion.shaper_type_x.as_deref(), Some("2hump_ei"));
+        assert_eq!(motion.shaper_freq_x_hz, Some(39.6));
+        assert_eq!(motion.shaper_freq_y_hz, Some(39.2));
 
         let _ = fs::remove_dir_all(&dir);
     }

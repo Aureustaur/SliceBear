@@ -122,6 +122,27 @@ pub fn diff_profile(profile: &MachineProfile, snap: &FirmwareSnapshot) -> Vec<Dr
         "mm/s",
         DriftSeverity::Info,
     );
+    let motion_trait = profile.traits.as_ref().and_then(|t| t.motion.as_ref());
+    check_opt_f64(
+        &mut items,
+        "traits.motion",
+        "shaper_freq_x_hz",
+        motion_trait.and_then(|m| m.shaper_freq_x_hz),
+        snap.input_shaper_freq_x,
+        0.5,
+        "Hz",
+        DriftSeverity::Info,
+    );
+    check_opt_f64(
+        &mut items,
+        "traits.motion",
+        "shaper_freq_y_hz",
+        motion_trait.and_then(|m| m.shaper_freq_y_hz),
+        snap.input_shaper_freq_y,
+        0.5,
+        "Hz",
+        DriftSeverity::Info,
+    );
 
     items
 }
@@ -188,6 +209,45 @@ pub fn toml_updates_from_drift(items: &[DriftItem]) -> Vec<(String, String, Stri
             (d.section.clone(), d.key.clone(), val)
         })
         .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_opt_f64(
+    out: &mut Vec<DriftItem>,
+    section: &str,
+    key: &str,
+    profile_val: Option<f64>,
+    fw_val: Option<f64>,
+    tol: f64,
+    unit: &str,
+    severity: DriftSeverity,
+) {
+    let Some(fw) = fw_val else {
+        return;
+    };
+    match profile_val {
+        None => out.push(DriftItem {
+            section: section.into(),
+            key: key.into(),
+            profile_value: 0.0,
+            firmware_value: fw,
+            unit: unit.into(),
+            severity,
+            message: format!("[{section}].{key}: unset in profile, firmware reports {fw} {unit}"),
+        }),
+        Some(pv) if (pv - fw).abs() > tol => out.push(DriftItem {
+            section: section.into(),
+            key: key.into(),
+            profile_value: pv,
+            firmware_value: fw,
+            unit: unit.into(),
+            severity,
+            message: format!(
+                "[{section}].{key}: profile has {pv} {unit}, firmware reports {fw} {unit}"
+            ),
+        }),
+        Some(_) => {}
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -283,5 +343,38 @@ mod tests {
             ..Default::default()
         };
         assert!(preflight_warnings(&profile, &asa, &clean).is_empty());
+    }
+
+    #[test]
+    fn diff_detects_missing_or_drifted_input_shaper_frequencies() {
+        let cfg_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+        let base_text = std::fs::read_to_string(cfg_dir.join("3dls.toml")).unwrap();
+        let profile: MachineProfile = toml::from_str(&base_text).unwrap();
+        let snap = FirmwareSnapshot {
+            firmware: "klipper".into(),
+            input_shaper_type_x: Some("mzv".into()),
+            input_shaper_freq_x: Some(48.2),
+            input_shaper_type_y: Some("ei".into()),
+            input_shaper_freq_y: Some(44.0),
+            ..Default::default()
+        };
+        let diffs = diff_profile(&profile, &snap);
+        assert!(diffs
+            .iter()
+            .any(|d| d.section == "traits.motion" && d.key == "shaper_freq_x_hz"));
+        assert!(diffs
+            .iter()
+            .any(|d| d.section == "traits.motion" && d.key == "shaper_freq_y_hz"));
+
+        let mut updated_text = base_text;
+        for (sec, key, val) in toml_updates_from_drift(&diffs) {
+            updated_text = crate::config::upsert_toml_key(&updated_text, &sec, &key, &val);
+        }
+        let reloaded: MachineProfile = toml::from_str(&updated_text).unwrap();
+        reloaded.validate().unwrap();
+        let motion = reloaded.traits.unwrap().motion.unwrap();
+        assert_eq!(motion.moving_mass_g, 250.0);
+        assert_eq!(motion.shaper_freq_x_hz, Some(48.2));
+        assert_eq!(motion.shaper_freq_y_hz, Some(44.0));
     }
 }

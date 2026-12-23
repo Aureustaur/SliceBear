@@ -84,6 +84,25 @@ pub fn parse_moonraker_configfile(json: &str) -> Result<FirmwareSnapshot> {
         snap.input_shaper_type_y = jstr(s, "shaper_type_y").or_else(|| jstr(s, "shaper_type"));
         snap.input_shaper_freq_y = jf64(s, "shaper_freq_y");
     }
+    snap.accelerometer = settings
+        .get("resonance_tester")
+        .and_then(|r| jstr(r, "accel_chip"))
+        .or_else(|| {
+            settings.as_object()?.keys().find_map(|k| {
+                let lower = k.to_ascii_lowercase();
+                if lower == "lis2dw"
+                    || lower.starts_with("lis2dw ")
+                    || lower == "adxl345"
+                    || lower.starts_with("adxl345 ")
+                    || lower == "mpu9250"
+                    || lower.starts_with("mpu9250 ")
+                {
+                    Some(k.clone())
+                } else {
+                    None
+                }
+            })
+        });
     Ok(snap)
 }
 
@@ -93,7 +112,11 @@ pub fn parse_printer_cfg(cfg: &str) -> FirmwareSnapshot {
     let mut current = String::new();
 
     for raw in cfg.lines() {
-        let line = raw
+        // Klipper SAVE_CONFIG blocks live under `#*#` comment prefixes and override
+        // earlier defaults in the same file.
+        let unprefixed = raw.trim_start();
+        let unprefixed = unprefixed.strip_prefix("#*#").unwrap_or(unprefixed);
+        let line = unprefixed
             .split('#')
             .next()
             .unwrap_or("")
@@ -131,6 +154,22 @@ pub fn parse_printer_cfg(cfg: &str) -> FirmwareSnapshot {
     let get_f64 =
         |sec: &str, key: &str| -> Option<f64> { sections.get(sec)?.get(key)?.parse::<f64>().ok() };
 
+    let accelerometer = get_str("resonance_tester", "accel_chip").or_else(|| {
+        sections.keys().find_map(|k| {
+            if k == "lis2dw"
+                || k.starts_with("lis2dw ")
+                || k == "adxl345"
+                || k.starts_with("adxl345 ")
+                || k == "mpu9250"
+                || k.starts_with("mpu9250 ")
+            {
+                Some(k.clone())
+            } else {
+                None
+            }
+        })
+    });
+
     FirmwareSnapshot {
         firmware: "klipper".into(),
         kinematics: get_str("printer", "kinematics"),
@@ -153,6 +192,7 @@ pub fn parse_printer_cfg(cfg: &str) -> FirmwareSnapshot {
         input_shaper_type_y: get_str("input_shaper", "shaper_type_y")
             .or_else(|| get_str("input_shaper", "shaper_type")),
         input_shaper_freq_y: get_f64("input_shaper", "shaper_freq_y"),
+        accelerometer,
         extruder_max_temp_c: get_f64("extruder", "max_temp"),
         bed_max_temp_c: get_f64("heater_bed", "max_temp"),
         start_print_meshes_bed: get_str("gcode_macro start_print", "_meshes_bed").is_some(),
@@ -278,5 +318,37 @@ max_temp: 130
         assert_eq!(snap_cfg.extruder_max_temp_c, Some(270.0));
         assert_eq!(snap_cfg.bed_max_temp_c, Some(130.0));
         assert!(snap_cfg.start_print_meshes_bed);
+    }
+
+    #[test]
+    fn parses_save_config_input_shaper_and_accelerometer() {
+        let cfg = r#"
+[lis2dw]
+cs_pin: EBBCan:PB1
+
+[resonance_tester]
+accel_chip: lis2dw
+
+#*# <---------------------- SAVE_CONFIG ---------------------->
+#*# [input_shaper]
+#*# shaper_type_x = 2hump_ei
+#*# shaper_freq_x = 39.6
+#*# shaper_type_y = 2hump_ei
+#*# shaper_freq_y = 39.2
+"#;
+        let snap = parse_printer_cfg(cfg);
+        assert_eq!(snap.accelerometer.as_deref(), Some("lis2dw"));
+        assert_eq!(snap.input_shaper_type_x.as_deref(), Some("2hump_ei"));
+        assert_eq!(snap.input_shaper_freq_x, Some(39.6));
+        assert_eq!(snap.input_shaper_type_y.as_deref(), Some("2hump_ei"));
+        assert_eq!(snap.input_shaper_freq_y, Some(39.2));
+
+        let bearpole_cfg = include_str!("../../../../reference/printer_updated-v2.cfg");
+        let bp = parse_printer_cfg(bearpole_cfg);
+        assert_eq!(bp.accelerometer.as_deref(), Some("lis2dw"));
+        assert_eq!(bp.input_shaper_type_x.as_deref(), Some("2hump_ei"));
+        assert_eq!(bp.input_shaper_freq_x, Some(39.6));
+        assert_eq!(bp.input_shaper_type_y.as_deref(), Some("2hump_ei"));
+        assert_eq!(bp.input_shaper_freq_y, Some(39.2));
     }
 }

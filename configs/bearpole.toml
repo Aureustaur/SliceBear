@@ -27,10 +27,11 @@
 # All units are millimetres, seconds and degrees Celsius unless a unit is in the key name.
 #
 # [traits.cooling] is configured for Bearpole's CPAP blower and painted duct dead zone
-# (active arc 280..620 deg, leaving a 20 deg cutout at 260..280 deg). Hotend, extruder, and
-# motion traits remain unset until measured directly on this machine. Use "Save Duct &
-# Cooling Only" in the Mod Wizard to adjust the duct map without overwriting calibrated
-# flow, retraction, or acceleration limits.
+# (active arc 280..620 deg, leaving a 20 deg cutout at 260..280 deg). [traits.motion] is
+# populated from the BTT EBB36 V2 onboard lis2dw accelerometer input-shaper calibration.
+# Hotend and extruder traits remain unset until measured directly on this machine. Use
+# "Save Duct & Cooling Only" or "Save Motion & Shaper Only" in the Mod Wizard to adjust
+# those tables without overwriting calibrated flow, retraction, or acceleration limits.
 #
 # This is an example profile for one real machine. Replace its values with those of your
 # own printer; docs/PRINTERS.md documents the schema, and examples/ ships generic templates.
@@ -326,3 +327,12 @@ min_pwm_pct = 12.0
 duct_angles_deg = []
 duct_spread_deg = 65.0
 duct_arcs_deg = [[280.0, 620.0]]
+
+[traits.motion]
+# BTT EBB36 V2 onboard lis2dw accelerometer (SHAPER_CALIBRATE in printer_updated-v2.cfg).
+# Moving effector mass estimate: BIQU H2 V2S + EBB36 V2 + Eddy Duo + CPAP duct.
+moving_mass_g = 340.0
+shaper_type_x = "2hump_ei"
+shaper_freq_x_hz = 39.6
+shaper_type_y = "2hump_ei"
+shaper_freq_y_hz = 39.2

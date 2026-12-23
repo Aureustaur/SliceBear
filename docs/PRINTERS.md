@@ -656,9 +656,10 @@ table below says otherwise. Unknown keys are an error.
 
 | Key | Rule |
 | :--- | :--- |
-| `moving_mass_g` | required; toolhead mass in grams |
+| `moving_mass_g` | default `250.0`; toolhead mass in grams |
 | `leadscrew_pitch_mm` | optional; pitch for a leadscrew Z axis |
-| `shaper_freq_x_hz`, `shaper_freq_y_hz` | optional; measured input-shaper frequencies |
+| `shaper_type_x`, `shaper_type_y` | optional; Klipper input-shaper types (e.g. `"mzv"`, `"ei"`, `"2hump_ei"`) |
+| `shaper_freq_x_hz`, `shaper_freq_y_hz` | optional; measured input-shaper frequencies (detected from Moonraker or pasted `printer.cfg` `#*# SAVE_CONFIG` blocks for any `lis2dw`, `adxl345`, or `mpu9250` accelerometer) |
 | `avoid_speed_bands` | optional list of `[low, high]` mm/s ranges, for example `[[65.0, 85.0]]` |
 
 ### `[traits.cooling]`

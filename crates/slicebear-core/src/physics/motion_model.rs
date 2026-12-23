@@ -114,6 +114,8 @@ mod tests {
         let m = MotionTrait {
             moving_mass_g: 240.0,
             leadscrew_pitch_mm: Some(8.0),
+            shaper_type_x: None,
+            shaper_type_y: None,
             shaper_freq_x_hz: Some(48.0),
             shaper_freq_y_hz: Some(40.0),
             avoid_speed_bands: Vec::new(),

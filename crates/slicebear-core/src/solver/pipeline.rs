@@ -240,6 +240,8 @@ mod tests {
             motion: Some(MotionTrait {
                 moving_mass_g: 220.0,
                 leadscrew_pitch_mm: None,
+                shaper_type_x: None,
+                shaper_type_y: None,
                 shaper_freq_x_hz: Some(50.0),
                 shaper_freq_y_hz: Some(50.0),
                 avoid_speed_bands: vec![[65.0, 85.0]],
@@ -330,6 +332,8 @@ mod tests {
             motion: Some(MotionTrait {
                 moving_mass_g: 220.0,
                 leadscrew_pitch_mm: None,
+                shaper_type_x: None,
+                shaper_type_y: None,
                 shaper_freq_x_hz: Some(45.0),
                 shaper_freq_y_hz: Some(45.0),
                 avoid_speed_bands: Vec::new(),
